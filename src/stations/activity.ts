@@ -10,8 +10,12 @@ export interface MemberSession {
   session_id: string;
   agent: string;
   status: string;
-  station?: StationRef;
+  station?: StationRef & { seat?: boolean };
+  renewal?: boolean;
 }
+export type SeatMode = 'claim' | 'renew' | 'none';
+export const MAX_INDEPENDENT = 4;
+export const isSeatSession = (member: MemberSession) => member.station?.seat ?? true;
 export type MemberCredentials = { session_id?: string; instance_id?: string; member_token?: string };
 const busyStates = new Set(['starting', 'running', 'stopping', 'waiting_input']);
 const activeStates = new Set([...busyStates, 'idle']);
@@ -76,15 +80,34 @@ export class StationActivity {
     return members;
   }
 
-  admit(ref: StationRef, agent: string, session_id: string, start?: { reportPending: boolean }) {
-    if (start) {
-      const pending = this.pending(ref);
-      const agents = this.roster(ref).filter((a) => !pending?.leave.includes(a));
-      if (!agents.includes(agent)) fail('AGENT_NOT_IN_STATION', agent, { station_id: ref.station_id, agent, agents,
-        ...(start.reportPending && pending && (pending.join.includes(agent) || pending.leave.includes(agent)) ? { station_pending: pending } : {}) });
-      const existing = this.inUse(ref.station_id).find((m) => m.agent === agent);
-      if (existing) fail('STATION_AGENT_TAKEN', agent, { station_id: ref.station_id, agent, session_id: existing.session_id, status: existing.status });
+  admitStart(ref: StationRef, agent: string, session_id: string, options: { reportPending: boolean; seat: SeatMode }) {
+    const pending = this.pending(ref);
+    const agents = this.roster(ref).filter((a) => !pending?.leave.includes(a));
+    if (!agents.includes(agent)) fail('AGENT_NOT_IN_STATION', agent, { station_id: ref.station_id, agent, agents,
+      ...(options.reportPending && pending && (pending.join.includes(agent) || pending.leave.includes(agent)) ? { station_pending: pending } : {}) });
+    const existing = this.inUse(ref.station_id).filter((m) => m.agent === agent);
+    const currentSeat = existing.find(isSeatSession);
+    if (options.seat === 'none') {
+      const independent = existing.filter((m) => !isSeatSession(m));
+      if (independent.length >= MAX_INDEPENDENT) fail('STATION_SESSION_LIMIT', `${agent} already has ${MAX_INDEPENDENT} independent sessions`, {
+        limit: MAX_INDEPENDENT, sessions: independent.map((m) => m.session_id),
+      });
+    } else if (currentSeat && options.seat === 'claim') {
+      fail('STATION_AGENT_TAKEN', agent, { station_id: ref.station_id, agent, session_id: currentSeat.session_id, status: currentSeat.status,
+        options: ['session_send', 'seat:renew', 'seat:none'],
+        advice: 'Use session_send to continue the seat, seat:renew to replace stale context, or seat:none for an independent session.' });
+    } else if (currentSeat && options.seat === 'renew' && !['idle', 'dormant', 'failed'].includes(currentSeat.status)) {
+      fail('STATION_SEAT_BUSY', 'The current seat session is busy', { session_id: currentSeat.session_id, status: currentSeat.status });
     }
+    const seat = options.seat !== 'none';
+    const admission: MemberSession = { session_id, agent, status: 'pending', renewal: options.seat === 'renew' && Boolean(currentSeat), station: { ...ref, seat } };
+    this.admissions.add(admission);
+    this.onChange?.(ref.station_id);
+    return { release: () => this.release(ref, admission), renewed: options.seat === 'renew' ? currentSeat : undefined };
+  }
+
+  admit(ref: StationRef, agent: string, session_id: string, start?: { reportPending: boolean }) {
+    if (start) return this.admitStart(ref, agent, session_id, { ...start, seat: 'claim' }).release;
     const admission = { session_id, agent, status: 'pending', station: ref };
     this.admissions.add(admission);
     this.onChange?.(ref.station_id);
@@ -201,8 +224,8 @@ export class StationActivity {
     if (!join.length && !leave.length && !rules_changed) return;
 
     const blockers = new Map<string, StationPending['blocked_by'][number]>();
-    for (const { session_id, agent, status } of this.admitting(s.station_id))
-      blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
+    for (const { session_id, agent, status, renewal } of this.admitting(s.station_id))
+      if (!renewal) blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
     for (const { session_id, agent, status } of this.members(s.station_id)) {
       if (busyStates.has(status)) blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
       else if (!blockers.has(session_id) && !next.has(agent) && old.has(agent))

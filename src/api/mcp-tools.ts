@@ -15,20 +15,14 @@ Waiting policy
 - Do not block right after starting or sending to a sub-agent. First start other
   independent sub-agents or do your own parallel work.
 - Block only when nothing else can proceed: session_read(after=<latest cursor>,
-  wait_ms) for one session, or session_list(wait_ms) for whichever busy session
-  finishes first. Both return as soon as a turn ends, waits for input or fails,
-  so a generous wait_ms costs nothing when the work finishes early.
-- wait_ms has no upper limit. Choose it heuristically and adapt it. Start from
-  the task size and phase (e.g. 60-120 s for research or coding, 20-40 s for a
-  short follow-up). If a call returns return_reason=timeout while the new history
-  shows early or mid-stage work, roughly double the next wait. If it shows final
-  verification, a report or a closing summary, shorten it to 20-30 s.
-- Natural waiting instinct: while the sub-agent keeps calling tools (read, grep,
-  edit, write, bash) with no sign of wrapping up, it is still deep in the work;
-  lengthen the next wait (e.g. 60 s -> 120 s -> 240 s). Never shorten it just
-  because it has already run for a while. Members also update boards mid-turn,
-  so a board_write alone is not a wrap-up sign; shorten only when its content
-  or the actions show final checks, delivery or a closing summary.
+  wait_ms) or session_list(wait_ms). Both return on turn end, input or failure,
+  so a generous wait costs nothing when work finishes early.
+- wait_ms is unlimited: try 60-120 s for research/coding and 20-40 s for a short
+  follow-up. After a timeout, roughly double during early/mid-stage work; shorten
+  to 20-30 s when history shows final checks, a report or a closing summary.
+- While tools continue without a wrap-up, lengthen the next wait (60 -> 120 ->
+  240 s), never merely because time passed. A board_write alone is not a wrap-up;
+  shorten only for final checks, delivery or a closing summary.
 - Never poll in a tight loop and always pass the latest cursor. If your client
   times out a wait, simply call it again with the same cursor.
 
@@ -51,16 +45,16 @@ Stations
   Station is active, your first call for that Station also returns the full
   description as station_context; read it before dispatching. Later calls do not
   repeat it; use station_get to read it again.
-- Each agent owns one board. At the start of every turn each member sees the
-  full master board and its own board in its system prompt; it may edit only its
-  own board and reads other members' boards with board_read. Keep the goal,
-  constraints, acceptance criteria, the final plan reference and your decisions
-  on the master board, and read members' boards instead of asking them to repeat.
-  Write the master board before dispatching. After that, you and every member
-  update boards whenever useful (phase change, key step done, problem or blocker
-  found, wrap-up), not just once at the end: a write never alters a running turn,
-  members see the latest boards at their next turn. Dispatch with short
-  instructions that point to boards rather than pasting plans, reports or reviews.
+- All sessions of one preset share its role board. Every turn injects the full
+  master and own boards; read others with board_read. With peers open, merge the
+  latest board before rewriting; a version conflict returns its current content.
+  Put goals, constraints, acceptance criteria, the final plan and decisions on master
+  before dispatching. Update boards at phase changes, key steps, blockers and wrap-up.
+  Writes never alter a running turn; the next turn sees the latest boards. Dispatch
+  short instructions pointing to boards instead of pasting plans or reports.
+- Use session_send to continue seat work; busy calls queue, and delivery=steer redirects.
+  Use session_start(seat=none) for clean parallel work or seat=renew for stale context.
+  Members use cue only to remind peers to read boards; write conclusions there first.
 - While several members are busy, wait with session_list(station=..., wait_ms)
   sized by the member expected to finish first.
 - A result carrying station_pending means a roster change is queued. It applies
