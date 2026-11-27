@@ -62,7 +62,8 @@ function nativeUpgradeInProgress() {
   } catch { return false; }
 }
 
-export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000, initialCall = true): Promise<net.Socket> {
+export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000, initialCall = true,
+  rollback: "automatic" | "explicit" = "automatic"): Promise<net.Socket> {
   let deadline = Date.now() + timeout;
   let starting = false;
   let retrySpawnAt = 0;
@@ -86,7 +87,7 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_
         starting = true;
         retrySpawnAt = Date.now() + 1_000;
         // Startup can cross the source dist/ exchange or an npm handoff.
-        const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name); })() : spawnDaemon();
+        const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name, rollback); })() : spawnDaemon();
         if (child) child.once("close", () => { starting = false; });
         else starting = false;
         if (RELEASE) { starting = false; retrySpawnAt = Date.now() + 1_000; }
@@ -104,8 +105,9 @@ interface ControlReply {
   error?: { code?: string; message?: string; [key: string]: unknown };
 }
 
-export async function callDaemon(identity: string, op: string, params: unknown): Promise<any> {
-  const socket = await ensureDaemonConnection({ type: "control", identity });
+export async function callDaemon(identity: string, op: string, params: unknown,
+  { explicitRollback = false }: { explicitRollback?: boolean } = {}): Promise<any> {
+  const socket = await ensureDaemonConnection({ type: "control", identity }, undefined, true, explicitRollback ? "explicit" : "automatic");
   const id = randomUUID();
 
   return await new Promise((resolve, reject) => {

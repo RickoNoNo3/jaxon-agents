@@ -40,7 +40,7 @@ export async function coldRollback(root: string, allowMajor: boolean) {
 }
 
 /** Initial spawn reservations are serialized under store and a nonblocking host probe. */
-export async function coldStart(root: string, packageName: string) {
+export async function coldStart(root: string, packageName: string, rollback: "automatic" | "explicit" = "automatic") {
   return storeLock(root, async () => {
     if (pending(root)) return null;
     let unlock;
@@ -59,6 +59,9 @@ export async function coldStart(root: string, packageName: string) {
       const last = boots.at(-1);
       if (last && (bootAlive(last) || Date.now() - last.spawned_at < 750)) return null;
       if (crashLoop(root, marker.id)) {
+        // Let an explicit rollback own the transition instead of consuming its
+        // previous pointer while the CLI is still trying to connect.
+        if (rollback === "explicit") rollbackUnavailable("use the explicit cold rollback path");
         const age = Date.now() - Date.parse(selected.current.committed_at);
         if (!Number.isFinite(age) || age < 0 || age >= 24 * 60 * 60_000) rollbackUnavailable("release is outside the automatic rollback window");
         let previous;
