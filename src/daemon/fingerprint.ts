@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ROOT } from "../root.ts";
+import { CODE_ROOT, RELEASE } from "../root.ts";
 
-const manifest = path.join(ROOT, "dist", "BUILD_INFO.json");
-const lockfile = path.join(ROOT, "package-lock.json");
+const manifest = path.join(CODE_ROOT, "dist", "BUILD_INFO.json");
+const lockfile = path.join(CODE_ROOT, "package-lock.json");
 
 function metadata(): string {
   return [manifest, lockfile].map((file) => {
@@ -17,6 +17,7 @@ let cached: { metadata: string; fingerprint: string } | undefined;
 
 /** No fingerprint is available while the build is missing, invalid or being exchanged. */
 export function computeFingerprint({ checkMtime = false } = {}): string | undefined {
+  if (RELEASE) return RELEASE.id;
   try {
     const before = metadata();
     if (checkMtime && cached?.metadata === before) return cached.fingerprint;

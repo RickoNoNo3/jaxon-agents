@@ -3,7 +3,11 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
-import { STATE } from "../agents/directory-store.ts";
+import { checkStateSchema, DATA_ROOT, PACKAGE, RELEASE, STATE } from "../root.ts";
+import { pathExists } from "../launcher.ts";
+import { coldStart } from "../release/cold-start.ts";
+import { file } from "../release/store.ts";
+import { settleOutstandingHandoff } from "../release/handoff.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
 
@@ -14,6 +18,7 @@ export type DaemonHeader =
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function spawnDaemon() {
+  checkStateSchema();
   fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
   const log = fs.openSync(daemonLog(), "a");
   try {
@@ -39,7 +44,9 @@ function connect(header: DaemonHeader): Promise<net.Socket> {
     socket.once("error", onError);
     socket.once("connect", () => {
       socket.off("error", onError);
-      const handshake = header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
+      const handshake = RELEASE ? { ...header, relay_protocol: RELEASE.runtime.protocol, release: RELEASE.id,
+        offer: { package: process.env.JAXON_OFFER_PACKAGE, node: process.env.JAXON_OFFER_NODE } }
+        : header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
       socket.write(JSON.stringify(handshake) + "\n");
       resolve(socket);
     });
@@ -55,25 +62,35 @@ function nativeUpgradeInProgress() {
   } catch { return false; }
 }
 
-export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000): Promise<net.Socket> {
-  const deadline = Date.now() + timeout;
+export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000, initialCall = true,
+  rollback: "automatic" | "explicit" = "automatic"): Promise<net.Socket> {
+  let deadline = Date.now() + timeout;
   let starting = false;
   let retrySpawnAt = 0;
   let lastError: unknown;
 
   for (;;) {
+    if (RELEASE && pathExists(file(DATA_ROOT, "pending.json"))) {
+      await settleOutstandingHandoff(DATA_ROOT, initialCall);
+      await sleep(250);
+      deadline = Date.now() + timeout;
+      continue;
+    }
     try {
       return await connect(header);
     } catch (error: any) {
       lastError = error;
       if (error?.code !== "ENOENT" && error?.code !== "ECONNREFUSED") throw error;
       if (Date.now() >= deadline) break;
-      if (!starting && Date.now() >= retrySpawnAt && !nativeUpgradeInProgress() &&
-          fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })) {
+      if (!starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
+          fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })))) {
         starting = true;
         retrySpawnAt = Date.now() + 1_000;
-        // Startup can cross the dist/ exchange; retry if the child exits before binding.
-        spawnDaemon().once("close", () => { starting = false; });
+        // Startup can cross the source dist/ exchange or an npm handoff.
+        const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name, rollback); })() : spawnDaemon();
+        if (child) child.once("close", () => { starting = false; });
+        else starting = false;
+        if (RELEASE) { starting = false; retrySpawnAt = Date.now() + 1_000; }
       }
       await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
     }
@@ -88,8 +105,9 @@ interface ControlReply {
   error?: { code?: string; message?: string; [key: string]: unknown };
 }
 
-export async function callDaemon(identity: string, op: string, params: unknown): Promise<any> {
-  const socket = await ensureDaemonConnection({ type: "control", identity });
+export async function callDaemon(identity: string, op: string, params: unknown,
+  { explicitRollback = false }: { explicitRollback?: boolean } = {}): Promise<any> {
+  const socket = await ensureDaemonConnection({ type: "control", identity }, undefined, true, explicitRollback ? "explicit" : "automatic");
   const id = randomUUID();
 
   return await new Promise((resolve, reject) => {
@@ -122,7 +140,8 @@ export async function callDaemon(identity: string, op: string, params: unknown):
       if (newline < 0) return;
       const line = input.slice(0, newline).replace(/\r$/, "");
       try {
-        const reply = JSON.parse(line) as ControlReply;
+        const reply = JSON.parse(line) as ControlReply & { type?: string };
+        if (reply.type === "handoff_pending") return fail(Object.assign(new Error("DAEMON_RESTARTED"), { code: "DAEMON_RESTARTED" }));
         if (reply.id !== id) return;
         if (reply.error) {
           const error = new Error(reply.error.message ?? reply.error.code ?? "Daemon operation failed") as Error & {

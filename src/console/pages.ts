@@ -50,6 +50,13 @@ const hidden = (name: string, value: unknown) => `<input type="hidden" name="${e
 const submit = (label: string, className = "") => `<button class="${esc(className)}" type="submit">${esc(label)}</button>`;
 
 function serviceBanner(service: any) {
+  const update = service?.runtime?.update;
+  if (update && ["staged", "waiting_quiet", "handing_off", "maintenance", "blocked", "failed"].includes(update.state)) {
+    const waiting = Array.isArray(update.waiting_on) ? update.waiting_on.join(", ") : "";
+    const hint = update.blocked_reason === "NODE_RUNTIME_CHANGED" ? "jaxon-agents upgrade --repair-node --accept-no-rollback"
+      : update.hold ? "jaxon-agents upgrade --resume" : "jaxon-agents upgrade --check";
+    return `<section class="banner warning"><strong>JaXon update: ${esc(update.state)}</strong>${update.target ? ` · ${esc(update.target)}` : ""}${update.blocked_reason ? ` · ${esc(update.blocked_reason)}` : ""}${waiting ? ` · waiting on ${esc(waiting)}` : ""}. <code>${esc(hint)}</code></section>`;
+  }
   return service?.outdated ? `<section class="banner warning"><strong>Daemon code is outdated.</strong> The running service will upgrade when all sessions and login flows are quiet.</section>` : "";
 }
 

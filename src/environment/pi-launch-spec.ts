@@ -1,14 +1,15 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AGENTS, JAXON, ROOT } from "../agents/directory-store.ts";
+import { AGENTS, JAXON } from "../agents/directory-store.ts";
 import { daemonSocketPath } from "../daemon/paths.ts";
+import { CODE_ROOT } from "../root.ts";
+import { piExec } from "./runtime-binaries.ts";
 
 export const shellEscape = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`;
-const BIN = path.join(ROOT, "node_modules", ".bin", "pi");
-const HARNESS_EXTENSION = path.join(ROOT, "dist/pi-host/mcp-bridge.entry.js");
-const JAXON_EXTENSION = path.join(ROOT, "dist/agents/jaxon-admin.entry.js");
-const MEMBER_EXTENSION = path.join(ROOT, "dist/stations/station-member.entry.js");
+const HARNESS_EXTENSION = path.join(CODE_ROOT, "dist/pi-host/mcp-bridge.entry.js");
+const JAXON_EXTENSION = path.join(CODE_ROOT, "dist/agents/jaxon-admin.entry.js");
+const MEMBER_EXTENSION = path.join(CODE_ROOT, "dist/stations/station-member.entry.js");
 
 export interface PiLaunchSpec {
   mcpServerEnv: Record<string, string>;
@@ -44,7 +45,7 @@ export function piArguments(snapshot: string, agent: string, sessionFile?: strin
   const extensions = [HARNESS_EXTENSION, ...(sessionFile && agent === JAXON ? [JAXON_EXTENSION] : []),
     ...presetExtensions, ...(sessionFile && member && agent !== JAXON ? [MEMBER_EXTENSION] : [])];
   return [
-    BIN,
+    ...piExec(),
     ...(sessionFile ? ["--session", sessionFile] : ["--print", "--no-session"]),
     "--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes",
     "-e", "builtin:mcp", "-e", "builtin:codemode", "-e", "builtin:tool-search", ...extensions.flatMap((e) => ["-e", e]),

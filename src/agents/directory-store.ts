@@ -4,13 +4,12 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { ROOT } from "../root.ts";
+import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
 
-export { ROOT };
-export const AGENTS = path.join(ROOT, "agents");
-export const STATE = path.join(ROOT, "state");
+export { STATE };
+export const AGENTS = path.join(DATA_ROOT, "agents");
 export const JAXON = "JaXon";
 const PROTECTED = "extensions/mcp-bridge.entry.ts";
 const SESSIONS = path.join(STATE, "sessions");
@@ -36,7 +35,7 @@ const writeAtomic = (file: string, data: string, mode?: number) => {
 
 /** Kernel-held mutex: no stale lock files and no PID to trust. */
 export async function acquireLock(name: string, timeoutMs = 10_000): Promise<() => void> {
-  const addr = "\0jaxon-agents:" + createHash("sha256").update(`${ROOT}:${name}`).digest("hex");
+  const addr = "\0jaxon-agents:" + createHash("sha256").update(`${DATA_ROOT}:${name}`).digest("hex");
   for (const end = Date.now() + timeoutMs; ;) {
     const server = net.createServer();
     try {
@@ -456,7 +455,7 @@ export async function migrateLegacyCredentials() {
 
 export async function ensureJaXonPreset() {
   if (fs.existsSync(path.join(AGENTS, JAXON, "CURRENT"))) return;
-  const template = path.join(ROOT, "dist", "templates", JAXON);
+  const template = path.join(CODE_ROOT, "dist", "templates", JAXON);
   await createPreset(JAXON, {
     "settings.json": fs.readFileSync(path.join(template, "settings.json"), "utf8"),
     "APPEND_SYSTEM.md": fs.readFileSync(path.join(template, "APPEND_SYSTEM.md"), "utf8"),

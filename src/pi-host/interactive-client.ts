@@ -1,19 +1,18 @@
-import * as path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { ROOT } from "../agents/directory-store.ts";
+import { runtimeBin, runtimeNode } from "../environment/runtime-binaries.ts";
 import type { PiLaunchSpec } from "../environment/pi-launch-spec.ts";
-
-const SERVER = path.join(ROOT, "node_modules/interactive-cli-mcp/dist/index.js");
+import { APP_VERSION } from "../root.ts";
 
 /** One private interactive-cli-mcp process (started with the sanitized env) driving one PTY running Pi. */
 export class PiTerminalHost {
-  client = new Client({ name: "jaxon-agents", version: "0.1.0" });
+  client = new Client({ name: "jaxon-agents", version: APP_VERSION });
   transport: StdioClientTransport;
   ptyId = "";
 
   constructor(spec: PiLaunchSpec) {
-    this.transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env: spec.mcpServerEnv, cwd: spec.cwd, stderr: "ignore" });
+    this.transport = new StdioClientTransport({ command: runtimeNode(), args: [runtimeBin("interactive-cli-mcp", "interactive-cli-mcp")],
+      env: spec.mcpServerEnv, cwd: spec.cwd, stderr: "ignore" });
   }
 
   async call(name: string, args: Record<string, unknown>): Promise<any> {
@@ -27,8 +26,10 @@ export class PiTerminalHost {
   closed = false;
 
   async launch(spec: PiLaunchSpec) {
+    runtimeNode();
     this.client.onclose = () => (this.closed = true);
     await this.client.connect(this.transport);
+    runtimeNode();
     this.ptyId = (await this.call("spawn", { command: spec.piCommand, cwd: spec.cwd, waitMs: 500 })).sessionId;
   }
 

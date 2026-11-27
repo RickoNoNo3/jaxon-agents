@@ -87,16 +87,17 @@ async function readBody(request: IncomingMessage): Promise<{ text: string; bytes
 
 export class WebConsole {
   private readonly server: http.Server;
-  private readonly ops: OperationsCore;
+  ops!: OperationsCore;
   private readonly logo: string;
   private port: number;
 
-  constructor(ops: OperationsCore) {
-    this.ops = ops;
+  constructor(ops?: OperationsCore) {
+    if (ops) this.ops = ops;
     // Keep the served asset with this release while a new dist is staged and published.
     this.logo = fs.readFileSync(new URL("./jaxon-logo.svg", import.meta.url), "utf8");
     this.port = 7391;
     this.server = http.createServer((request, response) => {
+      if (!this.ops) { sendHtml(response, 503, simplePage("JaXon is starting", "Please retry shortly.")); return; }
       this.handle(request, response).catch((error) => {
         if (response.headersSent) { response.destroy(); return; }
         const status = typeof error?.status === "number" ? error.status : 500;
@@ -124,13 +125,17 @@ export class WebConsole {
           });
         });
         this.port = port;
-        this.ops.connections.consoleUrl = this.url;
         return port;
       } catch (error: any) {
         if (error?.code !== "EADDRINUSE") throw error;
       }
     }
     throw new Error("No available loopback console port");
+  }
+
+  close() {
+    this.server.close();
+    this.server.closeAllConnections();
   }
 
   private validSource(request: IncomingMessage) {
@@ -213,6 +218,11 @@ export class WebConsole {
 
     try {
       if (pathname === "/") {
+        if (this.ops.admission.closed) {
+          const service = await this.execute("service_status", {});
+          sendHtml(response, 200, dashboardPage({ service, agents: [], sessions: [] }, pages));
+          return;
+        }
         const [service, agentResult, sessionResult] = await Promise.all([
           this.execute("service_status", {}), this.execute("agent_list", {}), this.execute("session_list", {}),
         ]);
