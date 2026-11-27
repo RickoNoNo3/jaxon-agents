@@ -122,7 +122,6 @@ export class WebConsole {
           });
         });
         this.port = port;
-        this.ops.connections.consoleUrl = this.url;
         return port;
       } catch (error: any) {
         if (error?.code !== "EADDRINUSE") throw error;

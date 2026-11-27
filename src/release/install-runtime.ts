@@ -79,7 +79,8 @@ const defaultDist = "https://nodejs.org/download/release/";
 function npmValue(key: string, cwd: string, env: NodeJS.ProcessEnv) {
   const read = Object.entries(env).find(([name, value]) => name.toLowerCase() === `npm_config_${key}` && value?.trim())?.[1];
   if (read) return read;
-  const text = execFileSync("npm", ["--prefix", cwd, "--global=false", "--offline", "config", "get", key], {
+  // config get is local-only already; passing --offline would mask the real setting.
+  const text = execFileSync("npm", ["--prefix", cwd, "--global=false", "config", "get", key], {
     cwd, env, encoding: "utf8", timeout: 5_000, maxBuffer: 8192, stdio: ["ignore", "pipe", "pipe"],
   }).trim();
   if (/[\r\n]/.test(text)) throw new Error("invalid native npm configuration");

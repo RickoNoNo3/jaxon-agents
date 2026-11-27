@@ -304,7 +304,9 @@ export function setWritable(dir: string, writable: boolean) {
   if (!writable) fs.chmodSync(dir, stat.mode & ~0o222);
 }
 
-// Caller holds store + host in Phase A. Later offer staging can reuse this function under store.
+export const unpublishedReleasePrefix = ".publishing-";
+
+// Caller holds the store lock through installation and publication.
 export async function installSelf(root: string, source: string, packageName: string,
   options: { executable?: string; origin?: string;
     offline?: boolean; approve?: (meta: Awaited<ReturnType<typeof copyAndVerify>>, candidateRoot: string) => void } = {}): Promise<ReleaseMarker> {
@@ -317,6 +319,7 @@ export async function installSelf(root: string, source: string, packageName: str
   const executable = options.executable ?? process.execPath;
   const logPath = path.join(runtime, "logs", `install-${randomUUID()}.log`);
   let log: number | undefined;
+  let unpublished: string | undefined;
   try {
     fs.mkdirSync(pkg, { mode: 0o700 });
     let meta: Awaited<ReturnType<typeof copyAndVerify>>;
@@ -395,11 +398,21 @@ export async function installSelf(root: string, source: string, packageName: str
     } catch { throw new Error(`RELEASE_VERIFY_FAILED: preflight_failed (see ${logPath})`); }
     if (!sameStat(stat, nodeStat(executable))) throw new Error("NODE_RUNTIME_CHANGED: Node changed during installation");
     fs.writeFileSync(path.join(pkg, ".jaxon-release.json"), JSON.stringify(marker) + "\n", { flag: "wx", mode: 0o600 });
-    setWritable(pkg, false);
-    fs.renameSync(pkg, final);
+    // Linux requires a moved directory to be writable when its parent changes.
+    // Move into a non-release sibling first; seal it before publishing the ID.
+    const incoming = path.join(path.dirname(final), `${unpublishedReleasePrefix}${randomUUID()}`);
+    fs.renameSync(pkg, incoming);
+    unpublished = incoming;
+    setWritable(incoming, false);
+    fs.renameSync(incoming, final);
+    unpublished = undefined;
     return marker;
   } finally {
     if (log !== undefined) fs.closeSync(log);
+    if (unpublished) {
+      setWritable(unpublished, true);
+      fs.rmSync(unpublished, { force: true, recursive: true });
+    }
     if (pathExists(pkg)) setWritable(pkg, true);
     fs.rmSync(stage, { force: true, recursive: true });
   }

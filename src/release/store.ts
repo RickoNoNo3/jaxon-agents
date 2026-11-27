@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { acquireRootLock, missing, readJson, readRelease, safeId, setWritable, type ReleaseMarker } from "../launcher.ts";
+import { acquireRootLock, missing, readJson, readRelease, safeId, setWritable, unpublishedReleasePrefix, type ReleaseMarker } from "../launcher.ts";
 
 export interface ProcessIdentity { pid: number; starttime: string }
 export interface Pending {
@@ -116,8 +116,12 @@ export function collect(root: string, keep: Iterable<string>) {
     if (isAlive(lease)) protectedIds.add(lease.release);
     else fs.rmSync(name, { force: true });
   }
-  for (const id of directoryEntries(file(root, "releases"))) if (safeId(id) && !protectedIds.has(id)) {
-    const name = releasePath(root, id);
+  for (const id of directoryEntries(file(root, "releases"))) {
+    if (protectedIds.has(id)) continue;
+    const unpublished = id.startsWith(unpublishedReleasePrefix) &&
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id.slice(unpublishedReleasePrefix.length));
+    if (!unpublished && !safeId(id)) continue;
+    const name = file(root, `releases/${id}`);
     setWritable(name, true);
     fs.rmSync(name, { recursive: true, force: true });
   }

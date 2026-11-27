@@ -332,7 +332,6 @@ export async function main() {
       clearTimeout(candidateTimer);
       ops = await initialize();
     }
-    web.ops = ops!;
     if (RELEASE) {
       updater = new UpdateService(DATA_ROOT, RELEASE, PACKAGE.name, ops!, () => {
         updater?.stopTimers();
@@ -352,6 +351,7 @@ export async function main() {
       sessions: ops.supervisor.sessionCounts(),
       runtime: updater?.status() ?? { mode, version },
     });
+    web.ops = ops!;
     if (RELEASE && !handoff) await listen(socketServer, socketPath);
     ops!.connections.callbackLanding.listen();
 
