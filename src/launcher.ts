@@ -359,8 +359,17 @@ export async function installSelf(root: string, source: string, packageName: str
         await loadPty();
       } catch { throw new Error(`RELEASE_INSTALL_FAILED: native_build_failed; node-pty may need Python, make and a C++ compiler (see ${logPath})`); }
     }
-    try { await npm(["ls", "--omit=dev", "--all"]); }
-    catch { throw new Error(`RELEASE_INSTALL_FAILED: dependency tree mismatch (see ${logPath})`); }
+    // The staged manifest cannot declare workspaces. Use npm's default workspace
+    // mode for this read-only check: --workspaces=false can make npm ls dereference
+    // a missing edge before it filters out omitted dev dependencies. Do not let
+    // ambient npm config re-enable that flag or turn this into a lock-only check.
+    const inspectEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^npm_config_/i.test(key)));
+    try {
+      await runChild("npm", ["--prefix", deps, "--global=false", "--offline", "--ignore-scripts",
+        "--userconfig", path.join(stage, "ls-user.npmrc"), "--globalconfig", path.join(stage, "ls-global.npmrc"),
+        "--cache", path.join(stage, "ls-cache"), "ls", "--package-lock-only=false", "--omit=dev", "--all"],
+      deps, inspectEnv, log, 90_000);
+    } catch { throw new Error(`RELEASE_INSTALL_FAILED: dependency tree mismatch (see ${logPath})`); }
     for (const [name, version] of [["@earendil-works/pi-coding-agent", meta.runtime.pi], ["node-pty", meta.runtime.pty]])
       if (readJson(path.join(deps, "node_modules", name, "package.json")).version !== version)
         throw new Error("RELEASE_VERIFY_FAILED: version_mismatch");
