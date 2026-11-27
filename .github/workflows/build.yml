@@ -2,22 +2,36 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '24'
           cache: npm
-      - run: npm ci --include=dev --no-audit
+      - run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
+      - run: npm run typecheck
       - run: npm run build
+      - run: node scripts/release.mjs check --strict
+      - run: node scripts/release.mjs pack --out "$RUNNER_TEMP/candidate" --ref HEAD
+      - run: node scripts/release.mjs verify "$RUNNER_TEMP"/candidate/*.tgz --kind candidate --ref HEAD
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-candidate
+          path: |
+            ${{ runner.temp }}/candidate/*.tgz
+            ${{ runner.temp }}/candidate/pack-report.json
+          retention-days: 7
+          if-no-files-found: error

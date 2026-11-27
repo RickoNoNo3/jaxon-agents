@@ -128,18 +128,41 @@ export function collect(root: string, keep: Iterable<string>) {
   }
 }
 
-interface Boot { id: string; release: string; started_at: number; healthy?: boolean; process?: ProcessIdentity }
+interface Boot { id: string; release: string; spawned_at: number; state: "spawned" | "healthy" | "stable" | "handed_off";
+  pid?: number; starttime?: string; stable_at?: number }
 const bootWindow = 10 * 60_000;
-export function recentBoots(root: string) {
-  return (readOptional<Boot[]>(file(root, "boots.json")) ?? []).filter(b => Date.now() - b.started_at <= bootWindow);
+const readBoots = (root: string) => readOptional<Boot[]>(file(root, "boots.json")) ?? [];
+export const recentBoots = (root: string) => readBoots(root).filter(b => Date.now() - b.spawned_at <= bootWindow);
+export function bootAlive(boot: Boot) {
+  return boot.pid !== undefined && boot.starttime !== undefined && isAlive({ pid: boot.pid, starttime: boot.starttime });
+}
+export function crashLoop(root: string, release: string) {
+  const relevant = recentBoots(root).filter(b => b.release === release);
+  const reset = relevant.findLastIndex(b => b.state === "stable" || b.stable_at !== undefined);
+  const last = relevant.slice(reset + 1).filter(b => b.state !== "handed_off").slice(-3);
+  return last.length === 3 && last.every(b => !bootAlive(b));
 }
 export function recordBoot(root: string, release: string) {
   const id = randomUUID();
-  writeAtomic(file(root, "boots.json"), [...recentBoots(root), { id, release, started_at: Date.now() }]);
+  const keep = readBoots(root).filter(b => Date.now() - b.spawned_at <= bootWindow || bootAlive(b));
+  writeAtomic(file(root, "boots.json"), [...keep, { id, release, spawned_at: Date.now(), state: "spawned" }]);
   return id;
 }
-export function markHealthy(root: string, id: string | undefined, release: string) {
-  const boots = recentBoots(root);
-  if (id && boots.some(b => b.id === id && b.release === release))
-    writeAtomic(file(root, "boots.json"), boots.map(b => b.id === id ? { ...b, healthy: true, process: processIdentity(process.pid) } : b));
+export function attachBoot(root: string, id: string, identity: ProcessIdentity | null) {
+  if (!identity) return;
+  writeAtomic(file(root, "boots.json"), readBoots(root).map(b => b.id === id ? { ...b, ...identity } : b));
+}
+export function markBoot(root: string, id: string | undefined, release: string, state: "healthy" | "stable" | "handed_off") {
+  const self = processIdentity(process.pid);
+  if (!id || !self) return;
+  const boots = readBoots(root);
+  const boot = boots.find(b => b.id === id && b.release === release && (!b.pid || b.pid === self.pid && b.starttime === self.starttime));
+  if (!boot || (state === "stable" && boot.state !== "healthy") || (state === "healthy" && boot.state !== "spawned")) return;
+  writeAtomic(file(root, "boots.json"), boots.map(b => b === boot ? { ...b, ...self, state,
+    ...(state === "stable" ? { stable_at: Date.now() } : {}) } : b));
+}
+export function scheduleStable(root: string, id: string | undefined, release: string) {
+  const ms = Number(process.env.JAXON_STABLE_MS);
+  return setTimeout(() => { void storeLock(root, () => markBoot(root, id, release, "stable"), 120_000).catch(console.error); },
+    Number.isInteger(ms) && ms > 0 && ms <= 120_000 ? ms : 120_000).unref();
 }

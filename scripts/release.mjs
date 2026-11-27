@@ -2,10 +2,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { decision, tarballName, verdictExit } from "./ci-publish-check.mjs";
+import { ciBuild, ciGate, distTag, mirror, registryCatalog } from "./release-ci.mjs";
 import { appVersion, compare, isPre, parseVersion } from "../src/upgrade/semver.ts";
 import { canonical, edges, plan } from "../src/upgrade/graph.ts";
-import { fileCatalog, npmCatalog } from "../src/upgrade/catalog.ts";
+import { fileCatalog, httpsCatalog, npmCatalog } from "../src/upgrade/catalog.ts";
 import { extractArchive, integrityOf } from "../src/release/download.ts";
 import { copyAndVerify } from "../src/launcher.ts";
 import { root, git, json, commitOf, tagInfo, tagRef, packageFiles, sourceUpgrade, dataAt, validateVersions, runtimeFromLock as lockRuntime } from "./release-version.mjs";
@@ -166,7 +168,7 @@ function abort() {
     console.log(`No isolated uncommitted bump to restore. For unpublished local changes only, inspect git tag -d v${now} and git reset before using them. Never reuse a pushed tag or published npm version; bump again.`);
   }
 }
-async function verify(input, ref) {
+async function verify(input, ref, kind = "release") {
   const archive = path.resolve(input);
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "jaxon-release-verify-"));
   try {
@@ -179,30 +181,47 @@ async function verify(input, ref) {
     const verified = path.join(work, "verified");
     fs.mkdirSync(verified);
     const meta = await copyAndVerify(extracted, verified, name);
-    const tag = ref?.replace(/^refs\/tags\//, "") ?? meta.provenance?.tag;
-    if (meta.provenance?.kind !== "release" || meta.provenance.tag !== tag || meta.provenance.tree_dirty !== false ||
-      path.basename(archive) !== `${name.replace(/^@/, "").replace("/", "-")}-${meta.version}.tgz`) throw new Error("Not an official release tarball");
-    const commit = tagInfo(tag, meta.version);
-    if (commit !== meta.provenance.commit) throw new Error("Tarball commit does not match its tag");
+    if (meta.provenance?.kind !== kind || meta.provenance.tree_dirty !== false || path.basename(archive) !== tarballName(name, meta.version))
+      throw new Error(`Expected a ${kind} tarball`);
+    const tag = ref?.replace(/^refs\/tags\//, "") ?? meta.provenance.tag;
+    if (kind === "release" && meta.provenance.tag !== tag) throw new Error("Tarball tag does not match the selected tag");
+    const commit = kind === "release" ? tagInfo(tag, meta.version) : commitOf(ref ?? meta.provenance.commit);
+    if (commit !== meta.provenance.commit) throw new Error("Tarball provenance commit does not match the selected commit");
     const lock = git(["show", `${commit}:package-lock.json`]);
     const source = dataAt(commit, "package.json");
-    if (source.name !== pkg.name || canonical(meta.runtime) !== canonical(lockRuntime(JSON.parse(lock))) ||
+    if (source.name !== pkg.name || source.version !== meta.version || canonical(source.repository) !== canonical(pkg.repository) || canonical(meta.runtime) !== canonical(lockRuntime(JSON.parse(lock))) ||
         canonical(meta.upgrade) !== canonical(sourceUpgrade(source)) || fs.readFileSync(path.join(verified, "runtime/runtime-lock.json"), "utf8") !== lock)
       throw new Error("Tarball does not match the tagged runtime lock or upgrade declaration");
-    return { version: meta.version, integrity: await integrityOf(copy), runtime: meta.runtime, upgrade: meta.upgrade };
+    const manifest = json(path.join(verified, "dist/PACKAGE_MANIFEST.json"));
+    delete manifest["dist/BUILD_INFO.json"]; // Non-deterministic build stamp is still verified within each tarball.
+    return { name, version: meta.version, integrity: await integrityOf(copy), runtime: meta.runtime, upgrade: meta.upgrade,
+      kind, commit, tag: kind === "release" ? tag : null, dist_tag: kind === "release" ? distTag(meta.version) : null,
+      payload: createHash("sha256").update(canonical(manifest)).digest("hex") };
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }
 async function main() {
   const [cmd, ...argv] = process.argv.slice(2);
   const schemas = { status: { "--json": false }, check: { "--ref": true, "--strict": false },
     bump: { "--preid": true, "--commit": false, "--tag": false, "--check-registry": false }, tag: {}, abort: {},
-    pack: { "--out": true, "--ref": true, "--worktree": false }, verify: { "--ref": true }, graph: { "--json": false },
-    catalog: { "--tarballs": true, "--out": true }, plan: { "--catalog": true, "--from": true, "--to": true, "--json": false } };
+    pack: { "--out": true, "--ref": true, "--worktree": false }, verify: { "--ref": true, "--kind": true, "--json": false }, graph: { "--json": false },
+    catalog: { "--tarballs": true, "--from-registry": false, "--out": true },
+    "ci-gate": { "--tag": true, "--dist-tag": true }, "ci-publish-check": { "--tgz": true, "--name": true, "--version": true },
+    "ci-build": { "--out": true }, "ci-mirror": { "--tag": true, "--out": true, "--artifact": true }, plan: { "--catalog": true, "--from": true, "--to": true, "--json": false } };
   if (!Object.hasOwn(schemas, cmd)) throw new Error(`Expected one of: ${Object.keys(schemas).join(", ")}`);
   const { flags, positional } = args(argv, schemas[cmd]);
   expect(positional, ["bump", "verify"].includes(cmd) ? 1 : 0);
   const print = value => console.log(JSON.stringify(value, null, flags.has("--json") ? 2 : 0));
-  if (cmd === "pack") {
+  if (cmd === "ci-gate") print(ciGate(check, flags.get("--tag"), flags.get("--dist-tag")));
+  else if (cmd === "ci-publish-check") {
+    if (!["--tgz", "--name", "--version"].every(key => flags.has(key))) throw new Error("Expected --tgz, --name and --version");
+    verdictExit(decision(flags.get("--tgz"), flags.get("--name"), flags.get("--version"), root));
+  } else if (cmd === "ci-build") {
+    if (!flags.has("--out")) throw new Error("Specify --out");
+    await ciBuild(check, verify, path.resolve(flags.get("--out")));
+  } else if (cmd === "ci-mirror") {
+    if (!["--tag", "--out", "--artifact"].every(key => flags.has(key))) throw new Error("Expected --tag, --out and --artifact");
+    await mirror(check, verify, flags.get("--tag"), path.resolve(flags.get("--out")), path.resolve(flags.get("--artifact")));
+  } else if (cmd === "pack") {
     const result = spawnSync(process.execPath, [local("scripts/pack-candidate.mjs"), ...argv], { cwd: root, stdio: "inherit" });
     if (result.error || result.status !== 0) throw new Error("Candidate packaging failed");
   } else if (cmd === "check") check({ ref: flags.get("--ref"), strict: flags.has("--strict"), build: !flags.has("--ref") });
@@ -210,8 +229,12 @@ async function main() {
   else if (cmd === "tag") { clean(); annotate(check().version); }
   else if (cmd === "abort") abort();
   else if (cmd === "verify") {
-    const result = await verify(positional[0], flags.get("--ref"));
-    console.log(`${result.integrity}\nnpm publish ${shell(positional[0])} --tag ${isPre(result.version) ? "next" : "latest"} --access public`);
+    const kind = flags.get("--kind") ?? "release";
+    if (!["release", "candidate"].includes(kind)) throw new Error("Expected --kind release or candidate");
+    const result = await verify(positional[0], flags.get("--ref"), kind);
+    if (flags.has("--json")) print(result);
+    else if (kind === "candidate") console.log(`${result.integrity}\nCandidate: not publishable`);
+    else console.log(`${result.integrity}\nnpm publish ${shell(positional[0])} --tag ${result.dist_tag} --access public`);
   } else if (cmd === "status") {
     const pkg = get("package.json"), lock = get("package-lock.json"), version = appVersion(pkg.version);
     let built; try { built = get("dist/RELEASE_META.json"); } catch { /* unbuilt */ }
@@ -225,6 +248,10 @@ async function main() {
     const nodes = releases();
     print({ releases: nodes, edges: nodes.flatMap((to, i) => nodes.slice(0, i).flatMap(from => edges(from, to))) });
   } else if (cmd === "catalog") {
+    if (flags.has("--from-registry")) {
+      if (!flags.has("--out") || flags.has("--tarballs")) throw new Error("Specify --from-registry --out without --tarballs");
+      return registryCatalog(check, verify, path.resolve(flags.get("--out")));
+    }
     const dir = fs.realpathSync(path.resolve(flags.get("--tarballs") ?? ""));
     if (!flags.has("--tarballs") || !flags.has("--out")) throw new Error("Specify --tarballs and --out");
     const out = path.resolve(flags.get("--out"));
@@ -235,16 +262,17 @@ async function main() {
       const meta = await verify(path.join(dir, leaf));
       if (seen.has(meta.version)) throw new Error("Duplicate release version");
       seen.add(meta.version);
-      nodes.push({ ...meta, tarball: path.join(prefix, leaf) });
+      nodes.push({ version: meta.version, integrity: meta.integrity, runtime: meta.runtime, upgrade: meta.upgrade, tarball: path.join(prefix, leaf), deprecated: false });
     }
     if (!nodes.length) throw new Error("No official release tarballs found");
-    fs.writeFileSync(out, JSON.stringify({ format: "jaxon-upgrade-catalog/1", package: get("package.json").name,
+    fs.writeFileSync(out, JSON.stringify({ format: "jaxon-upgrade-catalog/1", package: get("package.json").name, generated_at: new Date().toISOString(), source_commit: commitOf("HEAD"),
       releases: nodes.sort((a, b) => compare(a.version, b.version)) }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
   } else if (cmd === "plan") {
     const requested = flags.get("--catalog");
     if (!requested) throw new Error("Specify --catalog");
     const from = appVersion(flags.get("--from")), to = appVersion(flags.get("--to")), name = get("package.json").name;
-    const catalog = requested === "npm" ? await npmCatalog(name, root, to) : fileCatalog(path.resolve(requested), name);
+    const catalog = requested === "npm" ? await npmCatalog(name, root, to) : /^[a-z][a-z\d+.-]*:\/\//i.test(requested) ?
+      await httpsCatalog(requested, name) : fileCatalog(path.resolve(requested), name);
     const current = catalog.releases.find(r => r.version === from) ?? releases().find(r => r.version === from);
     if (!current) throw new Error("Unknown source version");
     print(plan(catalog, current, to));

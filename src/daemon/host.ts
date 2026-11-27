@@ -19,7 +19,7 @@ import { APP_VERSION, checkStateSchema, DATA_ROOT, ensureStateSchema, PACKAGE, R
 import { readCurrent } from "../launcher.ts";
 import { runtimeNode, setNodeDriftHandler } from "../environment/runtime-binaries.ts";
 import { candidateHandoff, commitHandoff } from "../release/handoff.ts";
-import { collect, markHealthy, pending, storeLock } from "../release/store.ts";
+import { collect, markBoot, pending, scheduleStable, storeLock } from "../release/store.ts";
 import { UpdateService } from "../release/update.ts";
 import { candidateTimeout, checkCandidate, checkReleaseRuntime, readStateForHandoff } from "./candidate.ts";
 
@@ -368,9 +368,10 @@ export async function main() {
       const running = RELEASE;
       await storeLock(DATA_ROOT, () => {
         const selected = readCurrent(DATA_ROOT);
-        markHealthy(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id);
+        markBoot(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id, "healthy");
         collect(DATA_ROOT, [running.id, selected?.current.previous, updater?.staged].filter((id): id is string => typeof id === "string"));
       });
+      scheduleStable(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id);
       ops!.admission.onChange = () => updater?.schedule();
       updater?.start();
     }

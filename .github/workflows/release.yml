@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Optional tag confirmation; select the desired tag in GitHub's ref selector
+        type: string
+        required: false
+      dry_run:
+        description: Only build and dry-run npm publish
+        type: boolean
+        default: true
+
+permissions: {}
+
+env:
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.prepare.outputs.name }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      dry_run: ${{ steps.prepare.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: git remote set-head origin --auto
+      - id: prepare
+        env:
+          JAXON_CI_REF: ${{ inputs.ref }}
+          JAXON_CI_DRY_RUN: ${{ inputs.dry_run }}
+        run: node scripts/release.mjs ci-build --out "$RUNNER_TEMP/release"
+      - if: steps.prepare.outputs.dry_run == 'true'
+        env:
+          TARBALL: ${{ steps.prepare.outputs.tgz }}
+          DIST_TAG: ${{ steps.prepare.outputs.dist_tag }}
+        run: npm publish "$TARBALL" --tag "$DIST_TAG" --access public --dry-run --ignore-scripts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-release
+          path: ${{ steps.prepare.outputs.artifact }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.dry_run == 'false' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment: npm-publish
+    concurrency:
+      group: npm-publish-${{ needs.build.outputs.name }}
+      cancel-in-progress: false
+    outputs:
+      verdict: ${{ steps.published.outputs.verdict || steps.gate.outputs.verdict }}
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-release
+          path: ${{ runner.temp }}/publish
+      - id: gate
+        env:
+          JAXON_NPM_TRUSTED_PUBLISHING: ${{ vars.JAXON_NPM_TRUSTED_PUBLISHING }}
+        run: |
+          status=0
+          node "$RUNNER_TEMP/publish/ci-publish-check.mjs" --artifact "$RUNNER_TEMP/publish" || status=$?
+          case "$status" in 0|10|11|12) exit 0;; *) exit "$status";; esac
+      - id: published
+        if: steps.gate.outputs.verdict == 'publish'
+        env:
+          TARBALL: ${{ steps.gate.outputs.tgz }}
+          DIST_TAG: ${{ steps.gate.outputs.dist_tag }}
+        run: |
+          npm publish "$TARBALL" --tag "$DIST_TAG" --access public --ignore-scripts
+          node "$RUNNER_TEMP/publish/ci-publish-check.mjs" --artifact "$RUNNER_TEMP/publish" --expect-published
+          echo 'verdict=published' >> "$GITHUB_OUTPUT"
+
+  mirror:
+    needs: [build, publish]
+    if: needs.publish.result == 'success' && contains(fromJSON('["published","skip_bootstrap","skip_identical","skip_foreign"]'), needs.publish.outputs.verdict)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      mirrored: ${{ steps.mirror.outputs.mirrored }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-release
+          path: ${{ runner.temp }}/verified-build
+      - run: git remote set-head origin --auto
+      - id: mirror
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: node scripts/release.mjs ci-mirror --tag "$RELEASE_TAG" --out "$RUNNER_TEMP/mirror" --artifact "$RUNNER_TEMP/verified-build"
+      - if: steps.mirror.outputs.mirrored == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          TARBALL: ${{ steps.mirror.outputs.tgz }}
+          REPORT: ${{ steps.mirror.outputs.report }}
+          SUMS: ${{ steps.mirror.outputs.sums }}
+          PRERELEASE: ${{ steps.mirror.outputs.prerelease }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$TARBALL" "$REPORT" "$SUMS" --clobber
+          else
+            flags=()
+            if [ "$PRERELEASE" = 'true' ]; then flags+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes "${flags[@]}" "$TARBALL" "$REPORT" "$SUMS"
+          fi
+
+  catalog:
+    needs: mirror
+    if: needs.mirror.outputs.mirrored == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: git remote set-head origin --auto
+      - run: node scripts/release.mjs catalog --from-registry --out site/upgrade/v1/catalog.json
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

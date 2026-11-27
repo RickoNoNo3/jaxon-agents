@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "jaxon": { "upgrade": { "format": 1, "from": [] } },
   "type": "module",
+  "repository": { "type": "git", "url": "https://github.com/RickoNoNo3/jaxon-agents" },
   "bin": { "jaxon-agents": "dist/launcher.js" },
   "scripts": {
     "prepack": "node scripts/publish-guard.mjs",

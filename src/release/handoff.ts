@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireRootLock, readCurrent, writeCurrent, type ReleaseMarker } from "../launcher.ts";
 import { assertRestartable, releaseTier, sameNode } from "./meta.ts";
-import { containsEnv, file, forgetPending, isAlive, pending, processIdentity, recordBoot, recordFailure, releaseFor,
+import { attachBoot, containsEnv, file, forgetPending, isAlive, markBoot, pending, processIdentity, recordBoot, recordFailure, releaseFor,
   releasePath, sleep, storeLock, writeAtomic, type Pending, type ProcessIdentity } from "./store.ts";
 
 const nonceKey = (id: string) => `JAXON_HANDOFF_ID=${id}`;
@@ -37,7 +37,9 @@ export function startReleaseDaemon(root: string, target: ReleaseMarker, boot: st
   const env = daemonEnv();
   env.JAXON_BOOT_ID = boot;
   if (nonce) env.JAXON_HANDOFF_ID = nonce;
-  return launch(target.node.exec_path, [path.join(releasePath(root, target.id), "dist/daemon/main.js")], env, log);
+  const child = launch(target.node.exec_path, [path.join(releasePath(root, target.id), "dist/daemon/main.js")], env, log);
+  attachBoot(root, boot, child.pid ? processIdentity(child.pid) : null);
+  return child;
 }
 
 export function guardHandoff(from: ReleaseMarker, to: ReleaseMarker, rollback: Pending["rollback"]) {
@@ -66,6 +68,7 @@ export async function armHandoff(root: string, from: ReleaseMarker, to: ReleaseM
         guardHandoff(from, to, rollback);
         now.retiring = true; // Only a drained old daemon can authorize its own retirement.
         writeAtomic(file(root, "pending.json"), now);
+        markBoot(root, process.env.JAXON_BOOT_ID, from.id, "handed_off");
         return "armed";
       });
       if (status === "aborted") break;

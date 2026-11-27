@@ -9,7 +9,7 @@ import { armHandoff, guardHandoff } from "./handoff.ts";
 import { inspectPackage, installArchive, npmSelector } from "./download.ts";
 import { canonical, edges, plan, type Plan, type Release, type Hop } from "../upgrade/graph.ts";
 import { appVersion } from "../upgrade/semver.ts";
-import { catalogSource, fileCatalog, fileTarget, localTarball, npmCatalog, registryTarget, type Catalog } from "../upgrade/catalog.ts";
+import { catalogSource, fileCatalog, fileTarget, httpsCatalog, localTarball, npmCatalog, registryTarget, type Catalog } from "../upgrade/catalog.ts";
 import { assertRestartable, releaseTier, versionOrder } from "./meta.ts";
 import { failures, file, pending, readOptional, releaseFor, releasePath, storeLock, writeAtomic } from "./store.ts";
 
@@ -163,6 +163,16 @@ export class UpdateService {
     if (this.source?.kind === "file") {
       catalog = fileCatalog(this.source.path, this.name);
       target = override?.release.version ?? fileTarget(catalog, selector, this.channel);
+      // The file source never turns npm references into network requests.
+      catalog.releases = catalog.releases.filter(r => r.tarball !== undefined);
+    } else if (this.source?.kind === "https") {
+      if (this.mode === "off") {
+        if (!override) return fail("UPDATE_CHECK_FAILED", "HTTPS catalog access is disabled");
+        target = override.release.version;
+      } else {
+        catalog = await httpsCatalog(this.source.url, this.name);
+        target = override?.release.version ?? fileTarget(catalog, selector, this.channel);
+      }
     } else if (override && versionOrder(override.release.version, this.from.version) > 0 &&
       edges(this.from, override.release).some(hop => hop.available)) target = override.release.version;
     else if (this.mode !== "off") {
@@ -182,7 +192,8 @@ export class UpdateService {
         await this.rejectHop(target, "catalog_mismatch");
         return fail("CATALOG_MISMATCH", "local offer and configured catalog disagree");
       }
-      catalog.releases = [...catalog.releases.filter(r => r.version !== target), { ...override.release, deprecated: declared?.deprecated }];
+      const effective = this.source?.kind === "https" && declared ? declared : { ...override.release, deprecated: declared?.deprecated };
+      catalog.releases = [...catalog.releases.filter(r => r.version !== target), effective];
     }
     const failed = failures(this.root).filter(({ value }) => canonical(value.node) === canonical(this.from.node)).map(({ value }) => value.version);
     const result = plan(catalog, this.from, target, { channel: this.channel, failed, maxHops });
@@ -231,7 +242,7 @@ export class UpdateService {
     }
     const hop = result.hops[0];
     const node = catalog.releases.find(r => r.version === hop.to)!;
-    const local = journey.override?.release.version === hop.to ? journey.override.input : undefined;
+    const local = journey.override?.release.version === hop.to && !(this.source?.kind === "https" && node.npm) ? journey.override.input : undefined;
     try {
       const source = local ?? (this.source?.kind === "file" ? { tarball: localTarball(this.source.path, node.tarball!), integrity: node.integrity } :
         { version: node.version, integrity: node.integrity });
@@ -299,7 +310,7 @@ export class UpdateService {
       if (message.startsWith("NODE_RUNTIME_CHANGED")) this.nodeChanged();
       if (message.startsWith("STATE_SCHEMA_UNSUPPORTED")) this.update({ state: "blocked", blocked_reason: "STATE_SCHEMA_UNSUPPORTED" });
       if (this.state.state !== "blocked") this.update({ state: "failed", last_error: message });
-      const code = /^(RELEASE_(?:VERIFY|INSTALL)_FAILED|STATE_SCHEMA_UNSUPPORTED|NODE_RUNTIME_(?:CHANGED|INCOMPATIBLE)|INVALID_UPGRADE_TARGET|CATALOG_INVALID|CATALOG_MISMATCH|CATALOG_SOURCE_UNSUPPORTED|NO_UPGRADE_PATH)(?::|$)/.exec(message)?.[1];
+      const code = /^(RELEASE_(?:VERIFY|INSTALL)_FAILED|STATE_SCHEMA_UNSUPPORTED|NODE_RUNTIME_(?:CHANGED|INCOMPATIBLE)|INVALID_UPGRADE_TARGET|UPDATE_CHECK_FAILED|CATALOG_INVALID|CATALOG_MISMATCH|CATALOG_SOURCE_UNSUPPORTED|NO_UPGRADE_PATH)(?::|$)/.exec(message)?.[1];
       if (code && !(error instanceof OpError)) throw new OpError(code, message, { retryable: code === "NODE_RUNTIME_CHANGED" });
       throw error;
     } finally {

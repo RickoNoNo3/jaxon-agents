@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { DATA_ROOT } from "../root.ts";
 import { callDaemon } from "../daemon/client.ts";
 import { readCurrent } from "../launcher.ts";
+import { coldRollback } from "./cold-start.ts";
 import { failures, file, pending, readOptional, sleep } from "./store.ts";
 
 type Action = "check" | "plan" | "stage" | "hold" | "resume" | "rollback" | "retry" | "repair";
@@ -46,8 +47,15 @@ export async function upgradeCli(args: string[]) {
       (has("--allow-major") && !["stage", "retry", "rollback"].includes(selectedAction))) throw new Error("INVALID_UPGRADE_OPTIONS");
   if (selectedAction === "repair" && !has("--accept-no-rollback")) throw new Error("ROLLBACK_UNAVAILABLE_REQUIRES_CONSENT");
   if (selectedAction === "stage" && selector?.endsWith(".tgz")) selector = path.resolve(selector);
-  let result = await callDaemon("agent", "upgrade", { action: selectedAction, selector, node,
-    allowMajor: has("--allow-major"), allowDowngrade: has("--allow-downgrade"), acceptNoRollback: has("--accept-no-rollback") });
+  let result;
+  try {
+    result = await callDaemon("agent", "upgrade", { action: selectedAction, selector, node,
+      allowMajor: has("--allow-major"), allowDowngrade: has("--allow-downgrade"), acceptNoRollback: has("--accept-no-rollback") });
+  } catch (error) {
+    if (selectedAction !== "rollback" || (error as { code?: string }).code !== "CRASH_LOOP_NEEDS_ROLLBACK") throw error;
+    const target = await coldRollback(DATA_ROOT, has("--allow-major"));
+    result = has("--wait") ? (await callDaemon("agent", "service_status", {})).runtime : { release: target.id, version: target.version };
+  }
   if (has("--wait") && result.requested) {
     const target = result.requested;
     const final: string | undefined = result.final;

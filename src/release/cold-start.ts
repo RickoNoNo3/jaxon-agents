@@ -1,7 +1,43 @@
-import { acquireRootLock, checkPinnedNode, installSelf, nodeStat, readCurrent, writeCurrent } from "../launcher.ts";
+import { acquireRootLock, checkPinnedNode, diskSchema, installSelf, nodeStat, readCurrent, writeCurrent } from "../launcher.ts";
 import { assertRestartable, releaseTier } from "./meta.ts";
 import { startReleaseDaemon } from "./handoff.ts";
-import { failures, file, pending, readOptional, recentBoots, recordBoot, recordFailure, releaseFor, releasePath, storeLock, writeAtomic } from "./store.ts";
+import { bootAlive, crashLoop, failures, file, pending, readOptional, recentBoots, recordBoot, recordFailure, releaseFor, releasePath, storeLock, writeAtomic } from "./store.ts";
+
+function rollbackUnavailable(detail: string): never {
+  throw Object.assign(new Error(`CRASH_LOOP_NEEDS_ROLLBACK: ${detail}`), { code: "CRASH_LOOP_NEEDS_ROLLBACK" });
+}
+
+function previousTarget(root: string, selected: NonNullable<ReturnType<typeof readCurrent>>, major: boolean) {
+  if (!selected.current.previous) throw new Error("NO_PREVIOUS_RELEASE");
+  const previous = releaseFor(root, selected.current.previous);
+  const tier = releaseTier(selected.marker, previous);
+  if (tier.tier === "T2" && !major) throw new Error("MAJOR_UPGRADE_REQUIRES_CONSENT");
+  if (tier.tier !== "T1" && tier.tier !== "T2") throw new Error("reason" in tier ? tier.reason : "NO_PREVIOUS_RELEASE");
+  if (diskSchema(root) !== previous.runtime.state_schema) throw new Error("STATE_SCHEMA_UNSUPPORTED");
+  assertRestartable(previous.node);
+  return previous;
+}
+
+function switchBack(root: string, selected: NonNullable<ReturnType<typeof readCurrent>>, previous: ReturnType<typeof previousTarget>) {
+  recordFailure(root, selected.marker, "crash_loop");
+  writeCurrent(root, { release: previous.id, previous: null, committed_at: new Date().toISOString() });
+}
+
+export async function coldRollback(root: string, allowMajor: boolean) {
+  return storeLock(root, async () => {
+    if (pending(root)) throw new Error("HANDOFF_IN_PROGRESS");
+    const unlock = await acquireRootLock(root, "host", 0);
+    try {
+      const selected = readCurrent(root);
+      if (!selected) throw new Error("RUNTIME_STORE_CORRUPT: no usable current release");
+      if (!crashLoop(root, selected.marker.id)) rollbackUnavailable("no active crash loop; retry through the daemon");
+      const previous = previousTarget(root, selected, allowMajor);
+      switchBack(root, selected, previous);
+      startReleaseDaemon(root, previous, recordBoot(root, previous.id));
+      return previous;
+    } finally { await unlock(); }
+  });
+}
 
 /** Initial spawn reservations are serialized under store and a nonblocking host probe. */
 export async function coldStart(root: string, packageName: string) {
@@ -21,14 +57,14 @@ export async function coldStart(root: string, packageName: string) {
       if (blocked?.release === marker.id) throw new Error("NODE_RUNTIME_INCOMPATIBLE: last handoff could not safely restart the previous daemon");
       const boots = recentBoots(root).filter(b => b.release === marker.id);
       const last = boots.at(-1);
-      if (last && !last.healthy && Date.now() - last.started_at < 750) return null;
-      if (Date.now() - Date.parse(selected.current.committed_at) < 24 * 60 * 60_000 && boots.length >= 3 && boots.slice(-3).every(b => !b.healthy)) {
-        const previous = selected.current.previous ? releaseFor(root, selected.current.previous) : null;
-        if (!previous || releaseTier(marker, previous).tier !== "T1") throw new Error("CRASH_LOOP_NEEDS_ROLLBACK");
-        try { assertRestartable(previous.node); }
-        catch { throw new Error("CRASH_LOOP_NEEDS_ROLLBACK: previous pinned Node is not available"); }
-        recordFailure(root, marker, "crash_loop");
-        writeCurrent(root, { release: previous.id, previous: null, committed_at: new Date().toISOString() });
+      if (last && (bootAlive(last) || Date.now() - last.spawned_at < 750)) return null;
+      if (crashLoop(root, marker.id)) {
+        const age = Date.now() - Date.parse(selected.current.committed_at);
+        if (!Number.isFinite(age) || age < 0 || age >= 24 * 60 * 60_000) rollbackUnavailable("release is outside the automatic rollback window");
+        let previous;
+        try { previous = previousTarget(root, selected, false); }
+        catch (error) { return rollbackUnavailable((error as Error).message); }
+        switchBack(root, selected, previous);
         marker = previous;
       }
       try { checkPinnedNode(marker.node); }

@@ -5,7 +5,7 @@ export interface Runtime { pi: string; pty: string; protocol: number; state_sche
 export type Edge = { id: string; range: string; include_prerelease?: boolean } &
   ({ kind: "replace" } | { kind: "migrate"; migration: string; cost: number });
 export interface Upgrade { format: 1; from: Edge[] }
-export interface Release { version: string; runtime: Runtime; upgrade: Upgrade; integrity?: string; tarball?: string; deprecated?: boolean }
+export interface Release { version: string; runtime: Runtime; upgrade: Upgrade; integrity?: string; tarball?: string; npm?: string; deprecated?: boolean }
 export interface Hop { from: string; to: string; edge: string; declaration: Edge; kind: Edge["kind"];
   tier: "T1" | "T2" | "T3" | null; consent: boolean; available: boolean; reason?: string }
 export interface Plan { plan_id: string; target: string; hops: Hop[]; blocked_reason?: string; diagnostics: { from?: string; to?: string; edge?: string; reason: string; detail?: string }[] }
