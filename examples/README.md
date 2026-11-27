@@ -1,5 +1,7 @@
 # JaXon Agents 实战示例库 (Examples)
 
+> 🌐 [**English README (`README.md`)**](../README.md) · [**简体中文 README (`README.zh-CN.md`)**](../README.zh-CN.md) · 🤖 [**智能体手册 (`README.agent.md`)**](../README.agent.md)
+
 本目录收录了 **JaXon Agents** 在真实工程环境中的客户端接入配置、多 Agent 协作站（Station）拓扑模板、Agent 预设（含本地免凭据推理端点与企业级 Custom 网关）以及端到端 MCP 调度轨迹。
 
 > 所有示例均已严格脱敏，不含任何本机路径、私有连接 ID 或真实 API 密钥，可直接复制或通过工具导入使用。

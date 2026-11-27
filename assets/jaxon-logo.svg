@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-labelledby="jaxon-logo-title jaxon-logo-desc">
+  <title id="jaxon-logo-title">JaXon Agents</title>
+  <desc id="jaxon-logo-desc">JaXon emblem: a stylized J-X nexus and tactical conductor visor representing multi-agent station routing and cyclic board handoffs.</desc>
+  <defs>
+    <linearGradient id="jx-bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#182430"/>
+      <stop offset="55%" stop-color="#101720"/>
+      <stop offset="100%" stop-color="#0a0f15"/>
+    </linearGradient>
+    <radialGradient id="jx-glow" cx="64" cy="60" r="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99dccc" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#6ca8ff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#10161d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="jx-mint" x1="28" y1="26" x2="100" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c4f7e8"/>
+      <stop offset="45%" stop-color="#99dccc"/>
+      <stop offset="100%" stop-color="#4ec98b"/>
+    </linearGradient>
+    <linearGradient id="jx-blue" x1="98" y1="26" x2="30" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a6ccff"/>
+      <stop offset="50%" stop-color="#6ca8ff"/>
+      <stop offset="100%" stop-color="#3b7be0"/>
+    </linearGradient>
+    <linearGradient id="jx-border" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99dccc" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#303e4b" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#6ca8ff" stop-opacity="0.45"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Station Squircle Shield -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#jx-bg)" stroke="url(#jx-border)" stroke-width="2.5"/>
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="url(#jx-glow)"/>
+
+  <!-- Subtle Cyclic Orbit Track (Plan <-> Build <-> Review Loop) -->
+  <circle cx="64" cy="64" r="39" stroke="#303e4b" stroke-width="2" stroke-dasharray="6 6" opacity="0.75"/>
+  <path d="M 35 38 A 39 39 0 0 1 93 38" stroke="#99dccc" stroke-width="2" stroke-linecap="round" opacity="0.45"/>
+  <path d="M 93 90 A 39 39 0 0 1 35 90" stroke="#6ca8ff" stroke-width="2" stroke-linecap="round" opacity="0.45"/>
+
+  <!-- Stylized 'J' + 'X' Arm 1 (Top-Right to Bottom-Left with J-Hook Curve) -->
+  <path d="M 94 32 L 46 80 C 37 89 27 88 24 79" stroke="url(#jx-blue)" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stylized 'X' Arm 2 (Top-Left to Bottom-Right Forward Drive) -->
+  <path d="M 34 32 L 94 92" stroke="url(#jx-mint)" stroke-width="13" stroke-linecap="round"/>
+
+  <!-- Tactical Visor / Persona Brow Bridge (Gives JaXon its character silhouette) -->
+  <path d="M 34 32 Q 64 42 94 32" stroke="#99dccc" stroke-width="3.5" stroke-linecap="round" opacity="0.85"/>
+
+  <!-- Central Station Nexus Core (The X-Switch) -->
+  <rect x="53" y="51" width="22" height="22" rx="5" transform="rotate(45 64 62)" fill="#0d131a" stroke="#99dccc" stroke-width="2.5"/>
+  <circle cx="64" cy="62" r="4.5" fill="#ecf2f5"/>
+
+  <!-- 4 Role Terminal Nodes + Butler Spark -->
+  <circle cx="34" cy="32" r="5" fill="#101720" stroke="#c4f7e8" stroke-width="3"/>
+  <circle cx="94" cy="92" r="5" fill="#101720" stroke="#4ec98b" stroke-width="3"/>
+  <circle cx="42" cy="84" r="4.5" fill="#101720" stroke="#6ca8ff" stroke-width="3"/>
+  <!-- Master / JaXon Spark at Top-Right -->
+  <path d="M 94 21 L 96.8 29.2 L 105 32 L 96.8 34.8 L 94 43 L 91.2 34.8 L 83 32 L 91.2 29.2 Z" fill="#f5c451"/>
+</svg>

@@ -1,6 +1,6 @@
 # JaXon Agents — 智能体操作与技术契约手册 (`README.agent.md`)
 
-> 👤 **面向人类开发者的项目导览与快速上手**：请阅读 **[`README.md`](./README.md)**。
+> 👤 **面向人类开发者的项目导览与快速上手**：[**English (`README.md`)**](./README.md) · [**简体中文 (`README.zh-CN.md`)**](./README.zh-CN.md) · 📦 [**实战示例库 (`examples/`)**](./examples/)
 >
 > 本文档面向 **主控统筹 Agent（MCP 客户端，如 Codex / OpenCode / Claude Code）**、**Station 成员子 Agent** 与 **系统维护 Agent**，提供高密度、零歧义的进程拓扑、25 个 MCP 工具完整签名、三大状态机、错误恢复分支、Station 看板与排队切换协议，以及 `src/ -> dist/` 构建热升级规范。
 
