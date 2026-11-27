@@ -4,11 +4,12 @@ import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { computeFingerprint } from "../daemon/fingerprint.ts";
+import { RELEASE } from "../root.ts";
 
 // Old daemons only check client fingerprints on MCP connections.
 function probeDaemonFingerprint(): string | undefined {
   const socketPath = process.env.MCP_DAEMON_SOCKET;
-  if (!socketPath) return;
+  if (!socketPath || RELEASE) return;
   try {
     const fingerprint = computeFingerprint();
     if (!fingerprint) return;

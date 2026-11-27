@@ -12,6 +12,7 @@ import {
   writeJson,
 } from "../agents/directory-store.ts";
 import { fail, OpError } from "../ops/errors.ts";
+import { RELEASE } from "../root.ts";
 import { healthCheckProvider, type HealthCheckResult } from "./health.ts";
 import type {
   ConnectionMeta,
@@ -337,6 +338,7 @@ export class ConnectionManager {
         ...(prompt.options ? { options: prompt.options.map((option) => ({ ...option })) } : {}),
       })),
       ...(flow.error ? { error: flow.error } : {}),
+      ...(flow.error_code ? { error_code: flow.error_code, error_port: flow.error_port, retryable: flow.retryable } : {}),
       created_at: flow.created_at,
     };
   }
@@ -484,7 +486,7 @@ export class ConnectionManager {
     if (!login) throw new Error(`Provider ${flow.provider} does not support OAuth login`);
     const authenticate = () => login(interaction, { getDeviceId: () => this.deviceId() });
     return ["openai", "openai-codex"].includes(flow.provider)
-      ? await this.callbackLanding.duringLogin(authenticate)
+      ? await this.callbackLanding.duringLogin(authenticate, Boolean(RELEASE))
       : await authenticate();
   }
 
@@ -571,6 +573,11 @@ export class ConnectionManager {
       if (flow.status === "running") {
         flow.status = "failed";
         flow.error = message(e);
+        if (e instanceof OpError && e.code === "LOGIN_CALLBACK_PORT_BUSY") {
+          flow.error_code = e.code;
+          flow.error_port = Number(e.details.port);
+          flow.retryable = true;
+        }
         if (flow.timeout) clearTimeout(flow.timeout);
         flow.events.push({ at: Date.now(), type: "status", status: "failed" });
       }

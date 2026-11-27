@@ -39,5 +39,8 @@ export interface LoginFlowView {
   events: Array<{ at: number; type: string; [key: string]: unknown }>;
   prompts: LoginPrompt[];
   error?: string;
+  error_code?: string;
+  error_port?: number;
+  retryable?: boolean;
   created_at: number;
 }

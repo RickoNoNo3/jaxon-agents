@@ -47,7 +47,17 @@ function build() {
     for (const name of ["DESCRIPTION", "settings.json", "APPEND_SYSTEM.md"]) {
       fs.copyFileSync(path.join(root, jaxonTemplate, name), path.join(templateDest, name), fs.constants.COPYFILE_EXCL);
     }
-    fs.chmodSync(path.join(staging, "index.js"), 0o755);
+    for (const bin of ["index.js", "launcher.js"]) fs.chmodSync(path.join(staging, bin), 0o755);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    const locked = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8")).packages;
+    const pi = locked?.["node_modules/@earendil-works/pi-coding-agent"]?.version;
+    const pty = locked?.["node_modules/node-pty"]?.version;
+    if (!pi || !pty) throw new Error("Runtime dependencies missing from package-lock.json");
+    fs.writeFileSync(path.join(staging, "RELEASE_META.json"), JSON.stringify({
+      version: manifest.version,
+      runtime: { pi, pty, protocol: 1, state_schema: 1, resumes_pi: pi },
+    }, null, 2) + "\n", { flag: "wx" });
 
     const hash = createHash("sha256");
     for (const relative of files(staging).sort()) {

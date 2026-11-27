@@ -2,10 +2,9 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ROOT, STATE } from "../agents/directory-store.ts";
+import { STATE } from "../root.ts";
 import { piEnvironment } from "../environment/pi-launch-spec.ts";
-
-const PI = path.join(ROOT, "node_modules", ".bin", "pi");
+import { piExec } from "../environment/runtime-binaries.ts";
 const OUTPUT_LIMIT = 64 * 1024;
 
 export interface PiRunResult {
@@ -135,7 +134,7 @@ export async function healthCheckProvider(
     fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
     fs.symlinkSync(path.resolve(authFile), path.join(agentDir, "auth.json"));
     const run = await runPi(
-      [PI, "auth", "check", "--provider", provider, "--json"],
+      [...piExec(), "auth", "check", "--provider", provider, "--json"],
       agentDir,
       home,
       cwd,

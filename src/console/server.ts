@@ -130,6 +130,11 @@ export class WebConsole {
     throw new Error("No available loopback console port");
   }
 
+  close() {
+    this.server.close();
+    this.server.closeAllConnections();
+  }
+
   private validSource(request: IncomingMessage) {
     const host = request.headers.host;
     if (host !== `127.0.0.1:${this.port}` && host !== `localhost:${this.port}`) return false;

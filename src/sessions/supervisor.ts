@@ -12,6 +12,7 @@ import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { fail } from "../ops/errors.ts";
 import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
+import { RELEASE } from "../root.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { PiTerminalHost } from "../pi-host/interactive-client.ts";
 import { readFromByteOffset, truncatePartialTail } from "../pi-host/event-tailer.ts";
@@ -581,11 +582,11 @@ export class SessionSupervisor {
     const station = member ? { ...(firstLaunch && effective ? effective : stationRef(s.meta.station)),
       member_token_sha256: tokenHash(member.token).toString("hex") } : undefined;
     s.set({ status: "starting", instance_id: instanceId, turn_started_at: Date.now(), turn_event_at: null,
-      ...(station ? { station } : {}), event_offset: fs.existsSync(spec.eventFile) ? fs.statSync(spec.eventFile).size : 0, error_code: null });
+      ...(station ? { station } : {}), ...(RELEASE ? { last_runtime_release: RELEASE.id } : {}), event_offset: fs.existsSync(spec.eventFile) ? fs.statSync(spec.eventFile).size : 0, error_code: null });
     started?.();
     this.watch(s);
-    s.host = new PiTerminalHost(spec);
     try {
+      s.host = new PiTerminalHost(spec);
       await s.host.launch(spec);
       s.set({ pids: [s.host.pid].filter(Boolean) });
       if (!(await this.waitFor(s, () => s.ready, START_TIMEOUT_MS))) fail("START_TIMEOUT");

@@ -1,0 +1,332 @@
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  acquireLock,
+  ensureJaXonPreset,
+  migrateLegacyCredentials,
+} from "../agents/directory-store.ts";
+import { OperationsCore } from "../ops/core.ts";
+import { errorData, fail } from "../ops/errors.ts";
+import { createMcpServer } from "../api/mcp-tools.ts";
+import { WebConsole } from "../console/server.ts";
+import { computeFingerprint } from "./fingerprint.ts";
+import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
+import type { MemberCredentials } from "../stations/activity.ts";
+import { checkStateSchema, DATA_ROOT, ensureStateSchema, PACKAGE, RELEASE, STATE } from "../root.ts";
+import { pathExists, readCurrent } from "../launcher.ts";
+import { runtimeNode } from "../environment/runtime-binaries.ts";
+
+interface ConnectionHeader extends MemberCredentials {
+  type?: string;
+  fingerprint?: string;
+  identity?: string;
+  relay_protocol?: number;
+}
+
+function listen(server: net.Server, socketPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error) => reject(error);
+    server.once("error", onError);
+    server.listen(socketPath, () => {
+      server.off("error", onError);
+      resolve();
+    });
+  });
+}
+
+function readHeader(socket: net.Socket): Promise<ConnectionHeader> {
+  return new Promise((resolve, reject) => {
+    let input = Buffer.alloc(0);
+
+    const cleanup = () => {
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("end", onEnd);
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onEnd = () => {
+      cleanup();
+      reject(new Error("Connection ended before its header"));
+    };
+    const onData = (chunk: Buffer) => {
+      input = Buffer.concat([input, chunk]);
+      const newline = input.indexOf(0x0a);
+      if (newline < 0) {
+        if (input.length > 64 * 1024) {
+          socket.pause();
+          cleanup();
+          reject(new Error("Daemon connection header is too large"));
+        }
+        return;
+      }
+
+      const line = input.subarray(0, newline).toString("utf8").replace(/\r$/, "");
+      const remainder = input.subarray(newline + 1);
+      socket.pause();
+      cleanup();
+      if (remainder.length > 0) socket.unshift(remainder);
+      try {
+        resolve(JSON.parse(line) as ConnectionHeader);
+      } catch (error) {
+        reject(error);
+      }
+    };
+
+    socket.on("data", onData);
+    socket.once("error", onError);
+    socket.once("end", onEnd);
+  });
+}
+
+async function listenConsole(web: WebConsole): Promise<number> {
+  let preferred = 7391;
+  if (RELEASE) {
+    try {
+      const port: unknown = JSON.parse(fs.readFileSync(path.join(STATE, "daemon.json"), "utf8")).port;
+      if (typeof port === "number" && Number.isInteger(port) && port >= 7391 && port <= 65535) preferred = port;
+    } catch { /* no previous console port */ }
+  }
+  for (let port = preferred; port <= 65535; port++) {
+    try {
+      return await web.listen(port);
+    } catch (error: any) {
+      if (error?.code !== "EADDRINUSE") throw error;
+    }
+  }
+  throw new Error("No TCP port is available for the web console");
+}
+
+function writeDaemonInfo(info: unknown) {
+  const file = path.join(STATE, "daemon.json");
+  const temporary = `${file}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(info, null, 2) + "\n");
+  fs.renameSync(temporary, file);
+}
+
+export async function main() {
+  const releaseHost = await acquireLock("host", process.env.JAXON_AGENTS_REEXEC === "1" ? 15_000 : 0);
+  let socketServer: net.Server | null = null;
+  let consoleServer: WebConsole | null = null;
+
+  try {
+    checkStateSchema();
+    const selected = RELEASE ? readCurrent(DATA_ROOT) : null;
+    if (RELEASE && (selected?.marker.id !== RELEASE.id || pathExists(path.join(DATA_ROOT, "runtime/pending.json"))))
+      fail("RUNTIME_STORE_CORRUPT", "refusing to start a daemon outside the committed release");
+    if (RELEASE) runtimeNode();
+    const fingerprint = computeFingerprint({ checkMtime: true });
+    if (!fingerprint) throw new Error("No complete build is available; run npm run build.");
+    const entry = daemonEntry();
+    fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
+    ensureStateSchema();
+    if (!RELEASE) await migrateLegacyCredentials();
+    await ensureJaXonPreset();
+
+    const version: string = PACKAGE.version;
+    const mode = RELEASE ? "npm" : "source";
+    const runtime = RELEASE ? { mode, data_root: DATA_ROOT, release: RELEASE.id, version, node: RELEASE.node,
+      runtime: RELEASE.runtime, previous: selected?.current.previous ?? null } : { mode, version };
+    const ops = new OperationsCore();
+    const web = consoleServer = new WebConsole(ops);
+    const activeMcp = new Set<ReturnType<typeof createMcpServer>>();
+    const connections = new Set<net.Socket>();
+    const socketPath = daemonSocketPath();
+    let outdated = false;
+    let startupComplete = false;
+    let restarting = false;
+    let restartTimer: NodeJS.Timeout | null = null;
+    let restartCheckScheduled = false;
+    const startedAt = Date.now();
+
+    const checkDiskFingerprint = (checkMtime: boolean) => {
+      const current = computeFingerprint({ checkMtime });
+      if (!current) return false;
+      outdated = current !== fingerprint;
+      return outdated;
+    };
+
+    const spawnReplacement = () => {
+      const log = fs.openSync(daemonLog(), "a");
+      try {
+        const child = spawn(process.execPath, [entry], {
+          detached: true,
+          stdio: ["ignore", log, log],
+          env: { ...process.env, JAXON_AGENTS_REEXEC: "1" },
+        });
+        child.on("error", () => {});
+        child.unref();
+      } finally {
+        fs.closeSync(log);
+      }
+    };
+
+    const execWhenQuiet = async () => {
+      if (RELEASE || !startupComplete || restarting) return;
+      if (!checkDiskFingerprint(true) || ops.supervisor.busySessions() || ops.connections.hasRunningFlows() || ops.busyCount !== 0) return;
+      restarting = true;
+      try {
+        await ops.supervisor.hibernateIdle();
+        if (ops.supervisor.busySessions() || ops.connections.hasRunningFlows() || ops.busyCount !== 0 ||
+            !checkDiskFingerprint(true) || !fs.existsSync(entry)) {
+          restarting = false;
+          return;
+        }
+
+        // Tell reconnecting relays to let this PID finish exec instead of racing the
+        // replacement for the host lock. A crash still releases the lock as usual.
+        writeDaemonInfo({ mode, pid: process.pid, version, fingerprint, port: Number(new URL(web.url).port),
+          started_at: startedAt, reexec_at: Date.now() });
+        // Native exec retains the PID and log descriptors. Sockets and the host lock
+        // are close-on-exec; the relay then reconnects and replays initialize.
+        if (process.execve) {
+          try {
+            process.execve(process.execPath, [process.execPath, entry],
+              { ...process.env, JAXON_AGENTS_REEXEC: "1" });
+          } catch (error) { console.warn("Native daemon exec failed; spawning a replacement:", error); }
+        }
+        if (restartTimer) clearInterval(restartTimer);
+        socketServer?.close();
+        for (const server of activeMcp) void server.close().catch(() => {});
+        for (const socket of connections) socket.destroy();
+        spawnReplacement();
+        releaseHost();
+        process.exit(0);
+      } catch (error) {
+        restarting = false;
+        console.error("Unable to restart outdated daemon:", error);
+      }
+    };
+
+    const scheduleRestartCheck = () => {
+      if (restartCheckScheduled) return;
+      restartCheckScheduled = true;
+      setImmediate(() => {
+        restartCheckScheduled = false;
+        void execWhenQuiet();
+      });
+    };
+    ops.onOperationSettled = scheduleRestartCheck;
+    ops.supervisor.onBusySessionEnded = scheduleRestartCheck;
+    ops.connections.onFlowEnded = scheduleRestartCheck;
+
+    const handleControl = (socket: net.Socket, header: ConnectionHeader) => {
+      if (header.identity !== "jaxon" && header.identity !== "member" && header.identity !== "agent") { socket.destroy(); return; }
+      if (!RELEASE && header.fingerprint && header.fingerprint !== fingerprint && checkDiskFingerprint(false)) scheduleRestartCheck();
+      let input = "";
+
+      const execute = async (line: string) => {
+        let id: unknown = null;
+        try {
+          const request = JSON.parse(line) as { id: unknown; op: string; params?: unknown };
+          id = request.id;
+          // `agent` is the CLI's service-status probe, not an MCP master.
+          if (header.identity === "agent" && request.op !== "service_status") fail("CONTROL_OP_FORBIDDEN", request.op);
+          const result = header.identity === "member" ? await ops.executeMember(header, request.op, request.params ?? {})
+            : await ops.execute("agent", request.op, request.params ?? {}, header.identity === "jaxon" ? "jaxon" : "master");
+          if (!socket.destroyed) socket.write(JSON.stringify({ id, result }) + "\n");
+        } catch (error) {
+          if (!socket.destroyed) socket.write(JSON.stringify({ id, error: errorData(error) }) + "\n");
+        }
+      };
+
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => {
+        input += chunk;
+        for (;;) {
+          const newline = input.indexOf("\n");
+          if (newline < 0) break;
+          const line = input.slice(0, newline).replace(/\r$/, "");
+          input = input.slice(newline + 1);
+          if (line.length > 0) void execute(line);
+        }
+      });
+      socket.resume();
+    };
+
+    const handleMcp = async (socket: net.Socket, header: ConnectionHeader) => {
+      // An older relay or Pi extension may still report the previous fingerprint.
+      // Only a complete on-disk release can confirm an upgrade.
+      if (!RELEASE && checkDiskFingerprint(header.fingerprint === fingerprint)) scheduleRestartCheck();
+
+      const connection = new AbortController();
+      const server = createMcpServer(ops, connection.signal);
+      // A relay replay of notifications/initialized must refresh the client's tools too.
+      server.server.oninitialized = () => server.server.sendToolListChanged().catch(() => {});
+      activeMcp.add(server);
+      socket.once("close", () => {
+        connection.abort();
+        activeMcp.delete(server);
+        void server.close().catch(() => {});
+        scheduleRestartCheck();
+      });
+      try {
+        await server.connect(new StdioServerTransport(socket, socket));
+        socket.resume();
+      } catch (error) {
+        activeMcp.delete(server);
+        throw error;
+      }
+    };
+
+    socketServer = net.createServer((socket) => {
+      connections.add(socket);
+      socket.once("close", () => connections.delete(socket));
+      socket.on("error", () => {});
+      void readHeader(socket).then(async (header) => {
+        if (RELEASE && header.type === "mcp" && header.relay_protocol !== RELEASE.runtime.protocol) {
+          socket.end(JSON.stringify({ type: "relay_error", code: "RELAY_PROTOCOL_INCOMPATIBLE", message: "Restart the MCP client using the current JaXon launcher." }) + "\n");
+          return;
+        }
+        if (header.type === "mcp") await handleMcp(socket, header);
+        else if (header.type === "control") handleControl(socket, header);
+        else socket.destroy();
+      }).catch(() => socket.destroy());
+    });
+
+    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.dirname(socketPath), 0o700);
+    fs.rmSync(socketPath, { force: true });
+    if (!RELEASE) await listen(socketServer, socketPath);
+
+    const port = await listenConsole(web);
+    ops.connections.consoleUrl = web.url;
+    ops.serviceInfo = () => ({
+      version,
+      fingerprint,
+      outdated,
+      console_url: web.url,
+      sessions: ops.supervisor.sessionCounts(),
+      runtime,
+    });
+    if (RELEASE) await listen(socketServer, socketPath);
+    ops.connections.callbackLanding.listen();
+
+    writeDaemonInfo({
+      mode,
+      ...(RELEASE ? { release: RELEASE.id, runtime: RELEASE.runtime, node: RELEASE.node } : {}),
+      pid: process.pid,
+      version,
+      fingerprint,
+      port,
+      started_at: startedAt,
+    });
+    startupComplete = true;
+    if (!RELEASE) {
+      restartTimer = setInterval(scheduleRestartCheck, 30_000);
+      restartTimer.unref();
+      scheduleRestartCheck();
+    }
+  } catch (error) {
+    socketServer?.close();
+    consoleServer?.close();
+    releaseHost();
+    throw error;
+  }
+}

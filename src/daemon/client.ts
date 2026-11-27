@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
-import { STATE } from "../agents/directory-store.ts";
+import { checkStateSchema, DATA_ROOT, RELEASE, STATE } from "../root.ts";
+import { checkPinnedNode, pathExists, readCurrent } from "../launcher.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
 
@@ -14,10 +15,22 @@ export type DaemonHeader =
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function spawnDaemon() {
+  checkStateSchema();
+  let command = process.execPath;
+  let entry = daemonEntry();
+  if (RELEASE) {
+    if (pathExists(path.join(DATA_ROOT, "runtime/pending.json"))) throw new Error("HANDOFF_IN_PROGRESS");
+    const selected = readCurrent(DATA_ROOT);
+    if (!selected) throw new Error("RUNTIME_STORE_CORRUPT: no usable current release");
+    if (selected.marker.runtime.state_schema !== RELEASE.runtime.state_schema) throw new Error("STATE_SCHEMA_UNSUPPORTED");
+    checkPinnedNode(selected.marker.node);
+    command = selected.marker.node.exec_path;
+    entry = daemonEntry(selected.releaseRoot);
+  }
   fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
   const log = fs.openSync(daemonLog(), "a");
   try {
-    const child = spawn(process.execPath, [daemonEntry()], {
+    const child = spawn(command, [entry], {
       detached: true,
       stdio: ["ignore", log, log],
       env: Object.fromEntries(["PATH", "LANG", "HOME", "XDG_RUNTIME_DIR"]
@@ -39,7 +52,9 @@ function connect(header: DaemonHeader): Promise<net.Socket> {
     socket.once("error", onError);
     socket.once("connect", () => {
       socket.off("error", onError);
-      const handshake = header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
+      const handshake = RELEASE ? { ...header, relay_protocol: RELEASE.runtime.protocol, release: RELEASE.id,
+        offer: { package: process.env.JAXON_OFFER_PACKAGE, node: process.env.JAXON_OFFER_NODE } }
+        : header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
       socket.write(JSON.stringify(handshake) + "\n");
       resolve(socket);
     });
@@ -68,8 +83,8 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_
       lastError = error;
       if (error?.code !== "ENOENT" && error?.code !== "ECONNREFUSED") throw error;
       if (Date.now() >= deadline) break;
-      if (!starting && Date.now() >= retrySpawnAt && !nativeUpgradeInProgress() &&
-          fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })) {
+      if (!starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
+          fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })))) {
         starting = true;
         retrySpawnAt = Date.now() + 1_000;
         // Startup can cross the dist/ exchange; retry if the child exits before binding.

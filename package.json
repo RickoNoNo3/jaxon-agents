@@ -1,10 +1,11 @@
 {
   "name": "jaxon-agents",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "bin": { "jaxon-agents": "dist/index.js" },
+  "bin": { "jaxon-agents": "dist/launcher.js" },
   "scripts": {
+    "prepack": "node scripts/publish-guard.mjs",
+    "prepublishOnly": "node scripts/publish-guard.mjs",
     "build": "node scripts/build.mjs",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit"

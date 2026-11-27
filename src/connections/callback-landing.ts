@@ -1,5 +1,24 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
+import { createServer as createProbe } from "node:net";
+import { fail } from "../ops/errors.ts";
+
+const CALLBACK_PORT = 1455;
+const portBusy = () => fail("LOGIN_CALLBACK_PORT_BUSY", "Finish or cancel the other instance’s sign-in first.",
+  { port: CALLBACK_PORT, retryable: true });
+
+async function checkCallbackPort() {
+  const probe = createProbe();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(CALLBACK_PORT, "127.0.0.1", () => probe.close((error) => error ? reject(error) : resolve()));
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") portBusy();
+    throw error;
+  }
+}
 
 /** Pi owns the active OpenAI callback. Between sign-ins this listener only routes
  * browser visits to a console result, without handling codes or exchanging tokens. */
@@ -55,12 +74,12 @@ export class CallbackLanding {
           this.retry.unref();
         }
       });
-      server.listen(1455, "127.0.0.1", resolve);
+      server.listen(CALLBACK_PORT, "127.0.0.1", resolve);
     });
     server.unref();
   }
 
-  async duringLogin<T>(login: () => Promise<T>): Promise<T> {
+  async duringLogin<T>(login: () => Promise<T>, checkPort = false): Promise<T> {
     if (this.authenticating) throw new Error("Another OpenAI sign-in is in progress. Finish it before starting another.");
     this.authenticating = true;
     try {
@@ -74,7 +93,11 @@ export class CallbackLanding {
         });
         this.server = undefined;
       }
+      if (checkPort) await checkCallbackPort();
       return await login();
+    } catch (error) {
+      if (checkPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE") portBusy();
+      throw error;
     } finally {
       this.authenticating = false;
       this.listen();
