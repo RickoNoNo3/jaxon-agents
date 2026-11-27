@@ -17,7 +17,7 @@ export function npmSelector(input: string) {
 export async function npmQuery(args: string[], cwd: string, timeout = 25_000) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(JAXON_|NODE_PATH$|NODE_OPTIONS$)/.test(key)) delete env[key];
-  const { stdout } = await run("npm", ["--global=false", "--workspaces=false", "--ignore-scripts", "--fetch-retries=0", ...args],
+  const { stdout } = await run("npm", ["--global=false", "--workspaces=false", "--ignore-scripts", "--no-update-notifier", "--fetch-retries=0", ...args],
     { cwd, env, timeout, maxBuffer: 8 * 1024 * 1024 });
   return JSON.parse(stdout);
 }

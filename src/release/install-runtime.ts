@@ -80,7 +80,7 @@ function npmValue(key: string, cwd: string, env: NodeJS.ProcessEnv) {
   const read = Object.entries(env).find(([name, value]) => name.toLowerCase() === `npm_config_${key}` && value?.trim())?.[1];
   if (read) return read;
   // config get is local-only already; passing --offline would mask the real setting.
-  const text = execFileSync("npm", ["--prefix", cwd, "--global=false", "config", "get", key], {
+  const text = execFileSync("npm", ["--prefix", cwd, "--global=false", "--no-update-notifier", "config", "get", key], {
     cwd, env, encoding: "utf8", timeout: 5_000, maxBuffer: 8192, stdio: ["ignore", "pipe", "pipe"],
   }).trim();
   if (/[\r\n]/.test(text)) throw new Error("invalid native npm configuration");
@@ -126,7 +126,12 @@ export function nativeRebuild(options: { executable: string; version: string; cw
     npm_package_config_node_gyp_nodedir: directory, npm_package_config_node_gyp_dist_url: dist?.href,
     npm_package_config_node_gyp_target: version, npm_package_config_node_gyp_devdir: path.join(stage, "native-headers"),
     npm_config_build_from_source: "true" });
-  const args = ["--prefix", cwd, "--global=false", "--workspaces=false", "--userconfig", path.join(stage, "native-user.npmrc"),
+  // Isolated npm config falls back to the public registry. Disable ancillary
+  // lookups explicitly; this step only rebuilds installed bytes. The numeric
+  // loopback registry prevents fallback DNS independently of npm offline mode.
+  // Node-gyp gets its allowed headers source separately, never via registry.
+  const args = ["--prefix", cwd, "--global=false", "--workspaces=false", "--no-update-notifier", "--no-audit", "--no-fund",
+    "--registry=http://127.0.0.1:1/", "--noproxy=127.0.0.1", "--userconfig", path.join(stage, "native-user.npmrc"),
     "--globalconfig", path.join(stage, "native-global.npmrc"), "--cache", path.join(stage, "native-cache"),
     ...(directory ? ["--offline"] : []), "rebuild", nativePackage, "--ignore-scripts=false", "--foreground-scripts"];
   return { env, args, native: { pkg: nativePackage, headers_source, node_version: version } satisfies NativeBuild };

@@ -358,7 +358,7 @@ export async function installSelf(root: string, source: string, packageName: str
     if (offline) env.npm_config_offline = "true";
     const npm = (args: string[]) => runChild("npm", ["--prefix", deps, "--global=false", "--workspaces=false", ...(offline ? ["--offline"] : []), ...args], deps, env, log!, 90_000);
     const loadPty = () => runChild(executable, ["-e", "require('node-pty')"], deps, env, log!, 10_000);
-    try { await npm(["ci", "--package-lock-only=false", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"]); }
+    try { await npm(["ci", "--package-lock-only=false", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--no-update-notifier", "--prefer-offline"]); }
     catch { throw new Error(`RELEASE_INSTALL_FAILED: npm ci (see ${logPath})`); }
     let installer: typeof import("./release/install-runtime.ts");
     const runtimeLock = path.join(pkg, "runtime/runtime-lock.json");
