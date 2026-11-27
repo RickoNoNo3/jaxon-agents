@@ -21,6 +21,7 @@ interface MemberSession {
   in_roster: boolean;
   updated_at: number;
   turn_progress: { elapsed_ms: number; tool_calls: number; last_tool: string | null } | null;
+  station: { seat: boolean };
 }
 
 export interface StationDetails extends Omit<StationSummary, "agents"> {
@@ -30,6 +31,7 @@ export interface StationDetails extends Omit<StationSummary, "agents"> {
   lint: { missing_sections: string[] };
   station_context: { description: string };
   station_pending?: StationPending;
+  cue_log?: { at: number; from: { agent: string; session_id: string }; to: { target: string; session_id?: string }; message?: string; board: { owner: string; version: number } }[];
 }
 
 type Boards = ReturnType<BoardStore["snapshot"]>;
@@ -146,6 +148,8 @@ function membersContent(station: StationDetails, members: MemberSession[], pages
   const leaving = new Set(station.station_pending?.leave);
   const presets = [...station.agents, ...[...leaving].map(name => ({ name, readiness: undefined }))];
   const lastMember = roster.length <= 1;
+  const orderedMembers = members.slice().sort((a, b) => a.agent.localeCompare(b.agent) ||
+    Number(b.station.seat) - Number(a.station.seat) || b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
   return `<section id="member-presets"><div class="section-heading"><h2>Member presets</h2></div>
     ${lastMember ? `<p class="muted" id="minimum-roster">Keep at least one member preset in the latest roster.</p>` : ""}
     ${pages.list("presets_page", "Member presets", presets, rows => rows.length ? `<div class="table-wrap"><table class="resource-list">
@@ -160,9 +164,9 @@ function membersContent(station: StationDetails, members: MemberSession[], pages
         <td class="row-action-cell"><div class="row-actions">${action}</div></td></tr>`;
     }).join("")}</tbody></table></div>` : empty("No member presets."), "member-presets")}</section>
     <section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2></div>
-    ${pages.list("members_page", "Member sessions", members, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
+    ${pages.list("members_page", "Member sessions", orderedMembers, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
     <th scope="col">Member session</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col">Turn progress</th></tr></thead>
-    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small></td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}</div></td>
+    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${m.station.seat ? "" : "↳ "}${esc(m.agent)}</a>${badge(m.station.seat ? "Seat" : "Independent")}<small><code>${esc(m.session_id)}</code></small></td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}</div></td>
     <td>${esc(formatTime(m.updated_at))}</td><td>${m.turn_progress ? `${esc(m.turn_progress.elapsed_ms)} ms · ${esc(m.turn_progress.tool_calls)} tool calls${m.turn_progress.last_tool ? `<small>Last tool: ${esc(m.turn_progress.last_tool)}</small>` : ""}` : "—"}</td></tr>`).join("")}</tbody></table></div>` : empty("No open member sessions."), "member-sessions")}</section>`;
 }
 
@@ -171,7 +175,7 @@ function boardsContent(station: StationDetails, boards: Boards, pages: PageQuery
   return pages.list("boards_page", "Boards", boards, rows => `<div data-board-list>${rows.length ? rows.map(b => {
     const by = b.updated_by ? ` · ${b.updated_by.kind}${b.updated_by.kind === "member" ? ` (${b.updated_by.session_id})` : ""}` : "";
     return `<article class="card station-board" data-board="${esc(b.owner)}" data-version="${b.version}">
-      <div class="section-heading" data-board-title><h3>${esc(b.owner)}</h3><div class="status-group">${b.in_roster ? "" : badge("Former member")}${badge(b.owner_active ? "Active owner" : "No active owner")}</div></div>
+      <div class="section-heading" data-board-title><h3>${esc(b.owner)}</h3><div class="status-group">${b.active_sessions.length ? badge(`${b.active_sessions.length} active session${b.active_sessions.length === 1 ? "" : "s"}`) : ""}${b.in_roster ? "" : badge("Former member")}${badge(b.owner_active ? "Active owner" : "No active owner")}</div></div>
       <p class="muted" data-board-meta>Version ${b.version}${esc(by)}${b.updated_at ? ` · ${esc(formatTime(b.updated_at))}` : ""}</p>
       <p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><pre data-board-content>\n${esc(b.content || "(empty)")}</pre>
       <details class="form-advanced"><summary>Edit board</summary>
@@ -194,7 +198,8 @@ function overviewContent(station: StationDetails) {
   return `<section class="card"><h2>Station details</h2><dl class="details"><dt>Station ID</dt><dd><code>${esc(station.station_id)}</code></dd>
     <dt>Station state</dt><dd>${stateBadge(station.state)}</dd><dt>Delivery state</dt><dd>${esc(deliveryLabels[station.delivery_state])}</dd>
     <dt>Current revision</dt><dd><code>${esc(station.revision)}</code></dd><dt>Effective revision</dt><dd><code>${esc(effectiveRevision(station))}</code></dd></dl></section>
-    <section class="card"><h2>Effective shared description</h2><pre>\n${esc(station.station_context.description)}</pre></section>`;
+    <section class="card"><h2>Effective shared description</h2><pre>\n${esc(station.station_context.description)}</pre></section>
+    <section class="card"><h2>Cue activity</h2>${station.cue_log?.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Time</th><th>From → to</th><th>Board</th><th>Reminder</th></tr></thead><tbody>${station.cue_log.slice().reverse().slice(0, 20).map(cue => `<tr><td>${esc(formatTime(cue.at))}</td><td>${esc(cue.from.agent)} <small><code>${esc(cue.from.session_id)}</code></small> → ${esc(cue.to.target)}${cue.to.session_id ? ` <small><code>${esc(cue.to.session_id)}</code></small>` : ""}</td><td><a href="?view=boards">${esc(cue.board.owner)} · v${esc(cue.board.version)}</a></td><td>${esc(cue.message ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : empty("No cues sent yet.")}</section>`;
 }
 
 export const hasRosterControls = (view: string) => view === "overview" || view === "members";

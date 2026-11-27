@@ -74,7 +74,7 @@ function agentCards(agents: any[], showActions = false) {
 
 function sessionRows(sessions: any[]) {
   if (!sessions.length) return empty("No matching sessions.");
-  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}</td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}${s.station ? `<small>${badge(s.station.seat ? "Seat" : "Independent")}</small>` : ""}</td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 export function dashboardContent(data: { service: any; agents: any[]; sessions: any[] }, pages: PageQuery) {
@@ -526,9 +526,10 @@ export function sessionHistoryContent(sessionId: string, read: any, pages: PageQ
   return historyHtml(read.history ?? [], sessionId) + pages.controls(read.history_page, "history_page", "Conversation", "conversation");
 }
 
-export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, pages: PageQuery) {
+export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, pages: PageQuery,
+  membership?: { seat: boolean }) {
   const body = `<a class="back" href="/sessions">← Sessions</a>
-<header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p></div><span id="session-status">${badge(read.status)}</span></header>
+<header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${membership ? `<div class="status-group">${badge(membership.seat ? "Seat" : "Independent")}</div>` : ""}</div><span id="session-status">${badge(read.status)}</span></header>
 ${isJaXon ? `<button type="button" data-ask-jaxon="${esc(sessionId)}">Open in Ask JaXon</button>` : `<section class="card" id="pending-prompt"${read.pending_request ? "" : " hidden"}><h2>Pending prompt</h2><div id="pending-body" data-signature="${esc(JSON.stringify(read.pending_request || null))}">${pendingPromptHtml(read.pending_request, sessionId)}</div></section>
 <div class="session-bar"><a href="#compose">Write a follow-up ↓</a><form method="post" action="/api/op" data-op="session_interrupt" data-success="none" id="interrupt-form">${hidden("session_id", sessionId)}<input type="hidden" name="turn_id" id="interrupt-turn" value="${esc(read.turn_id ?? "")}">${submit("Interrupt current turn", "secondary")}</form></div>`}
 <section id="conversation"><h2>Conversation</h2><div id="session-history">${sessionHistoryContent(sessionId, read, pages)}</div></section>
