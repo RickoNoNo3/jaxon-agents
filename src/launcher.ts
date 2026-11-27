@@ -9,13 +9,14 @@ import { fileURLToPath } from "node:url";
 
 // This module is also the bootstrap library; its static imports must stay Node built-ins.
 import type { Upgrade } from "./upgrade/graph.ts";
+import type { NativeBuild } from "./release/install-runtime.ts";
 
 export interface RuntimeMeta { pi: string; pty: string; protocol: number; state_schema: number; resumes_pi: string }
 export interface NodeStat { dev: string; ino: string; mtime: string; size: string }
 export interface ReleaseMarker {
   id: string; version: string; content_hash: string; runtime: RuntimeMeta;
   node: { exec_path: string; abi: string; stat: NodeStat };
-  data_root: string; source: string; verified_at: string;
+  data_root: string; source: string; verified_at: string; native?: NativeBuild;
 }
 export interface Current { release: string; previous: string | null; committed_at: string; handoff_id?: string }
 const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -199,15 +200,17 @@ function minimumNode(version: string) {
   return major > 22 || (major === 22 && minor >= 19);
 }
 
-export function probeNode(command: string) {
+function probeNodeIdentity(command: string) {
   const probe = spawnSync(command, ["-p", "JSON.stringify({ abi: process.versions.modules, arch: process.arch, version: process.versions.node })"],
     { encoding: "utf8", timeout: 5_000, env: { PATH: process.env.PATH } });
   if (probe.error || probe.status !== 0) throw new Error("NODE_RUNTIME_INCOMPATIBLE: pinned Node probe failed");
   const node = JSON.parse(probe.stdout);
   if (typeof node.abi !== "string" || !/^\d+$/.test(node.abi) || node.arch !== process.arch || !minimumNode(node.version))
     throw new Error("NODE_RUNTIME_INCOMPATIBLE: unsupported Node");
-  return node.abi as string;
+  return { abi: node.abi as string, version: node.version as string };
 }
+
+export const probeNode = (command: string) => probeNodeIdentity(command).abi;
 
 function filesOf(root: string, skipRoot: Set<string>, prefix = ""): string[] {
   return fs.readdirSync(path.join(root, prefix)).flatMap((name) => {
@@ -325,7 +328,7 @@ export async function installSelf(root: string, source: string, packageName: str
     options.approve?.(meta, pkg);
     if (meta.runtime.state_schema !== 1) throw new Error("STATE_SCHEMA_UNSUPPORTED");
     const stat = nodeStat(executable);
-    const abi = probeNode(executable);
+    const { abi, version: nodeVersion } = probeNodeIdentity(executable);
     const id = releaseId(meta.version, meta.content_hash, abi);
     const final = path.join(runtime, "releases", id);
     if (pathExists(final)) {
@@ -344,36 +347,48 @@ export async function installSelf(root: string, source: string, packageName: str
     fs.copyFileSync(path.join(pkg, "runtime/runtime-lock.json"), path.join(deps, "package-lock.json"));
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(JAXON_|NODE_OPTIONS$|NODE_PATH$)/.test(key)));
     Object.assign(env, { PATH: `${path.dirname(executable)}:${env.PATH ?? "/usr/bin:/bin"}`, npm_config_global: "false" });
-    let offline = options.offline ?? false;
-    try { offline ||= readJson(path.join(root, "config.json"))?.update?.catalog?.kind === "file"; }
+    let config;
+    try { config = readJson(path.join(root, "config.json"))?.update; }
     catch { /* configuration validation belongs to discovery */ }
-    if (offline) Object.assign(env, { npm_config_offline: "true", npm_config_nodedir: path.dirname(path.dirname(executable)) });
+    const offline = options.offline === true || config?.catalog?.kind === "file" ||
+      Object.entries(env).some(([key, value]) => key.toLowerCase() === "npm_config_offline" && /^(?:true|1)$/i.test(value ?? ""));
+    if (offline) env.npm_config_offline = "true";
     const npm = (args: string[]) => runChild("npm", ["--prefix", deps, "--global=false", "--workspaces=false", ...(offline ? ["--offline"] : []), ...args], deps, env, log!, 90_000);
     const loadPty = () => runChild(executable, ["-e", "require('node-pty')"], deps, env, log!, 10_000);
-    try { await npm(["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"]); }
+    try { await npm(["ci", "--package-lock-only=false", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"]); }
     catch { throw new Error(`RELEASE_INSTALL_FAILED: npm ci (see ${logPath})`); }
+    let installer: typeof import("./release/install-runtime.ts");
+    const runtimeLock = path.join(pkg, "runtime/runtime-lock.json");
+    const verificationFailure = (error: unknown): never => {
+      fs.writeSync(log!, `Dependency verification failed: ${error instanceof Error ? error.message : String(error)}\n`);
+      throw new Error(`RELEASE_INSTALL_FAILED: dependency_verify_failed (see ${logPath})`, { cause: error });
+    };
+    try {
+      installer = await import("./release/install-runtime.ts");
+      // Check before loading/building any native code, then again in its final layout.
+      installer.verifyInstalled(deps, runtimeLock, meta.runtime);
+    } catch (error) { return verificationFailure(error); }
+    let native: NativeBuild = { pkg: installer.nativePackage, headers_source: "prebuilt", node_version: nodeVersion };
     try { await loadPty(); }
     catch {
       try {
-        await npm(["rebuild", "node-pty", "--ignore-scripts=false", "--foreground-scripts"]);
+        const rebuild = installer.nativeRebuild({ executable, version: nodeVersion, cwd: deps, stage, installEnv: env,
+          policy: process.env.JAXON_NATIVE_HEADERS ?? config?.native_headers, offline });
+        native = rebuild.native;
+        fs.writeSync(log, `${JSON.stringify({ native })}\n`);
+        await runChild("npm", rebuild.args, deps, rebuild.env, log, 90_000);
         await loadPty();
-      } catch { throw new Error(`RELEASE_INSTALL_FAILED: native_build_failed; node-pty may need Python, make and a C++ compiler (see ${logPath})`); }
+      } catch (error) {
+        const detail = error instanceof Error && error.message === "headers_unavailable" ? "; detail: headers_unavailable" : "";
+        fs.writeSync(log, `native_build_failed${detail}\n`);
+        throw new Error(`RELEASE_INSTALL_FAILED: native_build_failed${detail}; node-pty may need matching Node headers, Python, make and a C++ compiler (see ${logPath})`, { cause: error });
+      }
     }
-    // The staged manifest cannot declare workspaces. Use npm's default workspace
-    // mode for this read-only check: --workspaces=false can make npm ls dereference
-    // a missing edge before it filters out omitted dev dependencies. Do not let
-    // ambient npm config re-enable that flag or turn this into a lock-only check.
-    const inspectEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^npm_config_/i.test(key)));
-    try {
-      await runChild("npm", ["--prefix", deps, "--global=false", "--offline", "--ignore-scripts",
-        "--userconfig", path.join(stage, "ls-user.npmrc"), "--globalconfig", path.join(stage, "ls-global.npmrc"),
-        "--cache", path.join(stage, "ls-cache"), "ls", "--package-lock-only=false", "--omit=dev", "--all"],
-      deps, inspectEnv, log, 90_000);
-    } catch { throw new Error(`RELEASE_INSTALL_FAILED: dependency tree mismatch (see ${logPath})`); }
-    for (const [name, version] of [["@earendil-works/pi-coding-agent", meta.runtime.pi], ["node-pty", meta.runtime.pty]])
-      if (readJson(path.join(deps, "node_modules", name, "package.json")).version !== version)
-        throw new Error("RELEASE_VERIFY_FAILED: version_mismatch");
+    if (native.headers_source === "prebuilt") fs.writeSync(log, `${JSON.stringify({ native })}\n`);
+    marker.native = native;
     fs.renameSync(path.join(deps, "node_modules"), path.join(pkg, "node_modules"));
+    try { installer.verifyInstalled(pkg, runtimeLock, meta.runtime); }
+    catch (error) { return verificationFailure(error); }
     try {
       await runChild(executable, [path.join(pkg, "dist/index.js"), "--self-test"], pkg,
         { PATH: `${path.dirname(executable)}:/usr/bin:/bin`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);

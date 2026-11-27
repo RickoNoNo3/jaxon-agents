@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { gitEnv, provenance, sourceUpgrade, validateVersions } from "./release-version.mjs";
+import { git, gitEnv, provenance, sourceUpgrade, validateVersions } from "./release-version.mjs";
 
 const checkout = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const roots = ["dist", "examples", "runtime"];
@@ -120,6 +120,9 @@ function pack() {
   const dir = path.join(out, "export");
   fs.mkdirSync(dir, { mode: 0o700 }); // Never reuse previous export contents.
   const source = provenance(flags);
+  const epoch = process.env.SOURCE_DATE_EPOCH;
+  if (epoch !== undefined && !/^\d+$/.test(epoch)) throw new Error("Invalid SOURCE_DATE_EPOCH");
+  const builtAt = new Date(Number(epoch ?? git(["show", "-s", "--format=%ct", source.commit]).trim()) * 1000).toISOString();
   exportTree(dir, flags, source.commit);
   const manifestFile = path.join(dir, "package.json");
   const lock = fs.readFileSync(path.join(dir, "package-lock.json"));
@@ -127,7 +130,12 @@ function pack() {
   const version = validateVersions(manifest, JSON.parse(lock));
   const upgrade = sourceUpgrade(manifest);
   run("npm", ["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"], dir);
+  // The source build keeps its local timestamp/ID semantics. Normalize only
+  // exported package bytes, before creating the publication manifest.
   run("npm", ["run", "build"], dir);
+  const stampPath = path.join(dir, "dist/BUILD_INFO.json");
+  const { content_hash } = json(stampPath);
+  writeJson(stampPath, { build_id: `pkg-${content_hash.slice(0, 16)}`, built_at: builtAt, content_hash });
   fs.mkdirSync(path.join(dir, "runtime"));
   writeJson(path.join(dir, "runtime/runtime-package.json"), {
     name: manifest.name, version: manifest.version, private: true,
