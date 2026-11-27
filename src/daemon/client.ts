@@ -1,0 +1,155 @@
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { STATE } from "../agents/directory-store.ts";
+import { computeFingerprint } from "./fingerprint.ts";
+import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
+
+export type DaemonHeader =
+  | { type: "mcp" }
+  | { type: "control"; identity: string };
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function spawnDaemon() {
+  fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
+  const log = fs.openSync(daemonLog(), "a");
+  try {
+    const child = spawn(process.execPath, [daemonEntry()], {
+      detached: true,
+      stdio: ["ignore", log, log],
+      env: Object.fromEntries(["PATH", "LANG", "HOME", "XDG_RUNTIME_DIR"]
+        .filter((name) => process.env[name] !== undefined)
+        .map((name) => [name, process.env[name]])),
+    });
+    child.on("error", () => {});
+    child.unref();
+    return child;
+  } finally {
+    fs.closeSync(log);
+  }
+}
+
+function connect(header: DaemonHeader): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(daemonSocketPath());
+    const onError = (error: Error) => reject(error);
+    socket.once("error", onError);
+    socket.once("connect", () => {
+      socket.off("error", onError);
+      const handshake = header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
+      socket.write(JSON.stringify(handshake) + "\n");
+      resolve(socket);
+    });
+  });
+}
+
+function nativeUpgradeInProgress() {
+  try {
+    const { pid, reexec_at } = JSON.parse(fs.readFileSync(path.join(STATE, "daemon.json"), "utf8"));
+    if (!Number.isSafeInteger(pid) || pid <= 1 || typeof reexec_at !== "number" || Date.now() - reexec_at >= 5_000) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch { return false; }
+}
+
+export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000): Promise<net.Socket> {
+  const deadline = Date.now() + timeout;
+  let starting = false;
+  let retrySpawnAt = 0;
+  let lastError: unknown;
+
+  for (;;) {
+    try {
+      return await connect(header);
+    } catch (error: any) {
+      lastError = error;
+      if (error?.code !== "ENOENT" && error?.code !== "ECONNREFUSED") throw error;
+      if (Date.now() >= deadline) break;
+      if (!starting && Date.now() >= retrySpawnAt && !nativeUpgradeInProgress() &&
+          fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })) {
+        starting = true;
+        retrySpawnAt = Date.now() + 1_000;
+        // Startup can cross the dist/ exchange; retry if the child exits before binding.
+        spawnDaemon().once("close", () => { starting = false; });
+      }
+      await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
+    }
+  }
+
+  throw new Error(`Could not connect to jaxon-agents daemon within ${timeout}ms`, { cause: lastError });
+}
+
+interface ControlReply {
+  id: unknown;
+  result?: unknown;
+  error?: { code?: string; message?: string; [key: string]: unknown };
+}
+
+export async function callDaemon(identity: string, op: string, params: unknown): Promise<any> {
+  const socket = await ensureDaemonConnection({ type: "control", identity });
+  const id = randomUUID();
+
+  return await new Promise((resolve, reject) => {
+    let input = "";
+    let settled = false;
+
+    const cleanup = () => {
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("end", onEnd);
+      socket.off("close", onClose);
+    };
+    const succeed = (value: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.end();
+      resolve(value);
+    };
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      reject(error);
+    };
+    const onData = (chunk: string) => {
+      input += chunk;
+      const newline = input.indexOf("\n");
+      if (newline < 0) return;
+      const line = input.slice(0, newline).replace(/\r$/, "");
+      try {
+        const reply = JSON.parse(line) as ControlReply;
+        if (reply.id !== id) return;
+        if (reply.error) {
+          const error = new Error(reply.error.message ?? reply.error.code ?? "Daemon operation failed") as Error & {
+            code?: string;
+            data?: unknown;
+          };
+          error.code = reply.error.code;
+          error.data = reply.error;
+          fail(error);
+        } else {
+          succeed(reply.result);
+        }
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+      }
+    };
+    const onError = (error: Error) => fail(error);
+    const onEnd = () => fail(new Error("Daemon closed the control connection before replying"));
+    const onClose = () => fail(new Error("Daemon control connection closed before replying"));
+
+    socket.setEncoding("utf8");
+    socket.on("data", onData);
+    socket.once("error", onError);
+    socket.once("end", onEnd);
+    socket.once("close", onClose);
+    socket.write(JSON.stringify({ id, op, params }) + "\n", (error) => {
+      if (error) fail(error);
+    });
+  });
+}

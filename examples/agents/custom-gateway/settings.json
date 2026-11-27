@@ -1,0 +1,7 @@
+{
+  "defaultProvider": "corp-gateway",
+  "defaultModel": "deepseek-v3",
+  "defaultThinkingLevel": "high",
+  "defaultTools": ["read", "edit", "write", "bash", "grep", "find", "ls"],
+  "quietStartup": true
+}

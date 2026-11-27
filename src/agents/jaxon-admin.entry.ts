@@ -1,0 +1,101 @@
+import { adminScope } from "./admin-scope.ts";
+import * as net from "node:net";
+import { randomUUID } from "node:crypto";
+import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { computeFingerprint } from "../daemon/fingerprint.ts";
+
+// Old daemons only check client fingerprints on MCP connections.
+function probeDaemonFingerprint(): string | undefined {
+  const socketPath = process.env.MCP_DAEMON_SOCKET;
+  if (!socketPath) return;
+  try {
+    const fingerprint = computeFingerprint();
+    if (!fingerprint) return;
+    const socket = net.createConnection(socketPath);
+    const timeout = setTimeout(() => socket.destroy(), 1_000).unref();
+    socket.once("connect", () => socket.end(JSON.stringify({ type: "mcp", fingerprint }) + "\n"));
+    socket.once("error", () => socket.destroy());
+    socket.once("close", () => clearTimeout(timeout));
+    return fingerprint;
+  } catch {
+    // The probe is best effort; never prevent JaXon from using the control channel.
+  }
+}
+
+// Kept separate to make the wire result explicit and avoid exposing any credential APIs.
+async function operation(op: string, params: Record<string, unknown>, fingerprint?: string) {
+  const socketPath = process.env.MCP_DAEMON_SOCKET!;
+  return await new Promise<any>((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    const id = randomUUID();
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error("DAEMON_CONTROL_TIMEOUT")); }, 65_000);
+    let buffer = "";
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ type: "control", identity: "jaxon", fingerprint }) + "\n");
+      socket.write(JSON.stringify({ id, op, params }) + "\n");
+    });
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      const end = buffer.indexOf("\n");
+      if (end < 0) return;
+      clearTimeout(timer);
+      socket.destroy();
+      try {
+        const response = JSON.parse(buffer.slice(0, end));
+        if (response.error) reject(new Error(`${response.error.code}: ${response.error.message}`));
+        else resolve(response.result);
+      } catch (e) { reject(e); }
+    });
+    socket.on("error", (e) => { clearTimeout(timer); reject(e); });
+    socket.on("end", () => { clearTimeout(timer); reject(new Error("DAEMON_CONTROL_DISCONNECTED")); });
+  });
+}
+
+export default function jaxonAdmin(pi: ExtensionAPI) {
+  const fingerprint = probeDaemonFingerprint();
+  pi.on("before_agent_start", async event => ({ systemPrompt: event.systemPrompt + "\n\n" + adminScope }));
+
+  const Patch = Type.Record(Type.String(), Type.Union([Type.String(), Type.Null()]));
+  const tool = (name: string, description: string, parameters: any, op = name) =>
+    pi.registerTool({
+      name, label: name, description, parameters,
+      async execute(_id: string, params: any) {
+        const result = await operation(op, params, fingerprint);
+        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: {} };
+      },
+    } as any);
+
+  tool("agent_list", "List presets with connections and readiness.", Type.Object({}));
+  tool("agent_get", "Get a preset's redacted files, revisions and readiness.", Type.Object({ name: Type.String() }));
+  tool("agent_create", "Create a preset. A connection is optional but required before it can become ready.", Type.Object({
+    name: Type.String(), description: Type.String(), provider: Type.Optional(Type.String()), model: Type.Optional(Type.String()),
+    connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), thinking: Type.Optional(Type.String()),
+    tools: Type.Optional(Type.Array(Type.String())), instructions: Type.Optional(Type.String()), files: Type.Optional(Patch),
+  }));
+  tool("agent_duplicate", "Duplicate a preset with optional overrides. Shared model auth is reused; MCP auth is not copied.", Type.Object({
+    source: Type.String(), name: Type.String(), description: Type.Optional(Type.String()), from_revision: Type.Optional(Type.String()),
+    instructions: Type.Optional(Type.String()), tools: Type.Optional(Type.Array(Type.String())), thinking: Type.Optional(Type.String()),
+    model: Type.Optional(Type.String()), connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), patch: Type.Optional(Patch),
+  }));
+  tool("agent_update", "Publish a revision, change description/connection, or roll back from_revision.", Type.Object({
+    name: Type.String(), patch: Type.Optional(Patch), description: Type.Optional(Type.String()),
+    connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), from_revision: Type.Optional(Type.String()), expected_rev: Type.Optional(Type.String()),
+  }));
+  tool("agent_delete", "Delete a non-JaXon preset.", Type.Object({ name: Type.String(), expected_rev: Type.Optional(Type.String()) }));
+  tool("agent_test", "Run or await a real Pi readiness test.", Type.Object({ name: Type.String(), wait_ms: Type.Optional(Type.Number()) }));
+  tool("connection_list", "List sanitized connections; secrets are never returned.", Type.Object({}));
+  const optText = Type.Optional(Type.String());
+  const station = Type.String();
+  const agents = Type.Array(Type.String());
+  tool("station_search", "Find Stations by name, ID, or keywords.", Type.Object({ query: optText }));
+  tool("station_get", "Read shared Station rules, member presets, and revision history.", Type.Object({ station, revision: optText }));
+  tool("station_create", "Create a Station with natural-language rules and a member roster.", Type.Object({
+    name: Type.String(), description: Type.String(), station_md: Type.String(), agents,
+  }));
+  tool("station_update", "Publish a new Station revision or restore a previous revision. Send only changed fields.", Type.Object({
+    station, station_md: optText, description: optText, agents: Type.Optional(agents), from_revision: optText, expected_rev: optText,
+  }));
+  tool("station_delete", "Delete a Station only if no member sessions are open.", Type.Object({ station, expected_rev: optText }));
+}

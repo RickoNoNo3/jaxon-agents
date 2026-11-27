@@ -1,0 +1,7 @@
+{
+  "defaultProvider": "local-ollama",
+  "defaultModel": "qwen2.5-coder:32b",
+  "defaultThinkingLevel": "medium",
+  "defaultTools": ["read", "edit", "write", "bash", "grep", "find", "ls"],
+  "quietStartup": true
+}

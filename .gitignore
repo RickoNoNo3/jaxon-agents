@@ -1,0 +1,10 @@
+node_modules/
+/dist/
+/.dist-staging/
+/.dist-old/
+/state/
+/agents/
+/stations/
+/PLAN.md
+*.log
+.env*

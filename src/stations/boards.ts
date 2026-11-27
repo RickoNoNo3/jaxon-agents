@@ -1,0 +1,132 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { fail } from '../ops/errors.ts';
+import { atomic, json, TEXT_LIMIT, type StationRef } from './station-store.ts';
+import type { StationActivity } from './activity.ts';
+
+export type Writer = { kind: 'master' | 'human' } | { kind: 'member'; session_id: string };
+interface Metadata { version: number; updated_at: number | null; updated_by: Writer | null; sha256: string }
+const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+
+/** All mutations are synchronous; no awaited work can interleave the version check and commit. */
+export class BoardStore {
+  private activity: StationActivity;
+  constructor(activity: StationActivity) { this.activity = activity; }
+
+  private roster(ref: StationRef) { return new Set(['master', ...this.activity.roster(ref)]); }
+  private directory(ref: StationRef) { return path.join(this.activity.root, ref.station_id, 'boards'); }
+  private file(ref: StationRef, owner: string) { return path.join(this.directory(ref), owner); }
+
+  private historical(ref: StationRef, owner: string) {
+    return /^[A-Za-z0-9_-]+$/.test(owner) && fs.existsSync(`${this.file(ref, owner)}.meta.json`) && this.stored(ref, owner).content.length > 0;
+  }
+
+  private historicalOwners(ref: StationRef, roster: Set<string>) {
+    const dir = this.directory(ref);
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir).flatMap((file) => {
+      const owner = /^([A-Za-z0-9_-]+)\.meta\.json$/.exec(file)?.[1];
+      return owner && !roster.has(owner) && this.historical(ref, owner) ? [owner] : [];
+    }).sort();
+  }
+
+  private check(ref: StationRef, roster: Set<string>, owner: string) {
+    if (!roster.has(owner) && !this.historical(ref, owner)) fail('BOARD_NOT_FOUND', owner, { owner });
+  }
+  private stored(ref: StationRef, owner: string) {
+    const file = this.file(ref, owner);
+    const metaFile = `${file}.meta.json`;
+    const metadata: Metadata = fs.existsSync(metaFile) ? JSON.parse(fs.readFileSync(metaFile, 'utf8'))
+      : { version: 0, updated_at: null, updated_by: null, sha256: hash('') };
+    const body = `${file}.md`;
+    const prev = `${file}.prev`;
+    let content = fs.existsSync(body) ? fs.readFileSync(body, 'utf8') : '';
+    if (hash(content) !== metadata.sha256) {
+      // A daemon may have died after publishing the body but before committing the version.
+      const backup = fs.existsSync(prev) ? fs.readFileSync(prev, 'utf8') : '';
+      if (hash(backup) !== metadata.sha256) fail('BOARD_CORRUPT', owner, { owner });
+      atomic(body, backup);
+      content = backup;
+    }
+    if (fs.existsSync(prev)) fs.rmSync(prev);
+    return { owner, content, version: metadata.version, updated_at: metadata.updated_at, updated_by: metadata.updated_by };
+  }
+
+  ensure(ref: StationRef) {
+    for (const owner of this.roster(ref)) {
+      const file = this.file(ref, owner);
+      if (fs.existsSync(`${file}.meta.json`)) continue;
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      atomic(`${file}.md`, '');
+      atomic(`${file}.meta.json`, json({ version: 0, updated_at: null, updated_by: null, sha256: hash('') }));
+    }
+  }
+
+  own(ref: StationRef, owner: string) { return this.stored(ref, owner); }
+
+  read(ref: StationRef, owner?: string) {
+    const roster = this.roster(ref);
+    if (owner !== undefined) {
+      this.check(ref, roster, owner);
+      return { board: this.stored(ref, owner) };
+    }
+    return { boards: this.snapshot(ref, roster).map(({ content, ...meta }) => meta) };
+  }
+
+  /** Read indices and bodies together for the console's live projection. */
+  snapshot(ref: StationRef, roster = this.roster(ref)) {
+    const active = new Map(this.activity.activeMembers(ref.station_id).map((m) => [m.agent, m.session_id]));
+    return [...roster, ...this.historicalOwners(ref, roster)].map((owner) => {
+      const board = this.stored(ref, owner);
+      const id = active.get(owner);
+      return { ...board, bytes: Buffer.byteLength(board.content), in_roster: roster.has(owner), owner_active: Boolean(id), ...(id ? { owner_session_id: id } : {}) };
+    });
+  }
+
+  private replace(ref: StationRef, owner: string, content: string, writer: Writer, expected?: number,
+    record?: (result: { owner: string; version: number }) => void) {
+    const bytes = Buffer.byteLength(content);
+    if (bytes > TEXT_LIMIT) fail('BOARD_TOO_LARGE', 'Board content exceeds 16 KiB', { bytes, limit: TEXT_LIMIT });
+    const current = this.stored(ref, owner);
+    if (expected !== undefined && expected !== current.version)
+      fail('BOARD_VERSION_CONFLICT', owner, { owner, current_version: current.version });
+    const version = current.version + 1;
+    const result = { owner, version };
+    record?.(result);
+    const file = this.file(ref, owner);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    atomic(`${file}.prev`, current.content);
+    atomic(`${file}.md`, content);
+    atomic(`${file}.meta.json`, json({ version, updated_at: Date.now(), updated_by: writer, sha256: hash(content) }));
+    fs.rmSync(`${file}.prev`);
+    return result;
+  }
+
+  write(ref: StationRef, owner: string, content: string, writer: Writer, expected?: number,
+    record?: (result: { owner: string; version: number }) => void) {
+    // Member identity and board ownership have already been bound in OperationsCore.
+    // A legacy member may write its own board even if an empty one is not indexed.
+    if (writer.kind !== 'member') this.check(ref, this.roster(ref), owner);
+    return this.replace(ref, owner, content, writer, expected, record);
+  }
+
+  clear(ref: StationRef, owners: string[] | undefined, writer: { kind: 'master' | 'human' },
+    record?: (result: { cleared: string[]; skipped: { owner: string; reason: 'owner_active' }[] }) => void) {
+    const roster = this.roster(ref);
+    const targets = [...new Set(owners ?? [...roster, ...this.historicalOwners(ref, roster)])];
+    if (owners) targets.forEach((owner) => this.check(ref, roster, owner));
+    const active = new Set(this.activity.activeMembers(ref.station_id).map((m) => m.agent));
+    const cleared: string[] = [];
+    const skipped: { owner: string; reason: 'owner_active' }[] = [];
+    for (const owner of targets) {
+      if (writer.kind === 'master' && active.has(owner)) skipped.push({ owner, reason: 'owner_active' });
+      else cleared.push(owner);
+    }
+    for (const owner of cleared) this.stored(ref, owner); // Validate all existing bodies before allocating the write.
+    const result = { cleared, skipped };
+    record?.(result);
+    for (const owner of cleared) this.replace(ref, owner, '', writer);
+    return result;
+  }
+}

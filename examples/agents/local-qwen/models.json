@@ -1,0 +1,17 @@
+{
+  "providers": {
+    "local-ollama": {
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "qwen2.5-coder:32b",
+          "name": "qwen2.5-coder:32b",
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 8192
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,105 @@
+import { z } from "zod";
+
+const requestId = z.string().optional();
+const wait = z.number().min(0).optional();
+const station = z.string();
+const expected_rev = z.string().optional();
+const owner = z.string().optional();
+const expected_version = z.number().int().min(0).optional();
+const attachments = z.array(z.union([
+  z.object({ type: z.literal("image_file"), path: z.string() }),
+  z.object({ type: z.literal("image_base64"), mime_type: z.string(), data: z.string() }),
+  z.object({ type: z.literal("text_file"), path: z.string() }),
+])).optional();
+const patch = z.record(z.string(), z.string().nullable()).optional();
+const resolveUnknown = z.object({ turn_id: z.string(), action: z.enum(["retry", "abandon"]) }).optional();
+const tools = z.array(z.string()).optional();
+
+export interface OperationDef {
+  name: string;
+  description: string;
+  schema: z.ZodRawShape;
+  write: boolean;
+  hidden?: boolean;
+}
+
+const defs: OperationDef[] = [
+  { name: "session_start", description: "Start a ready preset in an absolute workspace. Prefer the matching Station; running without a Station works but is not recommended.", write: true, schema: {
+    agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
+  } },
+  { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage.", write: false, schema: {
+    session_id: z.string(), after: z.string().optional(), wait_ms: wait, wait_until: z.enum(["turn_end", "change"]).optional(),
+    at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
+  } },
+  { name: "session_send", description: "Send a follow-up to an idle, dormant or failed session after its snapshot connection gate.", write: true, schema: {
+    session_id: z.string(), prompt: z.string(), attachments, resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
+  } },
+  { name: "session_reply", description: "Answer a blocking TUI prompt using the field required by its kind.", write: true, schema: {
+    session_id: z.string(), request_id: z.string(),
+    answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }), client_request_id: requestId,
+  } },
+  { name: "session_interrupt", description: "Abort the specified running turn; a concurrent natural completion remains completed.", write: true, schema: {
+    session_id: z.string(), turn_id: z.string(), client_request_id: requestId,
+  } },
+  { name: "session_close", description: "Close a session and terminate its processes; history and usage remain readable.", write: true, schema: {
+    session_id: z.string(), client_request_id: requestId,
+  } },
+  { name: "session_list", description: "List matching sessions; with wait_ms, wait for the first initially busy match to stop being busy.", write: false, schema: {
+    agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(), station: station.optional(), wait_ms: wait,
+  } },
+  { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
+    text: z.string(), attachments, session_id: z.string().optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
+  } },
+  { name: "agent_list", description: "List presets with descriptions, connections and derived readiness.", write: false, schema: {} },
+  { name: "agent_get", description: "Get a preset's redacted files, revisions, connection and readiness.", write: false, schema: { name: z.string() } },
+  { name: "agent_create", description: "Create a preset, optionally without a connection; readiness testing starts automatically.", write: true, schema: {
+    name: z.string(), description: z.string(), provider: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(),
+    thinking: z.string().optional(), tools, instructions: z.string().optional(), files: patch, client_request_id: requestId,
+  } },
+  { name: "agent_duplicate", description: "Duplicate a preset revision with optional overrides. Model credentials stay shared; MCP credentials are not copied.", write: true, schema: {
+    source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), instructions: z.string().optional(),
+    tools, thinking: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, client_request_id: requestId,
+  } },
+  { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision.", write: true, schema: {
+    name: z.string(), patch, description: z.string().optional(), connection: z.string().nullable().optional(),
+    from_revision: z.string().optional(), expected_rev: z.string().optional(), client_request_id: requestId,
+  } },
+  { name: "agent_delete", description: "Delete a non-JaXon preset without affecting existing session snapshots.", write: true, schema: {
+    name: z.string(), expected_rev: z.string().optional(), client_request_id: requestId,
+  } },
+  { name: "agent_test", description: "Run or await a real one-shot Pi readiness test for a preset.", write: false, schema: { name: z.string(), wait_ms: wait } },
+  { name: "connection_list", description: "List sanitized provider connections and their users; never returns secrets.", write: false, schema: {} },
+  { name: "service_status", description: "Show daemon version, fingerprint, update state, console URL and session/request counts.", write: false, schema: {} },
+  { name: "station_search", description: "Find Stations by name, ID, description or rules.", write: false, schema: { query: z.string().optional() } },
+  { name: "station_get", description: "Read Station rules, roster, activation, revisions and any pending changes.", write: false, schema: { station, revision: z.string().optional() } },
+  { name: "station_create", description: "Publish a Station with shared Markdown rules and a member roster, not a workflow graph.", write: true, schema: {
+    name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), client_request_id: requestId,
+  } },
+  { name: "station_update", description: "Publish a new Station revision or roll back from a previous revision. An active Station switches when all in-flight turns finish and leaving members' sessions are closed.", write: true, schema: {
+    station, description: z.string().optional(), station_md: z.string().optional(), agents: z.array(z.string()).optional(),
+    from_revision: z.string().optional(), expected_rev, client_request_id: requestId,
+  } },
+  { name: "station_delete", description: "Delete a Station and its boards if it has no unclosed member sessions.", write: true, schema: { station, expected_rev, client_request_id: requestId } },
+  { name: "board_read", description: "Read one Station board in full or list all board metadata.", write: false, schema: { station, owner } },
+  { name: "board_write", description: "Replace a Station board with Markdown (up to 16 KiB). The MCP caller can only write master.", write: true, schema: {
+    station, owner, content: z.string(), expected_version, client_request_id: requestId,
+  } },
+  { name: "board_clear", description: "Reset Station boards. MCP callers skip members with active sessions.", write: true, schema: {
+    station, owners: z.array(z.string()).optional(), client_request_id: requestId,
+  } },
+];
+
+export const operationDefs = defs;
+export const stationPublishing = (name: string) => name === "station_create" || name === "station_update";
+export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "schema">) =>
+  stationPublishing(name) ? z.strictObject(schema) : z.object(schema);
+export const operationNames = new Set([
+  ...defs.map((d) => d.name),
+  "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
+  "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set",
+  "login_flow_get", "login_flow_respond", "session_screen", "usage_summary",
+]);
+export const nonIdempotent = new Set([
+  ...defs.filter((d) => !d.write).map((d) => d.name),
+  "connection_test", "login_flow_get", "session_screen", "usage_summary", "service_status",
+]);

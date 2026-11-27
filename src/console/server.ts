@@ -1,0 +1,520 @@
+import { getPresetRedacted, JAXON, listMcpServers, listPresets } from "../agents/directory-store.ts";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as http from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { OperationsCore } from "../ops/core.ts";
+import { errorData } from "../ops/errors.ts";
+import { APP_JS, STYLE_CSS } from "./assets.ts";
+import {
+  agentDetailPage, agentResourceRegions, agentsPage, connectionsPage, dashboardContent, dashboardPage, flowLiveRegions, flowPage, layout,
+  sessionDetailPage, sessionHistoryContent, sessionsPage, simplePage,
+} from "./pages.ts";
+import { usagePage } from "./usage-page.ts";
+import { parseUsageQuery } from "./usage-range.ts";
+import { STATE, errorPage, sanitize, secretValues } from "./util.ts";
+import {
+  hasRosterControls, matchesStationStatus, stationDetailPage, stationLiveRegions, stationRevisionPage, stationsPage, stationStatusFilter, stationView,
+  type StationSummary,
+} from "./station-pages.ts";
+import { PageQuery } from "./pagination.ts";
+
+const JSON_LIMIT = 2 * 1024 * 1024;
+const MCP_JSON_LIMIT = 4 * 1024 * 1024;
+const MIME: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+  ".webp": "image/webp", ".gif": "image/gif",
+};
+
+const ALLOWED_OPERATIONS = new Set([
+  "session_start", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
+  "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
+  "connection_list", "service_status", "connection_create", "connection_relogin", "connection_test", "connection_delete",
+  "connection_rename", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
+  "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_update", "station_delete",
+  "board_read", "board_write", "board_clear",
+]);
+
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Frame-Options": "DENY",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+};
+
+function send(response: ServerResponse, status: number, body = "", headers: Record<string, string> = {}) {
+  if (response.headersSent) return;
+  response.writeHead(status, { ...SECURITY_HEADERS, "Cache-Control": "no-store", ...headers });
+  response.end(body);
+}
+
+function sendJson(response: ServerResponse, status: number, value: unknown) {
+  send(response, status, JSON.stringify(value), { "Content-Type": "application/json; charset=utf-8" });
+}
+
+function sendHtml(response: ServerResponse, status: number, body: string) {
+  send(response, status, body, { "Content-Type": "text/html; charset=utf-8" });
+}
+
+function decodeSegment(value: string) {
+  const decoded = decodeURIComponent(value);
+  if (!decoded || decoded.includes("/") || decoded.includes("\\") || decoded.includes("\0")) throw new Error("Invalid path segment");
+  return decoded;
+}
+
+async function readBody(request: IncomingMessage): Promise<{ text: string; bytes: number }> {
+  const declared = Number(request.headers["content-length"] ?? 0);
+  if (declared > MCP_JSON_LIMIT) {
+    request.resume();
+    throw Object.assign(new Error("JSON body is too large"), { status: 413 });
+  }
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  let tooLarge = false;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > MCP_JSON_LIMIT) { tooLarge = true; break; }
+    chunks.push(buffer);
+  }
+  if (tooLarge) {
+    request.resume();
+    throw Object.assign(new Error("JSON body is too large"), { status: 413 });
+  }
+  return { text: Buffer.concat(chunks).toString("utf8"), bytes };
+}
+
+export class WebConsole {
+  private readonly server: http.Server;
+  private readonly ops: OperationsCore;
+  private port: number;
+
+  constructor(ops: OperationsCore) {
+    this.ops = ops;
+    this.port = 7391;
+    this.server = http.createServer((request, response) => {
+      this.handle(request, response).catch((error) => {
+        if (response.headersSent) { response.destroy(); return; }
+        const status = typeof error?.status === "number" ? error.status : 500;
+        const message = status === 500 ? "The console could not complete this request." : String(error.message ?? error);
+        if (request.url?.startsWith("/api/")) sendJson(response, status, { ok: false, error: { code: status === 500 ? "INTERNAL_ERROR" : "BAD_REQUEST", message: status === 500 ? "Internal console error" : message } });
+        else sendHtml(response, status, simplePage("Console error", message));
+      });
+    });
+  }
+
+  get url(): string {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  async listen(preferredPort = 7391): Promise<number> {
+    if (!Number.isInteger(preferredPort) || preferredPort < 1 || preferredPort > 65535) throw new Error("Invalid console port");
+    for (let port = preferredPort; port <= 65535; port++) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onError = (error: NodeJS.ErrnoException) => reject(error);
+          this.server.once("error", onError);
+          this.server.listen(port, "127.0.0.1", () => {
+            this.server.off("error", onError);
+            resolve();
+          });
+        });
+        this.port = port;
+        this.ops.connections.consoleUrl = this.url;
+        return port;
+      } catch (error: any) {
+        if (error?.code !== "EADDRINUSE") throw error;
+      }
+    }
+    throw new Error("No available loopback console port");
+  }
+
+  private validSource(request: IncomingMessage) {
+    const host = request.headers.host;
+    if (host !== `127.0.0.1:${this.port}` && host !== `localhost:${this.port}`) return false;
+    const origin = request.headers.origin;
+    if (origin !== undefined) {
+      if (typeof origin !== "string") return false;
+      try {
+        const parsed = new URL(origin);
+        if (parsed.origin !== `http://${host}`) return false;
+      } catch { return false; }
+    }
+    return true;
+  }
+
+  private async execute(name: string, params: any, signal?: AbortSignal) {
+    const result = await this.ops.execute("human", name, params, "human", { signal });
+    return sanitize(result, secretValues(name, params));
+  }
+
+  private async handle(request: IncomingMessage, response: ServerResponse) {
+    if (!this.validSource(request)) {
+      send(response, 403, "Forbidden: invalid Host or Origin", { "Content-Type": "text/plain; charset=utf-8" });
+      return;
+    }
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", `http://${request.headers.host}`);
+      if (url.host !== request.headers.host || url.protocol !== "http:") throw new Error("Invalid request URL");
+    } catch {
+      send(response, 400, "Bad request URL", { "Content-Type": "text/plain; charset=utf-8" });
+      return;
+    }
+    const method = request.method ?? "GET";
+    const pathname = url.pathname;
+
+    if (method === "GET" && pathname === "/assets/style.css") {
+      send(response, 200, STYLE_CSS, { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "private, max-age=60" });
+      return;
+    }
+    if (method === "GET" && pathname === "/assets/app.js") {
+      send(response, 200, APP_JS, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "private, max-age=60" });
+      return;
+    }
+    if (method === "GET" && pathname === "/favicon.ico") { send(response, 204); return; }
+
+    if (pathname === "/api/op") {
+      await this.handleOperation(request, response);
+      return;
+    }
+    if (method !== "GET") {
+      send(response, 405, "Method not allowed", { "Content-Type": "text/plain; charset=utf-8", "Allow": "GET, POST" });
+      return;
+    }
+    const pages = new PageQuery(url.searchParams);
+    const view = url.searchParams.get("view") ?? "";
+    if (pathname === "/events") {
+      this.dashboardEvents(response, pages);
+      return;
+    }
+    const flowEvents = pathname.match(/^\/flows\/([^/]+)\/events$/);
+    if (flowEvents) {
+      this.loginFlowEvents(response, decodeSegment(flowEvents[1]!), pages);
+      return;
+    }
+    const stationEvents = pathname.match(/^\/stations\/([^/]+)\/events$/);
+    if (stationEvents) {
+      this.stationEvents(response, decodeSegment(stationEvents[1]!), pages, stationView(view));
+      return;
+    }
+    if (pathname === "/artifacts") {
+      await this.artifact(response, url.searchParams.get("session"), url.searchParams.get("path"));
+      return;
+    }
+
+    try {
+      if (pathname === "/") {
+        const [service, agentResult, sessionResult] = await Promise.all([
+          this.execute("service_status", {}), this.execute("agent_list", {}), this.execute("session_list", {}),
+        ]);
+        sendHtml(response, 200, dashboardPage({ service, agents: agentResult?.agents ?? [], sessions: sessionResult?.sessions ?? [] }, pages));
+        return;
+      }
+      if (pathname === "/connections") {
+        const result = await this.execute("connection_list", {});
+        const resultId = url.searchParams.get("result");
+        let flow;
+        if (resultId && /^flow_[a-f0-9]+$/.test(resultId)) {
+          try { flow = await this.execute("login_flow_get", { flow_id: resultId }); }
+          catch (e) { if (errorData(e).code !== "LOGIN_FLOW_NOT_FOUND") throw e; }
+        }
+        sendHtml(response, 200, connectionsPage(result?.connections ?? [], pages, flow, !!resultId || url.searchParams.has("callback")));
+        return;
+      }
+      if (pathname === "/agents") {
+        const connectionResult = await this.execute("connection_list", {});
+        const agents = view === "new" ? [] : this.ops.consoleAgentList();
+        sendHtml(response, 200, agentsPage(agents, connectionResult?.connections ?? [], pages, url.searchParams, view));
+        return;
+      }
+      const cloneSource = url.searchParams.get("clone") === "1" ? (url.searchParams.get("source") ?? "") : "";
+      const resourceMatch = pathname.match(/^\/agents\/([^/]+)\/resources$/);
+      if (resourceMatch) {
+        const resources = await this.execute("agent_resources", { name: decodeSegment(resourceMatch[1]!), source: cloneSource || undefined });
+        const { directory, revision, source_revision } = resources;
+        sendJson(response, 200, { directory, revision, source_revision, regions: agentResourceRegions(resources, pages, cloneSource) });
+        return;
+      }
+      const agentMatch = pathname.match(/^\/agents\/([^/]+)$/);
+      if (agentMatch) {
+        const name = decodeSegment(agentMatch[1]!);
+        if (view === "access") {
+          const agent = getPresetRedacted(name, false);
+          const clone = url.searchParams.get("clone") === "1";
+          const model = { ...agent, readiness: this.ops.readiness.status(name), clone_view: clone, clone_source: cloneSource,
+            resources: await this.execute("agent_resources", { name, source: cloneSource || undefined }),
+            mcp_servers: clone ? [] : listMcpServers(name, agent.revision) };
+          sendHtml(response, 200, agentDetailPage(model, [], pages, view));
+          return;
+        }
+        const [agent, connectionResult] = await Promise.all([
+          this.execute("agent_get", { name }), this.execute("connection_list", {}),
+        ]);
+        sendHtml(response, 200, agentDetailPage(agent, connectionResult?.connections ?? [], pages, view));
+        return;
+      }
+      if (pathname === "/stations") {
+        const query = url.searchParams.get("query") ?? "";
+        const status = stationStatusFilter(url.searchParams.get("status") ?? "");
+        const agent = url.searchParams.get("agent") ?? "";
+        const [{ stations }, { agents }] = await Promise.all([
+          this.execute("station_search", { query }), this.execute("agent_list", {}),
+        ]);
+        const names = [...agents.map((a: { name: string }) => a.name), ...stations.flatMap((s: StationSummary) => s.agents)];
+        const filtered = stations.filter((s: StationSummary) => (!agent || s.agents.includes(agent)) && matchesStationStatus(s, status));
+        sendHtml(response, 200, stationsPage(filtered, names, { query, status, agent }, pages, view === "new"));
+        return;
+      }
+      const stationMatch = pathname.match(/^\/stations\/([^/]+)$/);
+      if (stationMatch) {
+        const revision = url.searchParams.get("revision") ?? undefined;
+        const station = await this.execute("station_get", { station: decodeSegment(stationMatch[1]!), revision });
+        if (revision) sendHtml(response, 200, stationRevisionPage(station, pages));
+        else {
+          const selected = stationView(view);
+          const { members, boards, presetNames } = await this.stationCollections(station.station_id, selected);
+          sendHtml(response, 200, stationDetailPage(station, members, boards, pages, selected, presetNames));
+        }
+        return;
+      }
+      if (pathname === "/sessions") {
+        const filters = Object.fromEntries(["agent", "status", "task_id", "station"].map((key) => [key, url.searchParams.get(key) || undefined]).filter(([, value]) => value !== undefined));
+        const [sessionResult, agentResult] = await Promise.all([this.execute("session_list", filters), this.execute("agent_list", {})]);
+        const historyAgents = view === "new" ? [] : this.ops.supervisor.sessionAgentNames();
+        sendHtml(response, 200, sessionsPage(sessionResult?.sessions ?? [], agentResult?.agents ?? [], pages, filters, view, historyAgents));
+        return;
+      }
+      const sessionMatch = pathname.match(/^\/sessions\/([^/]+)(\/live)?$/);
+      if (sessionMatch) {
+        const id = decodeSegment(sessionMatch[1]!);
+        const screenPromise = this.execute("session_screen", { session_id: id }).catch(() => ({ screen: "", alive: false }));
+        const [read, screen] = await Promise.all([
+          this.ops.consoleSessionRead(id, pages.request("history_page")).then(data => sanitize(data)), screenPromise,
+        ]);
+        if (sessionMatch[2]) {
+          const { history, history_page, ...state } = read;
+          sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, { history, history_page }, pages) });
+        } else {
+          sendHtml(response, 200, sessionDetailPage(id, read, screen, this.ops.supervisor.sessions.get(id)?.meta.agent === "JaXon", pages));
+        }
+        return;
+      }
+      const flowMatch = pathname.match(/^\/flows\/([^/]+)$/);
+      if (flowMatch) {
+        const id = decodeSegment(flowMatch[1]!);
+        let flow;
+        try { flow = await this.execute("login_flow_get", { flow_id: id }); }
+        catch (e) { if (errorData(e).code !== "LOGIN_FLOW_NOT_FOUND") throw e; }
+        if (!flow || flow.status !== "running") {
+          send(response, 303, "", { Location: "/connections?result=" + encodeURIComponent(id) });
+          return;
+        }
+        sendHtml(response, 200, flowPage(flow, pages));
+        return;
+      }
+      if (pathname === "/usage") {
+        const { query, bounds } = parseUsageQuery(url.searchParams);
+        sendHtml(response, 200, usagePage(this.ops.consoleUsage(bounds), bounds, query, pages));
+        return;
+      }
+      sendHtml(response, 404, simplePage("Not found", "The requested console page does not exist."));
+    } catch (error) {
+      const data = sanitize(errorData(error));
+      const rendered = errorPage(`${data.code ?? "ERROR"}: ${data.message ?? "Operation failed"}`,
+        ["STATION_NOT_FOUND", "REVISION_NOT_FOUND"].includes(data.code) ? 404 : 500);
+      sendHtml(response, rendered.status, layout("Operation failed", rendered.body));
+    }
+  }
+
+  private async handleOperation(request: IncomingMessage, response: ServerResponse) {
+    if (request.method !== "POST") {
+      sendJson(response, 405, { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use POST with a JSON body." } });
+      return;
+    }
+    const contentType = request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+    if (contentType !== "application/json") {
+      sendJson(response, 415, { ok: false, error: { code: "JSON_REQUIRED", message: "Content-Type must be application/json." } });
+      return;
+    }
+    let operation = "";
+    let params: any = {};
+    try {
+      const body = await readBody(request);
+      let envelope: any;
+      try { envelope = JSON.parse(body.text); } catch {
+        sendJson(response, 400, { ok: false, error: { code: "INVALID_JSON", message: "The request body is not valid JSON." } });
+        return;
+      }
+      if (!envelope || typeof envelope !== "object" || Array.isArray(envelope) || typeof envelope.name !== "string") {
+        sendJson(response, 400, { ok: false, error: { code: "INVALID_OPERATION", message: "Expected {name, params}." } });
+        return;
+      }
+      operation = envelope.name;
+      params = envelope.params ?? {};
+      if (!params || typeof params !== "object" || Array.isArray(params)) {
+        sendJson(response, 400, { ok: false, error: { code: "INVALID_PARAMS", message: "params must be a JSON object." } });
+        return;
+      }
+      const limit = operation === "mcp_auth_set" ? MCP_JSON_LIMIT : JSON_LIMIT;
+      if (body.bytes > limit) {
+        sendJson(response, 413, { ok: false, error: { code: "BODY_TOO_LARGE", message: `This operation is limited to ${limit} bytes.` } });
+        return;
+      }
+      if (!ALLOWED_OPERATIONS.has(operation)) {
+        sendJson(response, 403, { ok: false, error: { code: "OP_NOT_ALLOWED", message: "This operation is not available through the web API." } });
+        return;
+      }
+      const abort = new AbortController();
+      const closed = () => abort.abort();
+      response.once("close", closed);
+      try {
+        const result = await this.execute(operation, params, abort.signal);
+        sendJson(response, 200, { ok: true, result });
+      } finally { response.off("close", closed); }
+    } catch (error) {
+      const status = typeof (error as any)?.status === "number" ? (error as any).status : 0;
+      const data = sanitize(errorData(error), operation ? secretValues(operation, params) : []);
+      const httpStatus = status || (data.code === "INTERNAL_ERROR" ? 500 :
+        ["BOARD_VERSION_CONFLICT", "REVISION_CONFLICT"].includes(data.code) ? 409 : 400);
+      sendJson(response, httpStatus, { ok: false, error: data });
+    }
+  }
+
+  private sseHeaders(response: ServerResponse) {
+    response.writeHead(200, {
+      ...SECURITY_HEADERS,
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-store",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    response.flushHeaders();
+    response.write("retry: 3000\n\n");
+  }
+
+  private dashboardEvents(response: ServerResponse, pages: PageQuery) {
+    this.sseHeaders(response);
+    let active = true;
+    let running = false;
+    const publish = async () => {
+      if (!active || running) return;
+      running = true;
+      try {
+        const [service, agents, sessions] = await Promise.all([
+          this.execute("service_status", {}), this.execute("agent_list", {}), this.execute("session_list", {}),
+        ]);
+        const content = dashboardContent({ service, agents: agents?.agents ?? [], sessions: sessions?.sessions ?? [] }, pages);
+        if (active) response.write(`event: snapshot\ndata: ${JSON.stringify({ content })}\n\n`);
+      } catch (error) {
+        if (active) response.write(`event: console_error\ndata: ${JSON.stringify(sanitize(errorData(error)))}\n\n`);
+      } finally { running = false; }
+    };
+    const timer = setInterval(publish, 3000).unref();
+    response.once("close", () => { active = false; clearInterval(timer); });
+    void publish();
+  }
+
+  private async stationCollections(station: string, view: string) {
+    const members = view === "members" ? (await this.execute("session_list", { station })).sessions.filter((m: any) => m.status !== "closed") : [];
+    const boards = view === "boards" ? sanitize(this.ops.stationBoardSnapshot(station)) : [];
+    const presetNames = hasRosterControls(view) ? listPresets().map(({ name }) => name)
+      .filter(name => name !== JAXON && name !== "master").sort((a, b) => a.localeCompare(b)) : [];
+    return { members, boards, presetNames };
+  }
+
+  private stationEvents(response: ServerResponse, station: string, pages: PageQuery, view: string) {
+    try { station = this.ops.stations.resolve(station).station_id; }
+    catch (e) { sendJson(response, 404, { error: errorData(e) }); return; }
+    this.sseHeaders(response);
+    let closed = false, running = false, dirty = false;
+    const publish = async () => {
+      if (closed) return;
+      if (running) { dirty = true; return; }
+      running = true;
+      try {
+        const [details, { members, boards, presetNames }] = await Promise.all([
+          this.execute("station_get", { station }), this.stationCollections(station, view),
+        ]);
+        const regions = stationLiveRegions(details, members, boards, pages, view, presetNames);
+        if (!closed) response.write(`event: station\ndata: ${JSON.stringify(regions)}\n\n`);
+      } catch (error) {
+        if (!closed) response.write(`event: console_error\ndata: ${JSON.stringify(sanitize(errorData(error)))}\n\n`);
+      } finally {
+        running = false;
+        if (dirty) { dirty = false; queueMicrotask(() => void publish()); }
+      }
+    };
+    const unsubscribe = this.ops.onStationChange((id) => { if (id === station) queueMicrotask(() => void publish()); });
+    const heartbeat = setInterval(() => {
+      if (closed) return;
+      // Preset installs/deletions (including those by JaXon) don't emit Station events.
+      if (hasRosterControls(view)) void publish();
+      else response.write(": keep-alive\n\n");
+    }, 20_000).unref();
+    response.once("close", () => { closed = true; unsubscribe(); clearInterval(heartbeat); });
+    void publish();
+  }
+
+  private loginFlowEvents(response: ServerResponse, flowId: string, pages: PageQuery) {
+    this.sseHeaders(response);
+    let active = true;
+    let running = false;
+    const publish = async () => {
+      if (!active || running) return;
+      running = true;
+      try {
+        const flow = await this.execute("login_flow_get", { flow_id: flowId });
+        const snapshot = { status: flow.status, hasPrompts: !!flow.prompts?.length, regions: flowLiveRegions(flow, pages) };
+        if (active) response.write(`event: flow\ndata: ${JSON.stringify(snapshot)}\n\n`);
+        if (flow?.status && flow.status !== "running") {
+          active = false;
+          clearInterval(timer);
+          response.end();
+        }
+      } catch (error) {
+        if (active) response.write(`event: console_error\ndata: ${JSON.stringify(sanitize(errorData(error)))}\n\n`);
+      } finally { running = false; }
+    };
+    const timer = setInterval(publish, 1000).unref();
+    response.once("close", () => { active = false; clearInterval(timer); });
+    void publish();
+  }
+
+  private async artifact(response: ServerResponse, sessionId: string | null, requestedPath: string | null) {
+    if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId) || !requestedPath || requestedPath.length > 32768) {
+      send(response, 400, "Invalid artifact request", { "Content-Type": "text/plain; charset=utf-8" });
+      return;
+    }
+    try {
+      const root = fs.realpathSync(path.join(STATE, "sessions", sessionId, "artifacts"));
+      const real = fs.realpathSync(path.isAbsolute(requestedPath) ? requestedPath : path.resolve(root, requestedPath));
+      if (real !== root && !real.startsWith(root + path.sep)) {
+        send(response, 403, "Artifact path is outside this session", { "Content-Type": "text/plain; charset=utf-8" });
+        return;
+      }
+      const stat = fs.statSync(real);
+      const mime = MIME[path.extname(real).toLowerCase()];
+      if (!stat.isFile() || !mime) {
+        send(response, 404, "Image artifact not found", { "Content-Type": "text/plain; charset=utf-8" });
+        return;
+      }
+      response.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Content-Type": mime,
+        "Content-Length": String(stat.size),
+        "Content-Disposition": "inline",
+        "Cache-Control": "private, max-age=60",
+      });
+      const stream = fs.createReadStream(real);
+      stream.on("error", () => response.destroy());
+      stream.pipe(response);
+    } catch {
+      send(response, 404, "Image artifact not found", { "Content-Type": "text/plain; charset=utf-8" });
+    }
+  }
+}
+
+export default WebConsole;

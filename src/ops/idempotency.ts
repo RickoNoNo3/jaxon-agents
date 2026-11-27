@@ -1,0 +1,63 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { STATE, writeJson } from "../agents/directory-store.ts";
+import { fail } from "./errors.ts";
+
+type Saved = { tool: string; sha: string; alloc: Record<string, unknown>; result?: unknown; stationId?: string };
+export type AllocationRecorder = (patch: Record<string, unknown>) => void;
+
+/** Cross-client retry table. Allocations are durable before their side effects. */
+export class IdempotencyStore {
+  private records: Record<string, Saved>;
+  private running = new Map<string, Promise<unknown>>();
+
+  private recoverStatus: (sessionId: string) => string;
+  constructor(recoverStatus: (sessionId: string) => string) {
+    this.recoverStatus = recoverStatus;
+    this.records = Object.create(null);
+    try { Object.assign(this.records, JSON.parse(fs.readFileSync(path.join(STATE, "idempotency.json"), "utf8"))); } catch {}
+  }
+
+  private save() {
+    writeJson(path.join(STATE, "idempotency.json"), this.records);
+  }
+
+  stationFor(key: string) { return this.records[key]?.stationId; }
+
+  execute(name: string, params: any, action: (rec: AllocationRecorder) => Promise<unknown>, scope = "master", stationId?: string) {
+    const key = params.client_request_id as string;
+    const { client_request_id: _, ...rest } = params;
+    // Keep master retries compatible with the existing table. Other principals may
+    // not replay a result generated with different permissions.
+    const sha = createHash("sha256").update((scope === "master" ? "" : scope + "\0") + name + JSON.stringify(rest)).digest("hex");
+    const saved = this.records[key];
+    if (saved && saved.sha !== sha) fail("REQUEST_ID_CONFLICT", key);
+    const running = this.running.get(key);
+    if (running) return running;
+    if (saved?.result !== undefined) return Promise.resolve(saved.result);
+    if (saved && Object.keys(saved.alloc).length) {
+      const sid = saved.alloc.session_id ?? params.session_id;
+      saved.result = { ...saved.alloc, status: sid ? this.recoverStatus(sid) : "recovered", recovered: true };
+      this.save();
+      return Promise.resolve(saved.result);
+    }
+    const entry: Saved = (this.records[key] = { tool: name, sha, alloc: {}, stationId });
+    this.save();
+    const rec: AllocationRecorder = (patch) => {
+      Object.assign(entry.alloc, patch);
+      this.save();
+    };
+    const promise = action(rec).then((result) => {
+      entry.result = result;
+      this.save();
+      return result;
+    }, (error) => {
+      if (!Object.keys(entry.alloc).length) delete this.records[key];
+      this.save();
+      throw error;
+    }).finally(() => this.running.delete(key));
+    this.running.set(key, promise);
+    return promise;
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "providers": {
+    "corp-gateway": {
+      "baseUrl": "https://llm-gateway.example.com/v1",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "deepseek-v3",
+          "name": "deepseek-v3",
+          "input": ["text", "image"],
+          "contextWindow": 131072,
+          "maxTokens": 8192
+        }
+      ]
+    }
+  }
+}

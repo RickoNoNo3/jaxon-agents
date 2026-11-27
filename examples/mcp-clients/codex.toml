@@ -1,0 +1,8 @@
+# 粘贴至 ~/.codex/config.toml
+# 请将 /path/to/jaxon-agents 替换为仓库实际绝对路径
+
+[mcp_servers.jaxon-agents]
+command = "node"
+args = ["/path/to/jaxon-agents/dist/index.js"]
+# 子 Agent 编码或规划可能持续数分钟；建议将单次工具超时拉长（单位：秒）
+tool_timeout_sec = 1800

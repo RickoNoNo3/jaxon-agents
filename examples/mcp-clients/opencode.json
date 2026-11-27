@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "jaxon-agents": {
+      "type": "local",
+      "command": ["node", "/path/to/jaxon-agents/dist/index.js"],
+      "enabled": true,
+      "timeout": 1800000
+    }
+  }
+}

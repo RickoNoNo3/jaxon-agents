@@ -1,0 +1,399 @@
+import * as store from "../agents/directory-store.ts";
+import { ConnectionManager } from "../connections/manager.ts";
+import { ReadinessService } from "../readiness/service.ts";
+import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
+import type { UsageBounds } from "../sessions/dashboard-usage.ts";
+import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
+import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
+import { BoardStore } from "../stations/boards.ts";
+import type { WaitOptions } from "./wait.ts";
+import type { PageRequest } from "../pagination.ts";
+import { performance } from "node:perf_hooks";
+import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing } from "./catalog.ts";
+import { fail, OpError } from "./errors.ts";
+import { IdempotencyStore } from "./idempotency.ts";
+import type { Actor } from "../connections/types.ts";
+
+const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
+type Rec = (patch: Record<string, unknown>) => void;
+type Front = "master" | "human" | "jaxon";
+const jaxonOps = new Set([...operationDefs.filter(({ name }) => name.startsWith("agent_") || name.startsWith("station_")).map(({ name }) => name), "connection_list"]);
+const memberOps = new Set(["member_context", "board_read", "board_write"]);
+const stationParamOps = new Set(["session_start", "station_get", "station_update", "board_read", "board_write", "board_clear", "session_list"]);
+const stationSessionOps = new Set(["session_read", "session_send", "session_reply", "session_interrupt", "session_close"]);
+const stationColdOps = new Set(["session_start", "session_send", "station_update", "board_read", "board_write", "board_clear"]);
+
+/** Single implementation behind MCP, console and JaXon. */
+export class OperationsCore {
+  connections = new ConnectionManager();
+  readiness = new ReadinessService(this.connections);
+  supervisor = new SessionSupervisor(this.connections, this.readiness);
+  stations = new StationStore();
+  activity = new StationActivity(this.stations, () => this.supervisor.allMetadata());
+  boards = new BoardStore(this.activity);
+  private stationListeners = new Set<(stationId: string) => void>();
+  onStationChange(listener: (stationId: string) => void) {
+    this.stationListeners.add(listener);
+    return () => { this.stationListeners.delete(listener); };
+  }
+  private stationChanged(id: string) { for (const listener of this.stationListeners) listener(id); }
+  serviceInfo: (() => any) | null = null;
+  busyCount = 0;
+  onOperationSettled?: () => void;
+  private idempotency = new IdempotencyStore((id) => this.supervisor.sessions.get(id)?.meta.status ?? "unknown");
+
+  constructor() {
+    this.connections.onConnectionChanged = (id) => this.readiness.onConnectionChanged(id);
+    this.activity.onChange = (id) => this.stationChanged(id);
+    this.supervisor.beforeMemberLaunch = (ref) => this.activity.launching(ref);
+    this.supervisor.onStationStatus = (ref, before, after) => this.activity.statusChanged(ref, before, after);
+    this.supervisor.recoverOnStartup();
+  }
+
+  publicOperationMetadata() {
+    return operationDefs.map(({ name, description, schema }) => ({ name, description, schema }));
+  }
+
+  private parse(name: string, params: unknown) {
+    const def = operationDefs.find((d) => d.name === name);
+    if (!def) return params;
+    const parsed = operationSchema(def).safeParse(params);
+    if (!parsed.success) fail(stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
+      parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
+    return parsed.data;
+  }
+
+  private counted = <T>(read: () => T): T => {
+    this.busyCount++;
+    try { return read(); } finally { this.operationSettled(); }
+  };
+
+  /** Read-only console SSE view; index and Board bodies must come from the same state. */
+  stationBoardSnapshot(station: string) {
+    return this.counted(() => this.boards.snapshot(this.stations.resolve(station)));
+  }
+
+  /** Console-only history pages; the public cursor/tail contract is unchanged. */
+  async consoleSessionRead(sessionId: string, historyPage: PageRequest) {
+    const { result } = await this.supervisor.readSession({ session_id: sessionId, include_inline_images: false }, { counted: this.counted }, historyPage);
+    return result;
+  }
+
+  consoleAgentList() {
+    return this.counted(() => store.listPresets().map((agent) => {
+      const settings = store.settingsOf(store.current(agent.name, agent.revision).dir);
+      return { ...agent, readiness: this.readiness.status(agent.name).readiness,
+        model: typeof settings.defaultModel === "string" ? settings.defaultModel : "",
+        provider: typeof settings.defaultProvider === "string" ? settings.defaultProvider : "" };
+    }));
+  }
+
+  consoleUsage(bounds: UsageBounds | null) {
+    return this.counted(() => this.supervisor.dashboardUsage(bounds));
+  }
+
+  private operationSettled() {
+    this.busyCount--;
+    this.onOperationSettled?.();
+  }
+
+  private findStation(station: string) {
+    try { return this.stations.resolve(station); }
+    catch (error) { if (!(error instanceof OpError) || error.code !== "STATION_NOT_FOUND") throw error; }
+  }
+
+  private stationFor(name: string, params: any): StationRef | undefined {
+    if (stationParamOps.has(name) && params.station !== undefined) return this.findStation(params.station);
+    if (stationSessionOps.has(name)) {
+      const id = this.supervisor.sessions.get(params.session_id)?.meta.station?.station_id;
+      if (id) return this.findStation(id);
+    }
+  }
+
+  private stationResult(name: string, result: any, front: Front, ref?: StationRef, cold?: ReturnType<StationActivity['cold']>, claimed?: RevisedDelivery) {
+    // Decorate only after successful execution (including idempotency replay).
+    // Legacy cached writes may carry an obsolete cold-start context.
+    const { station_pending: _, station_context: originalContext, ...base } = result;
+    const projection = ref && name === "station_get" ? this.activity.projection(ref) : undefined;
+    const pending = ref && front === "master" && name !== "station_get" ? this.activity.pending(ref) : undefined;
+    let context = name === "station_get" ? originalContext : undefined;
+    if (front === "master" && ref) {
+      const revised = (claimed ?? this.activity.claimRevised(ref))?.consume();
+      if (revised) context = revised;
+      else if (name === "station_get") this.activity.delivered(ref);
+      else context = cold?.();
+    }
+    const status = ref && projection ? this.activity.status(ref, projection) : undefined;
+    return { ...base, ...projection, ...status, ...(context ? { station_context: context } : {}), ...(pending ? { station_pending: pending } : {}) };
+  }
+
+  private async poll(name: "session_read" | "session_list", params: any, front: Front, options: WaitOptions) {
+    const start = performance.now();
+    const wait = { ...options, counted: this.counted };
+    try {
+      const ref = this.counted(() => name === "session_list" && params.station !== undefined
+        ? this.stations.resolve(params.station) : this.stationFor(name, params));
+      const reply = name === "session_read" ? await this.supervisor.readSession(params, wait)
+        : { result: await this.supervisor.listSessions(ref ? { ...params, station: ref.station_id } : params, wait), images: [] };
+      if (params.wait_ms !== undefined && "waited_ms" in reply.result) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
+        waited_ms: reply.result.waited_ms, return_reason: reply.result.return_reason }));
+      if (!ref) return reply;
+      return this.counted(() => {
+        const current = this.findStation(ref.station_id);
+        let result: any = reply.result;
+        if (current && name === "session_list" && "sessions" in result) {
+          const roster = new Set(this.activity.roster(current));
+          result = { ...result, sessions: result.sessions.map((m: { agent: string }) => ({ ...m, in_roster: roster.has(m.agent) })) };
+        }
+        return { ...reply, result: this.stationResult(name, result, front, current) };
+      });
+    } catch (error) {
+      if (params.wait_ms !== undefined) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
+        waited_ms: Math.round(performance.now() - start), return_reason: options.signal?.aborted ? "canceled" : "error" }));
+      throw error;
+    }
+  }
+
+  /** MCP also returns inline images alongside the shared structured result. */
+  async readSession(p: unknown, options: WaitOptions = {}) {
+    return this.poll("session_read", this.parse("session_read", p), "master", options);
+  }
+
+  async execute(actor: Actor, name: string, params: any = {}, front: Front = actor === "human" ? "human" : "master", options: WaitOptions = {}): Promise<any> {
+    if (front === "human" && actor !== "human") fail("HUMAN_ONLY", name);
+    if (front === "jaxon" && name.startsWith("board_")) fail("BOARD_FORBIDDEN", "JaXon cannot access boards", { owner: params?.owner });
+    if (front === "jaxon" && !jaxonOps.has(name)) fail("JAXON_OP_FORBIDDEN", name);
+    if (!operationNames.has(name)) fail("UNKNOWN_OPERATION", name);
+    const humanOnly = new Set(["connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
+      "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "login_flow_respond"]);
+    if (actor !== "human" && humanOnly.has(name)) fail("HUMAN_ONLY", name);
+    params = this.parse(name, params);
+    if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
+    if (front === "master" && name === "board_write" && params.owner !== undefined && params.owner !== "master")
+      fail("BOARD_FORBIDDEN", params.owner, { owner: params.owner });
+    this.busyCount++;
+    let claimed: RevisedDelivery | undefined;
+    const claim = front === "master" ? (ref: StationRef) => { claimed ??= this.activity.claimRevised(ref); } : undefined;
+    try {
+      const requestId = !nonIdempotent.has(name) ? params?.client_request_id : undefined;
+      const ref = this.stationFor(name, params);
+      const cold = ref && front === "master" && stationColdOps.has(name) ? this.activity.cold(ref) : undefined;
+      const result: any = requestId
+        ? await this.idempotency.execute(name, params, (rec) => this.dispatch(name, params, rec, front, claim), front, ref?.station_id)
+        : await this.dispatch(name, params, () => {}, front, claim);
+      if (!stationParamOps.has(name) && !stationSessionOps.has(name)) return result;
+      const id = (requestId ? this.idempotency.stationFor(requestId) : undefined)
+        ?? result.station?.station_id ?? result.station_id ?? ref?.station_id;
+      const current = id ? this.findStation(id) : undefined;
+      return this.stationResult(name, result, front, current, id === ref?.station_id ? cold : undefined, claimed);
+    } finally {
+      claimed?.release();
+      this.operationSettled();
+    }
+  }
+
+  async executeMember(credentials: MemberCredentials, name: string, params: any = {}) {
+    this.busyCount++;
+    try {
+      const member = this.supervisor.memberIdentity(credentials);
+      if (!memberOps.has(name)) fail("MEMBER_OP_FORBIDDEN", name, { op: name });
+      const ref = member.station;
+      if (name === "member_context") return { station: this.activity.effective(ref), agent: member.agent,
+        session_id: member.session_id, master_board: this.boards.read(ref, "master").board!,
+        board: this.boards.own(ref, member.agent) };
+      if (params?.station !== undefined || (name === "board_write" && params?.owner !== undefined && params.owner !== member.agent))
+        fail("BOARD_FORBIDDEN", "The board is outside the member's scope", { owner: params?.owner });
+      const parsed: any = this.parse(name, { ...params, station: ref.station_id });
+      if (name === "board_read") return this.boards.read(ref, parsed.owner);
+      const run = async (rec?: Rec) => {
+        const result = this.boards.write(ref, member.agent, parsed.content, { kind: "member", session_id: member.session_id }, parsed.expected_version, rec);
+        this.stationChanged(ref.station_id);
+        return result;
+      };
+      const result: any = parsed.client_request_id
+        ? await this.idempotency.execute(name, parsed, run, `member:${member.session_id}`) : await run();
+      return { ...result, content: parsed.content };
+    } finally { this.operationSettled(); }
+  }
+
+  private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void): Promise<any> {
+    switch (name) {
+      case "session_start": {
+        if (p.station === undefined) {
+          const stations = this.stations.all().filter((s) => s.agents.includes(p.agent)).map(({ station_id, name }) => ({ station_id, name }));
+          const result = await this.supervisor.startSession(p, rec);
+          return stations.length ? { ...result, station_hint: { stations, advice: "Prefer running this agent in a matching Station." } } : result;
+        }
+        const ref = this.stations.resolve(p.station);
+        const session_id = allocateSessionId();
+        const release = this.activity.admit(ref, p.agent, session_id, { reportPending: front === "master" });
+        try {
+          return await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
+            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: release });
+        } finally { release(); }
+      }
+      case "session_send": {
+        const meta = this.supervisor.sessions.get(p.session_id)?.meta;
+        const ref = meta?.station;
+        const release = ref && meta.status !== "closed" ? this.activity.admit(ref, meta.agent, p.session_id) : undefined;
+        try { return await this.supervisor.sendToSession(p, rec, release); }
+        finally { release?.(); }
+      }
+      case "session_reply": return this.supervisor.replyToSession(p);
+      case "session_interrupt": return this.supervisor.interruptSession(p);
+      case "session_close": {
+        const ref = this.supervisor.sessions.get(p.session_id)?.meta.station;
+        return this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined);
+      }
+      case "station_search": {
+        const query = (p.query ?? "").trim().toLowerCase();
+        return { stations: this.stations.all().filter((s) => [s.station_id, s.name, s.description, s.station_md].some((text) => text.toLowerCase().includes(query)))
+          .map((version) => {
+            const { station_id, name, description, agents, revision } = version;
+            const active_members = this.activity.activeMembers(station_id).map(({ agent, session_id, status }) => ({ agent, session_id, status }));
+            const { station_pending, ...activation } = this.activity.projection(version, version);
+            const status = this.activity.status(version, { ...activation, station_pending });
+            return { station_id, name, description, agents, revision, ...activation, ...status, active_members, has_pending: Boolean(station_pending) };
+          }) };
+      }
+      case "station_get": {
+        const ref = this.stations.resolve(p.station);
+        const version = this.stations.version(ref, p.revision);
+        const frozen = this.activity.frozen(ref);
+        const snapshot = frozen && (p.revision === undefined || p.revision === frozen.revision) ? frozen : this.stations.snapshot(version);
+        const roster = new Set(frozen?.agents ?? (p.revision === undefined ? version.agents : this.activity.roster(ref)));
+        const members = this.activity.members(ref.station_id).map(({ session_id, agent, status }) => ({ session_id, agent, status, in_roster: roster.has(agent) }));
+        return { ...version, agents: version.agents.map((agent) => {
+          try { return { name: agent, readiness: this.readiness.status(agent).readiness }; }
+          catch (e) { if (e instanceof OpError && e.code === "PRESET_NOT_FOUND") return { name: agent, readiness: "missing" }; throw e; }
+        }), revisions: this.stations.revisions(ref), members, station_context: stationContext(snapshot, "requested"), lint: lint(version.station_md) };
+      }
+      case "station_create": {
+        const result = this.stations.create(p, (allocated) => rec({ ...allocated }));
+        this.boards.ensure(result);
+        return result;
+      }
+      case "station_update": {
+        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.from_revision === undefined)
+          fail("INVALID_PARAMS", "Specify a description, station_md, agents, or from_revision");
+        const ref = this.stations.resolve(p.station);
+        this.activity.frozen(ref); // Materialize the old snapshot before publishing a new CURRENT.
+        const result = this.stations.update(ref, p, (allocated) => rec({ ...allocated }));
+        const takes_effect = this.activity.trySwitch(ref);
+        if (takes_effect === "switched") claimRevised?.(ref);
+        this.stationChanged(ref.station_id);
+        return { ...result, takes_effect };
+      }
+      case "station_delete": {
+        const ref = this.stations.resolve(p.station);
+        this.stations.checkRevision(ref, p.expected_rev);
+        const sessions = this.activity.inUse(ref.station_id).map(({ session_id, agent, status }) => ({ session_id, agent, status }));
+        if (sessions.length) fail("STATION_IN_USE", ref.name, { sessions });
+        const result = { deleted: true, station_id: ref.station_id };
+        rec(result);
+        this.stations.delete(ref);
+        this.activity.remove(ref);
+        this.stationChanged(ref.station_id);
+        return result;
+      }
+      case "board_read": case "board_write": case "board_clear": {
+        if (front === "jaxon") fail("BOARD_FORBIDDEN", "JaXon cannot access boards");
+        const ref = this.stations.resolve(p.station);
+        const writer = { kind: front === "human" ? "human" as const : "master" as const };
+        const result = name === "board_read" ? this.boards.read(ref, p.owner)
+          : name === "board_clear" ? this.boards.clear(ref, p.owners, writer, rec)
+          : this.boards.write(ref, p.owner ?? "master", p.content, writer, p.expected_version, rec);
+        if (name !== "board_read") this.stationChanged(ref.station_id);
+        return result;
+      }
+      case "ask_jaxon": return this.supervisor.askJaXon(p, rec);
+      case "agent_list": return { agents: store.listPresets().map((a) => ({ ...a, readiness: this.readiness.status(a.name).readiness })) };
+      case "agent_get": return { ...store.getPresetRedacted(p.name), readiness: this.readiness.status(p.name) };
+      case "agent_create": {
+        const settings: any = {
+          ...(p.provider ? { defaultProvider: p.provider } : {}), ...(p.model ? { defaultModel: p.model } : {}),
+          defaultThinkingLevel: p.thinking ?? "medium", defaultTools: p.tools ?? ["read", "edit", "write", "bash", "grep", "find", "ls"], quietStartup: true,
+        };
+        const files: store.Patch = { "settings.json": json(settings), ...(p.files ?? {}) };
+        if (p.instructions !== undefined) files["APPEND_SYSTEM.md"] = p.instructions + "\n";
+        if (p.connection !== undefined) {
+          files["harness.json"] = json({ connection: p.connection });
+          const custom = store.revisionForConnection(JSON.parse(files["settings.json"]!), p.connection);
+          files["settings.json"] = json(custom.settings);
+          if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
+        }
+        const result = await store.createPreset(p.name, files, p.description);
+        return { ...result, readiness: this.readiness.status(p.name).readiness };
+      }
+      case "agent_duplicate": {
+        const result = await store.duplicatePreset(p.source, p.name, p);
+        return { ...result, readiness: this.readiness.status(p.name).readiness };
+      }
+      case "agent_update": {
+        const files: store.Patch = { ...(p.patch ?? {}) };
+        if (!Object.keys(files).length && p.description === undefined && p.connection === undefined && p.from_revision === undefined)
+          fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, or from_revision");
+        if (p.connection !== undefined) files["harness.json"] = json({ connection: p.connection });
+        const bound = p.connection !== undefined ? p.connection : store.harnessOf(store.current(p.name).dir).connection;
+        if (bound && (p.connection !== undefined || files["settings.json"] || p.patch?.["harness.json"])) {
+          const baseSettings = files["settings.json"]
+            ? JSON.parse(files["settings.json"]!)
+            : store.settingsOf(store.current(p.name, p.from_revision).dir);
+          const custom = store.revisionForConnection(baseSettings, bound);
+          files["settings.json"] = json(custom.settings);
+          if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
+        }
+        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision);
+        return { ...result, readiness: this.readiness.status(p.name).readiness };
+      }
+      case "agent_delete": return store.deletePreset(p.name, p.expected_rev);
+      case "agent_test": return this.readiness.test(p.name, p.wait_ms);
+      case "connection_list": return { connections: this.connections.list() };
+      case "service_status": return this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() };
+      case "connection_create": return this.connections.startCreate(p);
+      case "connection_relogin": return this.connections.startRelogin(p.connection_id, p);
+      case "connection_test": return this.connections.checkConnection(p.connection_id);
+      case "connection_delete": return this.connections.deleteConnection(p.connection_id);
+      case "connection_rename": return this.connections.renameConnection(p.connection_id, p.label);
+      case "login_cancel": return this.connections.cancelFlow(p.flow_id);
+      case "login_flow_get": return this.connections.getFlow(p.flow_id);
+      case "login_flow_respond": return this.connections.respond(p.flow_id, p.prompt_id, p.answer);
+      case "agent_resources": return store.resourceInventory(p.name, p.source);
+      case "agent_resource_clone": return store.cloneResource(p.name, p.source, p.kind, p.item, p.source_revision, p.expected_rev);
+      case "mcp_server_update": return store.updateMcpServer(p);
+      case "mcp_auth_set": return store.setMcpAuth(p.name, p.json);
+      case "session_screen": return this.supervisor.screen(p.session_id);
+      case "usage_summary": return this.usageSummary();
+      default: throw new OpError("UNKNOWN_OPERATION", name);
+    }
+  }
+
+  private usageSummary() {
+    const sessions = this.supervisor.allMetadata().map((m) => ({ session_id: m.session_id, agent: m.agent, task_id: m.task_id,
+      ...(m.station ? { station: { station_id: m.station.station_id, name: m.station.name, revision: m.station.revision } } : {}),
+      status: m.status, usage: this.supervisor.usageFor(m.session_id) }));
+    const group = (key: (m: typeof sessions[number]) => string, rows = sessions) => {
+      const out: Record<string, any> = Object.create(null);
+      for (const s of rows) {
+        const k = key(s);
+        const u = s.usage;
+        const item = (out[k] ??= { count: 0, input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0, total_tokens: 0, cost_usd: 0 });
+        item.count++;
+        item.input += u.input ?? 0;
+        item.output += u.output ?? 0;
+        item.reasoning += u.reasoning ?? 0;
+        item.total_tokens += u.totalTokens ?? u.total_tokens ?? 0;
+        item.cache_read += u.cacheRead ?? u.cache_read ?? 0;
+        item.cache_write += u.cacheWrite ?? u.cache_write ?? 0;
+        item.cost_usd += u.cost?.total ?? 0;
+      }
+      return Object.entries(out).map(([name, value]) => ({ name, ...value }));
+    };
+    const stationSessions = sessions.filter((s) => s.station);
+    const stationNames = new Map(stationSessions.map((s) => [s.station!.station_id, s.station!.name]));
+    return { sessions, tasks: group((s) => s.task_id ?? "(unassigned)"), agents: group((s) => s.agent),
+      stations: group((s) => s.station!.station_id, stationSessions).map(({ name, ...stats }) => ({
+        station_id: name, name: stationNames.get(name), ...stats,
+      })) };
+  }
+}

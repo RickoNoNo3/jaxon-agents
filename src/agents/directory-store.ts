@@ -1,0 +1,464 @@
+import { copySkill, overlaySkills, skillEntries, skillsLocation, workingSkills } from "./skills-directory.ts";
+import { changeServer, serverChange } from "./mcp-server-config.ts";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { ROOT } from "../root.ts";
+import { fail } from "../ops/errors.ts";
+import type { ConnectionMeta } from "../connections/types.ts";
+
+export { ROOT };
+export const AGENTS = path.join(ROOT, "agents");
+export const STATE = path.join(ROOT, "state");
+export const JAXON = "JaXon";
+const PROTECTED = "extensions/mcp-bridge.entry.ts";
+const SESSIONS = path.join(STATE, "sessions");
+
+export type Patch = Record<string, string | null>;
+export interface RevisionInfo { presetId: string; rev: string; dir: string }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const read = (p: string) => fs.readFileSync(p, "utf8").trim();
+const readJson = (p: string, fallback: any = null) => {
+  try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return fallback; }
+};
+export const writeJson = (file: string, data: unknown, mode?: number) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2) + "\n", { mode });
+  fs.renameSync(`${file}.tmp`, file);
+};
+const writeAtomic = (file: string, data: string, mode?: number) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(`${file}.tmp`, data, { mode });
+  fs.renameSync(`${file}.tmp`, file);
+};
+
+/** Kernel-held mutex: no stale lock files and no PID to trust. */
+export async function acquireLock(name: string, timeoutMs = 10_000): Promise<() => void> {
+  const addr = "\0jaxon-agents:" + createHash("sha256").update(`${ROOT}:${name}`).digest("hex");
+  for (const end = Date.now() + timeoutMs; ;) {
+    const server = net.createServer();
+    try {
+      await new Promise<void>((ok, err) => server.once("error", err).listen(addr, ok));
+      server.unref();
+      return () => server.close();
+    } catch (e: any) {
+      if (e.code !== "EADDRINUSE" || Date.now() >= end) fail("LOCK_BUSY", name);
+      await sleep(50);
+    }
+  }
+}
+
+async function withPresetLock<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
+  const release = await acquireLock(`preset:${name}`);
+  try { return await fn(); } finally { release(); }
+}
+
+const presetDir = (name: string) => {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) fail("INVALID_PRESET_NAME", name);
+  return path.join(AGENTS, name);
+};
+const descriptionFile = (name: string) => path.join(presetDir(name), "DESCRIPTION");
+const description = (name: string) => {
+  try { return read(descriptionFile(name)); } catch { return ""; }
+};
+
+export function current(name: string, revision?: string): RevisionInfo {
+  const dir = presetDir(name);
+  const pointer = path.join(dir, "CURRENT");
+  if (!fs.existsSync(pointer)) fail("PRESET_NOT_FOUND", name);
+  const rev = revision ?? read(pointer);
+  if (!/^rev_\d{4,}$/.test(rev)) fail("INVALID_REVISION", rev);
+  const revDir = path.join(dir, "revisions", rev);
+  if (!fs.existsSync(revDir)) fail("REVISION_NOT_FOUND", rev);
+  return { presetId: read(path.join(dir, "PRESET_ID")), rev, dir: revDir };
+}
+
+export const settingsOf = (dir: string) => readJson(path.join(dir, "settings.json"), {});
+export const harnessOf = (dir: string): { connection: string | null } => {
+  const h = readJson(path.join(dir, "harness.json"), {});
+  return { connection: typeof h.connection === "string" && h.connection ? h.connection : null };
+};
+export const connectionMeta = (id: string): ConnectionMeta | null =>
+  /^conn_[A-Za-z0-9]+$/.test(id) ? readJson(path.join(STATE, "connections", id, "meta.json")) : null;
+export const connectionAuthFile = (id: string) => path.join(STATE, "connections", id, "auth.json");
+
+const CUSTOM_APIS = { openai: "openai-completions", anthropic: "anthropic-messages", google: "google-generative-ai" } as const;
+
+/** Turns a custom connection into the provider and model declarations used by real Pi sessions. */
+export function revisionForConnection(settings: any, connection: string | null) {
+  const next = { ...settings };
+  let modelsJson: string | undefined;
+  if (!connection) return { settings: next, modelsJson };
+  const meta = connectionMeta(connection);
+  if (!meta) return { settings: next, modelsJson };
+  if (meta.protocol && meta.base_url && meta.model_id) {
+    if (next.defaultProvider !== meta.provider) {
+      next.defaultProvider = meta.provider;
+      next.defaultModel = meta.model_id;
+    } else if (!next.defaultModel) next.defaultModel = meta.model_id;
+    const model = next.defaultModel ?? meta.model_id;
+    modelsJson = JSON.stringify({ providers: { [meta.provider]: {
+      baseUrl: meta.base_url,
+      api: CUSTOM_APIS[meta.protocol],
+      models: [{ id: model, name: model, input: ["text", "image"], contextWindow: 131072, maxTokens: 8192 }],
+    } } }, null, 2) + "\n";
+  }
+  return { settings: next, modelsJson };
+}
+
+export function listPresets() {
+  if (!fs.existsSync(AGENTS)) return [];
+  return fs.readdirSync(AGENTS).filter((n) => !n.startsWith(".") && fs.existsSync(path.join(AGENTS, n, "CURRENT")))
+    .map((name) => {
+      const cur = current(name);
+      return { name, description: description(name), revision: cur.rev, connection: harnessOf(cur.dir).connection };
+    });
+}
+
+const orphanDir = (presetId: string) => path.join(STATE, "orphaned-credentials", presetId);
+function mcpCredentialSource(name: string, presetId: string) {
+  const live = path.join(presetDir(name), "credentials");
+  return fs.existsSync(live) ? live : orphanDir(presetId);
+}
+
+export function setMcpAuth(name: string, json: string) {
+  JSON.parse(json);
+  return withPresetLock(name, () => {
+    const cur = current(name);
+    const dir = path.join(presetDir(name), "credentials");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeAtomic(path.join(dir, "mcp-auth.json"), json, 0o600);
+    return { name, preset_id: cur.presetId };
+  });
+}
+
+export function presetInUse(presetId: string) {
+  return fs.existsSync(SESSIONS) && fs.readdirSync(SESSIONS).some((id) => {
+    const m = readJson(path.join(SESSIONS, id, "meta.json"));
+    return m?.preset_id === presetId && m.status !== "closed";
+  });
+}
+
+export function releaseOrphanCredentials(presetId: string) {
+  if (!presetInUse(presetId)) fs.rmSync(orphanDir(presetId), { recursive: true, force: true });
+}
+
+const SECRET = /key|token|secret|password|authorization|headers|env/i;
+const redact = (v: any): any => Array.isArray(v) ? v.map(redact)
+  : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, SECRET.test(k) ? "***" : redact(x)])) : v;
+function walk(dir: string, base = dir): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(path.join(dir, e.name), base) : [path.relative(base, path.join(dir, e.name))]);
+}
+
+export function getPresetRedacted(name: string, includeFiles = true) {
+  const { presetId, rev, dir } = current(name);
+  const files: Record<string, unknown> = {};
+  const live = workingSkills(dir);
+  const hasWork = includeFiles && fs.existsSync(live);
+  const revisionFiles = includeFiles ? walk(dir).filter(f => !hasWork || !f.startsWith("skills/")) : [];
+  const skillFiles = hasWork ? walk(live).map(f => "skills/" + f) : [];
+  for (const f of [...revisionFiles, ...skillFiles]) {
+    const file = hasWork && f.startsWith("skills/") ? path.join(live, f.slice(7)) : path.join(dir, f);
+    if (f.startsWith("skills/") && !fs.lstatSync(file).isFile()) continue;
+    const text = fs.readFileSync(file, "utf8");
+    try { files[f] = f.endsWith(".json") ? redact(JSON.parse(text)) : text; } catch { files[f] = "<invalid json>"; }
+  }
+  let mcp: string[] = [];
+  try { mcp = Object.keys(JSON.parse(fs.readFileSync(path.join(mcpCredentialSource(name, presetId), "mcp-auth.json"), "utf8"))); } catch {}
+  return {
+    name, description: description(name), preset_id: presetId, revision: rev,
+    connection: harnessOf(dir).connection, files, mcp_credentials_configured: mcp,
+    revisions: fs.readdirSync(path.join(presetDir(name), "revisions")).filter((r) => /^rev_/.test(r)).sort(),
+  };
+}
+
+function applyPatch(revDir: string, patch: Patch) {
+  for (const [rel, content] of Object.entries(patch)) {
+    const norm = path.normalize(rel).replaceAll("\\", "/");
+    if (path.isAbsolute(norm) || norm.startsWith("..")) fail("INVALID_PATCH_PATH", rel);
+    if (norm === PROTECTED) fail("PROTECTED_FILE", rel);
+    if (norm.startsWith("credentials") || path.basename(norm) === "auth.json" || path.basename(norm) === "mcp-auth.json")
+      fail("CREDENTIALS_NOT_VIA_AGENT", rel);
+    const target = path.join(revDir, norm);
+    if (content === null) fs.rmSync(target, { recursive: true, force: true });
+    else {
+      if (norm.endsWith(".json")) JSON.parse(content);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    }
+  }
+}
+
+function validateRevision(dir: string) {
+  const settings = settingsOf(dir);
+  const { connection } = harnessOf(dir);
+  if (!connection) return;
+  const meta = connectionMeta(connection);
+  if (!meta) return fail("CONNECTION_NOT_FOUND", connection, { connection_id: connection });
+  if (settings.defaultProvider && settings.defaultProvider !== meta.provider)
+    return fail("CONNECTION_PROVIDER_MISMATCH", `${connection} is ${meta.provider}, preset needs ${settings.defaultProvider}`,
+      { connection_id: connection, expected_provider: settings.defaultProvider });
+}
+
+/** Builds a complete revision off to the side, validates it, then atomically switches CURRENT. */
+function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void) {
+  const dir = presetDir(name);
+  const rev = `rev_${String(revNo).padStart(4, "0")}`;
+  const tmp = path.join(dir, `.tmp_${rev}_${process.pid}`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  try {
+    if (fromDir) {
+      fs.cpSync(fromDir, tmp, { recursive: true, verbatimSymlinks: true });
+      const source = path.dirname(path.dirname(fromDir));
+      if (read(path.join(source, "CURRENT")) === path.basename(fromDir)) overlaySkills(fromDir, tmp);
+    }
+    else fs.mkdirSync(tmp, { recursive: true });
+    applyPatch(tmp, patch);
+    populate?.(tmp);
+    validateRevision(tmp);
+  } catch (e) {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
+  fs.mkdirSync(path.join(dir, "revisions"), { recursive: true });
+  const next = path.join(dir, "revisions", rev);
+  fs.renameSync(tmp, next);
+  try {
+    if (fs.existsSync(path.join(dir, ".skill-work"))) skillsLocation(next);
+    writeAtomic(path.join(dir, "CURRENT"), rev + "\n");
+  } catch (error) {
+    const previous = path.join(dir, "CURRENT");
+    if (fs.existsSync(previous) && fs.existsSync(workingSkills(next))) {
+      skillsLocation(path.join(dir, "revisions", read(previous)));
+      fs.rmSync(path.dirname(workingSkills(next)), { recursive: true, force: true });
+    }
+    fs.rmSync(next, { recursive: true, force: true });
+    throw error;
+  }
+  return rev;
+}
+
+function createFrom(name: string, fromDir: string | null, patch: Patch, desc: string) {
+  return withPresetLock(name, () => {
+    const dir = presetDir(name);
+    if (fs.existsSync(path.join(dir, "CURRENT"))) fail("PRESET_EXISTS", name);
+    const presetId = `pst_${randomUUID().replace(/-/g, "")}`;
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      const rev = publish(name, fromDir, patch, 1);
+      fs.writeFileSync(path.join(dir, "PRESET_ID"), presetId + "\n");
+      fs.writeFileSync(descriptionFile(name), desc.trim() + "\n");
+      const cred = path.join(dir, "credentials");
+      fs.mkdirSync(cred, { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(path.join(cred, "mcp-auth.json"))) fs.writeFileSync(path.join(cred, "mcp-auth.json"), "{}", { mode: 0o600 });
+      return { name, preset_id: presetId, revision: rev };
+    } catch (e) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw e;
+    }
+  });
+}
+
+export function createPreset(name: string, patch: Patch, desc: string) {
+  return createFrom(name, null, patch, desc);
+}
+
+export interface DuplicateOverrides {
+  from_revision?: string;
+  description?: string;
+  instructions?: string;
+  tools?: string[];
+  thinking?: string;
+  model?: string;
+  connection?: string | null;
+  patch?: Patch;
+}
+
+export async function duplicatePreset(source: string, name: string, o: DuplicateOverrides) {
+  const src = current(source, o.from_revision);
+  if (source === JAXON && !o.instructions) fail("JAXON_DUPLICATE_NEEDS_INSTRUCTIONS");
+  const settings = settingsOf(src.dir);
+  if (o.model !== undefined) settings.defaultModel = o.model;
+  if (o.thinking !== undefined) settings.defaultThinkingLevel = o.thinking;
+  if (o.tools !== undefined) settings.defaultTools = o.tools;
+  const patch: Patch = { "settings.json": JSON.stringify(settings, null, 2) + "\n", ...(o.patch ?? {}) };
+  if (o.instructions !== undefined) patch["APPEND_SYSTEM.md"] = o.instructions + "\n";
+  if (o.connection !== undefined) {
+    patch["harness.json"] = JSON.stringify({ connection: o.connection }, null, 2) + "\n";
+    const custom = revisionForConnection(JSON.parse(patch["settings.json"]!), o.connection);
+    patch["settings.json"] = JSON.stringify(custom.settings, null, 2) + "\n";
+    if (custom.modelsJson && !patch["models.json"]) patch["models.json"] = custom.modelsJson;
+  }
+  const result = await createFrom(name, src.dir, patch, o.description ?? description(source));
+  let mcpAuth: string[] = [];
+  try { mcpAuth = Object.keys(readJson(path.join(mcpCredentialSource(source, src.presetId), "mcp-auth.json"), {})); } catch {}
+  return { ...result, not_copied: { mcp_auth: mcpAuth } };
+}
+
+export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string) {
+  return withPresetLock(name, () => {
+    const cur = current(name);
+    if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
+    const base = fromRevision ? current(name, fromRevision) : cur;
+    if (desc !== undefined) writeAtomic(descriptionFile(name), desc.trim() + "\n");
+    const rev = Object.keys(patch).length || fromRevision ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1) : cur.rev;
+    return { name, preset_id: cur.presetId, revision: rev, description: description(name) };
+  });
+}
+
+export function listMcpServers(name: string, revision: string) {
+  const dir = current(name, revision).dir;
+  const config = readJson(path.join(dir, "mcp.json"), {});
+  return Object.entries<any>(config?.mcpServers ?? {}).map(([name, entry]) => ({
+    name, enabled: entry?.enabled !== false, transport: entry?.url !== undefined ? "http" : "stdio",
+    command: entry?.command, cwd: entry?.cwd, url: entry?.url,
+    args: Array.isArray(entry?.args) ? entry.args : [],
+  }));
+}
+
+export async function updateMcpServer(params: unknown) {
+  const parsed = serverChange.safeParse(params);
+  if (!parsed.success) return fail("INVALID_PARAMS", parsed.error.issues.map(i => i.path.join(".") + ": " + i.message).join("; "));
+  const change = parsed.data;
+  const cur = current(change.name);
+  if (cur.rev !== change.expected_rev) return fail("REVISION_CONFLICT", "Reload the page to edit the current revision.");
+  const file = path.join(cur.dir, "mcp.json");
+  const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  const updated = changeServer(config, change);
+  return updatePresetRevision(change.name, { "mcp.json": JSON.stringify(updated, null, 2) + "\n" }, change.expected_rev);
+}
+
+const namespace = (name: string) => name.replaceAll("-", "_");
+function serverConfig(dir: string) {
+  const file = path.join(dir, "mcp.json");
+  const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  if (!config || typeof config !== "object" || Array.isArray(config) ||
+      (config.mcpServers !== undefined && (!config.mcpServers || typeof config.mcpServers !== "object" || Array.isArray(config.mcpServers))))
+    fail("INVALID_MCP_CONFIG");
+  return config;
+}
+
+export function resourceInventory(name: string, source?: string) {
+  const target = current(name);
+  const dir = skillsLocation(target.dir);
+  const skills = skillEntries(workingSkills(target.dir));
+  const result = { directory: dir, skills, revision: target.rev, sources: listPresets().map(p => p.name).filter(n => n !== name).sort() };
+  if (!source) return result;
+  if (source === name) return fail("SAME_PRESET");
+  const origin = current(source);
+  skillsLocation(origin.dir);
+  const servers = new Set(Object.keys(serverConfig(target.dir).mcpServers ?? {}).map(namespace));
+  const names = new Set(skills.map(s => s.name));
+  return { ...result, source_revision: origin.rev,
+    servers: listMcpServers(source, origin.rev).map(s => ({ name: s.name, detail: s.transport, exists: servers.has(namespace(s.name)) })),
+    source_skills: skillEntries(workingSkills(origin.dir)).map(s => ({ name: s.name, detail: s.description, exists: names.has(s.name) })),
+  };
+}
+
+export function cloneResource(name: string, source: string, kind: string, item: string, sourceRevision: string, expected: string) {
+  if (typeof item !== "string" || !item || !["mcp", "skill"].includes(kind)) return fail("INVALID_PARAMS");
+  if (name === source) return fail("SAME_PRESET");
+  return withPresetLock(name, () => {
+    const target = current(name);
+    const origin = current(source);
+    if (kind === "skill") {
+      skillsLocation(target.dir);
+      skillsLocation(origin.dir);
+    }
+    const targetCfg = kind === "mcp" ? serverConfig(target.dir) : undefined;
+    const exists = kind === "mcp"
+      ? Object.keys(targetCfg.mcpServers ?? {}).some(n => namespace(n) === namespace(item))
+      : skillEntries(workingSkills(target.dir)).some(s => s.name === item);
+    if (exists) return { status: "exists", revision: target.rev };
+    if (target.rev !== expected || origin.rev !== sourceRevision) return fail("REVISION_CONFLICT", "Refresh the list and try again.");
+    const patch: Patch = {};
+    if (kind === "mcp") {
+      const entries = serverConfig(origin.dir).mcpServers ?? {};
+      if (!Object.hasOwn(entries, item)) return fail("MCP_SERVER_NOT_FOUND", item);
+      targetCfg.mcpServers = { ...targetCfg.mcpServers, [item]: entries[item] };
+      patch["mcp.json"] = JSON.stringify(targetCfg, null, 2) + "\n";
+    }
+    const revision = publish(name, target.dir, patch, Number(target.rev.slice(4)) + 1,
+      kind === "skill" ? staging => copySkill(workingSkills(origin.dir), path.join(staging, "skills"), item) : undefined);
+    return { status: "cloned", revision };
+  });
+}
+
+export function deletePreset(name: string, expectedRev?: string) {
+  if (name === JAXON) fail("CANNOT_DELETE_JAXON");
+  return withPresetLock(name, () => {
+    const cur = current(name);
+    if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
+    const live = path.join(presetDir(name), "credentials");
+    if (presetInUse(cur.presetId) && fs.existsSync(live)) {
+      fs.mkdirSync(path.dirname(orphanDir(cur.presetId)), { recursive: true });
+      fs.rmSync(orphanDir(cur.presetId), { recursive: true, force: true });
+      fs.renameSync(live, orphanDir(cur.presetId));
+    }
+    fs.rmSync(presetDir(name), { recursive: true, force: true });
+    return { deleted: name, preset_id: cur.presetId };
+  });
+}
+
+/** Session/readiness snapshots keep immutable files and symlinks to the shared credential stores. */
+export function snapshotRevision(name: string, targetDir: string, revision?: string) {
+  return withPresetLock(name, () => {
+    const cur = current(name, revision);
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    fs.cpSync(cur.dir, targetDir, { recursive: true, verbatimSymlinks: true });
+    if (!revision || read(path.join(presetDir(name), "CURRENT")) === revision) overlaySkills(cur.dir, targetDir);
+    const { connection } = harnessOf(cur.dir);
+    const auth = path.join(targetDir, "auth.json");
+    fs.rmSync(auth, { force: true });
+    if (connection) fs.symlinkSync(connectionAuthFile(connection), auth);
+    else fs.writeFileSync(auth, "{}", { mode: 0o600 });
+    const mcp = path.join(targetDir, "mcp-auth.json");
+    fs.rmSync(mcp, { force: true });
+    fs.symlinkSync(path.join(mcpCredentialSource(name, cur.presetId), "mcp-auth.json"), mcp);
+    return { presetId: cur.presetId, rev: cur.rev, connection };
+  });
+}
+
+export function snapshotConnection(snapshotDir: string) {
+  return harnessOf(snapshotDir).connection;
+}
+
+/** Converts the previous per-preset model credentials into shared connections. */
+export async function migrateLegacyCredentials() {
+  if (!fs.existsSync(AGENTS)) return;
+  for (const name of fs.readdirSync(AGENTS)) {
+    const file = path.join(AGENTS, name, "credentials", "auth.json");
+    const auth = readJson(file);
+    if (!auth || !fs.existsSync(path.join(AGENTS, name, "CURRENT"))) continue;
+    const cur = current(name);
+    const provider = settingsOf(cur.dir).defaultProvider;
+    let bound: string | null = null;
+    for (const [p, credential] of Object.entries(auth)) {
+      const id = `conn_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const dir = path.join(STATE, "connections", id);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeJson(path.join(dir, "auth.json"), { [p]: credential }, 0o600);
+      writeJson(path.join(dir, "meta.json"), {
+        connection_id: id, label: `${name} ${p}`, provider: p, method: (credential as any)?.type === "oauth" ? "oauth" : "api_key",
+        status: "active", generation: 1, created_at: Date.now(), updated_at: Date.now(),
+      });
+      if (p === provider) bound = id;
+    }
+    if (bound && !harnessOf(cur.dir).connection)
+      await updatePresetRevision(name, { "harness.json": JSON.stringify({ connection: bound }, null, 2) + "\n" });
+    fs.rmSync(file, { force: true });
+  }
+}
+
+export async function ensureJaXonPreset() {
+  if (fs.existsSync(path.join(AGENTS, JAXON, "CURRENT"))) return;
+  const template = path.join(ROOT, "dist", "templates", JAXON);
+  await createPreset(JAXON, {
+    "settings.json": fs.readFileSync(path.join(template, "settings.json"), "utf8"),
+    "APPEND_SYSTEM.md": fs.readFileSync(path.join(template, "APPEND_SYSTEM.md"), "utf8"),
+  }, fs.readFileSync(path.join(template, "DESCRIPTION"), "utf8"));
+}

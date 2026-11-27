@@ -1,0 +1,180 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { ROOT, JAXON, current, listPresets } from '../agents/directory-store.ts';
+import { fail, OpError } from '../ops/errors.ts';
+
+const namePattern = /^[A-Za-z0-9_-]+$/;
+const idPattern = /^stn_[a-f0-9]{32}$/;
+const revisionPattern = /^rev_\d{4,}$/;
+export const TEXT_LIMIT = 16 * 1024;
+const roster = z.strictObject({ agents: z.array(z.string().regex(namePattern)).min(1) })
+  .refine(({ agents }) => new Set(agents).size === agents.length, 'Agent names must be unique')
+  .refine(({ agents }) => !agents.includes('master'), 'master is reserved for the caller board');
+const sections = ['角色编制与职责边界', '预期正向流转', '异常处理与回环准则', '放行与停手条件', '看板约定'];
+const englishSections = [/roles?\b/i, /forward|happy path/i, /exception|loop/i, /release|stop/i, /boards?/i];
+export const lint = (md: string) => {
+  const headings = [...md.matchAll(/^\s{0,3}#{1,6}\s+(.+)$/gm)].map((m) => m[1]!);
+  return { missing_sections: sections.filter((section, i) => !headings.some((h) => h.includes(section) || englishSections[i]!.test(h))) };
+};
+export const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
+export function atomic(file: string, value: string) {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, value, { mode: 0o600 });
+    fs.renameSync(temp, file);
+  } finally { fs.rmSync(temp, { force: true }); }
+}
+const read = (file: string) => fs.readFileSync(file, 'utf8');
+export interface StationRef { station_id: string; name: string; revision: string }
+export interface StationVersion extends StationRef { description: string; station_md: string; agents: string[] }
+export interface Snapshot extends StationRef { agents: string[]; description: string }
+
+function parseRoster(value: unknown, publishing = false) {
+  const result = roster.safeParse(value);
+  if (!result.success) return fail('STATION_INVALID', 'Invalid station.json', { issues: result.error.issues });
+  for (const agent of result.data.agents) {
+    if (agent === JAXON) fail('STATION_AGENT_NOT_FOUND', agent, { agent });
+    if (!publishing) continue;
+    try { current(agent); }
+    catch (e) {
+      if (!(e instanceof OpError) || e.code !== 'PRESET_NOT_FOUND') throw e;
+      fail('STATION_AGENT_NOT_FOUND', agent, { agent });
+    }
+  }
+  return result.data.agents;
+}
+
+function invalid(message: string): never { return fail('STATION_INVALID', message, { issues: [message] }); }
+function validate(description: string, md: string, config: unknown) {
+  if (!description.trim() || /[\r\n]/.test(description)) invalid('DESCRIPTION must be one nonempty line');
+  if (Buffer.byteLength(md) > TEXT_LIMIT) invalid('STATION.md exceeds 16 KiB');
+  return parseRoster(config, true);
+}
+function parseConfig(text: string): unknown {
+  try { return JSON.parse(text); } catch { return invalid('station.json is not valid JSON'); }
+}
+
+/** Called only under the daemon host lock. Publication is synchronous (no interleaving writers). */
+export class StationStore {
+  readonly root: string;
+  constructor(root = path.join(ROOT, 'stations')) { this.root = root; }
+
+  private dir(name: string) { return path.join(this.root, name); }
+  private names() {
+    if (!fs.existsSync(this.root)) return [];
+    return fs.readdirSync(this.root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && namePattern.test(entry.name) && fs.existsSync(path.join(this.dir(entry.name), 'CURRENT')))
+      .map((entry) => entry.name).sort();
+  }
+
+  resolve(station: string): StationRef {
+    const name = idPattern.test(station)
+      ? this.names().find((n) => read(path.join(this.dir(n), 'STATION_ID')).trim() === station)
+      : namePattern.test(station) && fs.existsSync(path.join(this.dir(station), 'CURRENT')) ? station : undefined;
+    if (!name) return fail('STATION_NOT_FOUND', station, { station });
+    const dir = this.dir(name);
+    const station_id = read(path.join(dir, 'STATION_ID')).trim();
+    const revision = read(path.join(dir, 'CURRENT')).trim();
+    if (!idPattern.test(station_id) || !revisionPattern.test(revision)) invalid('Invalid Station ID or revision pointer');
+    return { station_id, name, revision };
+  }
+
+  version(ref: StationRef, revision = ref.revision): StationVersion {
+    if (!revisionPattern.test(revision)) fail('INVALID_REVISION', revision);
+    const dir = this.dir(ref.name);
+    const rev = path.join(dir, 'revisions', revision);
+    if (!fs.existsSync(rev)) fail('REVISION_NOT_FOUND', revision);
+    const station_md = read(path.join(rev, 'STATION.md'));
+    if (Buffer.byteLength(station_md) > TEXT_LIMIT) invalid('STATION.md exceeds 16 KiB');
+    const description = path.join(rev, 'DESCRIPTION');
+    return { ...ref, revision, station_md, description: read(fs.existsSync(description) ? description : path.join(dir, 'DESCRIPTION')).trim(),
+      agents: parseRoster(parseConfig(read(path.join(rev, 'station.json')))) };
+  }
+
+  all() { return this.names().map((name) => this.version(this.resolve(name))); }
+  revisions(ref: StationRef) {
+    return fs.readdirSync(path.join(this.dir(ref.name), 'revisions')).filter((name) => revisionPattern.test(name))
+      .sort((a, b) => Number(b.slice(4)) - Number(a.slice(4)));
+  }
+
+  snapshot(version: StationVersion): Snapshot {
+    const { station_id, name, revision, agents } = version;
+    const descriptions = new Map(listPresets().map((agent) => [agent.name, agent.description]));
+    return { station_id, name, revision, agents, description: [
+      `<station id="${station_id}" name="${name}" revision="${revision}">`, version.description,
+      version.station_md, '## Members', ...agents.map((agent) => `- ${agent} — ${descriptions.get(agent) || '(no description available)'}`),
+      '- master — 主控 Agent（看板 master 为公共任务说明区）', '## Boards',
+      'Read boards with board_read. Members may update only their own boards with board_write.',
+      'Keep conclusions and file references on boards, not transcripts or thinking. Boards never trigger actions.', '</station>',
+    ].join('\n') };
+  }
+
+  private publish(dir: string, revision: string, description: string, md: string, agents: string[]) {
+    const revisions = path.join(dir, 'revisions');
+    const temp = path.join(revisions, `.tmp-${randomUUID()}`);
+    fs.mkdirSync(temp, { recursive: true });
+    try {
+      fs.writeFileSync(path.join(temp, 'DESCRIPTION'), description + '\n');
+      fs.writeFileSync(path.join(temp, 'STATION.md'), md);
+      fs.writeFileSync(path.join(temp, 'station.json'), json({ agents }));
+      fs.renameSync(temp, path.join(revisions, revision));
+    } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+  }
+
+  private createVersion(name: string, description: string, md: string, agents: string[], record?: (value: StationRef) => void) {
+    const station_id = `stn_${randomUUID().replaceAll('-', '')}`;
+    const revision = 'rev_0001';
+    record?.({ station_id, name, revision });
+    const temp = this.dir(`.tmp-${station_id}`);
+    try {
+      this.publish(temp, revision, description, md, agents);
+      atomic(path.join(temp, 'STATION_ID'), station_id + '\n');
+      atomic(path.join(temp, 'DESCRIPTION'), description + '\n');
+      atomic(path.join(temp, 'CURRENT'), revision + '\n');
+      fs.renameSync(temp, this.dir(name));
+    } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+    return { station_id, name, revision, lint: lint(md) };
+  }
+
+  create(p: { name: string; description: string; station_md: string; agents: string[] }, record?: (value: StationRef) => void) {
+    if (!namePattern.test(p.name) || idPattern.test(p.name)) invalid('Invalid Station name');
+    if (fs.existsSync(this.dir(p.name))) fail('STATION_EXISTS', p.name);
+    return this.createVersion(p.name, p.description, p.station_md, validate(p.description, p.station_md, { agents: p.agents }), record);
+  }
+
+  checkRevision(ref: StationRef, expected?: string) {
+    if (expected !== undefined && expected !== ref.revision) fail('REVISION_CONFLICT', `current is ${ref.revision}`, { current_revision: ref.revision });
+  }
+
+  update(ref: StationRef, p: { from_revision?: string; expected_rev?: string; station_md?: string; agents?: string[]; description?: string },
+    record?: (value: StationRef) => void) {
+    this.checkRevision(ref, p.expected_rev);
+    const base = this.version(ref, p.from_revision);
+    const md = p.station_md ?? base.station_md;
+    const description = p.description ?? base.description;
+    const agents = validate(description, md, { agents: p.agents ?? base.agents });
+    const revisions = this.revisions(ref);
+    const revision = 'rev_' + String(Number(revisions[0]!.slice(4)) + 1).padStart(4, '0');
+    const dir = this.dir(ref.name);
+    record?.({ ...ref, revision });
+    // Legacy Station revisions share the root DESCRIPTION. Pin those values
+    // before updating that compatibility projection; CURRENT selects the actual tuple.
+    const legacy = read(path.join(dir, 'DESCRIPTION'));
+    for (const old of revisions) {
+      const file = path.join(dir, 'revisions', old, 'DESCRIPTION');
+      if (!fs.existsSync(file)) atomic(file, legacy);
+    }
+    this.publish(dir, revision, description, md, agents);
+    atomic(path.join(dir, 'CURRENT'), revision + '\n');
+    if (legacy.trim() !== description) atomic(path.join(dir, 'DESCRIPTION'), description + '\n');
+    return { station_id: ref.station_id, revision, lint: lint(md) };
+  }
+
+  delete(ref: StationRef) {
+    const tomb = this.dir(`.deleted-${ref.station_id}`);
+    fs.renameSync(this.dir(ref.name), tomb);
+    fs.rmSync(tomb, { recursive: true, force: true });
+  }
+}

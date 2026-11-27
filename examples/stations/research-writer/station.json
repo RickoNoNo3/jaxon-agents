@@ -1,0 +1,3 @@
+{
+  "agents": ["planner", "writer", "reviewer"]
+}

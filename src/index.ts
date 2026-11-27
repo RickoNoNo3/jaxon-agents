@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+import * as net from "node:net";
+import { callDaemon, ensureDaemonConnection } from "./daemon/client.ts";
+
+type JsonRpcId = string | number | null;
+type QueueEntry = { raw: string; message: any };
+
+const requestKey = (id: JsonRpcId) => `${typeof id}:${String(id)}`;
+const hasId = (message: any): message is { id: JsonRpcId } =>
+  message && typeof message === "object" && "id" in message && message.id !== undefined;
+const isRequest = (message: any) => message && typeof message === "object" && typeof message.method === "string" && hasId(message);
+const isInitialize = (message: any) => isRequest(message) && message.method === "initialize";
+const isInitialized = (message: any) =>
+  message && typeof message === "object" && message.method === "notifications/initialized";
+
+async function runRelay() {
+  let socket: net.Socket | null = null;
+  let connecting = false;
+  let stdinClosed = false;
+  let input = "";
+  let queue: QueueEntry[] = [];
+  let initialize: QueueEntry | null = null;
+  let initialized: QueueEntry | null = null;
+  let initializeWasSent = false;
+  let swallowInitialize: string | null = null;
+  const pending = new Map<string, JsonRpcId>();
+
+  const failPending = () => {
+    for (const id of pending.values()) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: "DAEMON_RESTARTED", data: { retryable: true } },
+      }) + "\n");
+    }
+    pending.clear();
+  };
+
+  const exitRelay = () => {
+    if (stdinClosed) return;
+    stdinClosed = true;
+    socket?.destroy();
+    process.exit(0);
+  };
+
+  const forward = (entry: QueueEntry) => {
+    if (!socket || socket.destroyed) {
+      queue.push(entry);
+      return;
+    }
+    socket.write(entry.raw);
+    if (isInitialize(entry.message)) initializeWasSent = true;
+    if (isRequest(entry.message)) pending.set(requestKey(entry.message.id), entry.message.id);
+  };
+
+  const onDaemonData = (connection: net.Socket, chunk: string, state: { input: string }) => {
+    state.input += chunk;
+    for (;;) {
+      const newline = state.input.indexOf("\n");
+      if (newline < 0) return;
+      const raw = state.input.slice(0, newline + 1);
+      state.input = state.input.slice(newline + 1);
+      let message: any = null;
+      try { message = JSON.parse(raw); } catch {}
+
+      if (message && typeof message === "object" && hasId(message) && typeof (message as any).method !== "string") {
+        const key = requestKey(message.id);
+        if (key === swallowInitialize) {
+          swallowInitialize = null;
+          continue;
+        }
+        pending.delete(key);
+      }
+      if (socket === connection && !stdinClosed) process.stdout.write(raw);
+    }
+  };
+
+  const disconnected = (connection: net.Socket) => {
+    if (socket !== connection || stdinClosed) return;
+    socket = null;
+    swallowInitialize = null;
+    failPending();
+    void connect(true);
+  };
+
+  const connect = async (reconnect: boolean) => {
+    if (connecting || stdinClosed) return;
+    connecting = true;
+    try {
+      const connection = await ensureDaemonConnection({ type: "mcp" });
+      if (stdinClosed) {
+        connection.destroy();
+        return;
+      }
+      if (connection.destroyed) return;
+      socket = connection;
+      const state = { input: "" };
+      connection.setEncoding("utf8");
+      connection.on("data", (chunk: string) => onDaemonData(connection, chunk, state));
+      connection.on("error", () => connection.destroy());
+      connection.once("close", () => disconnected(connection));
+
+      swallowInitialize = null;
+      if (reconnect && initializeWasSent && initialize) {
+        swallowInitialize = requestKey(initialize.message.id);
+        connection.write(initialize.raw);
+        if (initialized) connection.write(initialized.raw);
+        queue = queue.filter((entry) => !isInitialize(entry.message) && !isInitialized(entry.message));
+      }
+
+      const queued = queue;
+      queue = [];
+      for (const entry of queued) forward(entry);
+    } catch (error) {
+      if (!stdinClosed) {
+        process.stderr.write(`jaxon-agents: ${error instanceof Error ? error.message : String(error)}\n`);
+        process.exit(1);
+      }
+    } finally {
+      connecting = false;
+      if (!socket && !stdinClosed) setImmediate(() => void connect(true));
+    }
+  };
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk: string) => {
+    input += chunk;
+    for (;;) {
+      const newline = input.indexOf("\n");
+      if (newline < 0) break;
+      const raw = input.slice(0, newline + 1);
+      input = input.slice(newline + 1);
+      if (raw.trim().length === 0) continue;
+      let message: any = null;
+      try { message = JSON.parse(raw); } catch {}
+      const entry = { raw, message };
+      if (isInitialize(message)) initialize = entry;
+      if (isInitialized(message)) initialized = entry;
+      forward(entry);
+    }
+  });
+  process.stdin.once("end", exitRelay);
+  process.stdin.once("close", exitRelay);
+  process.stdout.on("error", exitRelay);
+  process.stdin.resume();
+  await connect(false);
+}
+
+async function runConsole() {
+  const result = await callDaemon("agent", "service_status", {});
+  const url = result?.console_url;
+  if (typeof url !== "string") throw new Error("service_status did not return a console URL");
+  process.stdout.write(url + "\n");
+}
+
+async function runStatus() {
+  const result = await callDaemon("agent", "service_status", {});
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+}
+
+try {
+  const command = process.argv[2];
+  if (!command) await runRelay();
+  else if (command === "console" && process.argv.length === 3) await runConsole();
+  else if (command === "status" && process.argv.length === 3) await runStatus();
+  else {
+    process.stderr.write("Usage: jaxon-agents [console|status]\n");
+    process.exitCode = 1;
+  }
+} catch (error) {
+  process.stderr.write(`jaxon-agents: ${error instanceof Error ? error.message : String(error)}\n`);
+  process.exitCode = 1;
+}

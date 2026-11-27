@@ -1,0 +1,5 @@
+{
+  "defaultThinkingLevel": "high",
+  "defaultTools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
+  "quietStartup": true
+}

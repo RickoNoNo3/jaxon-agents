@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "jaxon-agents": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/jaxon-agents/dist/index.js"]
+    }
+  }
+}

@@ -1,0 +1,1005 @@
+export const STYLE_CSS = String.raw`
+:root{color-scheme:dark;--bg:#0d1117;--panel:#151b23;--panel2:#1c2430;--text:#e6edf3;--muted:#9aa7b5;--line:#303a46;--accent:#6ca8ff;--green:#4ec98b;--red:#ff7b72;--yellow:#e3b341;font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}.topbar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:2rem;padding:.8rem max(1rem,calc((100vw - 1440px)/2));background:#0d1117ee;border-bottom:1px solid var(--line);backdrop-filter:blur(10px)}.brand{font-weight:750;color:var(--text);white-space:nowrap}.topbar nav{display:flex;gap:1.2rem;flex-wrap:wrap}main{max-width:1440px;margin:0 auto;padding:1.5rem}main.login{max-width:720px;padding-top:12vh}footer{max-width:1440px;margin:2rem auto;padding:1rem;color:var(--muted);border-top:1px solid var(--line)}h1{font-size:1.8rem;line-height:1.2;margin:.2rem 0}h2{font-size:1.2rem;margin:.2rem 0 1rem}h3{font-size:1rem;margin:.3rem 0}p{margin:.5rem 0}.page-heading,.section-heading{display:flex;justify-content:space-between;align-items:center;gap:1rem}.page-heading{margin-bottom:1.2rem}.page-heading p,.muted,small{color:var(--muted)}section{margin:1.5rem 0}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:1.1rem;margin:1rem 0}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.cards.three{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}.cards.two{grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}.banner{padding:1rem;border:1px solid var(--yellow);border-radius:8px;background:#e3b34112}.banner.error,.error{border-color:var(--red)}.warning{color:#f0d79a}.badge{display:inline-block;padding:.18rem .5rem;border-radius:999px;background:#303a46;color:var(--text);font-size:.78rem;font-weight:650;white-space:nowrap}.badge.ready,.badge.active,.badge.succeeded,.badge.fulfilled,.badge.completed{background:#174d35;color:#8ff0bc}.badge.open,.badge.running,.badge.starting,.badge.testing,.badge.waiting_input{background:#204779;color:#acd0ff}.badge.expired,.badge.failed,.badge.test_failed,.badge.degraded,.badge.cancelled{background:#5b2528;color:#ffb3ad}.badge.idle,.badge.dismissed,.badge.dormant{background:#3c3420;color:#eed493}dl.details{display:grid;grid-template-columns:minmax(110px,max-content) 1fr;gap:.4rem 1rem}dl.details dt{color:var(--muted)}dl.details dd{margin:0;min-width:0;overflow-wrap:anywhere}code,pre,textarea,input,select{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}code{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0b1016;border:1px solid var(--line);padding:.75rem;border-radius:6px;max-height:36rem;overflow:auto}form{margin:.65rem 0}label{display:block;margin:.6rem 0;color:var(--muted)}input,textarea,select{display:block;width:100%;margin-top:.25rem;background:#0b1016;border:1px solid #3a4654;border-radius:6px;color:var(--text);padding:.55rem .65rem}input[type=checkbox]{display:inline-block;width:auto;margin-right:.4rem}input[readonly]{opacity:.75}textarea{resize:vertical;min-height:5rem}button{border:1px solid #3478c9;background:#2764aa;color:white;border-radius:6px;padding:.5rem .8rem;cursor:pointer;font-weight:600}button:hover{filter:brightness(1.15)}button:disabled{opacity:.55;cursor:wait}button.secondary{background:#252f3b;border-color:#4a5868}button.danger{background:#702e32;border-color:#a7464b}.actions{display:flex;gap:.45rem;align-items:flex-start;flex-wrap:wrap}.actions form{margin:.2rem 0}.inline-form{display:flex;align-items:end;gap:.6rem;flex-wrap:wrap}.inline-form label{margin:0}.grid-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.2rem 1rem}.grid-form button{align-self:end;justify-self:start}.filters{display:flex;align-items:end;gap:.8rem;flex-wrap:wrap;background:var(--panel);padding:.8rem;border-radius:8px}.filters label{min-width:160px;margin:0}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:8px}table{width:100%;border-collapse:collapse;background:var(--panel)}th,td{text-align:left;vertical-align:top;padding:.65rem;border-bottom:1px solid var(--line)}th{color:var(--muted);font-size:.82rem;background:var(--panel2)}tr:last-child td{border-bottom:0}.empty{color:var(--muted);font-style:italic}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1rem}.stats div{background:var(--panel);border:1px solid var(--line);padding:1rem;border-radius:8px}.stats strong,.stats span{display:block}.stats strong{font-size:1.7rem}.stats span{color:var(--muted)}.danger-zone{border-color:#643237}.toast{position:fixed;right:1rem;bottom:1rem;z-index:10;max-width:480px;background:#243143;border:1px solid var(--accent);border-radius:8px;padding:.8rem 1rem;box-shadow:0 8px 30px #0008;white-space:pre-wrap}.toast.error{background:#482429;border-color:var(--red)}details{margin:.5rem 0}summary{cursor:pointer}summary h2{display:inline}.file pre{font-size:.82rem}.message{max-width:1100px;margin:1rem 0;padding:1rem;background:var(--panel);border:1px solid var(--line);border-radius:9px}.message.user{border-left:3px solid var(--accent)}.message.assistant{border-left:3px solid var(--green)}.message>header{display:flex;justify-content:space-between;gap:1rem}.message-text{background:transparent;border:0;padding:.2rem;max-height:none}.message img{display:block;max-width:min(100%,900px);max-height:700px;border-radius:6px}.message figcaption{color:var(--muted);font-size:.8rem}.terminal{background:#05080b;color:#b8f3cc;min-height:8rem;max-height:34rem;white-space:pre-wrap}.usage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}.flow-events{padding-left:1.5rem}.flow-events li{margin:.8rem 0;padding-left:.3rem}.flow-events time{display:block;color:var(--muted);font-size:.8rem}.device-code{font-size:1.5rem;color:#ffe29a}.auth-link{font-size:1.1rem;font-weight:700}.secret-input{-webkit-text-security:disc}.flow-prompt{border-top:1px solid var(--line);padding-top:.7rem}@media(max-width:700px){main{padding:1rem}.topbar{align-items:flex-start;gap:.6rem;flex-direction:column}.topbar nav{gap:.8rem}.cards.two,.cards.three{grid-template-columns:1fr}dl.details{grid-template-columns:1fr}dl.details dd{margin-bottom:.5rem}.page-heading{align-items:flex-start}.table-wrap{font-size:.85rem}}
+
+:root {
+  --bg: #10161d; --panel: #18212b; --panel2: #202c38; --line: #303e4b;
+  --text: #ecf2f5; --muted: #a3b3c2; --accent: #99dccc; --conn-accent: var(--accent);
+  --conn-edge: var(--line); --rail-width: 13rem;
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+}
+body { min-height: 100vh; }
+.skip-link { position: fixed; top: -8rem; left: 1rem; z-index: 12; padding: .7rem; background: var(--panel); }
+.skip-link:focus { top: .5rem; }
+.rail {
+  position: fixed; inset: 0 auto 0 0; width: var(--rail-width); z-index: 5;
+  background: #121b24; border-right: 1px solid var(--line); padding: 1.8rem 1rem; overflow-y: auto;
+}
+.rail .brand { display: flex; align-items: center; gap: .65rem; padding: 0 .45rem; letter-spacing: -.025em; }
+.brand-mark { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 9px; color: #11251f; background: var(--accent); font: 750 1.1rem/1 system-ui; }
+.rail nav { display: grid; gap: .3rem; margin-top: 2.65rem; }
+.rail nav a { border-radius: 7px; padding: .64rem .9rem; font-size: .94rem; font-weight: 550; color: var(--muted); }
+.rail nav a:hover { background: #202c37; color: var(--text); text-decoration: none; }
+.rail nav a[aria-current] { background: #233b3a; color: #baf0dd; box-shadow: inset 3px 0 #81ccaf; }
+main { margin: 0 0 0 var(--rail-width); max-width: 94rem; padding: clamp(1.4rem, 4vw, 4rem); min-width: 0; }
+.back { display: inline-block; margin-bottom: 1.3rem; font-weight: 550; }
+.page-heading, .conn-heading { margin: 0 0 1.75rem; }
+.page-heading h1, .conn-heading h1 { font-size: clamp(2rem, 3.2vw, 2.9rem); line-height: 1.1; font-weight: 640; letter-spacing: -.05em; overflow-wrap: anywhere; }
+.page-heading p { max-width: 68ch; }
+.title-row, .session-bar { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; }
+.page-heading .actions { align-items: center; }
+.primary-link, .quiet-link { display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: .52rem .95rem; border-radius: 8px; font-weight: 620; white-space: nowrap; }
+.primary-link, button:not(.danger):not(.secondary) { color: #102720; background: var(--accent); border: 1px solid transparent; }
+.quiet-link, button.secondary { border: 1px solid #405261; color: var(--text); background: #1d2833; }
+.primary-link:hover, .quiet-link:hover { text-decoration: none; filter: brightness(1.08); }
+button { min-height: 36px; border-radius: 7px; font: inherit; font-weight: 600; font-size: .9rem; }
+:where(a,summary,button,input,select,textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.view-nav { display: flex; gap: 1.35rem; border-bottom: 1px solid var(--line); overflow-x: auto; margin: 0 0 1.7rem; }
+.view-nav a { color: var(--muted); padding: .75rem .12rem; white-space: nowrap; font-weight: 550; border-bottom: 2px solid transparent; }
+.view-nav a:hover { color: var(--text); text-decoration: none; }
+.view-nav a[aria-current] { color: var(--accent); border-color: var(--accent); }
+.card, .drawer { border-radius: 12px; background: var(--panel); border: 1px solid var(--line); padding: clamp(1.05rem, 2vw, 1.6rem); margin: 1rem 0; }
+.drawer { padding-block: .95rem; }
+.drawer > summary, .form-advanced > summary { color: var(--text); font-weight: 560; cursor: pointer; }
+.drawer[open] > summary { margin-bottom: .85rem; }
+.drawer .card { background: transparent; padding: .8rem 0 0; margin: 0; border: 0; }
+.drawer .card > h2 { margin-bottom: .6rem; }
+.destructive > summary { color: #ecaaa7; }
+.resource-content, .editor, #flow-root { max-width: 64rem; }
+.resource-content form:not(.inline-form):not(.grid-form), #flow-root .flow-prompt, #compose form { max-width: 44rem; }
+.grid-form { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: .3rem 1rem; align-items: start; }
+.grid-form :is(.form-advanced, label:has(textarea)) { grid-column: 1/-1; }
+.grid-form > button { grid-column: 1/-1; justify-self: start; }
+.form-advanced { padding: .75rem 0; margin: .45rem 0; border-block: 1px solid var(--line); }
+.card label, .filters label { color: #c8d5df; font-size: .92rem; }
+input, select, textarea { font-family: inherit; font-size: 1rem; padding: .6rem .75rem; border-radius: 7px; }
+textarea[data-json], textarea[data-json-required], .secret-input { font-family: ui-monospace, monospace; font-size: .9rem; }
+.stats { gap: .85rem; margin-bottom: 1.8rem; }
+.stats > :is(a,div) { display: flex; flex-direction: column; align-items: start; gap: .2rem; padding: 1rem 1.25rem; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.stats a { color: var(--text); }
+.stats a:hover { border-color: #64867d; text-decoration: none; }
+.stats strong { font-size: clamp(1.5rem, 3vw, 2.1rem); line-height: 1.25; font-weight: 600; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.section-heading h2 { margin: 0; }
+.section-heading { margin-bottom: .75rem; }
+.table-wrap { border-radius: 10px; }
+th, td { padding: .8rem .95rem; }
+th { color: #afc0cd; font-size: .81rem; font-weight: 600; }
+td { overflow-wrap: anywhere; }
+tbody tr:hover { background: #1c2731; }
+td a { font-weight: 550; }
+:is(.agent-action-cell,.row-action-cell) { width:1%; text-align:right; white-space:nowrap; }
+:is(.agent-row-actions,.row-actions) { display:flex; justify-content:flex-end; align-items:center; gap:.45rem; }
+:is(.agent-row-actions,.row-actions) form { margin:0; }
+:is(.agent-row-actions,.row-actions) :is(a,button) { display:inline-flex; align-items:center; justify-content:center; min-height:32px; padding:.3rem .7rem; border-radius:6px; font-family:inherit; font-size:.86rem; font-weight:600; line-height:1.35; }
+.agent-row-actions .row-delete:is(:hover,:focus-visible) { color:#ffb8b4; background:#43282e; border-color:#d27579; }
+.agent-row-actions .row-delete:focus-visible { outline-color:#ffaaa5; }
+.agent-row-actions button:disabled { cursor:not-allowed; opacity:.45; }
+.resource-list td small { display: block; margin-top: .25rem; max-width: 62ch; }
+.resource-list td:last-child { font-size: .86rem; color: var(--muted); }
+.collection-toolbar { display:flex; justify-content:flex-start; margin-bottom:1rem; }
+.status-group, .tag-list { display:flex; flex-wrap:wrap; gap:.35rem; align-items:center; }
+.resource-tag { display:inline-block; overflow-wrap:anywhere; max-width:100%; padding:.13rem .5rem; border-radius:6px; border:1px solid var(--line); background:var(--panel2); color:#cbd9e0; font-size:.79rem; }
+.station-list th:nth-child(4) { min-width:9rem; }
+.badge.queued, .badge.joining, .badge.leaving, .badge.outsideeffectiveroster, .badge.formermember { background:#493b21; color:#f5d68c; }
+.badge.warm { background:#204779; color:#acd0ff; }
+.badge.missing { background:#5b2528; color:#ffb3ad; }
+.badge.effective, .badge.activeowner { background:#174d35; color:#8ff0bc; }
+.station-pending { border-inline-start:3px solid #b49150; }
+.station-pending .row-actions { flex-wrap:wrap; }
+.station-add-member { align-items:end; margin-block:1rem; }
+.station-add-member :is(select, button) { min-height:40px; }
+.station-ask-jaxon { margin-top:1.1rem; border-color:#507f73; background:#233b3a; }
+.station-ask-jaxon .actions { align-items:center; margin-top:.75rem; }
+.station-board h3 { overflow-wrap:anywhere; }
+.pagination { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.6rem 1rem; padding:.7rem 0; font-size:.85rem; }
+.pagination-range { color:var(--muted); font-variant-numeric:tabular-nums; }
+.pagination-links { display:flex; align-items:center; flex-wrap:wrap; gap:.25rem; }
+.pagination-links > :is(a,span,button) { display:inline-flex; justify-content:center; align-items:center; min-width:2rem; min-height:2rem; padding:.2rem .5rem; border:1px solid transparent; border-radius:6px; font:inherit; }
+.pagination-links :is(a,button) { border-color:var(--line); background:var(--panel); color:var(--text); }
+.pagination-links :is(a,button):hover { text-decoration:none; border-color:#6b8c83; }
+.pagination-links [aria-current] { color:var(--accent); border-color:#507f73; background:#233b3a; }
+.pagination-links :is([aria-disabled],.pagination-gap) { color:var(--muted); }
+.empty { font-style: normal; }
+section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel); border: 1px dashed var(--line); border-radius: 9px; }
+.details dt { font-size: .9rem; }
+.details dd { margin-bottom: .3rem; }
+.filter-drawer { margin-bottom: 1rem; container-type: inline-size; }
+.filters {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.35fr) auto;
+  align-items: end; gap: .8rem; padding: 0;
+}
+.filters > label { display: grid; gap: .4rem; min-width: 0; margin: 0; }
+.filters > label > :is(input, select) { margin: 0; min-width: 0; }
+.filter-actions { display: flex; align-items: center; gap: .45rem; }
+.filter-actions :is(a, button) { display: inline-flex; align-items: center; justify-content: center; height: var(--control-height); padding-inline: .85rem; }
+@container (max-width: 42rem) {
+  .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 28rem) {
+  .filters { grid-template-columns: minmax(0, 1fr); }
+}
+.session-bar { justify-content: space-between; border-block: 1px solid var(--line); padding: .4rem 0; }
+#pending-prompt { border-left: 3px solid var(--accent); }
+#compose { scroll-margin-top: 1rem; }
+.message { padding: 1rem 1.2rem; }
+.message-text { font-family: inherit; line-height: 1.65; }
+.banner.error { color: #ffb5ad; }
+[data-page="usage"] {
+  --usage-input: #5495db; --usage-write: #ab89df; --usage-read: #49ac92; --usage-output: #d69c54;
+  --usage-cost: var(--usage-input); --usage-token: var(--usage-output);
+}
+.usage-range { position: sticky; z-index: 3; top: 0; padding: .7rem .9rem; }
+.usage-range-row { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem 1rem; }
+.usage-presets { display: inline-flex; flex-wrap: wrap; gap: .16rem; padding: .2rem; border: 1px solid var(--line); border-radius: 8px; }
+.usage-presets a { color: var(--text); padding: .3rem .65rem; border-radius: 5px; white-space: nowrap; }
+.usage-presets a:is(:hover,[aria-current]) { color: var(--accent); background: var(--panel2); text-decoration: none; }
+.usage-presets a[aria-current] { box-shadow: inset 0 -2px var(--accent); }
+.usage-custom summary { cursor: pointer; white-space: nowrap; }
+.usage-custom[data-current] summary { color: var(--accent); }
+.usage-custom-form { position: absolute; inset: calc(100% + .3rem) 0 auto; z-index: 1; display: flex; flex-wrap: wrap; padding: .9rem;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 15px #0005; }
+.usage-custom-form > label { flex: 1 1 10rem; }
+.usage-range-caption { margin-inline-start: auto; text-align: end; font-variant-numeric: tabular-nums; }
+.usage-range-caption small, .usage-cache small { display: block; }
+.usage-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-block: 1rem; }
+.usage-kpis > div { min-width: 0; overflow-wrap: anywhere; }
+.usage-kpis small, .usage-keys, .usage-empty { color: var(--muted); }
+.usage-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 1rem; margin-bottom: 1rem; }
+.usage-charts > .card { margin: 0; min-width: 0; }
+.usage-trend h2, .usage-charts h2 { margin: 0 0 .85rem; }
+.usage-charts h3 { margin: .85rem 0 .4rem; }
+.usage-plot { overflow-x: auto; }
+.usage-trend-svg { display: block; width: 100%; min-width: 35rem; }
+.usage-axis { font-size: 12px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.usage-axis line { stroke: var(--line); }
+.usage-trend-hit { fill: transparent; }
+.usage-cost-bar { fill: var(--usage-cost); }
+.usage-token-line { pointer-events: none; }
+.usage-token-line polyline { fill: none; stroke: var(--usage-token); stroke-width: 2; }
+.usage-token-line circle { fill: var(--usage-token); }
+.usage-keys { display: flex; flex-wrap: wrap; gap: .3rem 1rem; margin-block: .5rem 0; font-size: .85rem; }
+.usage-cost-key { --usage-swatch: var(--usage-cost); }
+.usage-token-key { --usage-swatch: var(--usage-token); }
+.usage-part-input { --usage-swatch: var(--usage-input); }
+.usage-part-cacheWrite { --usage-swatch: var(--usage-write); }
+.usage-part-cacheRead { --usage-swatch: var(--usage-read); }
+.usage-part-output { --usage-swatch: var(--usage-output); }
+.usage-parts li::before, :is(.usage-cost-key,.usage-token-key)::before { content: ""; display: inline-block; width: .7em; height: .7em; margin-inline-end: .35em; border-radius: 2px; background: var(--usage-swatch); }
+.usage-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); gap: .2rem .5rem; padding: 0; list-style: none; font-size: .85rem; }
+.usage-composition-bar, .usage-ranks svg { display: block; width: 100%; height: .65rem; border-radius: 4px; }
+.usage-composition-bar rect { fill: var(--usage-swatch); }
+.usage-track, .usage-composition-bar .usage-track { fill: var(--panel2); }
+.usage-cache { display: flex; gap: .85rem; align-items: center; margin-top: 1rem; padding-top: .9rem; border-top: 1px solid var(--line); }
+.usage-ring { flex: 0 0 5.5rem; width: 5.5rem; fill: var(--text); font-size: 19px; font-weight: 600; }
+.usage-ring circle { fill: none; stroke-width: 9; }
+.usage-ring-track { stroke: var(--panel2); }
+.usage-ring-fill { stroke: var(--usage-read); }
+.usage-ranks { margin: 0; padding: 0; list-style: none; }
+.usage-ranks li { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: .22rem .6rem; padding: .25rem 0; font-size: .9rem; }
+.usage-ranks a { overflow-wrap: anywhere; }
+.usage-ranks svg { grid-column: 1 / -1; height: .42rem; }
+.usage-rank-fill { fill: var(--usage-cost); }
+.usage-value, .usage-ranks span { white-space: nowrap; font-variant-numeric: tabular-nums; }
+#usage-breakdown { scroll-margin-top: 9rem; }
+.usage-table th[scope="row"] { text-transform: none; overflow-wrap: anywhere; }
+@media (max-width: 980px) { .usage-charts { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 660px) { .stats.usage-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1650px) {
+  main { margin-inline: calc(var(--rail-width) + (100vw - var(--rail-width) - 82rem) / 2) auto; max-width: 82rem; }
+}
+@media (max-width: 820px) {
+  .rail { position: static; width: auto; padding: .85rem 1rem 0; border-right: 0; border-bottom: 1px solid var(--line); }
+  .rail nav { display: flex; overflow-x: auto; margin-top: .7rem; gap: .15rem; }
+  .rail nav a { border-radius: 6px 6px 0 0; padding: .55rem .7rem; }
+  .rail nav a[aria-current] { box-shadow: inset 0 -2px #81ccaf; }
+  main { margin: 0; padding: 1.4rem 1rem; }
+}
+@media (max-width: 600px) {
+  .page-heading { align-items: flex-start; flex-direction: column; gap: .85rem; }
+  .grid-form { grid-template-columns: minmax(0,1fr); }
+  .view-nav { gap: .9rem; }
+  .stats { grid-template-columns: repeat(auto-fit,minmax(125px,1fr)); }
+  .section-heading { align-items: baseline; }
+  .details dd { margin: 0 0 .5rem; }
+}
+.resource-heading, .resource-tools, .skills-location, .asset-list li { display:flex; align-items:center; justify-content:space-between; gap:.75rem; }
+.resource-heading { flex-wrap:wrap; }
+.resource-tools { justify-content:flex-end; margin-top:1rem; font-size:.85rem; }
+.skills-location label { flex:1; min-width:0; }
+.skills-location button { align-self:flex-end; margin-bottom:.6rem; }
+.asset-list { list-style:none; margin:.5rem 0 1.25rem; padding:0; }
+.asset-list li { padding:.75rem 0; border-bottom:1px solid var(--line); }
+.asset-list li div { min-width:0; overflow-wrap:anywhere; }
+.asset-list li small { display:block; }
+.asset-list button, .asset-list .muted { flex:none; }
+[data-resource-status]:empty { display:none; }
+.mcp-fields { padding: 0; margin: 0; border: 0; min-width: 0; }
+.mcp-fields[hidden], .model-fields [hidden] { display: none; }
+.mcp-fields label small { display: block; }
+.conn-heading { margin: 0 0 1.8rem; }
+.conn-heading h1 { font-size: clamp(2rem, 4vw, 3rem); letter-spacing: -.045em; font-weight: 650; }
+.conn-heading p, .conn-empty { color: #a9b7c5; }
+.conn-layout { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; gap: 1.25rem; }
+.conn-panel { margin: 0; min-width: 0; background: #19212a; border: 1px solid var(--conn-edge); border-radius: 16px; padding: clamp(1.1rem, 3vw, 2rem); }
+.conn-panel h2 { margin: 0 0 1.25rem; font-size: 1.18rem; letter-spacing: -.02em; }
+.conn-list { background: #151c24; }
+.conn-list h2 { display: flex; align-items: center; justify-content: space-between; }
+.conn-list h2 span { color: #afbfcd; font-size: .84rem; font-variant-numeric: tabular-nums; }
+.conn-empty { margin: 0; border-top: 1px solid var(--conn-edge); padding: 1rem 0 0; }
+.conn-form, .conn-form fieldset { display: grid; gap: 1rem; margin: 0; }
+.conn-form fieldset { border: 0; padding: 0; min-width: 0; }
+.conn-form [hidden] { display: none; }
+.conn-panel label { color: #d8e3e9; font-size: .92rem; font-weight: 550; margin: 0; }
+.conn-form .conn-kind { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .45rem; }
+.conn-kind legend { padding: 0; margin-bottom: .4rem; font-size: .92rem; font-weight: 550; }
+.conn-kind label { display: flex; align-items: center; justify-content: center; gap: .35rem; min-height: 44px; padding: .35rem; border: 1px solid var(--conn-edge); border-radius: 8px; cursor: pointer; }
+.conn-kind label:has(:checked) { border-color: var(--conn-accent); background: #0f161e; }
+.conn-kind input { width: auto; margin: 0; accent-color: var(--conn-accent); }
+.conn-panel label small { color: #a9b7c5; font-weight: 400; }
+.conn-panel input + small { display: block; margin-top: .3rem; }
+:root { --control-height: max(44px, 2.75rem); }
+select, input:where(:not([type]), [type="text"], [type="url"], [type="password"], [type="number"], [type="search"], [type="email"]) { height: var(--control-height); }
+select, input:where(:not([type]), [type="text"], [type="url"], [type="password"], [type="number"], [type="search"], [type="email"]), .conn-panel textarea { min-height: var(--control-height); margin-top: .4rem; border-radius: 8px; border-color: #455260; padding: .67rem .8rem; background: #0f161e; color: #eff5f7; line-height: 1.4; font-family: inherit; font-size: 1rem; font-weight: 400; }
+select { appearance: auto; cursor: pointer; padding-inline-end: 1.75rem; }
+select:disabled { cursor: default; }
+.conn-panel :is(input, textarea)::placeholder { color: #8797a6; }
+.conn-panel :is(input, textarea, select, summary, button):focus-visible { outline: 2px solid var(--conn-accent); outline-offset: 3px; }
+.conn-panel button { min-height: 40px; border-radius: 8px; padding-inline: 1rem; }
+.conn-form .conn-submit { border-top: 1px solid var(--conn-edge); padding-top: 1.1rem; }
+.conn-submit button { justify-self: start; background: var(--conn-accent); color: #102721; border-color: transparent; }
+.conn-advanced, .conn-item { margin: 0; }
+.conn-panel summary { color: #cad9e2; font-size: .92rem; }
+.conn-advanced[open] label { margin-top: .7rem; }
+.conn-item { border-top: 1px solid var(--conn-edge); }
+.conn-item > summary { display: flex; align-items: center; gap: .75rem; padding: 1rem 0; list-style: none; }
+.conn-item > summary::-webkit-details-marker { display: none; }
+.conn-item > summary::after { content: ""; width: .4rem; height: .4rem; border: solid #a9b7c5; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; margin: 0 .25rem; }
+.conn-item[open] > summary::after { transform: rotate(225deg); }
+.conn-identity { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; }
+.conn-identity strong { color: #eff5f7; }
+.conn-item-body { padding-bottom: .85rem; }
+.conn-item-body dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .4rem .85rem; font-size: .88rem; }
+.conn-item-body dt { color: #a9b7c5; }
+.conn-item-body dd { margin: 0; overflow-wrap: anywhere; }
+.conn-item-body form { display: grid; justify-items: start; gap: .65rem; }
+.conn-item-body form label { width: 100%; }
+@media (max-width: 760px) {
+  .conn-layout { grid-template-columns: minmax(0, 1fr); }
+  .conn-heading { margin-top: 1rem; }
+}
+
+.preset-editor { display: grid; gap: 1.35rem; max-width: 58rem; }
+.preset-editor > fieldset, .tool-set { min-width: 0; border: 0; padding: 0; margin: 0; }
+.preset-editor > fieldset > legend { padding: 0; margin: 0 0 .55rem; font-weight: 650; }
+.preset-editor label { margin: .45rem 0; }
+.preset-editor > button { justify-self: start; }
+.model-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 1rem; }
+.model-fields > label:first-child { grid-column: 1 / -1; }
+.tool-set { margin-block: .8rem; }
+.tool-set legend { color: var(--muted); font-size: .92rem; }
+.tool-set > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr)); gap: .4rem; }
+.tool-set label, .toggle-tools { display: flex; align-items: center; gap: .5rem; }
+.tool-set label { padding: .5rem .65rem; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); margin: 0; }
+.tool-set label:has(input:checked) { border-color: #507f73; }
+.tool-set label input, .toggle-tools input { margin: 0; accent-color: var(--accent); }
+@media (max-width: 650px) { .model-fields { grid-template-columns: minmax(0, 1fr); } }
+
+.connection-result { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:1rem;
+  background:var(--panel); border:1px solid var(--line); border-inline-start:4px solid var(--muted); border-radius:10px; padding:1.15rem 1.4rem; }
+.connection-result h2 { margin:0 0 .25rem; font-size:1.25rem; }
+.connection-result p { margin:0; }
+.connection-result.succeeded { border-inline-start-color:#81ccaf; background:#1a302b; }
+.connection-result:is(.failed,.timed_out) { border-inline-start-color:#efb77a; }
+.conn-item.just-saved > summary, .conn-item:target > summary { color:var(--accent); background:#20332e; padding-inline:.6rem; border-radius:6px; }
+#flow-events { list-style:none; padding:0; }
+#flow-events:empty { display:none; }
+
+.jaxon-dock { position:fixed; bottom:max(1rem,env(safe-area-inset-bottom)); right:max(1rem,env(safe-area-inset-right)); z-index:8; }
+#jaxon-launch { display:flex; align-items:center; gap:.5rem; border-radius:2rem; padding:.75rem 1.15rem; box-shadow:0 4px 18px #0005; }
+.jaxon-dock [hidden] { display:none !important; }
+#jaxon-panel { display:flex; flex-direction:column; width:min(27rem,calc(100vw - 2rem)); height:min(37rem,calc(100dvh - 2rem)); background:var(--panel); border:1px solid #435461; border-radius:1rem; overflow:hidden; box-shadow:0 14px 60px #0007; }
+.jaxon-head,.jaxon-tools,.jaxon-actions { display:flex; align-items:center; gap:.5rem; }
+.jaxon-head { justify-content:space-between; padding:1rem; border-bottom:1px solid var(--line); }
+.jaxon-head h2 { margin:0; font-size:1.12rem; }.jaxon-head small { color:var(--muted); }
+.jaxon-tools button { font-size:.8rem; padding:.3rem .65rem; }
+.jaxon-scroll { flex:1; overflow:auto; overscroll-behavior:contain; padding:1rem; min-height:0; }
+.jaxon-bubble { margin:0 1.4rem .8rem 0; padding:.7rem .85rem; border:1px solid var(--line); border-radius:.8rem .8rem .8rem .2rem; background:#1d2933; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.5; }
+.jaxon-bubble.user { margin:0 0 .8rem 1.4rem; background:#20362f; border-color:#355749; border-radius:.8rem .8rem .2rem .8rem; }
+.jaxon-bubble strong { display:block; color:var(--accent); font-size:.75rem; margin-bottom:.25rem; }
+#jaxon-chat { border-top:1px solid var(--line); padding:.8rem; margin:0; }
+#jaxon-chat textarea { width:100%; min-height:3.6rem; max-height:8rem; margin:0; resize:vertical; font:inherit; }
+.jaxon-actions { justify-content:flex-end; margin-top:.4rem; }.jaxon-actions button { padding:.35rem .85rem; }
+#jaxon-error { margin:.4rem .85rem; color:#ffb6ae; max-height:5rem; overflow:auto; }
+#jaxon-question { padding:.7rem; border:1px solid var(--accent); border-radius:.6rem; }
+#jaxon-question pre { max-height:9rem; }
+body:has(.jaxon-dock) main { padding-bottom:6rem; }
+body:has(#jaxon-launch:not([hidden])) .toast { bottom:4.9rem; }
+`;
+
+export const APP_JS = String.raw`
+"use strict";
+const toast = (message, isError = false) => {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = String(message);
+  el.classList.toggle("error", isError);
+  el.hidden = false;
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => { el.hidden = true; }, isError ? 9000 : 4000);
+};
+const stationPublishNotice = "station-publish:" + window.location.pathname;
+try {
+  const notice = sessionStorage.getItem(stationPublishNotice);
+  if (notice) { sessionStorage.removeItem(stationPublishNotice); toast(notice); }
+} catch { /* Storage may be disabled. */ }
+async function api(name, params) {
+  const response = await fetch("/api/op", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({name, params})
+  });
+  let body;
+  try { body = await response.json(); } catch { throw new Error("Console returned an invalid response"); }
+  if (!response.ok || !body.ok) {
+    const error = body.error || {};
+    const e = new Error(error.message || ("Request failed: " + response.status));
+    e.code = error.code;
+    e.details = error;
+    throw e;
+  }
+  return body.result;
+}
+function resultValue(result, key) {
+  if (result && result[key] !== undefined) return result[key];
+  for (const parent of ["flow", "session", "agent", "connection"]) {
+    if (result?.[parent]?.[key] !== undefined) return result[parent][key];
+  }
+  return undefined;
+}
+function redirectFor(form, result) {
+  const template = form.dataset.redirect;
+  if (!template) return null;
+  const path = template.replace(/\{([A-Za-z0-9_]+)\}/g, (_, key) => {
+    const value = resultValue(result, key);
+    return value === undefined ? "" : encodeURIComponent(String(value));
+  });
+  return path.includes("//") || /\/$/.test(path) ? null : path;
+}
+function paramsFor(form) {
+  const params = {};
+  for (const el of form.elements) {
+    if (!el.name || el.matches(":disabled") || el.type === "submit" || el.type === "button") continue;
+    if (["resolve_unknown", "unknown_turn_id"].includes(el.name)) continue;
+    if ((el.type === "checkbox" || el.type === "radio") && !el.checked) continue;
+    let value = el.value;
+    if ((el.hasAttribute("data-json") || el.hasAttribute("data-json-required")) && value.trim()) {
+      try { value = JSON.parse(value); } catch { throw new Error(el.name + " must be valid JSON"); }
+    } else if (el.hasAttribute("data-number") && value !== "") value = Number(value);
+    else if (el.hasAttribute("data-comma")) value = value.split(",").map(s => s.trim()).filter(Boolean);
+    if (el.hasAttribute("data-null-empty") && value === "") value = null;
+    if (value === "" && !el.hasAttribute("data-null-empty") && !el.hasAttribute("data-keep-empty")) continue;
+    params[el.name] = value;
+  }
+  const tools = form.querySelector("[data-tool-set]");
+  const override = form.querySelector("[data-override-tools]");
+  if (tools && (!override || override.checked)) {
+    const checked = [...tools.querySelectorAll("[data-tool]:checked")].map((input) => input.value);
+    const extra = tools.querySelector("[data-extra-tools]").value.split(",").map(id => id.trim()).filter(Boolean);
+    params.tools = [...new Set([...checked, ...extra])];
+  }
+  if (form.dataset.kind === "mcp-server") {
+    params.enabled = form.elements.enabled.checked;
+    if (params.transport === "stdio") {
+      const input = form.elements.args;
+      if (params.action === "add" || input.value !== input.defaultValue) {
+        params.args = input.value === "" ? [] : input.value.split("\n");
+      } else delete params.args;
+    }
+  }
+  if (form.dataset.kind === "agent-settings") {
+    if (form.elements.connection.value === form.elements.connection.dataset.original) delete params.connection;
+    let settings;
+    try { settings = JSON.parse(form.dataset.settings || "{}"); } catch { settings = {}; }
+    const setOrDelete = (key, value) => { if (value) settings[key] = value; else delete settings[key]; };
+    setOrDelete("defaultProvider", params.provider);
+    setOrDelete("defaultModel", params.model);
+    setOrDelete("defaultThinkingLevel", params.thinking);
+    settings.defaultTools = params.tools;
+    params.patch = {"settings.json": JSON.stringify(settings, null, 2) + "\n"};
+    for (const key of ["provider", "model", "thinking", "tools"]) delete params[key];
+  } else if (form.dataset.kind === "agent-instructions") {
+    params.patch = {"APPEND_SYSTEM.md": String(params.instructions || "")};
+    delete params.instructions;
+  } else if (form.dataset.kind === "station-add-member") {
+    if (!params.member_preset) throw new Error("Choose an installed member preset");
+    params.agents.push(params.member_preset);
+    delete params.member_preset;
+  } else if (form.dataset.kind === "reply-confirm") {
+    params.answer = {confirm: form.dataset.answer === "true"};
+  } else if (form.dataset.kind === "reply-select") {
+    params.answer = {select_index: Number(params.select_index)};
+    delete params.select_index;
+  } else if (form.dataset.kind === "reply-text") {
+    params.answer = {text: params.text};
+    delete params.text;
+  } else if (form.dataset.kind === "flow-response") {
+    params.answer = String(params.answer ?? "");
+  } else if (form.dataset.op === "session_send") {
+    const resolve = form.elements.resolve_unknown;
+    if (resolve?.checked) {
+      const turn = form.elements.unknown_turn_id?.value;
+      if (turn) params.resolve_unknown_turn = {turn_id: turn, action: "retry"};
+    }
+  }
+  if (form.dataset.op === "connection_create") {
+    const [kind, id] = form.querySelector("[data-provider-picker]:enabled").value.split(":");
+    delete params.connection_kind;
+    params.method = kind === "oauth" ? "oauth" : "api_key";
+    if (kind === "custom") {
+      params.custom = true;
+      params.protocol = id;
+    } else {
+      params.provider = id;
+    }
+  }
+  return params;
+}
+for (const block of document.querySelectorAll("[data-model-fields]")) {
+  const catalog = JSON.parse(block.dataset.catalog);
+  const form = block.closest("form");
+  const { connection, provider, model } = form.elements;
+  const choices = block.querySelector("[data-model-picker]");
+  const modelField = block.querySelector("[data-manual-model]");
+  const modelInput = block.querySelector("[data-model-input]");
+  const picker = block.querySelector("[data-preset-provider]");
+  const custom = block.querySelector("[data-manual-provider]");
+  function suggestModels() {
+    const ids = Object.hasOwn(catalog, provider.value) ? catalog[provider.value] : [];
+    const manual = model.value !== "" && !ids.includes(model.value);
+    // Option indices distinguish the custom action from every possible model ID.
+    choices.replaceChildren(new Option("Use default model", ""), ...ids.map(id => new Option(id, id)), new Option("Enter custom model ID…", ""));
+    if (manual) choices.selectedIndex = choices.options.length - 1;
+    else choices.value = model.value;
+    modelField.hidden = !manual;
+    modelInput.value = manual ? model.value : "";
+    modelInput.required = manual;
+  }
+  choices.addEventListener("change", () => {
+    const manual = choices.selectedIndex === choices.options.length - 1;
+    modelField.hidden = !manual;
+    modelInput.required = manual;
+    model.value = manual ? modelInput.value.trim() : choices.value;
+    if (manual) modelInput.focus();
+  });
+  modelInput.addEventListener("input", () => { model.value = modelInput.value.trim(); });
+  function chooseConnection() {
+    const selected = connection.selectedOptions[0];
+    const id = selected?.dataset.provider;
+    picker.disabled = Boolean(id);
+    if (id) {
+      if (id !== provider.value) model.value = selected.dataset.model || "";
+      else if (!model.value) model.value = selected.dataset.model || "";
+      picker.value = id;
+      provider.value = id;
+    }
+    custom.hidden = picker.value !== ":custom";
+    suggestModels();
+  }
+  connection.addEventListener("change", chooseConnection);
+  picker.addEventListener("change", () => {
+    custom.hidden = picker.value !== ":custom";
+    provider.value = custom.hidden ? picker.value : "";
+    model.value = "";
+    suggestModels();
+    if (!custom.hidden) provider.focus();
+  });
+  provider.addEventListener("input", suggestModels);
+  chooseConnection();
+}
+for (const form of document.querySelectorAll('form[data-kind="mcp-server"]')) {
+  const transport = form.elements.transport;
+  function showTransport() {
+    for (const fields of form.querySelectorAll("[data-transport]")) {
+      fields.hidden = fields.disabled = fields.dataset.transport !== transport.value;
+    }
+  }
+  transport.addEventListener("change", showTransport);
+  showTransport();
+  window.addEventListener("pageshow", showTransport);
+}
+for (const toggle of document.querySelectorAll("[data-override-tools]")) {
+  const panel = toggle.form.querySelector("[data-duplicate-tools]");
+  const update = () => { panel.hidden = !toggle.checked; };
+  toggle.addEventListener("change", update);
+  update();
+}
+for (const form of document.querySelectorAll('form[data-op="connection_create"]')) {
+  function showProviderFields() {
+    const kind = form.elements.connection_kind.value;
+    for (const group of form.querySelectorAll("[data-connection-kind]")) {
+      group.disabled = group.hidden = group.dataset.connectionKind !== kind;
+    }
+    const selected = form.querySelector("[data-provider-picker]:enabled")?.value;
+    for (const group of form.querySelectorAll("fieldset[data-for]")) {
+      const active = Boolean(selected) && group.dataset.for.split(" ").includes(kind);
+      group.disabled = group.hidden = !active;
+    }
+    form.querySelector('button[type="submit"]').textContent =
+      kind === "oauth" ? "Continue to sign in" : "Verify and save";
+  }
+  form.addEventListener("change", (event) => {
+    if (!event.target.matches('[name="connection_kind"], [data-provider-picker]')) return;
+    for (const input of form.querySelectorAll("[data-for] input, [data-for] textarea")) input.value = "";
+    showProviderFields();
+  });
+  showProviderFields();
+  window.addEventListener("pageshow", showProviderFields);
+}
+document.addEventListener("submit", async event => {
+  const form = event.target.closest("form[data-op]");
+  if (!form) return;
+  event.preventDefault();
+  if (form.dataset.confirm && !window.confirm(form.dataset.confirm)) return;
+  const operation = form.dataset.op;
+  const buttons = [...form.querySelectorAll('button[type="submit"]')];
+  let params;
+  try { params = paramsFor(form); } catch (e) { toast(e.message, true); return; }
+  buttons.forEach(b => { b.disabled = true; });
+  if (operation === "mcp_auth_set" || form.dataset.kind === "flow-response") {
+    for (const el of form.elements) if (el.name === "answer" || el.name === "content" || el.name === "json") el.value = "";
+  }
+  try {
+    const result = await api(operation, params);
+    if (operation === "connection_create" || operation === "connection_relogin") {
+      const id = resultValue(result, "flow_id");
+      if (id) {
+        const apiKey = (resultValue(result, "method") || params.method) === "api_key";
+        window.location.assign((apiKey ? "/connections?result=" : "/flows/") + encodeURIComponent(id));
+        return;
+      }
+    }
+    const publishMessage = operation === "station_update" ? ({
+      now: "Published; next activation will use this revision",
+      switched: "Published and switched the active revision",
+      queued: "Published; changes queued until the Station can switch",
+      no_change: "Published; no changes from the effective revision",
+    })[result?.takes_effect] : undefined;
+    if (form.dataset.kind === "flow-response") toast("Response submitted");
+    else toast(publishMessage || "Operation completed");
+    if (operation === "board_write") form.dispatchEvent(new CustomEvent("board-saved", { detail: { content: params.content, version: result.version } }));
+    const redirect = redirectFor(form, result);
+    if (redirect) { window.location.assign(redirect); return; }
+    if (form.dataset.success !== "none" && form.dataset.kind !== "flow-response") {
+      if (publishMessage) try { sessionStorage.setItem(stationPublishNotice, publishMessage); } catch {}
+      window.location.reload();
+    }
+    if (form.dataset.reset) {
+      for (const name of form.dataset.reset.split(/\s+/)) {
+        const el = form.elements[name];
+        if (el) el.value = "";
+      }
+    }
+    document.dispatchEvent(new CustomEvent("console-operation", {detail: {operation, result}}));
+  } catch (e) {
+    toast(e.code === "BOARD_VERSION_CONFLICT" ? "Board changed while you were editing. Your draft was not saved. Use the latest version before retrying."
+      : (e.code ? e.code + ": " : "") + e.message, true);
+  } finally {
+    buttons.forEach(b => { b.disabled = false; });
+  }
+});
+
+function el(tag, options = {}, children = []) {
+  const node = document.createElement(tag);
+  if (options.className) node.className = options.className;
+  if (options.text !== undefined) node.textContent = String(options.text);
+  for (const [key, value] of Object.entries(options.attrs || {})) node.setAttribute(key, String(value));
+  for (const child of children) node.append(child);
+  return node;
+}
+for (const panel of document.querySelectorAll("[data-resources]")) {
+  const name = panel.dataset.resources;
+  const status = panel.querySelector("[data-resource-status]");
+  const sourceControl = panel.querySelector("[data-source]");
+  const source = panel.dataset.cloneSource;
+  const directory = panel.querySelector("[data-skill-directory]");
+  let pending = false;
+  let saving = false;
+  let inventory = { revision: panel.dataset.revision, source_revision: panel.dataset.sourceRevision };
+
+  async function refresh() {
+    if (pending || (!directory && !source)) return;
+    pending = true;
+    try {
+      const response = await fetch("/agents/" + encodeURIComponent(name) + "/resources" + window.location.search);
+      if (!response.ok) throw new Error("Could not refresh resources (" + response.status + ")");
+      const data = await response.json();
+      inventory = data;
+      if (status.dataset.error) { status.textContent = ""; delete status.dataset.error; }
+      if (directory) directory.value = data.directory;
+      for (const [id, html] of Object.entries(data.regions)) replaceLiveRegion(document.getElementById(id), html);
+    } catch (error) {
+      status.textContent = error.message; status.dataset.error = "1";
+    } finally { pending = false; }
+  }
+  panel.querySelector("[data-refresh]")?.addEventListener("click", refresh);
+  panel.querySelector("[data-copy-location]")?.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(directory.value); status.textContent = "Directory path copied."; }
+    catch { directory.focus(); directory.select(); status.textContent = "Path selected. Press Ctrl+C to copy."; }
+  });
+  panel.addEventListener("click", async event => {
+    const button = event.target.closest("button[data-kind]");
+    if (!button || !source || !inventory.source_revision || saving || pending) return;
+    saving = true; sourceControl.disabled = true; button.disabled = true;
+    const item = button.dataset.item;
+    try {
+      const result = await api("agent_resource_clone", {name, source, kind:button.dataset.kind, item,
+        source_revision:inventory.source_revision, expected_rev:inventory.revision});
+      status.textContent = result.status === "exists" ? item + " · Already exists" : item + " cloned to " + name + ".";
+      delete status.dataset.error;
+    } catch (error) { status.textContent = error.message; }
+    finally { await refresh(); sourceControl.disabled = false; button.disabled = false; saving = false; }
+  });
+  if (source || directory) window.setInterval(() => { if (!saving) void refresh(); }, 10000);
+}
+
+function hiddenInput(name, value) {
+  return el("input", {attrs: {type: "hidden", name, value: value ?? ""}});
+}
+function badgeNode(status) {
+  return el("span", {className: "badge " + String(status || "unknown").toLowerCase().replace(/[^a-z0-9_-]/g, ""), text: status || "unknown"});
+}
+function emptyNode(text) { return el("p", {className: "empty", text}); }
+
+function fragment(html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  return template.content;
+}
+const regionSnapshots = new WeakMap();
+function replaceLiveRegion(target, html) {
+  if (!target || regionSnapshots.get(target) === html) return;
+  regionSnapshots.set(target, html);
+  const next = fragment(html);
+  if (next.childNodes.length === target.childNodes.length && [...next.childNodes].every((node, i) => node.isEqualNode(target.childNodes[i]))) return;
+  const active = document.activeElement;
+  const href = active?.matches("a") && target.contains(active) && active.getAttribute("href");
+  const previousSummaries = [...target.querySelectorAll("details > summary")];
+  [...next.querySelectorAll("details > summary")].forEach((summary, i) => {
+    const previous = previousSummaries[i];
+    if (previous?.parentElement.open && previous.textContent === summary.textContent) summary.parentElement.open = true;
+  });
+  let focus = href && [...next.querySelectorAll("a")].find(node => node.getAttribute("href") === href);
+  // Keep unanswered login forms in place across updates to other prompts.
+  const forms = [...target.querySelectorAll(".flow-prompt")];
+  for (const form of next.querySelectorAll(".flow-prompt")) {
+    const previous = forms.find(node => node.isEqualNode(form));
+    if (!previous) continue;
+    if (previous.contains(active)) focus = active;
+    form.replaceWith(previous);
+  }
+  target.replaceChildren(next);
+  focus?.focus?.({preventScroll:true});
+}
+
+const liveStation = document.querySelector("[data-station-live]");
+if (liveStation) {
+  const id = liveStation.dataset.stationLive;
+  const connection = liveStation.querySelector("[data-station-connection]");
+  const boards = document.getElementById("station-board-content");
+  const latest = new WeakMap();
+  const detachedDrafts = new Map();
+  const editorFields = node => ({ area: node.querySelector("textarea"), version: node.querySelector("[name=expected_version]") });
+  function boardSnapshot(node) {
+    return { version: Number(node.dataset.version), content: node.querySelector("textarea").defaultValue };
+  }
+  function showStale(node, version) {
+    node.querySelector("[data-board-stale]").hidden = Number(editorFields(node).version.value) >= version;
+  }
+  function loadDraft(node, board) {
+    const { area, version } = editorFields(node);
+    area.defaultValue = board.content;
+    area.value = board.content;
+    version.value = board.version;
+    showStale(node, board.version);
+  }
+  function refreshBoards(html) {
+    if (!boards || regionSnapshots.get(boards) === html) return;
+    regionSnapshots.set(boards, html);
+    const next = fragment(html);
+    const list = boards.querySelector("[data-board-list]");
+    const incoming = [...next.querySelectorAll("[data-board]")];
+    const visible = new Map([...list.querySelectorAll("[data-board]")].map(node => [node.dataset.board, node]));
+    for (const [owner, node] of visible) {
+      if (incoming.some(item => item.dataset.board === owner)) continue;
+      const { area } = editorFields(node);
+      if (area.value !== area.defaultValue) detachedDrafts.set(owner, node);
+      node.remove();
+    }
+    if (incoming.length) list.querySelector(":scope > .empty")?.remove();
+    else if (!list.firstElementChild) list.append(next.querySelector("[data-board-list] > .empty"));
+    incoming.forEach((item, i) => {
+      const owner = item.dataset.board;
+      const node = visible.get(owner) || detachedDrafts.get(owner) || item;
+      detachedDrafts.delete(owner);
+      const board = boardSnapshot(item);
+      latest.set(node, board);
+      if (node !== item) {
+        node.dataset.version = item.dataset.version;
+        const { area, version } = editorFields(node);
+        if (Number(version.value) <= board.version && area.value === area.defaultValue &&
+            (Number(version.value) !== board.version || area.value !== board.content)) loadDraft(node, board);
+        for (const selector of ["[data-board-title]", "[data-board-meta]", "[data-board-content]"]) {
+          const old = node.querySelector(selector), incoming = item.querySelector(selector);
+          if (!old.isEqualNode(incoming)) old.replaceWith(incoming);
+        }
+        showStale(node, board.version);
+      }
+      if (node === item) bindBoard(node);
+      if (list.children[i] !== node) list.insertBefore(node, list.children[i] || null);
+    });
+    const nav = boards.querySelector(":scope > .pagination"), nextNav = next.lastElementChild;
+    if (!nav.isEqualNode(nextNav)) {
+      const href = nav.contains(document.activeElement) && document.activeElement.getAttribute("href");
+      nav.replaceWith(nextNav);
+      if (href) [...nextNav.querySelectorAll("a")].find(a => a.getAttribute("href") === href)?.focus({preventScroll:true});
+    }
+  }
+  boards?.addEventListener("click", event => {
+    const node = event.target.closest("[data-board-load]")?.closest("[data-board]");
+    if (node) loadDraft(node, latest.get(node) || boardSnapshot(node));
+  });
+  function bindBoard(node) {
+    node.querySelector('[data-op="board_write"]').addEventListener("board-saved", event => {
+      const { area, version } = editorFields(node);
+      const current = latest.get(node) || boardSnapshot(node);
+      const saved = event.detail;
+      const normalized = saved.content.replace(/\r\n?/g, "\n");
+      if (area.value === normalized && current.version >= saved.version) loadDraft(node, current);
+      else { area.defaultValue = normalized; version.value = saved.version; showStale(node, current.version); }
+    });
+  }
+  boards?.querySelectorAll("[data-board]").forEach(node => {
+    latest.set(node, boardSnapshot(node));
+    bindBoard(node);
+  });
+  const source = new EventSource("/stations/" + encodeURIComponent(id) + "/events" + window.location.search);
+  source.addEventListener("station", event => {
+    const regions = JSON.parse(event.data);
+    if (connection.textContent !== "Live updates connected.") connection.textContent = "Live updates connected.";
+    for (const [id, html] of Object.entries(regions)) {
+      if (id === "station-board-content") refreshBoards(html);
+      else replaceLiveRegion(document.getElementById(id), html);
+    }
+  });
+  source.onerror = () => { connection.textContent = "Live updates disconnected; reconnecting…"; };
+  source.addEventListener("console_error", e => { connection.textContent = JSON.parse(e.data).message; });
+}
+
+if (document.body.dataset.page === "dashboard") {
+  const source = new EventSource("/events" + window.location.search);
+  const state = document.getElementById("sse-state");
+  const target = document.getElementById("dashboard-content");
+  source.addEventListener("snapshot", event => {
+    const { content } = JSON.parse(event.data);
+    state.textContent = "Live · updated " + new Date().toLocaleTimeString();
+    replaceLiveRegion(target, content);
+  });
+  source.onerror = () => { state.textContent = "Live updates reconnecting…"; };
+}
+
+const flowRoot = document.getElementById("flow-root");
+function openLinkedDetails() {
+  const card = document.getElementById(window.location.hash.slice(1));
+  if (card?.matches("details")) card.open = true;
+}
+openLinkedDetails();
+window.addEventListener("hashchange", openLinkedDetails);
+const pendingFlow = document.querySelector("[data-pending-flow]");
+if (flowRoot || pendingFlow) {
+  const id = flowRoot?.dataset.flowId || pendingFlow.dataset.pendingFlow;
+  const resultUrl = "/connections?result=" + encodeURIComponent(id);
+  const flowUrl = "/flows/" + encodeURIComponent(id);
+  const source = new EventSource(flowUrl + "/events" + (flowRoot ? window.location.search : ""));
+  const navigate = url => { source.close(); window.location.replace(url); };
+  source.addEventListener("flow", event => {
+    let flow; try { flow = JSON.parse(event.data); } catch { return; }
+    if (flow.status !== "running") { navigate(resultUrl); return; }
+    if (pendingFlow) {
+      if (flow.hasPrompts) navigate(flowUrl);
+      return;
+    }
+    for (const [id, html] of Object.entries(flow.regions)) replaceLiveRegion(document.getElementById(id), html);
+  });
+  source.addEventListener("console_error", event => {
+    let error; try { error = JSON.parse(event.data); } catch { return; }
+    if (error.code === "LOGIN_FLOW_NOT_FOUND") navigate(resultUrl);
+  });
+}
+
+function renderPending(pending, session, target) {
+  const signature = JSON.stringify(pending || null);
+  if (target.dataset.signature === signature) return;
+  target.dataset.signature = signature;
+  target.replaceChildren();
+  if (!pending) { target.append(emptyNode("No blocking prompt.")); return; }
+  const base = form => { form.append(hiddenInput("session_id", session), hiddenInput("request_id", pending.request_id)); return form; };
+  const actionForm = kind => el("form", {attrs: {method: "post", action: "/api/op", "data-op": "session_reply", "data-kind": kind, "data-success": "none"}});
+  if (pending.kind === "confirm") {
+    target.append(el("h3", {text: pending.title || "Confirmation required"}));
+    const actions = el("div", {className: "actions"});
+    for (const [answer, label, cls] of [["true", "Confirm", ""], ["false", "Reject", "secondary"]]) {
+      const form = base(actionForm("reply-confirm")); form.dataset.answer = answer;
+      form.append(el("button", {className: cls, text: label, attrs: {type: "submit"}})); actions.append(form);
+    } target.append(actions);
+  } else if (pending.kind === "select") {
+    const form = base(actionForm("reply-select")); form.append(el("h3", {text: pending.title || "Selection required"}));
+    const label = el("label", {text: "Zero-based option index"}, [el("input", {attrs: {type: "number", name: "select_index", min: 0, step: 1, required: ""}})]);
+    form.append(label, el("button", {text: "Select", attrs: {type: "submit"}})); target.append(form);
+  } else {
+    const form = base(actionForm("reply-text")); form.append(el("h3", {text: pending.title || "Input required"}));
+    const label = el("label", {text: "Response"}, [el("textarea", {attrs: {name: "text", required: ""}})]);
+    form.append(label, el("button", {text: "Send response", attrs: {type: "submit"}})); target.append(form);
+  }
+}
+function renderUsage(usage) {
+  const target = document.getElementById("session-usage"); target.replaceChildren();
+  const grid = el("div", {className: "usage-grid"});
+  for (const key of ["current_turn", "session_total", "task_total"]) grid.append(el("div", {}, [el("h3", {text: key.replaceAll("_", " ")}), el("pre", {text: JSON.stringify(usage?.[key] || {}, null, 2)})]));
+  target.append(grid);
+}
+if (document.body.dataset.page === "session") {
+  const root = document.getElementById("session-root");
+  const id = root.dataset.sessionId;
+  let running = false;
+  const poll = async () => {
+    if (running) return; running = true;
+    try {
+      const response = await fetch("/sessions/" + encodeURIComponent(id) + "/live" + window.location.search);
+      if (!response.ok) throw new Error("Could not load session (" + response.status + ")");
+      const { read, screen, conversation } = await response.json();
+      const status = document.getElementById("session-status"); status.replaceChildren(badgeNode(read.status));
+      const text = (elementId, value) => { const node = document.getElementById(elementId); if (node) node.textContent = value ?? "—"; };
+      text("session-turn", read.turn_id); text("session-outcome", read.last_turn_outcome); text("session-leaf", read.leaf_id);
+      text("session-error", read.error_code || read.last_error || "—");
+      const interrupt = document.getElementById("interrupt-turn"); if (interrupt) interrupt.value = read.turn_id || "";
+      const unknown = document.querySelector('[name="unknown_turn_id"]'); if (unknown && read.unknown_turn?.turn_id) unknown.value = read.unknown_turn.turn_id;
+      const pendingPanel = document.getElementById("pending-prompt");
+      if (pendingPanel) {
+        pendingPanel.hidden = !read.pending_request;
+        renderPending(read.pending_request, id, document.getElementById("pending-body"));
+      }
+      replaceLiveRegion(document.getElementById("session-history"), conversation);
+      document.getElementById("terminal-screen").textContent = screen.screen || read.screen || "";
+      text("terminal-alive", screen.alive ? "Process alive" : "No live process");
+      renderUsage(read.usage);
+    } catch (e) { toast("Session refresh: " + e.message, true); }
+    finally { running = false; }
+  };
+  setInterval(poll, 2000);
+  document.addEventListener("console-operation", event => { if (["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation)) poll(); });
+}
+function mountJaXonChat() {
+  const byId = id => document.getElementById(id);
+  const panel = byId("jaxon-panel"), launch = byId("jaxon-launch"), form = byId("jaxon-chat");
+  const messages = byId("jaxon-messages"), question = byId("jaxon-question"), status = byId("jaxon-status");
+  const error = byId("jaxon-error"), stop = byId("jaxon-stop"), fresh = byId("jaxon-new"), input = form.elements.text;
+  const key = "jaxon.console.chat";
+  let state = {};
+  try { state = JSON.parse(sessionStorage.getItem(key)) || {}; } catch {}
+  const save = () => { try { sessionStorage.setItem(key, JSON.stringify(state)); } catch {} };
+  let cursor, chatHistory = [];
+  let snapshot, generation = 0, reading = false, writing = false, historyKey, opener = launch;
+  const busy = s => ["starting","running","waiting_input","stopping"].includes(s);
+  const report = message => { error.textContent = message || ""; error.hidden = !message; };
+  const controls = () => {
+    const s = snapshot?.status;
+    form.querySelector('[type="submit"]').disabled = writing || Boolean(state.id && !snapshot) || busy(s) || s === "closed";
+    input.readOnly = writing;
+    fresh.disabled = writing;
+    stop.hidden = !snapshot?.turn_id || !["running","waiting_input"].includes(s);
+    stop.disabled = writing;
+  };
+  function resetView() {
+    generation++;
+    snapshot = undefined; cursor = undefined; chatHistory = []; historyKey = undefined;
+    input.value = state.draft || "";
+    messages.replaceChildren();
+    question.hidden = true; question.firstElementChild.replaceChildren();
+    delete question.firstElementChild.dataset.signature;
+    report("");
+    status.textContent = state.id ? "Loading conversation…" : "Console assistant";
+    if (!state.id) messages.append(el("p", {text:"What would you like to manage?"}));
+    controls();
+  }
+  function draw(read) {
+    snapshot = read;
+    const labels = {starting:"Starting…", running:"Working…", stopping:"Stopping…", waiting_input:"Waiting for your reply", idle:"Ready", dormant:"Sleeping · send to resume", closed:"Closed", failed:"Turn failed"};
+    status.textContent = labels[read.status] || read.status;
+    const rows = (read.history || []).filter(e => e.role === "user" || e.role === "assistant").map(e => {
+      const text = typeof e.content === "string" ? e.content : (Array.isArray(e.content) ? e.content.filter(p => p.type === "text").map(p => p.text).join("\n") : "");
+      return [e.role, text];
+    }).filter(row => row[1]);
+    const signature = JSON.stringify(rows);
+    if (signature !== historyKey) {
+      const scroll = messages.parentElement;
+      const atEnd = historyKey === undefined || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
+      messages.replaceChildren(...rows.map(([role, text]) => el("div", {className:"jaxon-bubble " + role}, [
+        el("strong", {text:role === "assistant" ? "JaXon" : "You"}), document.createTextNode(text)
+      ])));
+      historyKey = signature;
+      if (atEnd) scroll.scrollTop = scroll.scrollHeight;
+    }
+    const changed = question.firstElementChild.dataset.signature !== JSON.stringify(read.pending_request || null);
+    question.hidden = !read.pending_request;
+    renderPending(read.pending_request, state.id, question.firstElementChild);
+    if (read.pending_request && changed) {
+      if (read.screen && read.pending_request.kind === "select") question.firstElementChild.prepend(el("pre", {text:read.screen}));
+      question.scrollIntoView({block:"nearest"});
+    }
+    if (read.last_error) report(read.last_error);
+    controls();
+  }
+  async function poll() {
+    if (!state.id || panel.hidden || document.hidden || reading || writing) return;
+    const version = generation;
+    reading = true;
+    try {
+      const read = await api("session_read", {session_id:state.id, after:cursor, include_inline_images:false});
+      if (generation === version) {
+        if (!cursor || read.history_reset) chatHistory = [];
+        chatHistory.push(...(read.history || []));
+        cursor = read.cursor;
+        draw({...read, history:chatHistory});
+      }
+    } catch (e) { if (generation === version) report(e.message); }
+    finally { reading = false; if (generation !== version) void poll(); }
+  }
+  function openChat(trigger, id) {
+    if (id && id !== state.id) {
+      if (writing) return;
+      state = {id}; save(); resetView();
+    }
+    opener = trigger || launch;
+    state.open = true; save();
+    panel.hidden = false; launch.hidden = true; launch.setAttribute("aria-expanded","true");
+    input.focus({preventScroll:true}); void poll();
+  }
+  function hideChat() {
+    state.open = false; save(); panel.hidden = true; launch.hidden = false;
+    launch.setAttribute("aria-expanded","false"); opener.focus({preventScroll:true});
+  }
+  launch.onclick = () => openChat(launch);
+  byId("jaxon-hide").onclick = hideChat;
+  panel.addEventListener("keydown", e => { if (e.key === "Escape") { e.preventDefault(); hideChat(); } });
+  document.querySelectorAll("[data-ask-jaxon]").forEach(button => {
+    button.onclick = () => openChat(button, button.dataset.askJaxon);
+  });
+  fresh.onclick = () => { state = {open:true}; save(); resetView(); input.focus(); };
+  input.oninput = () => { state.draft = input.value; save(); };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text || form.querySelector('[type="submit"]').disabled) return;
+    if (state.retry?.text !== text) state.retry = {text, id:crypto.randomUUID()};
+    save(); writing = true; generation++; report(""); controls(); status.textContent = "Sending…";
+    try {
+      const result = await api("ask_jaxon", {text, ...(state.id ? {session_id:state.id} : {}), client_request_id:state.retry.id});
+      state.id = result.session_id || state.id; state.draft = ""; delete state.retry; save(); input.value = "";
+      draw({...snapshot, status:result.status, turn_id:result.turn_id, history:snapshot?.history || []});
+    } catch (err) { report(err.message); status.textContent = "Message could not be sent"; }
+    finally { writing = false; controls(); void poll(); }
+  };
+  stop.onclick = async () => {
+    if (writing || !snapshot?.turn_id) return;
+    writing = true; generation++; controls(); report("");
+    try { await api("session_interrupt", {session_id:state.id, turn_id:snapshot.turn_id}); }
+    catch (err) { report(err.message); }
+    finally { writing = false; controls(); void poll(); }
+  };
+  resetView();
+  if (state.open || (location.pathname === "/sessions" && new URL(location.href).searchParams.get("view") === "jaxon")) openChat(launch);
+  document.addEventListener("visibilitychange", poll);
+  document.addEventListener("console-operation", e => { if (e.detail.operation === "session_reply") void poll(); });
+  setInterval(poll, 2000);
+}
+mountJaXonChat();
+`;

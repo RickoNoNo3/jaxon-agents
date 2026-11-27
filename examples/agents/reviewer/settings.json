@@ -1,0 +1,5 @@
+{
+  "defaultThinkingLevel": "high",
+  "defaultTools": ["read", "grep", "find", "ls"],
+  "quietStartup": true
+}
