@@ -13,6 +13,7 @@ import {
 } from "../agents/directory-store.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { RELEASE } from "../root.ts";
+import type { ActivityRegistry } from "../daemon/activity.ts";
 import { healthCheckProvider, type HealthCheckResult } from "./health.ts";
 import type {
   ConnectionMeta,
@@ -119,14 +120,15 @@ export class ConnectionManager {
   consoleUrl = "http://127.0.0.1:7391";
   readonly callbackLanding = new CallbackLanding(() => this.consoleUrl);
   onConnectionChanged: (id: string) => void = () => {};
-  onFlowEnded?: () => void;
 
   private readonly flows = new Map<string, LoginFlow>();
+  private readonly admission: ActivityRegistry;
   private readonly checks = new Map<string, Promise<ConnectionCheck>>();
   private readonly retries = new Map<string, RetryState>();
   private readonly healthTimer: NodeJS.Timeout;
 
-  constructor() {
+  constructor(admission: ActivityRegistry) {
+    this.admission = admission;
     for (const dir of [CONNECTIONS, LOGIN_FLOWS, path.join(STATE, "health-checks")])
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.healthTimer = setInterval(() => {
@@ -287,7 +289,8 @@ export class ConnectionManager {
       key: input.customKey,
       ...(input.customEnv && Object.keys(input.customEnv).length ? { env: { ...input.customEnv } } : {}),
     } : undefined;
-    void this.runFlow(flow, credential);
+    const done = this.admission.enter(`login_flow:${flow.flow_id}`);
+    void this.runFlow(flow, credential).finally(done).catch(console.error);
     return this.getFlow(flow.flow_id);
   }
 
@@ -314,7 +317,8 @@ export class ConnectionManager {
       type: "api_key", key: options.customKey,
       ...(options.customEnv && Object.keys(options.customEnv).length ? { env: { ...options.customEnv } } : {}),
     } : undefined;
-    void this.runFlow(flow, replacement);
+    const done = this.admission.enter(`login_flow:${flow.flow_id}`);
+    void this.runFlow(flow, replacement).finally(done).catch(console.error);
     return this.getFlow(flow.flow_id);
   }
 
@@ -395,7 +399,6 @@ export class ConnectionManager {
     flow.controller.abort();
     this.rejectPrompts(flow, error);
     flow.events.push({ at: Date.now(), type: "status", status });
-    this.onFlowEnded?.();
   }
 
   private settlePrompt(flow: LoginFlow, pending: PendingPrompt) {
@@ -582,18 +585,23 @@ export class ConnectionManager {
         flow.events.push({ at: Date.now(), type: "status", status: "failed" });
       }
     } finally {
-      if (flow.timeout) clearTimeout(flow.timeout);
-      this.rejectPrompts(flow, "Login flow has ended");
-      fs.rmSync(flow.tempDir, { recursive: true, force: true });
-      this.onFlowEnded?.();
+      const cleanup = this.admission.enter("conn_cleanup");
+      try {
+        if (flow.timeout) clearTimeout(flow.timeout);
+        this.rejectPrompts(flow, "Login flow has ended");
+        fs.rmSync(flow.tempDir, { recursive: true, force: true });
+      } finally { cleanup(); }
     }
   }
 
   checkConnection(connectionId: string, timeout = 15_000): Promise<ConnectionCheck> {
     const existing = this.checks.get(connectionId);
     if (existing) return existing;
+    const done = this.admission.tryEnter(`conn_health:${connectionId}`);
+    if (!done) return Promise.reject(new OpError("DAEMON_RESTARTED"));
     const check = this.performCheck(connectionId, timeout).finally(() => {
       if (this.checks.get(connectionId) === check) this.checks.delete(connectionId);
+      done();
     });
     this.checks.set(connectionId, check);
     return check;

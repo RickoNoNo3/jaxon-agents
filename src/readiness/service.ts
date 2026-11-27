@@ -12,6 +12,7 @@ import {
 } from "../agents/directory-store.ts";
 import type { ConnectionManager } from "../connections/manager.ts";
 import { runPi } from "../connections/health.ts";
+import type { ActivityRegistry } from "../daemon/activity.ts";
 import { piArguments } from "../environment/pi-launch-spec.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { fail } from "../ops/errors.ts";
@@ -56,7 +57,9 @@ export class ReadinessService {
   private readonly inflight = new Map<string, InflightTest>();
   private readonly retryAfter = new Map<string, number>();
 
-  constructor(connections: ConnectionManager) {
+  private readonly admission: ActivityRegistry;
+  constructor(connections: ConnectionManager, admission: ActivityRegistry) {
+    this.admission = admission;
     this.connections = connections;
     fs.mkdirSync(READINESS, { recursive: true, mode: 0o700 });
     fs.mkdirSync(TEMP, { recursive: true, mode: 0o700 });
@@ -149,14 +152,16 @@ export class ReadinessService {
   private start(name: string, key: string, preserveReady: boolean): InflightTest {
     const existing = this.inflight.get(key);
     if (existing) return existing;
+    const done = this.admission.tryEnter(`readiness:${key}`);
+    if (!done) return { promise: Promise.resolve(), preserveReady };
     const running: InflightTest = {
       promise: Promise.resolve(),
       preserveReady,
     };
-    running.promise = this.execute(name, key).then(
-      () => { if (this.inflight.get(key) === running) this.inflight.delete(key); },
-      () => { if (this.inflight.get(key) === running) this.inflight.delete(key); },
-    );
+    running.promise = this.execute(name, key).catch(console.error).finally(() => {
+      if (this.inflight.get(key) === running) this.inflight.delete(key);
+      done();
+    });
     this.inflight.set(key, running);
     return running;
   }

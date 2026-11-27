@@ -3,8 +3,11 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
-import { checkStateSchema, DATA_ROOT, RELEASE, STATE } from "../root.ts";
-import { checkPinnedNode, pathExists, readCurrent } from "../launcher.ts";
+import { checkStateSchema, DATA_ROOT, PACKAGE, RELEASE, STATE } from "../root.ts";
+import { pathExists } from "../launcher.ts";
+import { coldStart } from "../release/cold-start.ts";
+import { file } from "../release/store.ts";
+import { settleOutstandingHandoff } from "../release/handoff.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
 
@@ -16,21 +19,10 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 function spawnDaemon() {
   checkStateSchema();
-  let command = process.execPath;
-  let entry = daemonEntry();
-  if (RELEASE) {
-    if (pathExists(path.join(DATA_ROOT, "runtime/pending.json"))) throw new Error("HANDOFF_IN_PROGRESS");
-    const selected = readCurrent(DATA_ROOT);
-    if (!selected) throw new Error("RUNTIME_STORE_CORRUPT: no usable current release");
-    if (selected.marker.runtime.state_schema !== RELEASE.runtime.state_schema) throw new Error("STATE_SCHEMA_UNSUPPORTED");
-    checkPinnedNode(selected.marker.node);
-    command = selected.marker.node.exec_path;
-    entry = daemonEntry(selected.releaseRoot);
-  }
   fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
   const log = fs.openSync(daemonLog(), "a");
   try {
-    const child = spawn(command, [entry], {
+    const child = spawn(process.execPath, [daemonEntry()], {
       detached: true,
       stdio: ["ignore", log, log],
       env: Object.fromEntries(["PATH", "LANG", "HOME", "XDG_RUNTIME_DIR"]
@@ -70,13 +62,19 @@ function nativeUpgradeInProgress() {
   } catch { return false; }
 }
 
-export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000): Promise<net.Socket> {
-  const deadline = Date.now() + timeout;
+export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000, initialCall = true): Promise<net.Socket> {
+  let deadline = Date.now() + timeout;
   let starting = false;
   let retrySpawnAt = 0;
   let lastError: unknown;
 
   for (;;) {
+    if (RELEASE && pathExists(file(DATA_ROOT, "pending.json"))) {
+      await settleOutstandingHandoff(DATA_ROOT, initialCall);
+      await sleep(250);
+      deadline = Date.now() + timeout;
+      continue;
+    }
     try {
       return await connect(header);
     } catch (error: any) {
@@ -87,8 +85,11 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_
           fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })))) {
         starting = true;
         retrySpawnAt = Date.now() + 1_000;
-        // Startup can cross the dist/ exchange; retry if the child exits before binding.
-        spawnDaemon().once("close", () => { starting = false; });
+        // Startup can cross the source dist/ exchange or an npm handoff.
+        const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name); })() : spawnDaemon();
+        if (child) child.once("close", () => { starting = false; });
+        else starting = false;
+        if (RELEASE) { starting = false; retrySpawnAt = Date.now() + 1_000; }
       }
       await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
     }
@@ -137,7 +138,8 @@ export async function callDaemon(identity: string, op: string, params: unknown):
       if (newline < 0) return;
       const line = input.slice(0, newline).replace(/\r$/, "");
       try {
-        const reply = JSON.parse(line) as ControlReply;
+        const reply = JSON.parse(line) as ControlReply & { type?: string };
+        if (reply.type === "handoff_pending") return fail(Object.assign(new Error("DAEMON_RESTARTED"), { code: "DAEMON_RESTARTED" }));
         if (reply.id !== id) return;
         if (reply.error) {
           const error = new Error(reply.error.message ?? reply.error.code ?? "Daemon operation failed") as Error & {

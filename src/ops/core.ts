@@ -13,6 +13,7 @@ import { operationDefs, operationNames, nonIdempotent, operationSchema, stationP
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
 import type { Actor } from "../connections/types.ts";
+import { ActivityRegistry } from "../daemon/activity.ts";
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 type Rec = (patch: Record<string, unknown>) => void;
@@ -25,11 +26,12 @@ const stationColdOps = new Set(["session_start", "session_send", "station_update
 
 /** Single implementation behind MCP, console and JaXon. */
 export class OperationsCore {
-  connections = new ConnectionManager();
-  readiness = new ReadinessService(this.connections);
-  supervisor = new SessionSupervisor(this.connections, this.readiness);
+  readonly admission = new ActivityRegistry();
+  connections = new ConnectionManager(this.admission);
+  readiness = new ReadinessService(this.connections, this.admission);
+  supervisor = new SessionSupervisor(this.connections, this.readiness, this.admission);
   stations = new StationStore();
-  activity = new StationActivity(this.stations, () => this.supervisor.allMetadata());
+  activity = new StationActivity(this.stations, () => this.supervisor.allMetadata(), undefined, this.admission);
   boards = new BoardStore(this.activity);
   private stationListeners = new Set<(stationId: string) => void>();
   onStationChange(listener: (stationId: string) => void) {
@@ -38,8 +40,8 @@ export class OperationsCore {
   }
   private stationChanged(id: string) { for (const listener of this.stationListeners) listener(id); }
   serviceInfo: (() => any) | null = null;
-  busyCount = 0;
-  onOperationSettled?: () => void;
+  private opSequence = 0;
+  private begin(name: string) { return this.admission.enter(`op:${name}:${++this.opSequence}`); }
   private idempotency = new IdempotencyStore((id) => this.supervisor.sessions.get(id)?.meta.status ?? "unknown");
 
   constructor() {
@@ -64,8 +66,8 @@ export class OperationsCore {
   }
 
   private counted = <T>(read: () => T): T => {
-    this.busyCount++;
-    try { return read(); } finally { this.operationSettled(); }
+    const done = this.begin("read");
+    try { return read(); } finally { done(); }
   };
 
   /** Read-only console SSE view; index and Board bodies must come from the same state. */
@@ -90,11 +92,6 @@ export class OperationsCore {
 
   consoleUsage(bounds: UsageBounds | null) {
     return this.counted(() => this.supervisor.dashboardUsage(bounds));
-  }
-
-  private operationSettled() {
-    this.busyCount--;
-    this.onOperationSettled?.();
   }
 
   private findStation(station: string) {
@@ -171,7 +168,8 @@ export class OperationsCore {
     if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
     if (front === "master" && name === "board_write" && params.owner !== undefined && params.owner !== "master")
       fail("BOARD_FORBIDDEN", params.owner, { owner: params.owner });
-    this.busyCount++;
+    if (name === "service_status") return this.dispatch(name, params, () => {}, front);
+    const done = this.begin(name);
     let claimed: RevisedDelivery | undefined;
     const claim = front === "master" ? (ref: StationRef) => { claimed ??= this.activity.claimRevised(ref); } : undefined;
     try {
@@ -187,13 +185,12 @@ export class OperationsCore {
       const current = id ? this.findStation(id) : undefined;
       return this.stationResult(name, result, front, current, id === ref?.station_id ? cold : undefined, claimed);
     } finally {
-      claimed?.release();
-      this.operationSettled();
+      try { claimed?.release(); } finally { done(); }
     }
   }
 
   async executeMember(credentials: MemberCredentials, name: string, params: any = {}) {
-    this.busyCount++;
+    const done = this.begin(name);
     try {
       const member = this.supervisor.memberIdentity(credentials);
       if (!memberOps.has(name)) fail("MEMBER_OP_FORBIDDEN", name, { op: name });
@@ -213,7 +210,7 @@ export class OperationsCore {
       const result: any = parsed.client_request_id
         ? await this.idempotency.execute(name, parsed, run, `member:${member.session_id}`) : await run();
       return { ...result, content: parsed.content };
-    } finally { this.operationSettled(); }
+    } finally { done(); }
   }
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void): Promise<any> {

@@ -13,6 +13,7 @@ import { ReadinessService } from "../readiness/service.ts";
 import { fail } from "../ops/errors.ts";
 import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { RELEASE } from "../root.ts";
+import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { PiTerminalHost } from "../pi-host/interactive-client.ts";
 import { readFromByteOffset, truncatePartialTail } from "../pi-host/event-tailer.ts";
@@ -114,17 +115,19 @@ export class SessionSupervisor {
   verifying = new Set<string>();
   onStationStatus?: (ref: StationRef, before: string, after: string) => void;
   beforeMemberLaunch?: (ref: StationRef) => StationRef;
-  onBusySessionEnded?: () => void;
+  private readonly admission: ActivityRegistry;
+  private readonly activeLeases = new Map<string, () => void>();
   private onSave = (s: ManagedSession, before: string) => {
     const after = s.meta.status;
+    if (before !== after) this.syncSessionLease(s);
     if (s.meta.station && before !== after) this.onStationStatus?.(s.meta.station, before, after);
-    if (BUSY.includes(before) && !BUSY.includes(after)) this.onBusySessionEnded?.();
   };
 
   /** Only one host may own state/: the lock is kernel-held and vanishes with its process. */
   private connections: ConnectionManager;
   private readiness: ReadinessService;
-  constructor(connections: ConnectionManager, readiness: ReadinessService) {
+  constructor(connections: ConnectionManager, readiness: ReadinessService, admission: ActivityRegistry) {
+    this.admission = admission;
     this.connections = connections;
     this.readiness = readiness;
     fs.mkdirSync(SESSIONS, { recursive: true });
@@ -133,8 +136,16 @@ export class SessionSupervisor {
       if (!meta) continue;
       const s = new ManagedSession(path.join(SESSIONS, id), meta, this.onSave);
       this.sessions.set(id, s);
+      this.syncSessionLease(s);
     }
     setInterval(() => this.tick(), TICK_MS).unref();
+  }
+
+  private syncSessionLease(s: ManagedSession) {
+    const id = s.meta.session_id;
+    this.activeLeases.get(id)?.();
+    this.activeLeases.delete(id);
+    if (BUSY.includes(s.meta.status)) this.activeLeases.set(id, this.admission.enter(`session:${id}:${s.meta.status}`));
   }
 
   /** Start only once the Station hooks are wired and the full roster of sessions is loaded. */
@@ -142,16 +153,12 @@ export class SessionSupervisor {
     for (const s of this.sessions.values()) {
       if (!LIVE.includes(s.meta.status)) continue;
       for (const pid of s.meta.pids ?? []) killOwned(pid, s.meta.instance_id);
+      const done = this.admission.enter(`session_recovery:${s.meta.session_id}`);
       s.run(() => {
         this.pump(s);
         return this.recover(s, "HOST_RESTARTED");
-      }).catch((error) => console.error("Recovering session", s.meta.session_id, error));
+      }).catch((error) => console.error("Recovering session", s.meta.session_id, error)).finally(done);
     }
-  }
-
-  /** OperationsCore owns cross-client idempotency; these hooks expose the daemon's live state. */
-  busySessions() {
-    return [...this.sessions.values()].some((s) => BUSY.includes(s.meta.status));
   }
 
   async hibernateIdle() {
@@ -470,6 +477,8 @@ export class SessionSupervisor {
   private tick() {
     for (const s of this.sessions.values()) {
       if (!s.host || s.ticking) continue;
+      const done = this.admission.tryEnter(`session_tick:${s.meta.session_id}`);
+      if (!done) return;
       s.ticking = true;
       s.run(async () => {
         await this.refresh(s, !s.watcher);
@@ -477,7 +486,7 @@ export class SessionSupervisor {
           await this.stopProcess(s);
           s.set({ status: "dormant" });
         }
-      }).catch(() => {}).finally(() => (s.ticking = false));
+      }).catch(() => {}).finally(() => { s.ticking = false; done(); });
     }
   }
 
@@ -600,10 +609,13 @@ export class SessionSupervisor {
   private watch(s: ManagedSession) {
     try {
       const watcher = fs.watch(s.dir, { persistent: false }, (_event, file) => {
+        const done = this.admission.tryEnter(`session_watch:${s.meta.session_id}`);
+        if (!done) return;
         try {
           if (file === "session.jsonl") this.syncDisk(s);
           if (file === "events.jsonl") this.pump(s);
         } catch (e) { console.error("Session watcher:", e); }
+        finally { done(); }
       });
       watcher.on("error", () => { watcher.close(); if (s.watcher === watcher) s.watcher = undefined; });
       s.watcher = watcher;
@@ -716,8 +728,10 @@ export class SessionSupervisor {
           m.pending_request = null;
           const key = `${m.session_id}:${m.active_turn_id}`;
           if (!this.verifying.has(key)) {
+            const done = this.admission.enter(`session_verify:${m.session_id}`);
             this.verifying.add(key);
-            queueMicrotask(() => void this.finalizeModelError(s, m.active_turn_id, key));
+            const turnId = m.active_turn_id;
+            queueMicrotask(() => void this.finalizeModelError(s, turnId, key).finally(done).catch(console.error));
           }
         } else Object.assign(m, { status: "idle", pending_request: null, last_activity: Date.now() });
       } else if (ev.type === "duplicate_ignored") {

@@ -36,12 +36,18 @@ export function runtimeBin(name: string, bin: string): string {
 }
 
 let checkedStat = RELEASE?.node.stat;
+let onDrift: (() => void) | undefined;
+export function setNodeDriftHandler(handler: () => void) { onDrift = handler; }
+const nodeChanged = (message: string): never => {
+  onDrift?.();
+  return fail("NODE_RUNTIME_CHANGED", message, { retryable: true });
+};
 export function runtimeNode() {
   if (!RELEASE) return process.execPath;
   if (process.execPath !== RELEASE.node.exec_path || process.versions.modules !== RELEASE.node.abi)
-    return fail("NODE_RUNTIME_CHANGED", "daemon is not running on its pinned Node", { retryable: true });
+    return nodeChanged("daemon is not running on its pinned Node");
   try { checkedStat = checkPinnedNode(RELEASE.node, checkedStat); }
-  catch { return fail("NODE_RUNTIME_CHANGED", "the pinned Node is unavailable; automatic ABI replacement is not enabled", { retryable: true }); }
+  catch { return nodeChanged("the pinned Node is unavailable; automatic ABI replacement is not enabled"); }
   return RELEASE.node.exec_path;
 }
 

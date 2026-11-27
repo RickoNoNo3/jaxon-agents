@@ -16,14 +16,19 @@ import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
 import type { MemberCredentials } from "../stations/activity.ts";
 import { checkStateSchema, DATA_ROOT, ensureStateSchema, PACKAGE, RELEASE, STATE } from "../root.ts";
-import { pathExists, readCurrent } from "../launcher.ts";
-import { runtimeNode } from "../environment/runtime-binaries.ts";
+import { readCurrent } from "../launcher.ts";
+import { runtimeNode, setNodeDriftHandler } from "../environment/runtime-binaries.ts";
+import { candidateHandoff, commitHandoff } from "../release/handoff.ts";
+import { collect, markHealthy, pending, storeLock } from "../release/store.ts";
+import { UpdateService } from "../release/update.ts";
+import { candidateTimeout, checkCandidate, checkReleaseRuntime, readStateForHandoff } from "./candidate.ts";
 
 interface ConnectionHeader extends MemberCredentials {
   type?: string;
   fingerprint?: string;
   identity?: string;
   relay_protocol?: number;
+  offer?: { node?: string };
 }
 
 function listen(server: net.Server, socketPath: string): Promise<void> {
@@ -110,33 +115,49 @@ function writeDaemonInfo(info: unknown) {
 }
 
 export async function main() {
-  const releaseHost = await acquireLock("host", process.env.JAXON_AGENTS_REEXEC === "1" ? 15_000 : 0);
+  const nonce = RELEASE ? process.env.JAXON_HANDOFF_ID : undefined;
+  const releaseHost = await acquireLock("host", nonce || process.env.JAXON_BOOT_ID || process.env.JAXON_AGENTS_REEXEC === "1" ? 15_000 : 0);
+  let candidateTimer: NodeJS.Timeout | undefined;
+  const connections = new Set<net.Socket>();
   let socketServer: net.Server | null = null;
   let consoleServer: WebConsole | null = null;
 
   try {
     checkStateSchema();
-    const selected = RELEASE ? readCurrent(DATA_ROOT) : null;
-    if (RELEASE && (selected?.marker.id !== RELEASE.id || pathExists(path.join(DATA_ROOT, "runtime/pending.json"))))
-      fail("RUNTIME_STORE_CORRUPT", "refusing to start a daemon outside the committed release");
-    if (RELEASE) runtimeNode();
+    const handoff = RELEASE && nonce ? await candidateHandoff(DATA_ROOT, RELEASE, nonce) : null;
+    if (handoff) {
+      candidateTimer = candidateTimeout(handoff);
+      readStateForHandoff();
+    } else if (RELEASE) {
+      const running = RELEASE;
+      await storeLock(DATA_ROOT, () => {
+        if (readCurrent(DATA_ROOT)?.marker.id !== running.id || pending(DATA_ROOT))
+          fail("RUNTIME_STORE_CORRUPT", "refusing to start a daemon outside the committed release");
+      });
+    }
+    if (RELEASE) {
+      runtimeNode();
+      if (!handoff) { readStateForHandoff(); await checkReleaseRuntime(RELEASE.node); }
+    }
     const fingerprint = computeFingerprint({ checkMtime: true });
     if (!fingerprint) throw new Error("No complete build is available; run npm run build.");
     const entry = daemonEntry();
-    fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
-    ensureStateSchema();
-    if (!RELEASE) await migrateLegacyCredentials();
-    await ensureJaXonPreset();
+    const initialize = async () => {
+      fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
+      ensureStateSchema();
+      if (!RELEASE) await migrateLegacyCredentials();
+      await ensureJaXonPreset();
+      return new OperationsCore();
+    };
 
     const version: string = PACKAGE.version;
     const mode = RELEASE ? "npm" : "source";
-    const runtime = RELEASE ? { mode, data_root: DATA_ROOT, release: RELEASE.id, version, node: RELEASE.node,
-      runtime: RELEASE.runtime, previous: selected?.current.previous ?? null } : { mode, version };
-    const ops = new OperationsCore();
-    const web = consoleServer = new WebConsole(ops);
+    let ops: OperationsCore;
+    if (!handoff) ops = await initialize();
+    const web = consoleServer = new WebConsole();
     const activeMcp = new Set<ReturnType<typeof createMcpServer>>();
-    const connections = new Set<net.Socket>();
+    let updater: UpdateService | undefined;
     const socketPath = daemonSocketPath();
     let outdated = false;
     let startupComplete = false;
@@ -169,12 +190,12 @@ export async function main() {
 
     const execWhenQuiet = async () => {
       if (RELEASE || !startupComplete || restarting) return;
-      if (!checkDiskFingerprint(true) || ops.supervisor.busySessions() || ops.connections.hasRunningFlows() || ops.busyCount !== 0) return;
+      if (!checkDiskFingerprint(true) || !ops.admission.close()) return;
       restarting = true;
       try {
         await ops.supervisor.hibernateIdle();
-        if (ops.supervisor.busySessions() || ops.connections.hasRunningFlows() || ops.busyCount !== 0 ||
-            !checkDiskFingerprint(true) || !fs.existsSync(entry)) {
+        if (!checkDiskFingerprint(true) || !fs.existsSync(entry)) {
+          ops.admission.reopen();
           restarting = false;
           return;
         }
@@ -199,6 +220,7 @@ export async function main() {
         releaseHost();
         process.exit(0);
       } catch (error) {
+        ops.admission.reopen();
         restarting = false;
         console.error("Unable to restart outdated daemon:", error);
       }
@@ -212,9 +234,6 @@ export async function main() {
         void execWhenQuiet();
       });
     };
-    ops.onOperationSettled = scheduleRestartCheck;
-    ops.supervisor.onBusySessionEnded = scheduleRestartCheck;
-    ops.connections.onFlowEnded = scheduleRestartCheck;
 
     const handleControl = (socket: net.Socket, header: ConnectionHeader) => {
       if (header.identity !== "jaxon" && header.identity !== "member" && header.identity !== "agent") { socket.destroy(); return; }
@@ -227,10 +246,12 @@ export async function main() {
           const request = JSON.parse(line) as { id: unknown; op: string; params?: unknown };
           id = request.id;
           // `agent` is the CLI's service-status probe, not an MCP master.
-          if (header.identity === "agent" && request.op !== "service_status") fail("CONTROL_OP_FORBIDDEN", request.op);
-          const result = header.identity === "member" ? await ops.executeMember(header, request.op, request.params ?? {})
+          if (header.identity === "agent" && request.op !== "service_status" && (request.op !== "upgrade" || !updater)) fail("CONTROL_OP_FORBIDDEN", request.op);
+          const result = header.identity === "agent" && request.op === "upgrade" ? await updater!.command(request.params, header.offer?.node)
+            : header.identity === "member" ? await ops.executeMember(header, request.op, request.params ?? {})
             : await ops.execute("agent", request.op, request.params ?? {}, header.identity === "jaxon" ? "jaxon" : "master");
           if (!socket.destroyed) socket.write(JSON.stringify({ id, result }) + "\n");
+          if (header.identity === "agent" && request.op !== "upgrade") updater?.offer(header.offer);
         } catch (error) {
           if (!socket.destroyed) socket.write(JSON.stringify({ id, error: errorData(error) }) + "\n");
         }
@@ -280,33 +301,59 @@ export async function main() {
       socket.once("close", () => connections.delete(socket));
       socket.on("error", () => {});
       void readHeader(socket).then(async (header) => {
+        if (RELEASE && !startupComplete) {
+          socket.end(JSON.stringify({ type: "handoff_pending", retry_after_ms: 500 }) + "\n");
+          return;
+        }
         if (RELEASE && header.type === "mcp" && header.relay_protocol !== RELEASE.runtime.protocol) {
           socket.end(JSON.stringify({ type: "relay_error", code: "RELAY_PROTOCOL_INCOMPATIBLE", message: "Restart the MCP client using the current JaXon launcher." }) + "\n");
           return;
         }
-        if (header.type === "mcp") await handleMcp(socket, header);
+        if (header.type === "mcp") {
+          updater?.offer(header.offer);
+          await handleMcp(socket, header);
+        }
         else if (header.type === "control") handleControl(socket, header);
         else socket.destroy();
       }).catch(() => socket.destroy());
     });
 
-    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-    fs.chmodSync(path.dirname(socketPath), 0o700);
+    if (!handoff || path.dirname(socketPath) !== STATE) {
+      fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+      fs.chmodSync(path.dirname(socketPath), 0o700);
+    }
     fs.rmSync(socketPath, { force: true });
-    if (!RELEASE) await listen(socketServer, socketPath);
+    if (!RELEASE || handoff) await listen(socketServer, socketPath);
 
     const port = await listenConsole(web);
-    ops.connections.consoleUrl = web.url;
-    ops.serviceInfo = () => ({
+    if (handoff) {
+      await checkCandidate(socketPath, handoff);
+      await commitHandoff(DATA_ROOT, handoff);
+      clearTimeout(candidateTimer);
+      ops = await initialize();
+    }
+    web.ops = ops!;
+    if (RELEASE) {
+      updater = new UpdateService(DATA_ROOT, RELEASE, PACKAGE.name, ops!, () => {
+        updater?.stopTimers();
+        socketServer?.close();
+        web.close();
+        for (const socket of connections) socket.destroy();
+        process.exit(0);
+      });
+      setNodeDriftHandler(() => updater?.nodeChanged());
+    }
+    ops!.connections.consoleUrl = web.url;
+    ops!.serviceInfo = () => ({
       version,
       fingerprint,
-      outdated,
+      outdated: updater?.outdated ?? outdated,
       console_url: web.url,
       sessions: ops.supervisor.sessionCounts(),
-      runtime,
+      runtime: updater?.status() ?? { mode, version },
     });
-    if (RELEASE) await listen(socketServer, socketPath);
-    ops.connections.callbackLanding.listen();
+    if (RELEASE && !handoff) await listen(socketServer, socketPath);
+    ops!.connections.callbackLanding.listen();
 
     writeDaemonInfo({
       mode,
@@ -317,14 +364,27 @@ export async function main() {
       port,
       started_at: startedAt,
     });
+    if (RELEASE) {
+      const running = RELEASE;
+      await storeLock(DATA_ROOT, () => {
+        const selected = readCurrent(DATA_ROOT);
+        markHealthy(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id);
+        collect(DATA_ROOT, [running.id, selected?.current.previous, updater?.staged].filter((id): id is string => typeof id === "string"));
+      });
+      ops!.admission.onChange = () => updater?.schedule();
+      updater?.start();
+    }
     startupComplete = true;
     if (!RELEASE) {
+      ops!.admission.onChange = scheduleRestartCheck;
       restartTimer = setInterval(scheduleRestartCheck, 30_000);
       restartTimer.unref();
       scheduleRestartCheck();
     }
   } catch (error) {
+    clearTimeout(candidateTimer);
     socketServer?.close();
+    for (const socket of connections) socket.destroy();
     consoleServer?.close();
     releaseHost();
     throw error;

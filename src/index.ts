@@ -3,6 +3,8 @@ import * as net from "node:net";
 import { callDaemon, ensureDaemonConnection } from "./daemon/client.ts";
 import { DATA_ROOT, PACKAGE, PREFLIGHT, RELEASE } from "./root.ts";
 import { readCurrent } from "./launcher.ts";
+import { acquireLease, storeLock } from "./release/store.ts";
+import { upgradeCli } from "./release/cli.ts";
 
 type JsonRpcId = string | number | null;
 type QueueEntry = { raw: string; message: any };
@@ -65,6 +67,10 @@ async function runRelay() {
       let message: any = null;
       try { message = JSON.parse(raw); } catch {}
 
+      if (RELEASE && message?.type === "handoff_pending") {
+        connection.destroy();
+        return;
+      }
       if (RELEASE && message?.type === "relay_error" && message.code === "RELAY_PROTOCOL_INCOMPATIBLE") {
         process.stderr.write("jaxon-agents: RELAY_PROTOCOL_INCOMPATIBLE: restart the MCP client with the current launcher\n");
         process.exit(1);
@@ -93,7 +99,7 @@ async function runRelay() {
     if (connecting || stdinClosed) return;
     connecting = true;
     try {
-      const connection = await ensureDaemonConnection({ type: "mcp" });
+      const connection = await ensureDaemonConnection({ type: "mcp" }, 15_000, !reconnect);
       if (stdinClosed) {
         connection.destroy();
         return;
@@ -174,21 +180,30 @@ function runVersion(json: boolean) {
 
 try {
   const command = process.argv[2];
-  if (PREFLIGHT) {
+  if (PREFLIGHT || (RELEASE && process.env.JAXON_DAEMON_PREFLIGHT === "1" && command === "--self-test" && process.argv.length === 3)) {
     const { preflight } = await import("./daemon/preflight.ts");
     await preflight();
-  } else if (!command) await runRelay();
-  else if ((command === "--version" || command === "version") &&
-    (process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === "--json"))) runVersion(process.argv[3] === "--json");
-  else if (command === "upgrade") {
-    process.stderr.write(RELEASE ? "jaxon-agents: upgrades are not enabled in this build\n" : "jaxon-agents: SOURCE_MODE\n");
-    process.exitCode = 2;
-  }
-  else if (command === "console" && process.argv.length === 3) await runConsole();
-  else if (command === "status" && process.argv.length === 3) await runStatus();
-  else {
-    process.stderr.write("Usage: jaxon-agents [console|status|--version]\n");
-    process.exitCode = 1;
+  } else {
+    if (RELEASE && command !== "--version" && command !== "version") {
+      const release = RELEASE;
+      const dispose = await storeLock(DATA_ROOT, () => acquireLease(DATA_ROOT, release.id), 120_000);
+      process.once("exit", dispose);
+    }
+    if (!command) await runRelay();
+    else if ((command === "--version" || command === "version") &&
+      (process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === "--json"))) runVersion(process.argv[3] === "--json");
+    else if (command === "upgrade") {
+      if (RELEASE) await upgradeCli(process.argv.slice(3));
+      else {
+        process.stderr.write("jaxon-agents: SOURCE_MODE\n");
+        process.exitCode = 2;
+      }
+    } else if (command === "console" && process.argv.length === 3) await runConsole();
+    else if (command === "status" && process.argv.length === 3) await runStatus();
+    else {
+      process.stderr.write("Usage: jaxon-agents [console|status|--version|upgrade]\n");
+      process.exitCode = 1;
+    }
   }
 } catch (error) {
   process.stderr.write(`jaxon-agents: ${error instanceof Error ? error.message : String(error)}\n`);

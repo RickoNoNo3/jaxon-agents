@@ -87,13 +87,14 @@ async function readBody(request: IncomingMessage): Promise<{ text: string; bytes
 
 export class WebConsole {
   private readonly server: http.Server;
-  private readonly ops: OperationsCore;
+  ops!: OperationsCore;
   private port: number;
 
-  constructor(ops: OperationsCore) {
-    this.ops = ops;
+  constructor(ops?: OperationsCore) {
+    if (ops) this.ops = ops;
     this.port = 7391;
     this.server = http.createServer((request, response) => {
+      if (!this.ops) { sendHtml(response, 503, simplePage("JaXon is starting", "Please retry shortly.")); return; }
       this.handle(request, response).catch((error) => {
         if (response.headersSent) { response.destroy(); return; }
         const status = typeof error?.status === "number" ? error.status : 500;
@@ -211,6 +212,11 @@ export class WebConsole {
 
     try {
       if (pathname === "/") {
+        if (this.ops.admission.closed) {
+          const service = await this.execute("service_status", {});
+          sendHtml(response, 200, dashboardPage({ service, agents: [], sessions: [] }, pages));
+          return;
+        }
         const [service, agentResult, sessionResult] = await Promise.all([
           this.execute("service_status", {}), this.execute("agent_list", {}), this.execute("session_list", {}),
         ]);

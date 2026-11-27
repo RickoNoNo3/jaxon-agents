@@ -26,8 +26,10 @@ export class PiTerminalHost {
   closed = false;
 
   async launch(spec: PiLaunchSpec) {
+    runtimeNode();
     this.client.onclose = () => (this.closed = true);
     await this.client.connect(this.transport);
+    runtimeNode();
     this.ptyId = (await this.call("spawn", { command: spec.piCommand, cwd: spec.cwd, waitMs: 500 })).sessionId;
   }
 

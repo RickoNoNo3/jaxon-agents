@@ -15,7 +15,7 @@ export interface ReleaseMarker {
   node: { exec_path: string; abi: string; stat: NodeStat };
   data_root: string; source: string; verified_at: string;
 }
-export interface Current { release: string; previous: string | null; committed_at: string }
+export interface Current { release: string; previous: string | null; committed_at: string; handoff_id?: string }
 const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const hash = (content: Buffer | string) => createHash("sha256").update(content).digest("hex");
 export const readJson = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -31,14 +31,14 @@ export function diskSchema(dataRoot: string): unknown {
   }
 }
 
-function runtimeValid(meta: any): meta is RuntimeMeta {
+export function runtimeValid(meta: any): meta is RuntimeMeta {
   return typeof meta?.pi === "string" && semverPattern.test(meta.pi) &&
     typeof meta?.pty === "string" && semverPattern.test(meta.pty) &&
     Number.isSafeInteger(meta.protocol) && meta.protocol > 0 && Number.isSafeInteger(meta.state_schema) && meta.state_schema > 0 &&
     typeof meta.resumes_pi === "string" && meta.resumes_pi.length > 0;
 }
 
-function compareVersions(a: string, b: string) {
+export function compareVersions(a: string, b: string) {
   const x = semverPattern.exec(a), y = semverPattern.exec(b);
   if (!x || !y) throw new Error("Invalid release version");
   const compareNumbers = (p: string, q: string) => BigInt(p) < BigInt(q) ? -1 : BigInt(p) > BigInt(q) ? 1 : 0;
@@ -60,7 +60,7 @@ function releaseId(version: string, content: string, abi: string) {
   return `${version}-${content.slice(0, 12)}-linux-${process.arch}-abi${abi}`;
 }
 
-function safeId(id: unknown): id is string {
+export function safeId(id: unknown): id is string {
   return typeof id === "string" && id.length < 200 && /^[0-9][0-9A-Za-z.+-]*-linux-[a-z0-9]+-abi[0-9]+$/.test(id);
 }
 
@@ -163,7 +163,7 @@ export function readCurrent(root: string): { current: Current; marker: ReleaseMa
   } catch { return null; }
 }
 
-function writeCurrent(root: string, current: Current) {
+export function writeCurrent(root: string, current: Current) {
   const runtime = path.join(root, "runtime");
   const temp = path.join(runtime, `.current-${randomUUID()}`);
   try {
@@ -178,7 +178,7 @@ export function nodeStat(executable: string): NodeStat {
   return { dev: String(stat.dev), ino: String(stat.ino), mtime: String(stat.mtimeNs), size: String(stat.size) };
 }
 
-function sameStat(a: NodeStat, b: NodeStat) {
+export function sameStat(a: NodeStat, b: NodeStat) {
   return a.dev === b.dev && a.ino === b.ino && a.mtime === b.mtime && a.size === b.size;
 }
 
@@ -190,6 +190,16 @@ export function checkPinnedNode(pin: ReleaseMarker["node"], previous = pin.stat)
     if (!probe.error && probe.status === 0 && probe.stdout.trim() === pin.abi && sameStat(stat, nodeStat(pin.exec_path))) return stat;
   } catch { /* Drift and removal both fail closed. */ }
   throw new Error("NODE_RUNTIME_CHANGED: the pinned Node is missing or has an incompatible ABI");
+}
+
+export function probeNode(command: string) {
+  const probe = spawnSync(command, ["-p", "JSON.stringify({ abi: process.versions.modules, arch: process.arch, version: process.versions.node })"],
+    { encoding: "utf8", timeout: 5_000, env: { PATH: process.env.PATH } });
+  if (probe.error || probe.status !== 0) throw new Error("NODE_RUNTIME_INCOMPATIBLE: pinned Node probe failed");
+  const node = JSON.parse(probe.stdout);
+  if (typeof node.abi !== "string" || !/^\d+$/.test(node.abi) || node.arch !== process.arch || compareVersions(node.version, "22.19.0") < 0)
+    throw new Error("NODE_RUNTIME_INCOMPATIBLE: unsupported Node");
+  return node.abi as string;
 }
 
 function filesOf(root: string, skipRoot: Set<string>, prefix = ""): string[] {
@@ -265,7 +275,7 @@ function runChild(command: string, args: string[], cwd: string, env: NodeJS.Proc
   });
 }
 
-function setWritable(dir: string, writable: boolean) {
+export function setWritable(dir: string, writable: boolean) {
   const stat = fs.lstatSync(dir);
   if (stat.isSymbolicLink()) return; // dependency bins link to files within node_modules
   if (writable) fs.chmodSync(dir, stat.mode | 0o200);
@@ -274,14 +284,16 @@ function setWritable(dir: string, writable: boolean) {
 }
 
 // Caller holds store + host in Phase A. Later offer staging can reuse this function under store.
-export async function installSelf(root: string, source: string, packageName: string): Promise<ReleaseMarker> {
+export async function installSelf(root: string, source: string, packageName: string,
+  options: { executable?: string; origin?: string;
+    approve?: (meta: { version: string; runtime: RuntimeMeta; content_hash: string }, candidateRoot: string) => void } = {}): Promise<ReleaseMarker> {
   const runtime = path.join(root, "runtime");
   privateDirectory(path.join(runtime, "staging"), true);
   privateDirectory(path.join(runtime, "logs"), true);
   const stage = fs.mkdtempSync(path.join(runtime, "staging/install-"));
   const pkg = path.join(stage, "pkg");
   const deps = path.join(stage, "deps");
-  const executable = process.execPath;
+  const executable = options.executable ?? process.execPath;
   const logPath = path.join(runtime, "logs", `install-${randomUUID()}.log`);
   let log: number | undefined;
   try {
@@ -292,7 +304,9 @@ export async function installSelf(root: string, source: string, packageName: str
       if (error instanceof Error && /^(?:RELEASE_VERIFY_FAILED:|STATE_SCHEMA_UNSUPPORTED$)/.test(error.message)) throw error;
       throw new Error("RELEASE_VERIFY_FAILED: could not read a complete installed package", { cause: error });
     }
-    const abi = process.versions.modules;
+    options.approve?.(meta, pkg);
+    const stat = nodeStat(executable);
+    const abi = probeNode(executable);
     const id = releaseId(meta.version, meta.content_hash, abi);
     const final = path.join(runtime, "releases", id);
     if (pathExists(final)) {
@@ -303,8 +317,7 @@ export async function installSelf(root: string, source: string, packageName: str
       checkPinnedNode(existing.node);
       return existing;
     }
-    const stat = nodeStat(executable);
-    const marker: ReleaseMarker = { ...meta, id, data_root: root, source: "self", verified_at: new Date().toISOString(),
+    const marker: ReleaseMarker = { ...meta, id, data_root: root, source: options.origin ?? "self", verified_at: new Date().toISOString(),
       node: { exec_path: executable, abi, stat } };
     log = fs.openSync(logPath, "wx", 0o600);
     fs.mkdirSync(deps, { mode: 0o700 });
@@ -380,6 +393,11 @@ async function launch() {
   if (process.platform !== "linux" || major < 22 || (major === 22 && minor < 19))
     throw new Error("Linux and Node.js 22.19.0 or newer are required");
   const args = process.argv.slice(2);
+  if (args[0] === "upgrade") {
+    if (args.includes("--restore-state")) throw new Error("STATE_RESTORE_UNAVAILABLE");
+    if (args.includes("--allow-runtime-change")) throw new Error("RUNTIME_MAINTENANCE_UNAVAILABLE");
+    if (args.includes("--repair-node") && !args.includes("--accept-no-rollback")) throw new Error("ROLLBACK_UNAVAILABLE_REQUIRES_CONSENT");
+  }
   const dataRoot = projectPath(path.resolve(process.env.JAXON_HOME ||
     path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share"), "jaxon-agents")));
   const version = (args[0] === "--version" || args[0] === "version") && (args.length === 1 || args.length === 2 && args[1] === "--json");
@@ -397,9 +415,27 @@ async function launch() {
     if (schema !== 1) throw new Error(`STATE_SCHEMA_UNSUPPORTED: data schema ${String(schema)}; code schema 1`);
     validateDataRoot(dataRoot, context.pkg.name, true);
   }
-  const selected = current ?? await bootstrap(dataRoot, context.codeRoot, context.pkg.name);
+  if (!current) await bootstrap(dataRoot, context.codeRoot, context.pkg.name);
+  const unlock = await acquireRootLock(dataRoot, "store", 120_000);
+  const leaseDir = path.join(dataRoot, "runtime/leases");
+  let lease: string | undefined;
+  let selected: NonNullable<ReturnType<typeof readCurrent>>;
+  try {
+    const refreshed = readCurrent(dataRoot);
+    if (!refreshed) throw new Error("RUNTIME_STORE_CORRUPT");
+    selected = refreshed;
+    const proc = fs.readFileSync("/proc/self/stat", "utf8");
+    const starttime = proc.slice(proc.lastIndexOf(")") + 2).split(/\s+/)[19];
+    if (!/^\d+$/.test(starttime ?? "")) throw new Error("Could not establish launcher release lease");
+    privateDirectory(leaseDir, true);
+    const name = path.join(leaseDir, `${process.pid}-${starttime}.json`);
+    fs.writeFileSync(name, JSON.stringify({ release: selected.marker.id, pid: process.pid, starttime }), { flag: "wx", mode: 0o600 });
+    lease = name;
+  } finally { await unlock(); }
+  const cleanupLease = () => { if (lease) fs.rmSync(lease, { force: true }); };
+  process.once("exit", cleanupLease);
   const env: NodeJS.ProcessEnv = { ...process.env, JAXON_RELEASE_ROOT: dataRoot, JAXON_OFFER_NODE: process.execPath };
-  for (const key of ["JAXON_PREFLIGHT", "JAXON_OFFER_PACKAGE", "NODE_OPTIONS", "NODE_PATH"]) delete env[key];
+  for (const key of ["JAXON_PREFLIGHT", "JAXON_DAEMON_PREFLIGHT", "JAXON_HANDOFF_ID", "JAXON_BOOT_ID", "JAXON_OFFER_PACKAGE", "NODE_OPTIONS", "NODE_PATH"]) delete env[key];
   if (compareVersions(context.pkg.version, selected.marker.version) > 0) env.JAXON_OFFER_PACKAGE = context.codeRoot;
   const child = spawn(process.execPath, [path.join(selected.releaseRoot, "dist/index.js"), ...args], { stdio: "inherit", env });
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -411,7 +447,11 @@ async function launch() {
       child.once("exit", (code, signal) => resolve(code ?? (signal ? 128 + os.constants.signals[signal] : 1)));
     });
     process.exitCode = result;
-  } finally { signals.forEach((signal, i) => process.off(signal, handlers[i])); }
+  } finally {
+    signals.forEach((signal, i) => process.off(signal, handlers[i]));
+    cleanupLease();
+    process.off("exit", cleanupLease);
+  }
 }
 
 // Do not await here: the source launcher dynamically imports index, which imports this module.

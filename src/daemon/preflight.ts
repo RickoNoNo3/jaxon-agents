@@ -3,11 +3,12 @@ import { createRequire } from "node:module";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { runtimeBin } from "../environment/runtime-binaries.ts";
-import { CODE_ROOT, PREFLIGHT } from "../root.ts";
+import { CODE_ROOT, PREFLIGHT, RELEASE } from "../root.ts";
 
 export async function preflight() {
-  if (!PREFLIGHT) throw new Error("Preflight must run in a staged release");
+  if (!PREFLIGHT && !(RELEASE && process.env.JAXON_DAEMON_PREFLIGHT === "1")) throw new Error("Preflight requires a staged release or candidate");
   await import("./host.ts"); // Load the production daemon graph without starting it.
+  runtimeBin("interactive-cli-mcp", "interactive-cli-mcp");
   const require = createRequire(path.join(CODE_ROOT, "package.json"));
   if (!require.resolve("node-pty").startsWith(path.join(CODE_ROOT, "node_modules") + path.sep))
     throw new Error("PTY native binding is outside the staged release");

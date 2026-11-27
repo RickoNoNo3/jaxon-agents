@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { STATE } from '../agents/directory-store.ts';
 import { fail } from '../ops/errors.ts';
+import type { ActivityRegistry } from '../daemon/activity.ts';
 import { atomic, json, type Snapshot, type StationRef, type StationStore, type StationVersion } from './station-store.ts';
 
 export const stationRef = ({ station_id, name, revision }: StationRef): StationRef => ({ station_id, name, revision });
@@ -53,7 +54,10 @@ export class StationActivity {
   readonly root: string;
   onChange?: (id: string) => void;
 
-  constructor(store: StationStore, metadata: () => MemberSession[], root = path.join(STATE, 'stations')) {
+  private readonly admission?: ActivityRegistry;
+
+  constructor(store: StationStore, metadata: () => MemberSession[], root = path.join(STATE, 'stations'), admission?: ActivityRegistry) {
+    this.admission = admission;
     this.store = store;
     this.metadata = metadata;
     this.root = root;
@@ -180,8 +184,10 @@ export class StationActivity {
   private reconsider(ref: StationRef) {
     // A projection I/O error must not prevent the supervisor from notifying waiters
     // of a persisted session status or mask a failed admission's original error.
-    try { this.trySwitch(ref); }
+    const done = this.admission?.tryEnter(`station_switch:${ref.station_id}`);
+    try { if (!this.admission || done) this.trySwitch(ref); }
     catch (error) { console.error('Switching Station', ref.station_id, error); }
+    finally { done?.(); }
     this.onChange?.(ref.station_id);
   }
 
