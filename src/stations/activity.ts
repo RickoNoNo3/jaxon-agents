@@ -74,6 +74,7 @@ export class StationActivity {
   members(id: string) { return this.metadata().filter((m) => m.station?.station_id === id && m.status !== 'closed'); }
   activeMembers(id: string) { return this.members(id).filter((m) => activeStates.has(m.status)); }
   private admitting(id: string) { return [...this.admissions].filter((m) => m.station?.station_id === id); }
+  private renewing(id: string) { return this.admitting(id).some((member) => member.renewal); }
   inUse(id: string) {
     const members = this.members(id);
     const seen = new Set(members.map((m) => m.session_id));
@@ -195,7 +196,7 @@ export class StationActivity {
   }
 
   statusChanged(ref: StationRef, before: string, after: string) {
-    if (activeStates.has(before) && !activeStates.has(after) && !this.activeMembers(ref.station_id).length) {
+    if (activeStates.has(before) && !activeStates.has(after) && !this.activeMembers(ref.station_id).length && !this.renewing(ref.station_id)) {
       this.snapshots.delete(ref.station_id);
       this.delivery.delete(ref.station_id);
       this.discard(this.activeDir(ref.station_id), true);
@@ -215,7 +216,7 @@ export class StationActivity {
   }
 
   private frozenState(ref: StationRef) {
-    return this.activeMembers(ref.station_id).length ? this.activeSnapshot(ref) : undefined;
+    return this.activeMembers(ref.station_id).length || this.renewing(ref.station_id) ? this.activeSnapshot(ref) : undefined;
   }
   frozen(ref: StationRef) { return this.frozenState(ref)?.snapshot; }
   effective(ref: StationRef) { return this.frozen(ref) ?? this.store.snapshot(this.currentVersion(ref)); }
@@ -231,7 +232,7 @@ export class StationActivity {
 
     const blockers = new Map<string, StationPending['blocked_by'][number]>();
     for (const { session_id, agent, status, renewal } of this.admitting(s.station_id))
-      if (!renewal) blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
+      if (!renewal || join.length > 0 || leave.length > 0) blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
     for (const { session_id, agent, status } of this.members(s.station_id)) {
       if (busyStates.has(status)) blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
       else if (!blockers.has(session_id) && !next.has(agent) && old.has(agent))
