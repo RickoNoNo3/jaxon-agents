@@ -1,3 +1,5 @@
+export const JAXON_LOGO_URL = "/assets/jaxon-logo.svg";
+
 export const STYLE_CSS = String.raw`
 :root{color-scheme:dark;--bg:#0d1117;--panel:#151b23;--panel2:#1c2430;--text:#e6edf3;--muted:#9aa7b5;--line:#303a46;--accent:#6ca8ff;--green:#4ec98b;--red:#ff7b72;--yellow:#e3b341;font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}.topbar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:2rem;padding:.8rem max(1rem,calc((100vw - 1440px)/2));background:#0d1117ee;border-bottom:1px solid var(--line);backdrop-filter:blur(10px)}.brand{font-weight:750;color:var(--text);white-space:nowrap}.topbar nav{display:flex;gap:1.2rem;flex-wrap:wrap}main{max-width:1440px;margin:0 auto;padding:1.5rem}main.login{max-width:720px;padding-top:12vh}footer{max-width:1440px;margin:2rem auto;padding:1rem;color:var(--muted);border-top:1px solid var(--line)}h1{font-size:1.8rem;line-height:1.2;margin:.2rem 0}h2{font-size:1.2rem;margin:.2rem 0 1rem}h3{font-size:1rem;margin:.3rem 0}p{margin:.5rem 0}.page-heading,.section-heading{display:flex;justify-content:space-between;align-items:center;gap:1rem}.page-heading{margin-bottom:1.2rem}.page-heading p,.muted,small{color:var(--muted)}section{margin:1.5rem 0}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:1.1rem;margin:1rem 0}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.cards.three{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}.cards.two{grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}.banner{padding:1rem;border:1px solid var(--yellow);border-radius:8px;background:#e3b34112}.banner.error,.error{border-color:var(--red)}.warning{color:#f0d79a}.badge{display:inline-block;padding:.18rem .5rem;border-radius:999px;background:#303a46;color:var(--text);font-size:.78rem;font-weight:650;white-space:nowrap}.badge.ready,.badge.active,.badge.succeeded,.badge.fulfilled,.badge.completed{background:#174d35;color:#8ff0bc}.badge.open,.badge.running,.badge.starting,.badge.testing,.badge.waiting_input{background:#204779;color:#acd0ff}.badge.expired,.badge.failed,.badge.test_failed,.badge.degraded,.badge.cancelled{background:#5b2528;color:#ffb3ad}.badge.idle,.badge.dismissed,.badge.dormant{background:#3c3420;color:#eed493}dl.details{display:grid;grid-template-columns:minmax(110px,max-content) 1fr;gap:.4rem 1rem}dl.details dt{color:var(--muted)}dl.details dd{margin:0;min-width:0;overflow-wrap:anywhere}code,pre,textarea,input,select{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}code{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0b1016;border:1px solid var(--line);padding:.75rem;border-radius:6px;max-height:36rem;overflow:auto}form{margin:.65rem 0}label{display:block;margin:.6rem 0;color:var(--muted)}input,textarea,select{display:block;width:100%;margin-top:.25rem;background:#0b1016;border:1px solid #3a4654;border-radius:6px;color:var(--text);padding:.55rem .65rem}input[type=checkbox]{display:inline-block;width:auto;margin-right:.4rem}input[readonly]{opacity:.75}textarea{resize:vertical;min-height:5rem}button{border:1px solid #3478c9;background:#2764aa;color:white;border-radius:6px;padding:.5rem .8rem;cursor:pointer;font-weight:600}button:hover{filter:brightness(1.15)}button:disabled{opacity:.55;cursor:wait}button.secondary{background:#252f3b;border-color:#4a5868}button.danger{background:#702e32;border-color:#a7464b}.actions{display:flex;gap:.45rem;align-items:flex-start;flex-wrap:wrap}.actions form{margin:.2rem 0}.inline-form{display:flex;align-items:end;gap:.6rem;flex-wrap:wrap}.inline-form label{margin:0}.grid-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.2rem 1rem}.grid-form button{align-self:end;justify-self:start}.filters{display:flex;align-items:end;gap:.8rem;flex-wrap:wrap;background:var(--panel);padding:.8rem;border-radius:8px}.filters label{min-width:160px;margin:0}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:8px}table{width:100%;border-collapse:collapse;background:var(--panel)}th,td{text-align:left;vertical-align:top;padding:.65rem;border-bottom:1px solid var(--line)}th{color:var(--muted);font-size:.82rem;background:var(--panel2)}tr:last-child td{border-bottom:0}.empty{color:var(--muted);font-style:italic}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1rem}.stats div{background:var(--panel);border:1px solid var(--line);padding:1rem;border-radius:8px}.stats strong,.stats span{display:block}.stats strong{font-size:1.7rem}.stats span{color:var(--muted)}.danger-zone{border-color:#643237}.toast{position:fixed;right:1rem;bottom:1rem;z-index:10;max-width:480px;background:#243143;border:1px solid var(--accent);border-radius:8px;padding:.8rem 1rem;box-shadow:0 8px 30px #0008;white-space:pre-wrap}.toast.error{background:#482429;border-color:var(--red)}details{margin:.5rem 0}summary{cursor:pointer}summary h2{display:inline}.file pre{font-size:.82rem}.message{max-width:1100px;margin:1rem 0;padding:1rem;background:var(--panel);border:1px solid var(--line);border-radius:9px}.message.user{border-left:3px solid var(--accent)}.message.assistant{border-left:3px solid var(--green)}.message>header{display:flex;justify-content:space-between;gap:1rem}.message-text{background:transparent;border:0;padding:.2rem;max-height:none}.message img{display:block;max-width:min(100%,900px);max-height:700px;border-radius:6px}.message figcaption{color:var(--muted);font-size:.8rem}.terminal{background:#05080b;color:#b8f3cc;min-height:8rem;max-height:34rem;white-space:pre-wrap}.usage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem}.flow-events{padding-left:1.5rem}.flow-events li{margin:.8rem 0;padding-left:.3rem}.flow-events time{display:block;color:var(--muted);font-size:.8rem}.device-code{font-size:1.5rem;color:#ffe29a}.auth-link{font-size:1.1rem;font-weight:700}.secret-input{-webkit-text-security:disc}.flow-prompt{border-top:1px solid var(--line);padding-top:.7rem}@media(max-width:700px){main{padding:1rem}.topbar{align-items:flex-start;gap:.6rem;flex-direction:column}.topbar nav{gap:.8rem}.cards.two,.cards.three{grid-template-columns:1fr}dl.details{grid-template-columns:1fr}dl.details dd{margin-bottom:.5rem}.page-heading{align-items:flex-start}.table-wrap{font-size:.85rem}}
 
@@ -15,7 +17,7 @@ body { min-height: 100vh; }
   background: #121b24; border-right: 1px solid var(--line); padding: 1.8rem 1rem; overflow-y: auto;
 }
 .rail .brand { display: flex; align-items: center; gap: .65rem; padding: 0 .45rem; letter-spacing: -.025em; }
-.brand-mark { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 9px; color: #11251f; background: var(--accent); font: 750 1.1rem/1 system-ui; }
+.brand-mark { flex: none; }
 .rail nav { display: grid; gap: .3rem; margin-top: 2.65rem; }
 .rail nav a { border-radius: 7px; padding: .64rem .9rem; font-size: .94rem; font-weight: 550; color: var(--muted); }
 .rail nav a:hover { background: #202c37; color: var(--text); text-decoration: none; }
@@ -120,8 +122,37 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 .session-bar { justify-content: space-between; border-block: 1px solid var(--line); padding: .4rem 0; }
 #pending-prompt { border-left: 3px solid var(--accent); }
 #compose { scroll-margin-top: 1rem; }
-.message { padding: 1rem 1.2rem; }
-.message-text { font-family: inherit; line-height: 1.65; }
+#conversation { margin-block: 1.25rem; }
+#conversation .section-heading { min-height: 36px; }
+#session-scroll { display: flex; flex-direction: column; height: clamp(17rem, 60vh, 44rem); overflow-y: auto;
+  overflow-anchor: none; scrollbar-gutter: stable; overscroll-behavior-y: contain;
+  padding: .85rem; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+#session-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#session-older { align-self: center; flex-shrink: 0; margin-bottom: .75rem; white-space: nowrap; }
+#session-older[aria-disabled="true"] { opacity: .55; cursor: wait; }
+#session-history { display: flex; flex-direction: column; flex-shrink: 0; gap: .65rem; margin-top: auto; }
+#session-history-empty { text-align: center; }
+#session-history .message { align-self: start; max-width: min(92%, 52rem); margin: 0; padding: .7rem .95rem;
+  border: 1px solid var(--line); border-radius: 12px 12px 12px 4px; background: var(--panel2); overflow-wrap: anywhere; }
+#session-history [data-role="user"] { align-self: end; border-color: #466f65; border-radius: 12px 12px 4px 12px; background: #233b3a; }
+#session-history .message:not([data-role="user"], [data-role="assistant"]) { align-self: center; width: 100%; border-radius: 8px; }
+#session-history .message header { flex-wrap: wrap; align-items: baseline; gap: .2rem .65rem; margin-bottom: .35rem; }
+#session-history .message pre { margin: .25rem 0; }
+#session-history .message-text { padding: 0; border: 0; background: transparent; font-family: inherit; line-height: 1.6; white-space: pre-wrap; }
+#session-history figure { margin: .65rem 0; }
+.tool-call, .tool-result { margin: .35rem 0; border: 1px solid var(--line); border-radius: 7px; background: #131c24; }
+.tool-call > summary, .tool-result > summary { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); align-items: baseline; gap: .3rem .75rem; padding: .55rem .65rem; }
+.tool-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
+.tool-summary { min-width: 0; color: var(--muted); font-size: .82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-status { color: var(--muted); font-size: .72rem; font-weight: 600; }
+.tool-status.completed { color: #8ff0bc; }
+.tool-status.failed { color: #ffb3ad; }
+.tool-call > pre, .tool-detail { margin: 0 .55rem .55rem; }
+.tool-output { max-height: 22rem; overflow: auto; font-size: .82rem; line-height: 1.5; }
+.key-hint { color: var(--muted); font-size: .78rem; font-weight: 400; }
+/* Keep the same geometry before and after a lazy artifact preview loads. */
+#session-history figure > a { display: block; width: min(52vw, 30rem); max-width: 100%; height: clamp(8rem, 32vh, 20rem); background: var(--panel); }
+#session-history img { display: block; width: 100%; height: 100%; max-height: none; object-fit: contain; }
 .banner.error { color: #ffb5ad; }
 [data-page="usage"] {
   --usage-input: #5495db; --usage-write: #ab89df; --usage-read: #49ac92; --usage-output: #d69c54;
@@ -304,10 +335,29 @@ select:disabled { cursor: default; }
 .jaxon-scroll { flex:1; overflow:auto; overscroll-behavior:contain; padding:1rem; min-height:0; }
 .jaxon-bubble { margin:0 1.4rem .8rem 0; padding:.7rem .85rem; border:1px solid var(--line); border-radius:.8rem .8rem .8rem .2rem; background:#1d2933; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.5; }
 .jaxon-bubble.user { margin:0 0 .8rem 1.4rem; background:#20362f; border-color:#355749; border-radius:.8rem .8rem .2rem .8rem; }
-.jaxon-bubble strong { display:block; color:var(--accent); font-size:.75rem; margin-bottom:.25rem; }
+.jaxon-bubble.assistant { white-space:normal; }
+.jaxon-bubble > strong { display:block; color:var(--accent); font-size:.75rem; margin-bottom:.25rem; }
+.jaxon-markdown > :first-child { margin-top:0; }
+.jaxon-markdown > :last-child { margin-bottom:0; }
+.jaxon-markdown p { margin:.55rem 0; }
+.jaxon-markdown :is(h1,h2,h3,h4,h5,h6) { margin:.85rem 0 .4rem; font-size:1rem; line-height:1.35; }
+.jaxon-markdown :is(ul,ol,blockquote) { margin:.55rem 0; padding-left:1.35rem; }
+.jaxon-markdown blockquote { border-left:3px solid #507f73; color:#c8d5df; }
+.jaxon-markdown pre { max-height:15rem; margin:.55rem 0; padding:.6rem; font-size:.8rem; }
+.jaxon-markdown code { font-size:.88em; }
+.jaxon-markdown table { display:block; max-width:100%; overflow-x:auto; margin:.55rem 0; font-size:.82rem; }
+.jaxon-markdown th, .jaxon-markdown td { padding:.35rem .5rem; }
+.jaxon-tool { margin:0 0 .65rem; border:1px solid var(--line); border-radius:.65rem; background:#141e27; overflow:hidden; }
+.jaxon-tool > summary { padding:.55rem .65rem; }
+.jaxon-tool .tool-heading { margin-bottom:.2rem; }
+.jaxon-tool .tool-summary { display:block; padding-left:1.1rem; }
+.jaxon-tool .tool-detail, .jaxon-tool > pre { margin:0 .55rem .55rem; }
+.jaxon-tool .tool-output { max-height:14rem; font-size:.78rem; }
+.jaxon-tool .tool-arguments-label { margin:.35rem 0; color:var(--muted); font-size:.75rem; }
 #jaxon-chat { border-top:1px solid var(--line); padding:.8rem; margin:0; }
 #jaxon-chat textarea { width:100%; min-height:3.6rem; max-height:8rem; margin:0; resize:vertical; font:inherit; }
-.jaxon-actions { justify-content:flex-end; margin-top:.4rem; }.jaxon-actions button { padding:.35rem .85rem; }
+.jaxon-actions { justify-content:flex-end; flex-wrap:wrap; margin-top:.4rem; }.jaxon-actions button { padding:.35rem .85rem; }
+.jaxon-actions .key-hint { margin-right:auto; }
 #jaxon-error { margin:.4rem .85rem; color:#ffb6ae; max-height:5rem; overflow:auto; }
 #jaxon-question { padding:.7rem; border:1px solid var(--accent); border-radius:.6rem; }
 #jaxon-question pre { max-height:9rem; }
@@ -534,6 +584,15 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
   showProviderFields();
   window.addEventListener("pageshow", showProviderFields);
 }
+for (const input of document.querySelectorAll('#jaxon-chat textarea[name="text"], form[data-op="session_send"] textarea[name="prompt"]')) {
+  input.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    const submit = input.form.querySelector('button[type="submit"]');
+    if (submit && !submit.disabled) input.form.requestSubmit(submit);
+  });
+}
+
 document.addEventListener("submit", async event => {
   const form = event.target.closest("form[data-op]");
   if (!form) return;
@@ -849,13 +908,137 @@ function renderUsage(usage) {
 if (document.body.dataset.page === "session") {
   const root = document.getElementById("session-root");
   const id = root.dataset.sessionId;
+  const url = "/sessions/" + encodeURIComponent(id);
+  const conversation = document.getElementById("conversation");
+  const scroll = document.getElementById("session-scroll");
+  const history = document.getElementById("session-history");
+  const emptyHistory = document.getElementById("session-history-empty");
+  const older = document.getElementById("session-older");
+  const latest = document.getElementById("session-latest");
+  let cursor = conversation.dataset.cursor;
+  let before = conversation.dataset.before;
+  let generation = 0;
+  let loadingOlder = false;
   let running = false;
-  const poll = async () => {
-    if (running) return; running = true;
+  let refreshQueued = false;
+  let lastScrollTop = scroll.scrollTop;
+  const atLatest = () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 2;
+  const relativeTop = node => node.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+  const updateLatestButton = () => { latest.hidden = atLatest(); };
+  const recordScrollPosition = () => {
+    lastScrollTop = scroll.scrollTop;
+    updateLatestButton();
+  };
+  const jumpToLatest = () => {
+    scroll.scrollTop = scroll.scrollHeight;
+    recordScrollPosition();
+  };
+  const updateOlderButton = () => {
+    if (!before && document.activeElement === older) scroll.focus({preventScroll:true});
+    older.hidden = !before;
+    older.setAttribute("aria-disabled", String(loadingOlder || !cursor));
+    older.textContent = !cursor ? "Refreshing history…" : loadingOlder ? "Loading earlier messages…" : "Load earlier messages";
+  };
+  jumpToLatest();
+  latest.onclick = () => { scroll.focus({preventScroll:true}); jumpToLatest(); };
+  older.onclick = () => { void loadOlder(); };
+  scroll.addEventListener("scroll", () => {
+    const top = scroll.scrollTop;
+    const movedUp = top < lastScrollTop;
+    recordScrollPosition();
+    if (movedUp && top <= 40) void loadOlder();
+  }, {passive:true});
+  // At the very top (or when everything fits) an upward wheel does not emit a scroll event.
+  scroll.addEventListener("wheel", event => {
+    if (!event.ctrlKey && event.deltaY < 0 && scroll.scrollTop <= 0) void loadOlder();
+  }, {passive:true});
+
+  async function loadOlder() {
+    if (!before || !cursor || loadingOlder) return;
+    const version = generation;
+    loadingOlder = true;
+    updateOlderButton();
     try {
-      const response = await fetch("/sessions/" + encodeURIComponent(id) + "/live" + window.location.search);
+      const response = await fetch(url + "/history?" + new URLSearchParams({before}));
+      if (!response.ok) throw new Error("Could not load earlier messages (" + response.status + ")");
+      const page = await response.json();
+      if (version !== generation) return;
+      if (page.reset) {
+        // This anchor is no longer on the current branch. Invalidate any in-flight delta.
+        generation++;
+        cursor = "";
+        if (running) refreshQueued = true;
+        else void poll();
+        return;
+      }
+      // Measure after the fetch, so scrolling or live appends during the request are respected.
+      const anchor = history.firstElementChild;
+      const top = anchor ? relativeTop(anchor) : 0;
+      history.prepend(fragment(page.conversation));
+      before = page.before;
+      older.hidden = !before;
+      if (anchor) scroll.scrollTop += relativeTop(anchor) - top;
+      if (document.activeElement === older) scroll.focus({preventScroll:true});
+      recordScrollPosition();
+    } catch (e) {
+      if (version === generation) toast(e.message, true);
+    } finally {
+      loadingOlder = false;
+      updateOlderButton();
+    }
+  }
+
+  function replaceConversation(read, messages, followLatest) {
+    const next = fragment(messages);
+    let anchor, top;
+    if (!followLatest) {
+      const byId = new Map(Array.from(next.children, node => [node.dataset.entryId, node]));
+      const bounds = scroll.getBoundingClientRect();
+      for (const node of history.children) {
+        if (!byId.has(node.dataset.entryId)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.top >= bounds.bottom) break;
+        if (rect.bottom <= bounds.top) continue;
+        anchor = byId.get(node.dataset.entryId);
+        top = rect.top - bounds.top;
+        break;
+      }
+    }
+    generation++;
+    before = read.history_before;
+    history.replaceChildren(next);
+    emptyHistory.hidden = Boolean(history.firstElementChild);
+    updateOlderButton();
+    if (anchor) {
+      scroll.scrollTop += relativeTop(anchor) - top;
+      recordScrollPosition();
+    } else {
+      jumpToLatest();
+      if (!followLatest) toast("The conversation changed. Showing the latest messages.");
+    }
+  }
+
+  async function poll() {
+    if (running) return;
+    running = true;
+    const requestedCursor = cursor;
+    const version = generation;
+    try {
+      const query = requestedCursor ? "?" + new URLSearchParams({after:requestedCursor}) : "";
+      const response = await fetch(url + "/live" + query);
       if (!response.ok) throw new Error("Could not load session (" + response.status + ")");
-      const { read, screen, conversation } = await response.json();
+      const { read, screen, conversation: messages } = await response.json();
+      if (version !== generation) return;
+      // Don't rely on a scroll event having fired before this response; inspect the viewport now.
+      const followLatest = atLatest();
+      cursor = read.cursor;
+      if (!requestedCursor || read.history_reset) replaceConversation(read, messages, followLatest);
+      else if (messages) {
+        history.append(fragment(messages));
+        emptyHistory.hidden = true;
+        if (followLatest) jumpToLatest();
+        else updateLatestButton();
+      }
       const status = document.getElementById("session-status"); status.replaceChildren(badgeNode(read.status));
       const text = (elementId, value) => { const node = document.getElementById(elementId); if (node) node.textContent = value ?? "—"; };
       text("session-turn", read.turn_id); text("session-outcome", read.last_turn_outcome); text("session-leaf", read.leaf_id);
@@ -867,16 +1050,203 @@ if (document.body.dataset.page === "session") {
         pendingPanel.hidden = !read.pending_request;
         renderPending(read.pending_request, id, document.getElementById("pending-body"));
       }
-      replaceLiveRegion(document.getElementById("session-history"), conversation);
       document.getElementById("terminal-screen").textContent = screen.screen || read.screen || "";
       text("terminal-alive", screen.alive ? "Process alive" : "No live process");
       renderUsage(read.usage);
     } catch (e) { toast("Session refresh: " + e.message, true); }
-    finally { running = false; }
-  };
+    finally {
+      running = false;
+      if (refreshQueued) { refreshQueued = false; void poll(); }
+    }
+  }
   setInterval(poll, 2000);
   document.addEventListener("console-operation", event => { if (["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation)) poll(); });
 }
+function markdownHref(value) {
+  try {
+    const url = new URL(value, window.location.origin);
+    return ["http:", "https:", "mailto:"].includes(url.protocol) ? value : "";
+  } catch { return ""; }
+}
+
+function appendMarkdownInline(target, text) {
+  const tokens = /(\x60+)([\s\S]+?)\1|\[([^\]]+)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*\n]+)\*|_([^_\n]+)_/g;
+  let offset = 0;
+  for (let match; (match = tokens.exec(text));) {
+    if (match.index > offset) target.append(document.createTextNode(text.slice(offset, match.index)));
+    if (match[1]) {
+      target.append(el("code", {text:match[2]}));
+    } else if (match[3]) {
+      const href = markdownHref(match[4]);
+      if (!href) {
+        target.append(document.createTextNode(match[0]));
+      } else {
+        const link = el("a", {attrs:{href, ...( /^https?:\/\//i.test(href) ? {target:"_blank", rel:"noopener noreferrer"} : {})}});
+        appendMarkdownInline(link, match[3]);
+        target.append(link);
+      }
+    } else if (match[5] || match[6]) {
+      const strong = el("strong"); appendMarkdownInline(strong, match[5] || match[6]); target.append(strong);
+    } else if (match[7]) {
+      const del = el("del"); appendMarkdownInline(del, match[7]); target.append(del);
+    } else {
+      const emphasis = el("em"); appendMarkdownInline(emphasis, match[8] || match[9]); target.append(emphasis);
+    }
+    offset = tokens.lastIndex;
+  }
+  if (offset < text.length) target.append(document.createTextNode(text.slice(offset)));
+}
+
+function markdownCells(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(cell => cell.trim().replace(/\\\|/g, "|"));
+}
+
+function markdownTable(lines, index) {
+  if (index + 1 >= lines.length || !lines[index].includes("|")) return null;
+  const headers = markdownCells(lines[index]);
+  const separators = markdownCells(lines[index + 1]);
+  if (!headers.length || headers.length !== separators.length || !separators.every(cell => /^:?-{3,}:?$/.test(cell))) return null;
+  return {headers, separators};
+}
+
+function renderMarkdown(text) {
+  const output = document.createDocumentFragment();
+  const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+  const startsBlock = index => {
+    const line = lines[index] || "";
+    return !line.trim() || /^\s*\x60{3}/.test(line) || /^\s{0,3}#{1,6}\s+/.test(line) ||
+      /^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s?)/.test(line) || /^\s*(?:\*{3,}|-{3,}|_{3,})\s*$/.test(line) || Boolean(markdownTable(lines, index));
+  };
+  for (let i = 0; i < lines.length;) {
+    if (!lines[i].trim()) { i++; continue; }
+    const fence = lines[i].match(/^\s*\x60{3}([^\s\x60]*)\s*$/);
+    if (fence) {
+      const code = [];
+      i++;
+      while (i < lines.length && !/^\s*\x60{3}\s*$/.test(lines[i])) code.push(lines[i++]);
+      if (i < lines.length) i++;
+      const codeNode = el("code", {text:code.join("\n") + (code.length ? "\n" : "")});
+      if (fence[1]) codeNode.className = "language-" + fence[1].replace(/[^a-z0-9_-]/gi, "");
+      output.append(el("pre", {}, [codeNode]));
+      continue;
+    }
+    const heading = lines[i].match(/^\s{0,3}(#{1,6})\s+(.+)$/);
+    if (heading) {
+      const node = el("h" + heading[1].length);
+      appendMarkdownInline(node, heading[2].replace(/\s+#+\s*$/, ""));
+      output.append(node); i++; continue;
+    }
+    if (/^\s*(?:\*{3,}|-{3,}|_{3,})\s*$/.test(lines[i])) { output.append(el("hr")); i++; continue; }
+    const table = markdownTable(lines, i);
+    if (table) {
+      const node = el("table");
+      const head = el("tr");
+      for (const value of table.headers) { const cell = el("th"); appendMarkdownInline(cell, value); head.append(cell); }
+      node.append(el("thead", {}, [head]));
+      const body = el("tbody");
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        const values = markdownCells(lines[i++]);
+        const row = el("tr");
+        for (let column = 0; column < table.headers.length; column++) {
+          const cell = el("td"); appendMarkdownInline(cell, values[column] || ""); row.append(cell);
+        }
+        body.append(row);
+      }
+      node.append(body); output.append(node); continue;
+    }
+    const list = lines[i].match(/^\s*([-*+]|\d+[.)])\s+(.+)$/);
+    if (list) {
+      const ordered = /^\d/.test(list[1]);
+      const node = el(ordered ? "ol" : "ul");
+      if (ordered && !/^1[.)]$/.test(list[1])) node.start = Number.parseInt(list[1], 10);
+      while (i < lines.length) {
+        const item = lines[i].match(/^\s*([-*+]|\d+[.)])\s+(.+)$/);
+        if (!item || /^\d/.test(item[1]) !== ordered) break;
+        const row = el("li"); appendMarkdownInline(row, item[2]); node.append(row); i++;
+      }
+      output.append(node); continue;
+    }
+    if (/^\s*>\s?/.test(lines[i])) {
+      const quote = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) quote.push(lines[i++].replace(/^\s*>\s?/, ""));
+      const node = el("blockquote"); node.append(renderMarkdown(quote.join("\n"))); output.append(node); continue;
+    }
+    const paragraph = [lines[i++]];
+    while (i < lines.length && !startsBlock(i)) paragraph.push(lines[i++]);
+    const node = el("p"); appendMarkdownInline(node, paragraph.join("\n")); output.append(node);
+  }
+  return output;
+}
+
+function chatToolSummary(args) {
+  if (!args || typeof args !== "object") return String(args ?? "").replace(/\s+/g, " ").trim().slice(0, 150);
+  let value = args.path || args.command || args.code || (args.pattern ? args.pattern + (args.path ? " · " + args.path : "") : "");
+  if (!value) { try { value = JSON.stringify(args); } catch { value = "Arguments available"; } }
+  const summary = String(value).replace(/\s+/g, " ").trim();
+  return summary.length > 150 ? summary.slice(0, 149) + "…" : summary;
+}
+
+function chatResultText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const text = content.filter(part => part?.type === "text").map(part => part.text).join("\n");
+    if (text) return text;
+  }
+  if (content === undefined) return "";
+  try { return JSON.stringify(content, null, 2); } catch { return String(content); }
+}
+
+function chatRows(history, sessionStatus) {
+  const rows = [], calls = new Map();
+  const addText = (role, text, id) => { if (text) rows.push({kind:"message", role, text, id}); };
+  for (const entry of history) {
+    if (entry.role === "user" || entry.role === "assistant") {
+      if (typeof entry.content === "string") addText(entry.role, entry.content, entry.id);
+      else if (Array.isArray(entry.content)) {
+        let text = [];
+        const flush = () => { if (text.length) addText(entry.role, text.join("\n"), entry.id); text = []; };
+        for (const part of entry.content) {
+          if (part?.type === "text") text.push(part.text);
+          else if (part?.type === "toolCall") {
+            flush();
+            const row = {kind:"tool", id:part.id || entry.id, name:part.name || "tool", args:part.arguments,
+              argsSummary:chatToolSummary(part.arguments), done:false, result:"", failed:false};
+            rows.push(row); if (part.id) calls.set(part.id, row);
+          }
+        }
+        flush();
+      }
+    } else if (entry.role === "toolResult") {
+      const result = chatResultText(entry.content);
+      let row = calls.get(entry.tool_call_id);
+      if (!row) {
+        row = {kind:"tool", id:entry.tool_call_id || entry.id, name:entry.tool_name || "tool", args:undefined, argsSummary:"", done:false};
+        rows.push(row);
+      }
+      row.done = true; row.result = result; row.failed = Boolean(entry.is_error);
+    }
+  }
+  const active = ["starting", "running", "waiting_input", "stopping"].includes(sessionStatus);
+  for (const row of rows) if (row.kind === "tool" && !row.done) row.running = active;
+  return rows;
+}
+
+function chatToolNode(row, open) {
+  const status = row.done ? (row.failed ? "Failed" : "Completed") : (row.running ? "Running" : "Stopped");
+  const node = el("details", {className:"jaxon-tool", attrs:{"data-tool-id":row.id}});
+  node.open = open;
+  const heading = el("span", {className:"tool-heading"}, [
+    el("code", {text:row.name}), el("span", {className:"tool-status " + status.toLowerCase(), text:status})
+  ]);
+  const resultSummary = (row.done ? row.result : row.argsSummary).replace(/\s+/g, " ").trim();
+  const summary = el("summary", {}, [heading, el("span", {className:"tool-summary", text:resultSummary ? (resultSummary.length > 150 ? resultSummary.slice(0, 149) + "…" : resultSummary) : (row.done ? "Result available" : "Waiting for a result")})]);
+  node.append(summary);
+  if (row.args !== undefined) node.append(el("p", {className:"tool-arguments-label", text:"Arguments"}), el("pre", {className:"tool-output", text:JSON.stringify(row.args, null, 2)}));
+  if (row.done) node.append(el("p", {className:"tool-arguments-label", text:"Result"}), el("pre", {className:"tool-output", text:row.result || "(empty result)"}));
+  return node;
+}
+
 function mountJaXonChat() {
   const byId = id => document.getElementById(id);
   const panel = byId("jaxon-panel"), launch = byId("jaxon-launch"), form = byId("jaxon-chat");
@@ -914,17 +1284,22 @@ function mountJaXonChat() {
     snapshot = read;
     const labels = {starting:"Starting…", running:"Working…", stopping:"Stopping…", waiting_input:"Waiting for your reply", idle:"Ready", dormant:"Sleeping · send to resume", closed:"Closed", failed:"Turn failed"};
     status.textContent = labels[read.status] || read.status;
-    const rows = (read.history || []).filter(e => e.role === "user" || e.role === "assistant").map(e => {
-      const text = typeof e.content === "string" ? e.content : (Array.isArray(e.content) ? e.content.filter(p => p.type === "text").map(p => p.text).join("\n") : "");
-      return [e.role, text];
-    }).filter(row => row[1]);
+    const rows = chatRows(read.history || [], read.status);
     const signature = JSON.stringify(rows);
     if (signature !== historyKey) {
       const scroll = messages.parentElement;
       const atEnd = historyKey === undefined || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
-      messages.replaceChildren(...rows.map(([role, text]) => el("div", {className:"jaxon-bubble " + role}, [
-        el("strong", {text:role === "assistant" ? "JaXon" : "You"}), document.createTextNode(text)
-      ])));
+      const openTools = new Set([...messages.querySelectorAll(".jaxon-tool[open]")].map(node => node.dataset.toolId));
+      const nodes = rows.map(row => {
+        if (row.kind === "tool") return chatToolNode(row, openTools.has(row.id));
+        const bubble = el("div", {className:"jaxon-bubble " + row.role});
+        bubble.append(el("strong", {text:row.role === "assistant" ? "JaXon" : "You"}));
+        if (row.role === "assistant") {
+          const content = el("div", {className:"jaxon-markdown"}); content.append(renderMarkdown(row.text)); bubble.append(content);
+        } else bubble.append(document.createTextNode(row.text));
+        return bubble;
+      });
+      messages.replaceChildren(...nodes);
       historyKey = signature;
       if (atEnd) scroll.scrollTop = scroll.scrollHeight;
     }

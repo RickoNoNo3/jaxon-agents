@@ -5,7 +5,7 @@ import * as http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { OperationsCore } from "../ops/core.ts";
 import { errorData } from "../ops/errors.ts";
-import { APP_JS, STYLE_CSS } from "./assets.ts";
+import { APP_JS, JAXON_LOGO_URL, STYLE_CSS } from "./assets.ts";
 import {
   agentDetailPage, agentResourceRegions, agentsPage, connectionsPage, dashboardContent, dashboardPage, flowLiveRegions, flowPage, layout,
   sessionDetailPage, sessionHistoryContent, sessionsPage, simplePage,
@@ -88,10 +88,13 @@ async function readBody(request: IncomingMessage): Promise<{ text: string; bytes
 export class WebConsole {
   private readonly server: http.Server;
   private readonly ops: OperationsCore;
+  private readonly logo: string;
   private port: number;
 
   constructor(ops: OperationsCore) {
     this.ops = ops;
+    // Keep the served asset with this release while a new dist is staged and published.
+    this.logo = fs.readFileSync(new URL("./jaxon-logo.svg", import.meta.url), "utf8");
     this.port = 7391;
     this.server = http.createServer((request, response) => {
       this.handle(request, response).catch((error) => {
@@ -171,6 +174,10 @@ export class WebConsole {
     }
     if (method === "GET" && pathname === "/assets/app.js") {
       send(response, 200, APP_JS, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "private, max-age=60" });
+      return;
+    }
+    if (method === "GET" && pathname === JAXON_LOGO_URL) {
+      send(response, 200, this.logo, { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "private, max-age=60" });
       return;
     }
     if (method === "GET" && pathname === "/favicon.ico") { send(response, 204); return; }
@@ -286,18 +293,30 @@ export class WebConsole {
         sendHtml(response, 200, sessionsPage(sessionResult?.sessions ?? [], agentResult?.agents ?? [], pages, filters, view, historyAgents));
         return;
       }
-      const sessionMatch = pathname.match(/^\/sessions\/([^/]+)(\/live)?$/);
+      const sessionMatch = pathname.match(/^\/sessions\/([^/]+)(?:\/(live|history))?$/);
       if (sessionMatch) {
         const id = decodeSegment(sessionMatch[1]!);
+        const view = sessionMatch[2];
+        if (view === "history") {
+          const before = url.searchParams.get("before");
+          if (!before) {
+            sendJson(response, 400, { error: { code: "INVALID_PARAMS", message: "A history anchor is required." } });
+            return;
+          }
+          const { history, history_before, history_reset } = sanitize(this.ops.consoleSessionHistoryBefore(id, before));
+          sendJson(response, 200, { conversation: sessionHistoryContent(id, history), before: history_before, reset: history_reset });
+          return;
+        }
+        const after = view === "live" ? url.searchParams.get("after") ?? undefined : undefined;
         const screenPromise = this.execute("session_screen", { session_id: id }).catch(() => ({ screen: "", alive: false }));
         const [read, screen] = await Promise.all([
-          this.ops.consoleSessionRead(id, pages.request("history_page")).then(data => sanitize(data)), screenPromise,
+          this.ops.consoleSessionRead(id, after).then(data => sanitize(data)), screenPromise,
         ]);
-        if (sessionMatch[2]) {
-          const { history, history_page, ...state } = read;
-          sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, { history, history_page }, pages) });
+        if (view === "live") {
+          const { history, ...state } = read;
+          sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history) });
         } else {
-          sendHtml(response, 200, sessionDetailPage(id, read, screen, this.ops.supervisor.sessions.get(id)?.meta.agent === "JaXon", pages));
+          sendHtml(response, 200, sessionDetailPage(id, read, screen, this.ops.supervisor.sessions.get(id)?.meta.agent === "JaXon"));
         }
         return;
       }

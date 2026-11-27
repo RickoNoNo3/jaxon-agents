@@ -1,5 +1,6 @@
 import { adminScope } from "../agents/admin-scope.ts";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { JAXON_LOGO_URL } from "./assets.ts";
 import { attrJson, esc, formatTime, readinessOf } from "./util.ts";
 import { PAGE_SIZE, PageQuery } from "./pagination.ts";
 
@@ -27,9 +28,10 @@ export function layout(title: string, body: string, page = "") {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)} · JaXon Agents</title>
-<link rel="stylesheet" href="/assets/style.css?v=usage-filters-1"><script src="/assets/app.js?v=station-roster-1" defer></script></head>
+<link rel="icon" type="image/svg+xml" href="${JAXON_LOGO_URL}">
+<link rel="stylesheet" href="/assets/style.css?v=chat-interactions-3"><script src="/assets/app.js?v=chat-interactions-3" defer></script></head>
 <body data-page="${esc(page)}"><a class="skip-link" href="#main">Skip to content</a>
-<header class="rail"><a class="brand" href="/"><span aria-hidden="true" class="brand-mark">J</span>JaXon Agents</a>
+<header class="rail"><a class="brand" href="/"><img class="brand-mark" src="${JAXON_LOGO_URL}" width="32" height="32" alt="">JaXon Agents</a>
 <nav aria-label="Console">${links}</nav></header>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <main id="main" tabindex="-1">${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
@@ -38,7 +40,7 @@ export function layout(title: string, body: string, page = "") {
 <header class="jaxon-head"><div><h2 id="jaxon-title">Ask JaXon</h2><small id="jaxon-status" role="status">Console assistant</small></div><div class="jaxon-tools"><button class="secondary" id="jaxon-new" type="button">New chat</button><button class="secondary" id="jaxon-hide" type="button" aria-label="Minimize chat">−</button></div></header>
 <div class="jaxon-scroll"><div id="jaxon-messages"></div><section id="jaxon-question" hidden><div></div></section></div>
 <p id="jaxon-error" role="alert" hidden></p>
-<form id="jaxon-chat"><textarea name="text" rows="2" aria-label="Message JaXon" placeholder="Ask about agents, connections or skills…" required></textarea><div class="jaxon-actions"><button type="button" class="secondary" id="jaxon-stop" hidden>Stop turn</button><button type="submit">Send</button></div></form>
+<form id="jaxon-chat"><textarea name="text" rows="2" aria-label="Message JaXon" placeholder="Ask about agents, connections or skills…" required></textarea><div class="jaxon-actions"><small class="key-hint">Enter to send · Shift/Ctrl + Enter for a new line</small><button type="button" class="secondary" id="jaxon-stop" hidden>Stop turn</button><button type="submit">Send</button></div></form>
 </section></aside></body></html>`;
 }
 
@@ -493,20 +495,57 @@ function artifactUrl(sessionId: string, artifactPath: string) {
   return `/artifacts?session=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(artifactPath)}`;
 }
 
-function historyHtml(history: any[], sessionId: string) {
-  if (!history.length) return empty("No history in this view yet.");
+function compactText(value: unknown, limit = 150) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > limit ? text.slice(0, limit - 1) + "…" : text;
+}
+
+function toolArgumentsSummary(args: any) {
+  if (!args || typeof args !== "object") return compactText(args);
+  if (args.path) return compactText(args.path);
+  if (args.command) return compactText(args.command);
+  if (args.pattern) return compactText(args.pattern + (args.path ? " · " + args.path : ""));
+  if (args.code) return compactText(args.code);
+  return compactText(JSON.stringify(args));
+}
+
+function historyPartHtml(sessionId: string, part: any, toolOutput = false) {
+  if (part?.type === "text") return `<pre class="${toolOutput ? "tool-output" : "message-text"}">${esc(part.text)}</pre>`;
+  if (part?.type === "image_ref" && part.artifact_path) return `<figure><a href="${esc(artifactUrl(sessionId, part.artifact_path))}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(artifactUrl(sessionId, part.artifact_path))}" alt="Session artifact"></a><figcaption><code>${esc(part.artifact_path)}</code> · ${esc(part.byte_size ?? "?")} bytes</figcaption></figure>`;
+  if (part?.type === "toolCall") {
+    const name = part.name || "tool";
+    return `<details class="tool-call"><summary><span class="tool-heading"><code>${esc(name)}</code><span class="tool-status">Tool call</span></span><span class="tool-summary">${esc(toolArgumentsSummary(part.arguments))}</span></summary><pre class="tool-output">${esc(JSON.stringify(part.arguments ?? {}, null, 2))}</pre></details>`;
+  }
+  return `<details><summary>${esc(part?.type ?? "content")}</summary><pre>${esc(JSON.stringify(part, null, 2))}</pre></details>`;
+}
+
+function historyContentHtml(sessionId: string, content: any, toolOutput = false) {
+  if (typeof content === "string") return `<pre class="${toolOutput ? "tool-output" : "message-text"}">${esc(content)}</pre>`;
+  if (Array.isArray(content)) return content.map(part => historyPartHtml(sessionId, part, toolOutput)).join("");
+  if (content !== undefined) return `<pre class="${toolOutput ? "tool-output" : ""}">${esc(JSON.stringify(content, null, 2))}</pre>`;
+  return "";
+}
+
+function toolResultText(content: any) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return content === undefined ? "" : JSON.stringify(content);
+  return content.filter(part => part?.type === "text").map(part => part.text).join("\n");
+}
+
+function toolResultHtml(sessionId: string, entry: any) {
+  const failed = Boolean(entry.is_error);
+  const output = toolResultText(entry.content);
+  const summary = compactText(output) || (failed ? "Tool reported an error" : "Result available");
+  return `<details class="tool-result${failed ? " failed" : ""}"><summary><span class="tool-heading"><code>${esc(entry.tool_name || "tool")}</code><span class="tool-status ${failed ? "failed" : "completed"}">${failed ? "Failed" : "Completed"}</span></span><span class="tool-summary">${esc(summary)}</span></summary><div class="tool-detail">${historyContentHtml(sessionId, entry.content, true) || '<pre class="tool-output">(empty result)</pre>'}</div></details>`;
+}
+
+export function sessionHistoryContent(sessionId: string, history: any[]) {
   return history.map((entry) => {
-    const content = entry.content;
-    let body = "";
-    if (typeof content === "string") body = `<pre class="message-text">${esc(content)}</pre>`;
-    else if (Array.isArray(content)) body = content.map((part) => {
-      if (part?.type === "text") return `<pre class="message-text">${esc(part.text)}</pre>`;
-      if (part?.type === "image_ref" && part.artifact_path) return `<figure><a href="${esc(artifactUrl(sessionId, part.artifact_path))}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(artifactUrl(sessionId, part.artifact_path))}" alt="Session artifact"></a><figcaption><code>${esc(part.artifact_path)}</code> · ${esc(part.byte_size ?? "?")} bytes</figcaption></figure>`;
-      return `<details><summary>${esc(part?.type ?? "content")}</summary><pre>${esc(JSON.stringify(part, null, 2))}</pre></details>`;
-    }).join("");
-    else if (entry.summary) body = `<pre class="message-text">${esc(entry.summary)}</pre>`;
-    else if (content !== undefined) body = `<pre>${esc(JSON.stringify(content, null, 2))}</pre>`;
-    return `<article class="message ${esc(entry.role ?? entry.type ?? "event")}"><header><strong>${esc(entry.role ?? entry.type ?? "event")}</strong><small>${esc(entry.id ?? "")} · ${esc(formatTime(entry.timestamp))}</small></header>${body}</article>`;
+    const role = entry.role ?? entry.type ?? "event";
+    let body = role === "toolResult" ? toolResultHtml(sessionId, entry) : historyContentHtml(sessionId, entry.content);
+    if (!body && entry.summary) body = `<pre class="message-text">${esc(entry.summary)}</pre>`;
+    const speaker = role === "user" ? "You" : role === "assistant" ? "Agent" : role === "toolResult" ? "Tool result" : role;
+    return `<article class="message" data-entry-id="${esc(entry.id)}" data-role="${esc(role)}"><header><strong>${esc(speaker)}</strong><small>${esc(entry.id ?? "")} · ${esc(formatTime(entry.timestamp))}</small></header>${body}</article>`;
   }).join("");
 }
 
@@ -522,17 +561,20 @@ function usageBlock(usage: any) {
   return `<div class="usage-grid">${["current_turn", "session_total", "task_total"].map((key) => `<div><h3>${esc(key.replaceAll("_", " "))}</h3><pre>${esc(JSON.stringify(usage?.[key] ?? {}, null, 2))}</pre></div>`).join("")}</div>`;
 }
 
-export function sessionHistoryContent(sessionId: string, read: any, pages: PageQuery) {
-  return historyHtml(read.history ?? [], sessionId) + pages.controls(read.history_page, "history_page", "Conversation", "conversation");
-}
-
-export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, pages: PageQuery) {
+export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean) {
   const body = `<a class="back" href="/sessions">← Sessions</a>
 <header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p></div><span id="session-status">${badge(read.status)}</span></header>
+<section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}">
+  <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div>
+  <div id="session-scroll" role="region" aria-labelledby="conversation-heading" tabindex="0">
+    <button type="button" class="secondary" id="session-older"${read.history_before ? "" : " hidden"}>Load earlier messages</button>
+    <p class="empty" id="session-history-empty"${read.history.length ? " hidden" : ""}>No messages yet.</p>
+    <div id="session-history">${sessionHistoryContent(sessionId, read.history)}</div>
+  </div>
+</section>
 ${isJaXon ? `<button type="button" data-ask-jaxon="${esc(sessionId)}">Open in Ask JaXon</button>` : `<section class="card" id="pending-prompt"${read.pending_request ? "" : " hidden"}><h2>Pending prompt</h2><div id="pending-body" data-signature="${esc(JSON.stringify(read.pending_request || null))}">${pendingPromptHtml(read.pending_request, sessionId)}</div></section>
 <div class="session-bar"><a href="#compose">Write a follow-up ↓</a><form method="post" action="/api/op" data-op="session_interrupt" data-success="none" id="interrupt-form">${hidden("session_id", sessionId)}<input type="hidden" name="turn_id" id="interrupt-turn" value="${esc(read.turn_id ?? "")}">${submit("Interrupt current turn", "secondary")}</form></div>`}
-<section id="conversation"><h2>Conversation</h2><div id="session-history">${sessionHistoryContent(sessionId, read, pages)}</div></section>
-${isJaXon ? "" : `<section id="compose" class="card editor"><h2>Send a follow-up</h2><form method="post" action="/api/op" data-op="session_send" data-success="none" data-reset="prompt attachments">${hidden("session_id", sessionId)}<label>Prompt<textarea name="prompt" required rows="3"></textarea></label><details class="form-advanced"><summary>Attachments and recovery</summary><label>Attachments (optional JSON array)<textarea name="attachments" data-json></textarea></label><label><input type="checkbox" name="resolve_unknown" data-checkbox> Resolve the unknown turn by retrying it</label>${hidden("unknown_turn_id", read.unknown_turn?.turn_id ?? "")}</details><div class="actions">${submit("Send prompt")}</div></form></section>`}
+${isJaXon ? "" : `<section id="compose" class="card editor"><h2>Send a follow-up</h2><form method="post" action="/api/op" data-op="session_send" data-success="none" data-reset="prompt attachments">${hidden("session_id", sessionId)}<label>Prompt<textarea name="prompt" required rows="3"></textarea></label><small class="key-hint">Enter to send · Shift/Ctrl + Enter for a new line</small><details class="form-advanced"><summary>Attachments and recovery</summary><label>Attachments (optional JSON array)<textarea name="attachments" data-json></textarea></label><label><input type="checkbox" name="resolve_unknown" data-checkbox> Resolve the unknown turn by retrying it</label>${hidden("unknown_turn_id", read.unknown_turn?.turn_id ?? "")}</details><div class="actions">${submit("Send prompt")}</div></form></section>`}
 <details class="drawer"><summary>Session diagnostics</summary><section class="card"><dl class="details"><dt>Turn</dt><dd id="session-turn"><code>${esc(read.turn_id ?? "—")}</code></dd><dt>Outcome</dt><dd id="session-outcome">${esc(read.last_turn_outcome ?? "—")}</dd><dt>Leaf</dt><dd id="session-leaf"><code>${esc(read.leaf_id ?? "—")}</code></dd><dt>Error</dt><dd id="session-error">${esc(read.error_code ?? read.last_error ?? "—")}</dd></dl></section>
 <section class="card"><h2>Live terminal</h2><p id="terminal-alive">${screen?.alive ? "Process alive" : "No live process"}</p><pre id="terminal-screen" class="terminal">${esc(screen?.screen ?? read.screen ?? "")}</pre></section>
 </details>

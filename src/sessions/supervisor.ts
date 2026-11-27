@@ -3,7 +3,6 @@ import * as path from "node:path";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { waitForChange, type WaitOptions } from "../ops/wait.ts";
-import { pageWindow, type PageRequest } from "../pagination.ts";
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
 import type { StationRef } from "../stations/station-store.ts";
 import * as store from "../agents/directory-store.ts";
@@ -27,11 +26,13 @@ const START_TIMEOUT_MS = 60_000;
 const ACK_TIMEOUT_MS = 10_000;
 const REPLY_TIMEOUT_MS = 3_000;
 const STOP_TIMEOUT_MS = 20_000;
+const CONSOLE_HISTORY_SIZE = 30;
 const BUSY = ["starting", "running", "stopping", "waiting_input"];
 const LIVE = [...BUSY, "idle"];
 const pollBusy = (status: string) => status === "starting" || status === "running" || status === "stopping";
 const endReason = (status: string) => status === "waiting_input" ? "waiting_input" as const : "turn_end" as const;
 const noCount = <T>(fn: () => T) => fn();
+const historyEntries = (entries: any[]) => entries.filter((e) => ["message", "compaction", "branch_summary"].includes(e.type));
 const milliseconds = (time: unknown) => typeof time === "number" ? time : typeof time === "string" ? Date.parse(time) : NaN;
 const tokenHash = (token: string) => createHash("sha256").update(token).digest();
 export const allocateSessionId = () => `ses_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -391,7 +392,21 @@ export class SessionSupervisor {
     return { started_at, elapsed_ms: Math.max(0, now - started_at), assistant_messages, tool_calls, last_tool, last_activity_ago_ms: Math.max(0, now - activity) };
   }
 
-  async readSession(p: any, options: WaitOptions = {}, historyRequest?: PageRequest) {
+  consoleHistoryBefore(sessionId: string, before: string) {
+    const s = this.get(sessionId);
+    const entries = s.entries();
+    const history = historyEntries(branch(entries, entries.at(-1)?.id ?? null));
+    const end = history.findIndex((e) => e.id === before);
+    if (end < 0) return { history: [], history_before: null, history_reset: true };
+    const start = Math.max(0, end - CONSOLE_HISTORY_SIZE);
+    return {
+      history: history.slice(start, end).map((e) => this.toHistory(s, e, false, [])),
+      history_before: start > 0 ? history[start].id : null,
+      history_reset: false,
+    };
+  }
+
+  async readSession(p: any, options: WaitOptions = {}, consoleHistory = false) {
     const counted = options.counted ?? noCount;
     const start = performance.now();
     const s = this.get(p.session_id);
@@ -430,11 +445,12 @@ export class SessionSupervisor {
     return counted(() => {
       const v = view();
       const idx = cur ? v.br.findIndex((e) => e.id === cur.last_entry_id) : -1;
-      const slice = historyRequest ? v.br : idx >= 0 ? v.br.slice(idx + 1) : cur ? v.br : v.br.slice(-20);
-      const entries = slice.filter((e) => ["message", "compaction", "branch_summary"].includes(e.type));
-      const historyPage = historyRequest && pageWindow(entries.length, historyRequest);
-      // Page 1 is the latest; keep the messages within each page chronological.
-      const window = historyPage ? entries.slice(entries.length - historyPage.end, entries.length - historyPage.start) : entries;
+      const historyReset = Boolean(cur?.last_entry_id) && idx < 0;
+      const start = idx >= 0 ? idx + 1 : !cur && !consoleHistory ? -20 : 0;
+      const entries = historyEntries(v.br.slice(start));
+      // Limit snapshots, not deltas: a cursor for an empty branch is still a valid baseline.
+      const bounded = consoleHistory && (!cur || historyReset);
+      const window = bounded ? entries.slice(-CONSOLE_HISTORY_SIZE) : entries;
       const images: any[] = [];
       const history = window.map((e) => this.toHistory(s, e, p.include_inline_images !== false, images));
       const intent = v.entries.findIndex((e) => e.customType === "mcp_turn_intent" && e.data?.turn_id === s.meta.active_turn_id);
@@ -443,7 +459,8 @@ export class SessionSupervisor {
         status: s.meta.status, turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
         last_turn_outcome: s.meta.last_turn_outcome, last_error: s.meta.last_error ?? null, error_code: s.meta.error_code ?? null,
         unknown_turn: s.meta.unknown_turn ?? null, leaf_id: v.leaf, view_leaf_id: v.viewLeaf, pending_request: s.meta.pending_request ?? null,
-        history, ...(historyPage ? { history_page: historyPage } : {}), history_reset: Boolean(cur?.last_entry_id) && idx < 0,
+        history, ...(consoleHistory ? { history_before: bounded && entries.length > window.length ? window[0].id : null } : {}),
+        history_reset: historyReset,
         return_reason, waited_ms, turn_progress: this.turnProgress(s, v.entries),
         usage: { current_turn: sumUsage(intent >= 0 ? v.entries.slice(intent) : []), session_total: sumUsage(v.entries), task_total: sumUsage(task) },
         // Do not delay an event-driven result with a round-trip to the PTY.
@@ -795,7 +812,9 @@ export class SessionSupervisor {
       if (inline && buf.length <= 2 * MB) images.push({ type: "image", data: c.data, mimeType: c.mimeType });
       return [{ type: "image_ref", artifact_path: file, mime_type: c.mimeType, byte_size: buf.length }];
     });
-    return { id: e.id, type: e.type, role: m.role, content, timestamp: e.timestamp, ...(omitted ? { thinking_omitted: omitted } : {}) };
+    return { id: e.id, type: e.type, role: m.role, content, timestamp: e.timestamp,
+      ...(m.role === "toolResult" ? { tool_name: m.toolName ?? null, tool_call_id: m.toolCallId ?? null, is_error: Boolean(m.isError) } : {}),
+      ...(omitted ? { thinking_omitted: omitted } : {}) };
   }
 
   /** Turns prompt + attachments into one envelope. workspace=null (JaXon) accepts only absolute paths. */

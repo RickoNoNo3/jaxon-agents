@@ -7,7 +7,6 @@ import { StationStore, lint, type StationRef } from "../stations/station-store.t
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
 import type { WaitOptions } from "./wait.ts";
-import type { PageRequest } from "../pagination.ts";
 import { performance } from "node:perf_hooks";
 import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing } from "./catalog.ts";
 import { fail, OpError } from "./errors.ts";
@@ -73,10 +72,14 @@ export class OperationsCore {
     return this.counted(() => this.boards.snapshot(this.stations.resolve(station)));
   }
 
-  /** Console-only history pages; the public cursor/tail contract is unchanged. */
-  async consoleSessionRead(sessionId: string, historyPage: PageRequest) {
-    const { result } = await this.supervisor.readSession({ session_id: sessionId, include_inline_images: false }, { counted: this.counted }, historyPage);
+  /** The console starts with a bounded tail and uses the same cursor as MCP for live updates. */
+  async consoleSessionRead(sessionId: string, after?: string) {
+    const { result } = await this.supervisor.readSession({ session_id: sessionId, after, include_inline_images: false }, { counted: this.counted }, true);
     return result;
+  }
+
+  consoleSessionHistoryBefore(sessionId: string, before: string) {
+    return this.counted(() => this.supervisor.consoleHistoryBefore(sessionId, before));
   }
 
   consoleAgentList() {

@@ -41,6 +41,9 @@ function build() {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.copyFileSync(path.join(src, relative), dest, fs.constants.COPYFILE_EXCL);
     }
+    fs.copyFileSync(path.join(root, "assets", "jaxon-logo.svg"),
+      path.join(staging, "console", "jaxon-logo.svg"), fs.constants.COPYFILE_EXCL);
+
     const jaxonTemplate = path.join("templates", "JaXon");
     const templateDest = path.join(staging, jaxonTemplate);
     fs.mkdirSync(templateDest, { recursive: true });
