@@ -144,7 +144,10 @@ export class SessionSupervisor {
   /** Start only once the Station hooks are wired and the full roster of sessions is loaded. */
   recoverOnStartup() {
     for (const s of this.sessions.values()) {
-      if (!LIVE.includes(s.meta.status)) continue;
+      if (!LIVE.includes(s.meta.status)) {
+        if (s.meta.status === "dormant" && (s.meta.queue ?? []).length) this.scheduleDrain(s);
+        continue;
+      }
       for (const pid of s.meta.pids ?? []) killOwned(pid, s.meta.instance_id);
       s.run(() => {
         this.pump(s);
@@ -430,12 +433,14 @@ export class SessionSupervisor {
         if (!cur || !(cur.last_entry_id === null || typeof cur.last_entry_id === "string") || !Number.isSafeInteger(cur.last_event_seq)) throw new Error();
       } catch { fail("INVALID_PARAMS", "Invalid session cursor"); }
     }
-    const busy = pollBusy(s.meta.status);
+    const busy = pollBusy(this.effectiveStatus(s.meta));
+    const queuedTurnAtEntry = s.meta.status === "idle" && (s.meta.queue ?? []).length ? s.meta.queue[0].turn_id : null;
     const trackChanges = p.wait_until === "change";
     const initialLeaf = trackChanges && busy ? counted(() => view().br.at(-1)?.id ?? null) : null;
     const base = cur ?? { last_entry_id: initialLeaf, last_event_seq: s.meta.event_seq ?? 0 };
     const check = (leaf: string | null) => {
-      if (!pollBusy(s.meta.status)) return endReason(s.meta.status);
+      if (queuedTurnAtEntry && s.meta.turn_outcomes?.[queuedTurnAtEntry]) return "turn_end" as const;
+      if (!queuedTurnAtEntry && !pollBusy(s.meta.status)) return endReason(s.meta.status);
       if (trackChanges && ((s.meta.event_seq ?? 0) > base.last_event_seq || leaf !== base.last_entry_id))
         return "change" as const;
       return undefined;
@@ -447,7 +452,7 @@ export class SessionSupervisor {
         const suspect = trackChanges && p.at_leaf === undefined && (s.meta.leaf_id ?? null) !== base.last_entry_id;
         return check(suspect && pollBusy(s.meta.status) ? view().br.at(-1)?.id ?? null : initialLeaf);
       }),
-      () => counted(() => ({ status: s.meta.status, turn_progress: this.turnProgress(s) })), options) : undefined) ?? "timeout";
+      () => counted(() => ({ status: this.effectiveStatus(s.meta), turn_progress: this.turnProgress(s) })), options) : undefined) ?? "timeout";
     const waited_ms = Math.round(performance.now() - start);
     return counted(() => {
       const v = view();
@@ -462,7 +467,7 @@ export class SessionSupervisor {
       const intent = v.entries.findIndex((e) => e.customType === "mcp_turn_intent" && e.data?.turn_id === s.meta.active_turn_id);
       const task = s.meta.task_id ? [...this.sessions.values()].filter((o) => o.meta.task_id === s.meta.task_id).flatMap((o) => o.entries()) : v.entries;
       const result = {
-        status: s.meta.status, turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
+        status: this.effectiveStatus(s.meta), turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
         last_turn_outcome: s.meta.last_turn_outcome, abort_reason: s.meta.abort_reason ?? null,
         last_error: s.meta.last_error ?? null, error_code: s.meta.error_code ?? null,
         queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
@@ -544,7 +549,7 @@ export class SessionSupervisor {
     if (queue.length >= MAX_QUEUED_TURNS) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     const turnId = `turn_${++s.meta.turn_seq}`;
     writeJson(path.join(s.dir, "inbox", `${turnId}.json`), { turn_id: turnId, content });
-    writeJson(s.turnState(turnId), { state: "queued", updated_at: Date.now() });
+    writeJson(s.turnState(turnId), { state: "queued", queued: true, updated_at: Date.now() });
     const item = { turn_id: turnId, params };
     s.set({ queue: front ? [item, ...queue] : [...queue, item] });
     return { turn_id: turnId, position: front ? 1 : queue.length + 1 };
@@ -554,7 +559,7 @@ export class SessionSupervisor {
     if (!turnId) return;
     const previous = s.meta.turn_outcomes?.[turnId];
     const state = readJson(s.turnState(turnId));
-    const queued = Boolean(state?.queued || previous?.queued);
+    const queued = Boolean(state?.queued || state?.state === "queued" || previous?.queued);
     const outcomes = { ...(s.meta.turn_outcomes ?? {}), [turnId]: {
       outcome, error_code: errorCode === undefined ? previous?.error_code ?? null : errorCode,
       abort_reason: abortReason === undefined ? previous?.abort_reason ?? s.meta.abort_reason ?? null : abortReason,
@@ -893,6 +898,7 @@ export class SessionSupervisor {
         if (ev.error_message) m.last_error = ev.error_message;
       } else if (ev.type === "settled" && BUSY.includes(m.status)) {
         m.last_turn_outcome = ev.aborted ? "aborted" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
+        if (m.last_turn_outcome !== "aborted") m.abort_reason = null;
         this.recordOutcome(s, m.active_turn_id, m.last_turn_outcome, null, m.abort_reason ?? null);
         if (m.last_turn_outcome === "model_error") {
           // Do not expose a final idle state until the connection check has decided AUTH_EXPIRED.
@@ -958,7 +964,8 @@ export class SessionSupervisor {
     }
     if (state?.state === "dispatched" && m.delivery?.stage !== "persisted") return this.markUnknown(s, turnId, reason);
     this.recordOutcome(s, turnId, "aborted", reason, m.abort_reason ?? null);
-    s.set({ status: "failed", error_code: reason, pending_request: null, pids: [] });
+    const resumeQueued = reason === "HOST_RESTARTED" && (m.queue?.length ?? 0) > 0;
+    s.set({ status: resumeQueued ? "dormant" : "failed", error_code: reason, pending_request: null, pids: [] });
   }
 
   private markUnknown(s: ManagedSession, turnId: string, why: string) {
