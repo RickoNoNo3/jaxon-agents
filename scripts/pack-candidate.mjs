@@ -7,7 +7,7 @@ import { git, gitEnv, provenance, sourceUpgrade, validateVersions } from "./rele
 
 const checkout = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const roots = ["dist", "examples", "runtime"];
-const docs = ["README.md", "README.agent.md", "LICENSE"];
+const docs = ["README.md", "README.agent.md", "README.zh-CN.md", "LICENSE"];
 
 const json = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n");

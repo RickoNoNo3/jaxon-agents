@@ -228,7 +228,7 @@ export async function copyAndVerify(source: string, dest: string, packageName: s
   const manifestPath = "dist/PACKAGE_MANIFEST.json";
   const names = filesOf(source, new Set(["node_modules", ".jaxon-release.json"]));
   for (const name of names) {
-    if (name !== "package.json" && !["README.md", "README.agent.md", "LICENSE"].includes(name) && !/^(?:dist|examples|runtime)\//.test(name))
+    if (name !== "package.json" && !["README.md", "README.agent.md", "README.zh-CN.md", "LICENSE"].includes(name) && !/^(?:dist|examples|runtime)\//.test(name))
       throw new Error("RELEASE_VERIFY_FAILED: unexpected package file");
     const file = path.join(source, name);
     const target = path.join(dest, name);
