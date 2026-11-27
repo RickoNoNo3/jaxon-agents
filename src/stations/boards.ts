@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fail } from '../ops/errors.ts';
 import { atomic, json, TEXT_LIMIT, type StationRef } from './station-store.ts';
-import type { StationActivity } from './activity.ts';
+import { isSeatSession, type MemberSession, type StationActivity } from './activity.ts';
 
 export type Writer = { kind: 'master' | 'human' } | { kind: 'member'; session_id: string };
 interface Metadata { version: number; updated_at: number | null; updated_by: Writer | null; sha256: string }
@@ -22,6 +22,20 @@ export class BoardStore {
     return /^[A-Za-z0-9_-]+$/.test(owner) && fs.existsSync(`${this.file(ref, owner)}.meta.json`) && this.stored(ref, owner).content.length > 0;
   }
 
+  private activeOwners(id: string) {
+    const active = new Map<string, MemberSession[]>();
+    for (const member of this.activity.activeMembers(id)) {
+      const sessions = active.get(member.agent) ?? [];
+      sessions.push(member);
+      active.set(member.agent, sessions);
+    }
+    return active;
+  }
+
+  private knownOwners(ref: StationRef, roster: Set<string>) {
+    return [...new Set([...roster, ...this.activeOwners(ref.station_id).keys(), ...this.historicalOwners(ref, roster)])];
+  }
+
   private historicalOwners(ref: StationRef, roster: Set<string>) {
     const dir = this.directory(ref);
     if (!fs.existsSync(dir)) return [];
@@ -32,8 +46,9 @@ export class BoardStore {
   }
 
   private check(ref: StationRef, roster: Set<string>, owner: string) {
-    if (!roster.has(owner) && !this.historical(ref, owner)) fail('BOARD_NOT_FOUND', owner, { owner });
+    if (!roster.has(owner) && !this.activeOwners(ref.station_id).has(owner) && !this.historical(ref, owner)) fail('BOARD_NOT_FOUND', owner, { owner });
   }
+
   private stored(ref: StationRef, owner: string) {
     const file = this.file(ref, owner);
     const metaFile = `${file}.meta.json`;
@@ -76,11 +91,14 @@ export class BoardStore {
 
   /** Read indices and bodies together for the console's live projection. */
   snapshot(ref: StationRef, roster = this.roster(ref)) {
-    const active = new Map(this.activity.activeMembers(ref.station_id).map((m) => [m.agent, m.session_id]));
-    return [...roster, ...this.historicalOwners(ref, roster)].map((owner) => {
+    const active = this.activeOwners(ref.station_id);
+    return this.knownOwners(ref, roster).map((owner) => {
       const board = this.stored(ref, owner);
-      const id = active.get(owner);
-      return { ...board, bytes: Buffer.byteLength(board.content), in_roster: roster.has(owner), owner_active: Boolean(id), ...(id ? { owner_session_id: id } : {}) };
+      const sessions = active.get(owner) ?? [];
+      const ownerSession = sessions.find(isSeatSession) ?? sessions[0];
+      return { ...board, bytes: Buffer.byteLength(board.content), in_roster: roster.has(owner), owner_active: sessions.length > 0,
+        active_sessions: sessions.map((member) => ({ session_id: member.session_id, seat: isSeatSession(member) })),
+        ...(ownerSession ? { owner_session_id: ownerSession.session_id } : {}) };
     });
   }
 
@@ -90,7 +108,7 @@ export class BoardStore {
     if (bytes > TEXT_LIMIT) fail('BOARD_TOO_LARGE', 'Board content exceeds 16 KiB', { bytes, limit: TEXT_LIMIT });
     const current = this.stored(ref, owner);
     if (expected !== undefined && expected !== current.version)
-      fail('BOARD_VERSION_CONFLICT', owner, { owner, current_version: current.version });
+      fail('BOARD_VERSION_CONFLICT', owner, { owner, current_version: current.version, current_content: current.content });
     const version = current.version + 1;
     const result = { owner, version };
     record?.(result);
@@ -114,9 +132,9 @@ export class BoardStore {
   clear(ref: StationRef, owners: string[] | undefined, writer: { kind: 'master' | 'human' },
     record?: (result: { cleared: string[]; skipped: { owner: string; reason: 'owner_active' }[] }) => void) {
     const roster = this.roster(ref);
-    const targets = [...new Set(owners ?? [...roster, ...this.historicalOwners(ref, roster)])];
+    const targets = [...new Set(owners ?? this.knownOwners(ref, roster))];
     if (owners) targets.forEach((owner) => this.check(ref, roster, owner));
-    const active = new Set(this.activity.activeMembers(ref.station_id).map((m) => m.agent));
+    const active = new Set(this.activeOwners(ref.station_id).keys());
     const cleared: string[] = [];
     const skipped: { owner: string; reason: 'owner_active' }[] = [];
     for (const owner of targets) {

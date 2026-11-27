@@ -41,22 +41,38 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
 }
 
 interface Board { version: number; updated_at: number | null; content: string }
-interface MemberContext { station: Snapshot; agent: string; session_id: string; master_board?: Board; board: Board }
+interface Cue { cue_id: string; from: { agent: string; session_id: string; seat: boolean }; at: number; message?: string; board: { owner: string; version: number } }
+interface MemberContext { station: Snapshot; agent: string; session_id: string; seat?: boolean; master_board?: Board; board: Board; cues?: Cue[]; dropped_cues?: number }
 
 function boardBlock(tag: 'master_board' | 'your_board', board: Board) {
   const updatedAt = board.updated_at === null ? '' : new Date(board.updated_at).toISOString();
   return `<${tag} version="${board.version}" updated_at="${updatedAt}">\n${board.content}\n</${tag}>`;
 }
 
+function cueBlock(cues: Cue[] = [], dropped = 0) {
+  if (!cues.length && !dropped) return '';
+  const rows = cues.map((cue) => {
+    const message = cue.message ? ` message=${JSON.stringify(cue.message).replaceAll('<', '\\u003c')}` : '';
+    return `from=${cue.from.agent} session=${cue.from.session_id} seat=${cue.from.seat} at=${new Date(cue.at).toISOString()} board=${cue.board.owner} version=${cue.board.version}${message}`;
+  });
+  if (dropped) rows.push(`dropped=${dropped}`);
+  return `<cues>\n${rows.join('\n')}\n</cues>`;
+}
+
 export default function stationMember(pi: ExtensionAPI) {
   pi.on('before_agent_start', async (event, ctx) => {
-    const { station, agent, session_id, master_board, board } = await operation<MemberContext>('member_context', {}, ctx.signal);
+    const { station, agent, session_id, seat = true, master_board, board, cues, dropped_cues } = await operation<MemberContext>('member_context', {}, ctx.signal);
     // An old daemon can load this extension before it has had a chance to restart.
     const master = master_board ?? (await operation<{ board: Board }>('board_read', { owner: 'master' }, ctx.signal)).board;
-    const prompt = [station.description, `<station_member agent="${agent}" session="${session_id}">`,
-      `你是该 Station 的成员 ${agent}。下方已在 system 中自动注入 master 看板与你自己看板的当前全文，无需再调用 board_read(owner="master")；`,
-      '你只能修改自己的看板（board_write），需要其他同事的看板时用 board_read。',
-      '</station_member>', boardBlock('master_board', master), boardBlock('your_board', board)].join('\n');
+    const instructions = [
+      seat ? `你是该 Station 的成员 ${agent}。下方已在 system 中自动注入 master 看板与你自己看板的当前全文，无需再调用 board_read(owner="master")；`
+        : `你是该 Station 中 ${agent} 的独立会话。下方已在 system 中自动注入 master 看板与你们共用的角色看板，无需再调用 board_read(owner="master")；`,
+      '你只能修改自己角色的看板（board_write），需要其他同事的看板时用 board_read。',
+      '同一角色可能还有其他会话，它们与你共用这块看板；写入前以最新内容为底，保留他人仍有效的结论。',
+      '需要同事知道的结论与指针先写在你的看板上，再发 cue；cue 的文字只用来说明为什么提醒，例如“评审意见已更新”。收到 cue 后的回应也写在看板上，需要回提醒时再发 cue。',
+    ];
+    const prompt = [station.description, `<station_member agent="${agent}" session="${session_id}" seat="${seat}">`,
+      ...instructions, '</station_member>', boardBlock('master_board', master), boardBlock('your_board', board), cueBlock(cues, dropped_cues)].filter(Boolean).join('\n');
     return { systemPrompt: event.systemPrompt + '\n\n' + prompt };
   });
   const toolResult = (result: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }], details: result });
@@ -67,5 +83,9 @@ export default function stationMember(pi: ExtensionAPI) {
   pi.registerTool({ name: 'board_write', label: 'Write your Station board', description: 'Replace your board (up to 16 KiB). Keep conclusions and references, not thinking.',
     parameters: Type.Object({ content: Type.String(), expected_version: Type.Optional(Type.Integer({ minimum: 0 })) }, { additionalProperties: false }),
     async execute(_id, params, signal) { return toolResult(await operation('board_write', params, signal)); },
+  });
+  pi.registerTool({ name: 'cue', label: 'Cue Station colleagues', description: 'Remind 1-8 roles, member sessions or master to check boards. No text is preferred. Write conclusions and pointers on your board first, then cue; message is only an optional one-line reason (at most 100 Unicode characters). Cue does not dispatch, wake or interrupt.',
+    parameters: Type.Object({ to: Type.Array(Type.String(), { minItems: 1, maxItems: 8, uniqueItems: true }), message: Type.Optional(Type.String()) }, { additionalProperties: false }),
+    async execute(_id, params, signal) { return toolResult(await operation('cue', params, signal)); },
   });
 }

@@ -326,7 +326,9 @@ export class WebConsole {
           const { history, ...state } = read;
           sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history) });
         } else {
-          sendHtml(response, 200, sessionDetailPage(id, read, screen, this.ops.supervisor.sessions.get(id)?.meta.agent === "JaXon"));
+          const meta = this.ops.supervisor.sessions.get(id)?.meta;
+          const membership = meta?.station ? { seat: meta.station.seat ?? true } : undefined;
+          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", membership));
         }
         return;
       }

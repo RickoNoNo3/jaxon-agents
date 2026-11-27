@@ -66,7 +66,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       if (prev?.state === "dispatched" && prev.instance_id === instanceId) return emit("duplicate_in_flight", { turn_id: id }, ctx);
       if (prev && prev.state !== "staged") return emit("delivery_unknown", { turn_id: id, previous: prev }, ctx);
 
-      writeState(statePath, { state: "dispatched", content_sha256: contentSha256(envelope.content) });
+      writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
       lastStreamActivity = 0;
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false) };

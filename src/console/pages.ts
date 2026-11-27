@@ -83,7 +83,7 @@ function agentCards(agents: any[], showActions = false) {
 
 function sessionRows(sessions: any[]) {
   if (!sessions.length) return empty("No matching sessions.");
-  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}</td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}${s.station ? `<small>${badge(s.station.seat ? "Seat" : "Independent")}</small>` : ""}</td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 export function dashboardContent(data: { service: any; agents: any[]; sessions: any[] }, pages: PageQuery) {
@@ -568,9 +568,9 @@ function usageBlock(usage: any) {
   return `<div class="usage-grid">${["current_turn", "session_total", "task_total"].map((key) => `<div><h3>${esc(key.replaceAll("_", " "))}</h3><pre>${esc(JSON.stringify(usage?.[key] ?? {}, null, 2))}</pre></div>`).join("")}</div>`;
 }
 
-export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean) {
+export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, membership?: { seat: boolean }) {
   const body = `<a class="back" href="/sessions">← Sessions</a>
-<header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p></div><span id="session-status">${badge(read.status)}</span></header>
+<header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${membership ? `<div class="status-group">${badge(membership.seat ? "Seat" : "Independent")}</div>` : ""}</div><span id="session-status">${badge(read.status)}</span></header>
 <section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}">
   <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div>
   <div id="session-scroll" role="region" aria-labelledby="conversation-heading" tabindex="0">

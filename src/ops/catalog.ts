@@ -24,28 +24,30 @@ export interface OperationDef {
 }
 
 const defs: OperationDef[] = [
-  { name: "session_start", description: "Start a ready preset in an absolute workspace. Prefer the matching Station; running without a Station works but is not recommended.", write: true, schema: {
-    agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
+  { name: "session_start", description: "Start a ready preset. With a Station, omit seat or use claim for its continuing seat, none for clean parallel work, or renew to replace stale seat context while keeping its board.", write: true, schema: {
+    agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(),
+    seat: z.enum(["claim", "renew", "none"]).optional(), client_request_id: requestId,
   } },
   { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage.", write: false, schema: {
     session_id: z.string(), after: z.string().optional(), wait_ms: wait, wait_until: z.enum(["turn_end", "change"]).optional(),
     at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
   } },
-  { name: "session_send", description: "Send a follow-up to an idle, dormant or failed session after its snapshot connection gate.", write: true, schema: {
-    session_id: z.string(), prompt: z.string(), attachments, resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
+  { name: "session_send", description: "Send a follow-up. Busy turns queue by default; delivery=steer interrupts the current turn, preserves history and starts this instruction next.", write: true, schema: {
+    session_id: z.string(), prompt: z.string(), attachments, delivery: z.enum(["queued", "steer"]).optional(),
+    resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
   } },
   { name: "session_reply", description: "Answer a blocking TUI prompt using the field required by its kind.", write: true, schema: {
     session_id: z.string(), request_id: z.string(),
     answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }), client_request_id: requestId,
   } },
-  { name: "session_interrupt", description: "Abort the specified running turn; a concurrent natural completion remains completed.", write: true, schema: {
+  { name: "session_interrupt", description: "Abort the specified turn and cancel queued messages without starting another. Use session_send delivery=steer to redirect instead.", write: true, schema: {
     session_id: z.string(), turn_id: z.string(), client_request_id: requestId,
   } },
   { name: "session_close", description: "Close a session and terminate its processes; history and usage remain readable.", write: true, schema: {
     session_id: z.string(), client_request_id: requestId,
   } },
   { name: "session_list", description: "List matching sessions; with wait_ms, wait for the first initially busy match to stop being busy.", write: false, schema: {
-    agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(), station: station.optional(), wait_ms: wait,
+    agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(), station: station.optional(), seat: z.boolean().optional(), wait_ms: wait,
   } },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
     text: z.string(), attachments, session_id: z.string().optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,

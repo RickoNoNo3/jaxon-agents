@@ -6,8 +6,10 @@ import type { UsageBounds } from "../sessions/dashboard-usage.ts";
 import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
+import { StationCueStore, type Cue } from "../stations/cues.ts";
 import type { WaitOptions } from "./wait.ts";
 import { performance } from "node:perf_hooks";
+import { randomUUID } from "node:crypto";
 import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing } from "./catalog.ts";
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
@@ -18,7 +20,7 @@ const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 type Rec = (patch: Record<string, unknown>) => void;
 type Front = "master" | "human" | "jaxon";
 const jaxonOps = new Set([...operationDefs.filter(({ name }) => name.startsWith("agent_") || name.startsWith("station_")).map(({ name }) => name), "connection_list"]);
-const memberOps = new Set(["member_context", "board_read", "board_write"]);
+const memberOps = new Set(["member_context", "board_read", "board_write", "cue"]);
 const stationParamOps = new Set(["session_start", "station_get", "station_update", "board_read", "board_write", "board_clear", "session_list"]);
 const stationSessionOps = new Set(["session_read", "session_send", "session_reply", "session_interrupt", "session_close"]);
 const stationColdOps = new Set(["session_start", "session_send", "station_update", "board_read", "board_write", "board_clear"]);
@@ -32,6 +34,7 @@ export class OperationsCore {
   stations = new StationStore();
   activity = new StationActivity(this.stations, () => this.supervisor.allMetadata(), undefined, this.admission);
   boards = new BoardStore(this.activity);
+  cues = new StationCueStore(this.activity.root);
   private stationListeners = new Set<(stationId: string) => void>();
   onStationChange(listener: (stationId: string) => void) {
     this.stationListeners.add(listener);
@@ -42,6 +45,7 @@ export class OperationsCore {
   private opSequence = 0;
   private begin(name: string) { return this.admission.enter(`op:${name}:${++this.opSequence}`); }
   private idempotency = new IdempotencyStore((id) => this.supervisor.sessions.get(id)?.meta.status ?? "unknown");
+  private memberBoardVersions = new Map<string, number>();
 
   constructor() {
     this.connections.onConnectionChanged = (id) => this.readiness.onConnectionChanged(id);
@@ -124,7 +128,12 @@ export class OperationsCore {
       else context = cold?.();
     }
     const status = ref && projection ? this.activity.status(ref, projection) : undefined;
-    return { ...base, ...projection, ...status, ...(context ? { station_context: context } : {}), ...(pending ? { station_pending: pending } : {}) };
+    const pendingCues = front === "master" && ref && (name === "session_list" || (name === "board_read" && "boards" in base))
+      ? this.cues.masterPending(ref) : undefined;
+    const received = front === "master" && ref ? this.cues.consumeMaster(ref) : { cues: [], dropped: 0 };
+    return { ...base, ...projection, ...status, ...(context ? { station_context: context } : {}),
+      ...(pending ? { station_pending: pending } : {}), ...(pendingCues ? { pending_cues: pendingCues } : {}),
+      ...(received.cues.length ? { cues: received.cues } : {}), ...(received.dropped ? { dropped_cues: received.dropped } : {}) };
   }
 
   private async poll(name: "session_read" | "session_list", params: any, front: Front, options: WaitOptions) {
@@ -198,39 +207,123 @@ export class OperationsCore {
       const member = this.supervisor.memberIdentity(credentials);
       if (!memberOps.has(name)) fail("MEMBER_OP_FORBIDDEN", name, { op: name });
       const ref = member.station;
-      if (name === "member_context") return { station: this.activity.effective(ref), agent: member.agent,
-        session_id: member.session_id, master_board: this.boards.read(ref, "master").board!,
-        board: this.boards.own(ref, member.agent) };
+      if (name === "member_context") {
+        const board = this.boards.own(ref, member.agent);
+        this.memberBoardVersions.set(member.session_id, board.version);
+        const { cues, dropped } = this.supervisor.consumeCues(member.session_id);
+        return { station: this.activity.effective(ref), agent: member.agent, session_id: member.session_id, seat: member.seat,
+          master_board: this.boards.read(ref, "master").board!, board, cues, dropped_cues: dropped };
+      }
       if (params?.station !== undefined || (name === "board_write" && params?.owner !== undefined && params.owner !== member.agent))
         fail("BOARD_FORBIDDEN", "The board is outside the member's scope", { owner: params?.owner });
+      if (name === "cue") return this.sendCue(member, params);
       const parsed: any = this.parse(name, { ...params, station: ref.station_id });
-      if (name === "board_read") return this.boards.read(ref, parsed.owner);
+      if (name === "board_read") {
+        const result: any = this.boards.read(ref, parsed.owner);
+        if (parsed.owner === member.agent) this.memberBoardVersions.set(member.session_id, result.board!.version);
+        if (parsed.owner === undefined) result.pending_cues = this.supervisor.pendingCues(member.session_id);
+        return result;
+      }
       const run = async (rec?: Rec) => {
-        const result = this.boards.write(ref, member.agent, parsed.content, { kind: "member", session_id: member.session_id }, parsed.expected_version, rec);
+        const hasPeers = this.activity.members(ref.station_id).some((m) => m.agent === member.agent && m.session_id !== member.session_id);
+        const expected = parsed.expected_version ?? (hasPeers ? this.memberBoardVersions.get(member.session_id) ?? -1 : undefined);
+        const result = this.boards.write(ref, member.agent, parsed.content, { kind: "member", session_id: member.session_id }, expected, rec);
         this.stationChanged(ref.station_id);
         return result;
       };
       const result: any = parsed.client_request_id
         ? await this.idempotency.execute(name, parsed, run, `member:${member.session_id}`) : await run();
+      this.memberBoardVersions.set(member.session_id, result.version);
       return { ...result, content: parsed.content };
     } finally { done(); }
+  }
+
+  private sendCue(member: { station: StationRef; session_id: string; agent: string; seat: boolean }, params: any) {
+    const ref = member.station;
+    if (!Array.isArray(params?.to)) fail("CUE_INVALID_TARGET", "to must contain 1-8 targets");
+    const targets = [...new Set(params.to)] as string[];
+    if (!targets.length || targets.length > 8 || targets.some((target) => typeof target !== "string" || !target))
+      fail("CUE_INVALID_TARGET", "to must contain 1-8 nonempty targets");
+    if (params.message !== undefined && typeof params.message !== "string") fail("CUE_MESSAGE_INVALID", "message must be a string");
+    const raw = params.message as string | undefined;
+    if (raw && /[\r\n\u2028\u2029]/.test(raw)) fail("CUE_MESSAGE_INVALID", "message must be one line");
+    const message = raw?.replace(/[\p{Cc}\p{Cf}]/gu, "");
+    if (message && [...message].length > 100) fail("CUE_MESSAGE_INVALID", "message exceeds 100 Unicode characters");
+
+    const roster = new Set(this.activity.roster(ref));
+    const metadata = this.supervisor.allMetadata().filter((m) => m.station?.station_id === ref.station_id && m.status !== "closed");
+    const plans: { target: string; sessions: string[]; master?: boolean }[] = [];
+    const skipped: { target: string; reason: string }[] = [];
+    if (targets.every((target) => target === member.session_id)) fail("CUE_SELF", "A cue must reach another session or master");
+    for (const target of targets) {
+      if (target === "master") { plans.push({ target, sessions: ["master"], master: true }); continue; }
+      if (roster.has(target)) {
+        const sessions = metadata.filter((m) => m.agent === target && m.session_id !== member.session_id).map((m) => m.session_id);
+        if (sessions.length) plans.push({ target, sessions });
+        else skipped.push({ target, reason: "no_session" });
+        continue;
+      }
+      const session = metadata.find((m) => m.session_id === target);
+      if (!session) fail("CUE_INVALID_TARGET", target, { target });
+      if (target === member.session_id) continue;
+      plans.push({ target, sessions: [target] });
+    }
+
+    const board = this.boards.own(ref, member.agent);
+    const base = { from: { agent: member.agent, session_id: member.session_id, seat: member.seat }, at: Date.now(),
+      ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
+    const cue_ids: string[] = [];
+    const delivered_to: { target: string; sessions: string[] }[] = [];
+    for (const plan of plans) {
+      for (const sessionId of plan.sessions) {
+        const cue: Cue = { cue_id: `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`, ...base };
+        if (plan.master) this.cues.enqueueMaster(ref, cue);
+        else this.supervisor.enqueueCue(sessionId, cue);
+        this.cues.append(ref, cue, { target: plan.target, ...(plan.master ? {} : { session_id: sessionId }) });
+        cue_ids.push(cue.cue_id);
+      }
+      delivered_to.push({ target: plan.target, sessions: plan.sessions });
+    }
+    return { cue_ids, delivered_to, skipped };
   }
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void): Promise<any> {
     switch (name) {
       case "session_start": {
         if (p.station === undefined) {
+          if (p.seat !== undefined) fail("INVALID_ARGUMENT", "seat is only valid with station", { seat: p.seat });
           const stations = this.stations.all().filter((s) => s.agents.includes(p.agent)).map(({ station_id, name }) => ({ station_id, name }));
           const result = await this.supervisor.startSession(p, rec);
           return stations.length ? { ...result, station_hint: { stations, advice: "Prefer running this agent in a matching Station." } } : result;
         }
         const ref = this.stations.resolve(p.station);
+        const mode = p.seat ?? "claim";
         const session_id = allocateSessionId();
-        const release = this.activity.admit(ref, p.agent, session_id, { reportPending: front === "master" });
+        const seat = mode !== "none";
+        const admission = this.activity.admitStart(ref, p.agent, session_id, { reportPending: front === "master", seat: mode });
+        let renewedFrom: string | undefined;
         try {
-          return await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
-            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: release });
-        } finally { release(); }
+          // Busy renewal fails during admission; every other start gate still precedes the close.
+          if (mode === "renew") this.supervisor.prepareStart(p);
+          if (admission.renewed) {
+            await this.supervisor.closeSession(admission.renewed.session_id, claimRevised ? () => claimRevised(ref) : undefined);
+            renewedFrom = admission.renewed.session_id;
+            this.memberBoardVersions.delete(renewedFrom);
+            rec({ renewed_from: renewedFrom });
+          }
+          return await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id, seat,
+            renewedFrom, validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release });
+        } catch (error) {
+          const created = this.supervisor.sessions.get(session_id);
+          if (created && created.meta.status !== "closed") {
+            try { await this.supervisor.closeSession(session_id, claimRevised ? () => claimRevised(ref) : undefined); }
+            catch (cleanupError) { console.error("Closing failed session start", session_id, cleanupError); }
+          }
+          this.memberBoardVersions.delete(session_id);
+          if (renewedFrom && error instanceof OpError) error.details.renewed_from ??= renewedFrom;
+          else if (renewedFrom) throw new OpError("START_FAILED", error instanceof Error ? error.message : String(error), { renewed_from: renewedFrom });
+          throw error;
+        } finally { admission.release(); }
       }
       case "session_send": {
         const meta = this.supervisor.sessions.get(p.session_id)?.meta;
@@ -243,7 +336,9 @@ export class OperationsCore {
       case "session_interrupt": return this.supervisor.interruptSession(p);
       case "session_close": {
         const ref = this.supervisor.sessions.get(p.session_id)?.meta.station;
-        return this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined);
+        const result = await this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined);
+        this.memberBoardVersions.delete(p.session_id);
+        return result;
       }
       case "station_search": {
         const query = (p.query ?? "").trim().toLowerCase();
@@ -266,7 +361,8 @@ export class OperationsCore {
         return { ...version, agents: version.agents.map((agent) => {
           try { return { name: agent, readiness: this.readiness.status(agent).readiness }; }
           catch (e) { if (e instanceof OpError && e.code === "PRESET_NOT_FOUND") return { name: agent, readiness: "missing" }; throw e; }
-        }), revisions: this.stations.revisions(ref), members, station_context: stationContext(snapshot, "requested"), lint: lint(version.station_md) };
+        }), revisions: this.stations.revisions(ref), members, station_context: stationContext(snapshot, "requested"),
+        lint: lint(version.station_md), cue_log: this.cues.list(ref) };
       }
       case "station_create": {
         const result = this.stations.create(p, (allocated) => rec({ ...allocated }));
