@@ -1,6 +1,7 @@
 {
   "name": "jaxon-agents",
   "version": "0.1.0",
+  "jaxon": { "upgrade": { "format": 1, "from": [] } },
   "type": "module",
   "bin": { "jaxon-agents": "dist/launcher.js" },
   "scripts": {

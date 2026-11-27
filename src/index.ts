@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as net from "node:net";
 import { callDaemon, ensureDaemonConnection } from "./daemon/client.ts";
-import { DATA_ROOT, PACKAGE, PREFLIGHT, RELEASE } from "./root.ts";
+import { builtVersion, DATA_ROOT, PACKAGE, PREFLIGHT, RELEASE } from "./root.ts";
 import { readCurrent } from "./launcher.ts";
 import { acquireLease, storeLock } from "./release/store.ts";
 import { upgradeCli } from "./release/cli.ts";
@@ -172,8 +172,14 @@ async function runStatus() {
 
 function runVersion(json: boolean) {
   const selected = RELEASE ? readCurrent(DATA_ROOT) : null;
-  if (!json) { console.log(selected?.marker.version ?? PACKAGE.version); return; }
-  console.log(JSON.stringify({ version: selected?.marker.version ?? PACKAGE.version, mode: RELEASE ? "npm" : "source",
+  const built = builtVersion() ?? "unbuilt";
+  if (!RELEASE) {
+    if (json) console.log(JSON.stringify({ version: PACKAGE.version, built, mode: "source", rebuild_required: built !== PACKAGE.version }));
+    else console.log(`${PACKAGE.version} · build ${built} · mode source${built !== PACKAGE.version ? " · rebuild required" : ""}`);
+    return;
+  }
+  if (!json) { console.log(selected?.marker.version ?? built); return; }
+  console.log(JSON.stringify({ version: selected?.marker.version ?? built, mode: "npm",
     ...(RELEASE ? { release: selected?.marker.id ?? null, previous: selected?.current.previous ?? null,
       runtime: selected?.marker.runtime ?? null, node: selected?.marker.node ?? null, data_root: DATA_ROOT } : {}) }));
 }

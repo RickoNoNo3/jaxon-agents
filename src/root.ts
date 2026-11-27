@@ -17,6 +17,15 @@ if (context.mode === "installed" && !PREFLIGHT)
 if (RELEASE && process.env.JAXON_RELEASE_ROOT !== undefined && process.env.JAXON_RELEASE_ROOT !== DATA_ROOT)
   fail("DATA_ROOT_INVALID", "launcher and release disagree on the data root");
 
+export const APP_VERSION: string = builtVersion() ?? PACKAGE.version;
+export function builtVersion(): string | undefined {
+  try {
+    const version = JSON.parse(fs.readFileSync(path.join(CODE_ROOT, "dist/RELEASE_META.json"), "utf8")).version;
+    if (typeof version === "string") return version;
+  } catch (error) { if (RELEASE) throw error; }
+  return undefined;
+}
+
 export const STATE = path.join(DATA_ROOT, "state");
 export const STATE_SCHEMA = 1;
 

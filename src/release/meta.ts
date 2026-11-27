@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { metadataTier } from "../upgrade/graph.ts";
 import { compareVersions, nodeStat, probeNode, sameStat, type ReleaseMarker, type RuntimeMeta } from "../launcher.ts";
 
 interface Version { id?: string; version: string; runtime: RuntimeMeta }
@@ -14,16 +15,17 @@ function resumes(version: string, range: string) {
 }
 
 export function releaseTier(from: Version, to: Version) {
-  if (from.runtime.state_schema !== to.runtime.state_schema) return { tier: null, reason: "STATE_SCHEMA_UNSUPPORTED" } as const;
+  const tier = metadataTier(from.runtime, to.runtime, from.version, to.version);
+  if (tier === null) return { tier: null, reason: "STATE_SCHEMA_UNSUPPORTED" } as const;
   const differences = (["pi", "pty", "protocol"] as const).filter(key => from.runtime[key] !== to.runtime[key]);
-  if (differences.length) {
+  if (tier === "T3") {
     const resume = differences.includes("pi") ? resumes(from.runtime.pi, to.runtime.resumes_pi) : undefined;
     return { tier: "T3", reason: "RUNTIME_MAINTENANCE_UNAVAILABLE", details: {
       fields: differences, resumes_pi: resume, ...(resume === false ? { resume: "SESSION_RESUME_INCOMPATIBLE" } : {}),
     } } as const;
   }
   if (from.id && to.id === from.id) return { tier: "T0" } as const;
-  if (from.version.split(".")[0] !== to.version.split(".")[0]) return { tier: "T2", reason: "MAJOR_UPGRADE_REQUIRES_CONSENT" } as const;
+  if (tier === "T2") return { tier: "T2", reason: "MAJOR_UPGRADE_REQUIRES_CONSENT" } as const;
   return { tier: "T1" } as const;
 }
 

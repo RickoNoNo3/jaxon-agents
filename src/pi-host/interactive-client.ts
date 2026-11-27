@@ -2,11 +2,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { runtimeBin, runtimeNode } from "../environment/runtime-binaries.ts";
 import type { PiLaunchSpec } from "../environment/pi-launch-spec.ts";
-import { PACKAGE } from "../root.ts";
+import { APP_VERSION } from "../root.ts";
 
 /** One private interactive-cli-mcp process (started with the sanitized env) driving one PTY running Pi. */
 export class PiTerminalHost {
-  client = new Client({ name: "jaxon-agents", version: PACKAGE.version });
+  client = new Client({ name: "jaxon-agents", version: APP_VERSION });
   transport: StdioClientTransport;
   ptyId = "";
 

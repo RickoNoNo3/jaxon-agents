@@ -3,11 +3,12 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gitEnv, provenance, sourceUpgrade, validateVersions } from "./release-version.mjs";
 
 const checkout = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const roots = ["dist", "examples", "runtime"];
 const docs = ["README.md", "README.agent.md", "LICENSE"];
-const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
 const json = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -22,14 +23,13 @@ function args(argv) {
   const flags = new Map();
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
-    if (!["--out", "--ref", "--worktree", "--version"].includes(key) || flags.has(key)) throw new Error(`Invalid option ${key}`);
+    if (!["--out", "--ref", "--worktree"].includes(key) || flags.has(key)) throw new Error(`Invalid option ${key}`);
     const value = key === "--worktree" ? true : argv[++i];
     if (!value || (typeof value === "string" && value.startsWith("--"))) throw new Error(`Missing value for ${key}`);
     flags.set(key, value);
   }
   if (!flags.has("--out") || (flags.has("--worktree") && flags.has("--ref")))
-    throw new Error("Usage: node scripts/pack-candidate.mjs --out <dir> [--ref <git-ref> | --worktree] [--version <version>]");
-  if (flags.has("--version") && !semver.test(flags.get("--version"))) throw new Error("Invalid version override");
+    throw new Error("Usage: node scripts/pack-candidate.mjs --out <dir> [--ref <git-ref> | --worktree]");
   return flags;
 }
 
@@ -59,14 +59,10 @@ function walk(base, prefix) {
   return fs.readdirSync(path.join(base, prefix)).flatMap((name) => walk(base, `${prefix}/${name}`));
 }
 
-const gitEnv = { ...process.env };
-for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) delete gitEnv[key];
-
-function exportTree(dir, flags) {
+function exportTree(dir, flags, commit) {
   if (!flags.has("--worktree")) {
-    const ref = run("git", ["rev-parse", "--verify", "--end-of-options", `${flags.get("--ref") ?? "HEAD"}^{tree}`], checkout, true, gitEnv).toString().trim();
     const archive = path.join(dir, ".git-export.tar");
-    run("git", ["archive", "--format=tar", `--output=${archive}`, ref], checkout, false, gitEnv);
+    run("git", ["archive", "--format=tar", `--output=${archive}`, commit], checkout, false, gitEnv);
     run("tar", ["-xf", archive], dir);
     fs.unlinkSync(archive);
     return;
@@ -123,13 +119,14 @@ function pack() {
   const out = outputDirectory(flags.get("--out"));
   const dir = path.join(out, "export");
   fs.mkdirSync(dir, { mode: 0o700 }); // Never reuse previous export contents.
-  exportTree(dir, flags);
+  const source = provenance(flags);
+  exportTree(dir, flags, source.commit);
   const manifestFile = path.join(dir, "package.json");
   const lock = fs.readFileSync(path.join(dir, "package-lock.json"));
   const manifest = json(manifestFile);
-  const version = flags.get("--version") ?? manifest.version;
+  const version = validateVersions(manifest, JSON.parse(lock));
+  const upgrade = sourceUpgrade(manifest);
   run("npm", ["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"], dir);
-  writeJson(manifestFile, { ...manifest, version });
   run("npm", ["run", "build"], dir);
   fs.mkdirSync(path.join(dir, "runtime"));
   writeJson(path.join(dir, "runtime/runtime-package.json"), {
@@ -137,10 +134,11 @@ function pack() {
     dependencies: manifest.dependencies, devDependencies: manifest.devDependencies,
   });
   fs.writeFileSync(path.join(dir, "runtime/runtime-lock.json"), lock);
+  writeJson(path.join(dir, "runtime/provenance.json"), { version, ...source });
   const { name, description, bin, os, engines, license, repository, type } = manifest;
   const { runtime } = json(path.join(dir, "dist/RELEASE_META.json"));
   writeJson(manifestFile, { name, version, description, type, bin, os, engines, license, repository,
-    files: [...roots.map((root) => `${root}/`), ...docs], jaxon: { packaged: true, runtime }, publishConfig: { access: "public" } });
+    files: [...roots.map((root) => `${root}/`), ...docs], jaxon: { packaged: true, runtime, upgrade }, publishConfig: { access: "public" } });
   const included = ["package.json", ...roots, ...docs.filter((name) => fs.existsSync(path.join(dir, name)))];
   const names = included.flatMap((name) => walk(dir, name)).sort();
   audit(dir, names, digest(lock));
@@ -165,7 +163,7 @@ function pack() {
   fs.copyFileSync(tarball, path.join(out, filename), fs.constants.COPYFILE_EXCL);
   fs.writeFileSync(path.join(out, "pack-report.json"), JSON.stringify({
     filename, size: bytes.length, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
-    runtime, files: expected, runtime_lock_hash: digest(lock), license_pending: !names.includes("LICENSE"),
+    version, kind: source.kind, provenance: { version, ...source }, runtime, upgrade, files: expected, runtime_lock_hash: digest(lock), license_pending: !names.includes("LICENSE"),
   }, null, 2) + "\n", { flag: "wx" });
   console.log(path.join(out, filename));
 }

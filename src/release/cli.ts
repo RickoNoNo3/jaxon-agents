@@ -4,7 +4,7 @@ import { callDaemon } from "../daemon/client.ts";
 import { readCurrent } from "../launcher.ts";
 import { failures, file, pending, readOptional, sleep } from "./store.ts";
 
-type Action = "check" | "stage" | "hold" | "resume" | "rollback" | "retry" | "repair";
+type Action = "check" | "plan" | "stage" | "hold" | "resume" | "rollback" | "retry" | "repair";
 
 export async function upgradeCli(args: string[]) {
   let action: Action = "stage", explicitAction = false;
@@ -22,7 +22,7 @@ export async function upgradeCli(args: string[]) {
     if (present.has(arg)) throw new Error("INVALID_UPGRADE_OPTIONS: duplicate option");
     present.add(arg);
     switch (arg) {
-      case "--check": case "--hold": case "--resume": case "--rollback": choose(arg.slice(2) as Action); break;
+      case "--check": case "--plan": case "--hold": case "--resume": case "--rollback": choose(arg.slice(2) as Action); break;
       case "--repair-node": choose("repair"); break;
       case "--retry": choose("retry"); // fall through to the version selector
       case "--to":
@@ -39,7 +39,7 @@ export async function upgradeCli(args: string[]) {
   }
   const selectedAction = action as Action;
   const has = (arg: string) => present.has(arg);
-  if ((selector && !["stage", "retry"].includes(selectedAction)) || (node !== undefined && selectedAction !== "repair") ||
+  if ((selector && !["plan", "stage", "retry"].includes(selectedAction)) || (node !== undefined && selectedAction !== "repair") ||
       (has("--allow-downgrade") && (selectedAction !== "stage" || !selector)) ||
       (has("--accept-no-rollback") && selectedAction !== "repair") ||
       (has("--wait") && !["stage", "retry", "rollback", "repair"].includes(selectedAction)) ||
@@ -50,24 +50,27 @@ export async function upgradeCli(args: string[]) {
     allowMajor: has("--allow-major"), allowDowngrade: has("--allow-downgrade"), acceptNoRollback: has("--accept-no-rollback") });
   if (has("--wait") && result.requested) {
     const target = result.requested;
+    const final: string | undefined = result.final;
+    const journey: string | undefined = result.journey;
     for (;;) {
       const selected = readCurrent(DATA_ROOT);
-      if (selected?.marker.id === target) {
+      if (selected && (final ? selected.marker.version === final : selected.marker.id === target)) {
         const status = await callDaemon("agent", "service_status", {});
-        if (status.runtime?.release !== target) throw new Error("UPGRADE_FAILED: target did not stay active");
+        if (final ? status.runtime?.version !== final : status.runtime?.release !== target) throw new Error("UPGRADE_FAILED: target did not stay active");
         result = status.runtime;
         break;
       }
-      const failed = failures(DATA_ROOT).find(({ value }) => value.release === target);
+      const failed = !journey && failures(DATA_ROOT).find(({ value }) => value.release === target);
       if (failed) throw new Error(`UPGRADE_FAILED: ${failed.value.reason}`);
-      const next = readOptional<{ choice?: { id: string }; blocked_reason?: string }>(file(DATA_ROOT, "update-state.json"));
+      const next = readOptional<{ choice?: { id: string }; journey?: { id: string }; state?: string; blocked_reason?: string; last_error?: string }>(file(DATA_ROOT, "update-state.json"));
       const p = pending(DATA_ROOT);
       if (p) {
         // Keep a control client available for orphan recovery while the daemon is offline.
         const status = await callDaemon("agent", "service_status", {});
-        if (status.runtime?.release === target) { result = status.runtime; break; }
-      } else if (next?.choice?.id !== target) throw new Error("UPGRADE_SUPERSEDED");
-      else if (next?.blocked_reason) throw new Error(next.blocked_reason);
+        if (final ? status.runtime?.version === final : status.runtime?.release === target) { result = status.runtime; break; }
+      } else if (journey ? next?.journey?.id !== journey : next?.choice?.id !== target) throw new Error("UPGRADE_SUPERSEDED");
+      else if (next?.state === "blocked" && next.blocked_reason && next.blocked_reason !== "CATALOG_MISMATCH") throw new Error(next.blocked_reason);
+      else if (next?.state === "failed" && !next.choice && next.last_error) throw new Error(next.last_error);
       await sleep(500);
     }
   }
@@ -76,5 +79,9 @@ export async function upgradeCli(args: string[]) {
     const update = result.update;
     console.log([`JaXon ${result.version} (${result.release})`, update?.latest && `latest ${update.latest}`, update?.state,
       update?.target, update?.blocked_reason, update?.waiting_on?.join(", ")].filter(Boolean).join(" · "));
+    if (update?.plan) {
+      for (const h of update.plan.hops) console.log(`${h.from} → ${h.to} · ${h.edge} · ${h.tier ?? "blocked"}${h.consent ? " · needs consent" : ""}${h.reason ? ` · ${h.reason}` : ""}`);
+      if (update.plan.blocked_reason) for (const d of update.plan.diagnostics) console.log([d.from, d.to, d.reason, d.detail].filter(Boolean).join(" · "));
+    }
   }
 }

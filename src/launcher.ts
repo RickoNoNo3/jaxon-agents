@@ -8,6 +8,8 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // This module is also the bootstrap library; its static imports must stay Node built-ins.
+import type { Upgrade } from "./upgrade/graph.ts";
+
 export interface RuntimeMeta { pi: string; pty: string; protocol: number; state_schema: number; resumes_pi: string }
 export interface NodeStat { dev: string; ino: string; mtime: string; size: string }
 export interface ReleaseMarker {
@@ -192,12 +194,17 @@ export function checkPinnedNode(pin: ReleaseMarker["node"], previous = pin.stat)
   throw new Error("NODE_RUNTIME_CHANGED: the pinned Node is missing or has an incompatible ABI");
 }
 
+function minimumNode(version: string) {
+  const [major, minor] = version.split(".").map(Number);
+  return major > 22 || (major === 22 && minor >= 19);
+}
+
 export function probeNode(command: string) {
   const probe = spawnSync(command, ["-p", "JSON.stringify({ abi: process.versions.modules, arch: process.arch, version: process.versions.node })"],
     { encoding: "utf8", timeout: 5_000, env: { PATH: process.env.PATH } });
   if (probe.error || probe.status !== 0) throw new Error("NODE_RUNTIME_INCOMPATIBLE: pinned Node probe failed");
   const node = JSON.parse(probe.stdout);
-  if (typeof node.abi !== "string" || !/^\d+$/.test(node.abi) || node.arch !== process.arch || compareVersions(node.version, "22.19.0") < 0)
+  if (typeof node.abi !== "string" || !/^\d+$/.test(node.abi) || node.arch !== process.arch || !minimumNode(node.version))
     throw new Error("NODE_RUNTIME_INCOMPATIBLE: unsupported Node");
   return node.abi as string;
 }
@@ -214,7 +221,7 @@ function filesOf(root: string, skipRoot: Set<string>, prefix = ""): string[] {
   });
 }
 
-function copyAndVerify(source: string, dest: string, packageName: string) {
+export async function copyAndVerify(source: string, dest: string, packageName: string) {
   const manifestPath = "dist/PACKAGE_MANIFEST.json";
   const names = filesOf(source, new Set(["node_modules", ".jaxon-release.json"]));
   for (const name of names) {
@@ -231,13 +238,25 @@ function copyAndVerify(source: string, dest: string, packageName: string) {
   if (Object.keys(manifest).length !== hashed.length || hashed.some((name) => !Object.hasOwn(manifest, name) || manifest[name] !== hash(fs.readFileSync(path.join(dest, name)))))
     throw new Error("RELEASE_VERIFY_FAILED: manifest_mismatch");
   const pkg = readJson(path.join(dest, "package.json"));
-  const { version, runtime } = readJson(path.join(dest, "dist/RELEASE_META.json"));
+  const { version, runtime, upgrade } = readJson(path.join(dest, "dist/RELEASE_META.json"));
+  const provenance = readJson(path.join(dest, "runtime/provenance.json"));
+  const { canonical, fields, readUpgrade } = await import("./upgrade/graph.ts");
+  const { appVersion } = await import("./upgrade/semver.ts");
+  appVersion(version);
+  if (["scripts", "dependencies", "devDependencies", "optionalDependencies", "bundleDependencies", "bundledDependencies", "peerDependencies", "private"].some(key => Object.hasOwn(pkg, key)))
+    throw new Error("RELEASE_VERIFY_FAILED: expected a zero-dependency publication manifest");
+  if (!["release", "candidate", "dev"].includes(provenance?.kind) || !/^[a-f0-9]{40,64}$/.test(provenance?.commit ?? "") ||
+      typeof provenance?.tree_dirty !== "boolean" || (provenance.kind === "release" ? provenance.tag !== `v${version}` || provenance.tree_dirty : provenance.tag !== null))
+    throw new Error("RELEASE_VERIFY_FAILED: invalid provenance");
+  readUpgrade(upgrade, version);
+  readUpgrade(fields(pkg.jaxon, ["packaged", "runtime", "upgrade"]).upgrade, version);
   const { content_hash } = readJson(path.join(dest, "dist/BUILD_INFO.json"));
   const lock = readJson(path.join(dest, "runtime/runtime-lock.json"));
   const deps = readJson(path.join(dest, "runtime/runtime-package.json"));
   const expected = lock.packages?.[""];
   if (pkg.name !== packageName || deps.name !== packageName || pkg.jaxon?.packaged !== true || pkg.type !== "module" || pkg.version !== version ||
-      typeof version !== "string" || version.length > 100 || !semverPattern.test(version) || !runtimeValid(runtime) ||
+      provenance?.version !== version || deps.version !== version || lock.version !== version || expected?.version !== version ||
+      canonical(upgrade) !== canonical(pkg.jaxon.upgrade) || !runtimeValid(runtime) ||
       JSON.stringify(runtime) !== JSON.stringify(pkg.jaxon?.runtime) || !expected ||
       runtime.pi !== lock.packages["node_modules/@earendil-works/pi-coding-agent"]?.version ||
       runtime.pty !== lock.packages["node_modules/node-pty"]?.version ||
@@ -248,14 +267,13 @@ function copyAndVerify(source: string, dest: string, packageName: string) {
         const e = entry as { link?: boolean; resolved?: unknown };
         return e.link || (e.resolved !== undefined && (typeof e.resolved !== "string" || !/^https?:\/\//.test(e.resolved)));
       })) throw new Error("RELEASE_VERIFY_FAILED: meta_mismatch");
-  if (runtime.state_schema !== 1) throw new Error("STATE_SCHEMA_UNSUPPORTED");
   const content = createHash("sha256");
   for (const entry of hashed.filter((name) => name.startsWith("dist/") && name !== "dist/BUILD_INFO.json").sort()) {
     const bytes = fs.readFileSync(path.join(dest, entry));
     content.update(JSON.stringify([entry.slice("dist/".length), bytes.length]) + "\n").update(bytes);
   }
   if (content.digest("hex") !== content_hash) throw new Error("RELEASE_VERIFY_FAILED: content_hash mismatch");
-  return { version, runtime, content_hash };
+  return { version: version as string, runtime, content_hash: content_hash as string, upgrade: upgrade as Upgrade, provenance };
 }
 
 function runChild(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, log: number, timeout: number) {
@@ -286,7 +304,7 @@ export function setWritable(dir: string, writable: boolean) {
 // Caller holds store + host in Phase A. Later offer staging can reuse this function under store.
 export async function installSelf(root: string, source: string, packageName: string,
   options: { executable?: string; origin?: string;
-    approve?: (meta: { version: string; runtime: RuntimeMeta; content_hash: string }, candidateRoot: string) => void } = {}): Promise<ReleaseMarker> {
+    offline?: boolean; approve?: (meta: Awaited<ReturnType<typeof copyAndVerify>>, candidateRoot: string) => void } = {}): Promise<ReleaseMarker> {
   const runtime = path.join(root, "runtime");
   privateDirectory(path.join(runtime, "staging"), true);
   privateDirectory(path.join(runtime, "logs"), true);
@@ -298,13 +316,14 @@ export async function installSelf(root: string, source: string, packageName: str
   let log: number | undefined;
   try {
     fs.mkdirSync(pkg, { mode: 0o700 });
-    let meta: ReturnType<typeof copyAndVerify>;
-    try { meta = copyAndVerify(source, pkg, packageName); }
+    let meta: Awaited<ReturnType<typeof copyAndVerify>>;
+    try { meta = await copyAndVerify(source, pkg, packageName); }
     catch (error) {
       if (error instanceof Error && /^(?:RELEASE_VERIFY_FAILED:|STATE_SCHEMA_UNSUPPORTED$)/.test(error.message)) throw error;
       throw new Error("RELEASE_VERIFY_FAILED: could not read a complete installed package", { cause: error });
     }
     options.approve?.(meta, pkg);
+    if (meta.runtime.state_schema !== 1) throw new Error("STATE_SCHEMA_UNSUPPORTED");
     const stat = nodeStat(executable);
     const abi = probeNode(executable);
     const id = releaseId(meta.version, meta.content_hash, abi);
@@ -317,7 +336,7 @@ export async function installSelf(root: string, source: string, packageName: str
       checkPinnedNode(existing.node);
       return existing;
     }
-    const marker: ReleaseMarker = { ...meta, id, data_root: root, source: options.origin ?? "self", verified_at: new Date().toISOString(),
+    const marker: ReleaseMarker = { version: meta.version, runtime: meta.runtime, content_hash: meta.content_hash, id, data_root: root, source: options.origin ?? "self", verified_at: new Date().toISOString(),
       node: { exec_path: executable, abi, stat } };
     log = fs.openSync(logPath, "wx", 0o600);
     fs.mkdirSync(deps, { mode: 0o700 });
@@ -325,7 +344,11 @@ export async function installSelf(root: string, source: string, packageName: str
     fs.copyFileSync(path.join(pkg, "runtime/runtime-lock.json"), path.join(deps, "package-lock.json"));
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(JAXON_|NODE_OPTIONS$|NODE_PATH$)/.test(key)));
     Object.assign(env, { PATH: `${path.dirname(executable)}:${env.PATH ?? "/usr/bin:/bin"}`, npm_config_global: "false" });
-    const npm = (args: string[]) => runChild("npm", ["--prefix", deps, "--global=false", "--workspaces=false", ...args], deps, env, log!, 90_000);
+    let offline = options.offline ?? false;
+    try { offline ||= readJson(path.join(root, "config.json"))?.update?.catalog?.kind === "file"; }
+    catch { /* configuration validation belongs to discovery */ }
+    if (offline) Object.assign(env, { npm_config_offline: "true", npm_config_nodedir: path.dirname(path.dirname(executable)) });
+    const npm = (args: string[]) => runChild("npm", ["--prefix", deps, "--global=false", "--workspaces=false", ...(offline ? ["--offline"] : []), ...args], deps, env, log!, 90_000);
     const loadPty = () => runChild(executable, ["-e", "require('node-pty')"], deps, env, log!, 10_000);
     try { await npm(["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"]); }
     catch { throw new Error(`RELEASE_INSTALL_FAILED: npm ci (see ${logPath})`); }

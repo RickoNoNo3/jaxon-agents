@@ -3,6 +3,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { z } from "zod";
 import { fail, errorData } from "../ops/errors.ts";
 import { operationSchema } from "../ops/catalog.ts";
+import { APP_VERSION } from "../root.ts";
 import type { OperationsCore } from "../ops/core.ts";
 
 export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start,
@@ -81,7 +82,7 @@ const err = (e: unknown) => {
 
 /** The agent front door: only operations marked public in the shared catalog. */
 export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal) {
-  const server = new McpServer({ name: "jaxon-agents", version: "0.2.0" }, {
+  const server = new McpServer({ name: "jaxon-agents", version: APP_VERSION }, {
     instructions: SERVER_INSTRUCTIONS,
     capabilities: { tools: { listChanged: true } },
   });

@@ -15,7 +15,7 @@ import { WebConsole } from "../console/server.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
 import type { MemberCredentials } from "../stations/activity.ts";
-import { checkStateSchema, DATA_ROOT, ensureStateSchema, PACKAGE, RELEASE, STATE } from "../root.ts";
+import { APP_VERSION, checkStateSchema, DATA_ROOT, ensureStateSchema, PACKAGE, RELEASE, STATE } from "../root.ts";
 import { readCurrent } from "../launcher.ts";
 import { runtimeNode, setNodeDriftHandler } from "../environment/runtime-binaries.ts";
 import { candidateHandoff, commitHandoff } from "../release/handoff.ts";
@@ -151,7 +151,7 @@ export async function main() {
       return new OperationsCore();
     };
 
-    const version: string = PACKAGE.version;
+    const version = APP_VERSION;
     const mode = RELEASE ? "npm" : "source";
     let ops: OperationsCore;
     if (!handoff) ops = await initialize();
