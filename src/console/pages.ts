@@ -29,7 +29,7 @@ export function layout(title: string, body: string, page = "") {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)} · JaXon Agents</title>
 <link rel="icon" type="image/svg+xml" href="${JAXON_LOGO_URL}">
-<link rel="stylesheet" href="/assets/style.css?v=chat-interactions-3"><script src="/assets/app.js?v=chat-interactions-3" defer></script></head>
+<link rel="stylesheet" href="/assets/style.css?v=chat-interactions-4"><script src="/assets/app.js?v=chat-interactions-4" defer></script></head>
 <body data-page="${esc(page)}"><a class="skip-link" href="#main">Skip to content</a>
 <header class="rail"><a class="brand" href="/"><img class="brand-mark" src="${JAXON_LOGO_URL}" width="32" height="32" alt="">JaXon Agents</a>
 <nav aria-label="Console">${links}</nav></header>

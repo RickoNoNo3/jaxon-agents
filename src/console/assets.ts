@@ -586,7 +586,16 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
 }
 for (const input of document.querySelectorAll('#jaxon-chat textarea[name="text"], form[data-op="session_send"] textarea[name="prompt"]')) {
   input.addEventListener("keydown", event => {
-    if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.isComposing || event.keyCode === 229) return;
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+    if (event.ctrlKey) {
+      event.preventDefault();
+      if (!input.readOnly) {
+        input.setRangeText("\n", input.selectionStart, input.selectionEnd, "end");
+        input.dispatchEvent(new Event("input", {bubbles:true}));
+      }
+      return;
+    }
+    if (event.shiftKey) return;
     event.preventDefault();
     const submit = input.form.querySelector('button[type="submit"]');
     if (submit && !submit.disabled) input.form.requestSubmit(submit);
