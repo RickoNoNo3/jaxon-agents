@@ -304,10 +304,11 @@ export class WebConsole {
           sendHtml(response, 200, agentDetailPage(model, [], pages, view));
           return;
         }
-        const [agent, connectionResult] = await Promise.all([
-          this.execute("agent_get", { name }), this.execute("connection_list", {}),
+        const [agent, connectionResult, sessionResult] = await Promise.all([
+          this.execute("agent_get", { name }), this.execute("connection_list", {}), this.execute("session_list", { agent: name }),
         ]);
-        sendHtml(response, 200, agentDetailPage(agent, connectionResult?.connections ?? [], pages, view, url.searchParams.get("duplicate") === "1"));
+        const sessions = (sessionResult?.sessions ?? []).filter((session: any) => session.status !== "closed");
+        sendHtml(response, 200, agentDetailPage(agent, connectionResult?.connections ?? [], pages, view, url.searchParams.get("duplicate") === "1", sessions));
         return;
       }
       if (pathname === "/stations") {
