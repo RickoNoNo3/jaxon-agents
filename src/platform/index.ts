@@ -38,6 +38,9 @@ export interface Platform {
   runForeground(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number>;
   reexecSelf(entry: string, env: NodeJS.ProcessEnv): void;
   signalProcessGroup(pid: number, signal: NodeJS.Signals): void;
+  readonly systemPath: string;
+  piShellEnvironment(home: string): { PATH: string; SHELL: string };
+  shellExec(args: string[]): string;
   releaseId(version: string, content: string, abi: string): string;
   isReleaseId(id: unknown): id is string;
 }

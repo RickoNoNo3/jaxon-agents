@@ -20,8 +20,16 @@ function setWritable(dir: string, writable: boolean) {
   if (!writable) fs.chmodSync(dir, stat.mode & ~0o222);
 }
 
+const shellEscape = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`;
+
 export const linux: Platform = {
   tag: "linux",
+  systemPath: "/usr/bin:/bin",
+  piShellEnvironment(home) {
+    const basePath = [path.dirname(process.execPath), path.join(home, ".local", "bin"), "/usr/local/bin", linux.systemPath].join(path.delimiter);
+    return { PATH: process.env.PATH ? basePath + path.delimiter + process.env.PATH : basePath, SHELL: "/bin/bash" };
+  },
+  shellExec: args => "exec " + args.map(shellEscape).join(" "),
   systemRoot,
   processIdentity(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 1) return null;
