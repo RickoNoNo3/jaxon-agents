@@ -13,7 +13,7 @@ import { fail } from "../ops/errors.ts";
 import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
-import { childIsAlive, forgetExitedChild, matchesChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
+import { forgetExitedChild, matchesChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import type { Cue, CueDelivery, CueWake, PendingCues } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -116,14 +116,20 @@ const writeJson = (file: string, data: unknown) => {
 const readJson = (file: string) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
 
 /** Only the registered child of this launch may be cleaned up. */
-function killOwned(instanceId: unknown, children: ChildRegistration[]) {
+function killOwned(instanceId: unknown, children: ChildRegistration[], recordedPids: unknown) {
   if (typeof instanceId !== "string" || !instanceId) return;
-  for (const child of children) {
-    if (child.kind === "candidate" || child.instance_id !== instanceId) continue;
+  const owned = children.filter(child => child.kind !== "candidate" && child.instance_id === instanceId);
+  if (Array.isArray(recordedPids)) {
+    for (const pid of new Set(recordedPids)) {
+      if (typeof pid === "number" && !owned.some(child => child.pid === pid) && platform.processIdentity(pid))
+        console.warn(`Skipping session child (${pid}): no matching child registration`);
+    }
+  }
+  for (const child of owned) {
     if (matchesChild(child)) {
       try { platform.signalProcess(child.pid, "SIGKILL"); } catch { /* already exited or inaccessible */ }
       setTimeout(() => forgetExitedChild(STATE, child), 1000).unref();
-    } else if (childIsAlive(child)) console.warn("Skipping session child with mismatched environment:", child.pid);
+    } else if (platform.processIdentity(child.pid)) console.warn(`Skipping session child (${child.pid}): identity or environment mismatch`);
     forgetExitedChild(STATE, child);
   }
 }
@@ -233,7 +239,7 @@ export class SessionSupervisor {
         if (s.meta.status === "dormant" && (s.meta.queue ?? []).length) this.scheduleDrain(s);
         continue;
       }
-      killOwned(s.meta.instance_id, children);
+      killOwned(s.meta.instance_id, children, s.meta.pids);
       const done = this.admission.enter(`session_recovery:${s.meta.session_id}`);
       s.run(() => {
         this.pump(s);
@@ -1167,7 +1173,7 @@ export class SessionSupervisor {
     // Closing a pending dialog must never type /quit into its input field.
     if (mode === "close_pty") await host?.terminate();
     else await host?.gracefulTerminate(5_000);
-    if (s.meta.instance_id) killOwned(s.meta.instance_id, registeredChildren(STATE));
+    if (s.meta.instance_id) killOwned(s.meta.instance_id, registeredChildren(STATE), s.meta.pids);
     s.set({ pids: [] });
   }
 

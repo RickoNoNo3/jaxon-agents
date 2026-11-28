@@ -89,9 +89,19 @@ function signal(identity: ProcessIdentity, sig: NodeJS.Signals) {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
 }
 
-function candidates(root: string, p: Pending) {
-  return registeredChildren(path.join(root, "state")).filter(who => who.kind === "candidate" && who.handoff_id === p.handoff_id &&
-    (who.pid !== p.candidate?.pid || who.starttime === p.candidate.starttime) && matchesChild(who));
+function candidates(root: string, p: Pending, warn?: (pid: number, reason: string) => void) {
+  const registered = registeredChildren(path.join(root, "state")).filter(who => who.kind === "candidate" && who.handoff_id === p.handoff_id);
+  const expected = p.candidate;
+  if (warn && expected && isAlive(expected) && !registered.some(who => who.pid === expected.pid && who.starttime === expected.starttime))
+    warn(expected.pid, "no matching child registration");
+  return registered.filter(who => {
+    const mismatch = who.pid !== expected?.pid || who.starttime === expected.starttime
+      ? matchesChild(who) ? undefined : "identity or environment mismatch"
+      : "registered identity differs from pending candidate";
+    if (!mismatch) return true;
+    if (warn && processIdentity(who.pid)) warn(who.pid, mismatch);
+    return false;
+  });
 }
 
 export async function abortHandoff(root: string, id: string, reason: string) {
@@ -105,10 +115,23 @@ export async function abortHandoff(root: string, id: string, reason: string) {
     return p;
   });
   if (!abandoned) return;
-  for (const who of candidates(root, abandoned)) if (matchesChild(who)) signal(who, "SIGTERM");
+  const warned = new Set<string>();
+  const warn = (pid: number, reason: string) => {
+    const key = `${pid}:${reason}`;
+    if (warned.has(key)) return;
+    warned.add(key);
+    console.warn(`Skipping handoff candidate (${pid}): ${reason}`);
+  };
+  const signalCandidates = (sig: "SIGTERM" | "SIGKILL") => {
+    for (const who of candidates(root, abandoned, warn)) {
+      if (matchesChild(who)) signal(who, sig);
+      else if (processIdentity(who.pid)) warn(who.pid, "identity or environment mismatch");
+    }
+  };
+  signalCandidates("SIGTERM");
   const grace = Date.now() + 5_000;
   while (Date.now() < grace && candidates(root, abandoned).length) await sleep(100);
-  for (const who of candidates(root, abandoned)) if (matchesChild(who)) signal(who, "SIGKILL");
+  signalCandidates("SIGKILL");
   let unlock: () => Promise<void>;
   try { unlock = await acquireRootLock(root, "host", 20_000); }
   catch { throw new Error(`HANDOFF_STUCK: could not release the candidate host lock (pid ${abandoned.candidate?.pid ?? "unknown"})`); }
