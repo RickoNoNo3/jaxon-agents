@@ -13,7 +13,7 @@ import { fail } from "../ops/errors.ts";
 import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
-import { forgetExitedChild, matchesChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
+import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import type { Cue, CueDelivery, CueWake, PendingCues } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -122,14 +122,17 @@ function killOwned(instanceId: unknown, children: ChildRegistration[], recordedP
   if (Array.isArray(recordedPids)) {
     for (const pid of new Set(recordedPids)) {
       if (typeof pid === "number" && !owned.some(child => child.pid === pid) && platform.processIdentity(pid))
-        console.warn(`Skipping session child (${pid}): no matching child registration`);
+        console.warn("Skipping session child:", { pid, reason: "missing_registration" });
     }
   }
   for (const child of owned) {
-    if (matchesChild(child)) {
+    const reason = childMismatch(child);
+    if (!reason) {
       try { platform.signalProcess(child.pid, "SIGKILL"); } catch { /* already exited or inaccessible */ }
       setTimeout(() => forgetExitedChild(STATE, child), 1000).unref();
-    } else if (platform.processIdentity(child.pid)) console.warn(`Skipping session child (${child.pid}): identity or environment mismatch`);
+    } else if (reason !== "identity_unavailable") {
+      console.warn("Skipping session child:", { pid: child.pid, kind: child.kind, reason });
+    }
     forgetExitedChild(STATE, child);
   }
 }

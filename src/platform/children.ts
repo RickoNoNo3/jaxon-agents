@@ -74,9 +74,19 @@ export function trackCandidate(state: string, child: ChildProcess, handoffId: st
   if (registration) child.once("exit", () => remove(state, registration));
 }
 
-/** A registration is necessary but not sufficient: Linux also checks the environment, then the identity again. */
-export function matchesChild(child: ChildRegistration) {
-  const marker = child.kind === "candidate" ? `JAXON_HANDOFF_ID=${child.handoff_id}` : `MCP_INSTANCE_ID=${child.instance_id}`;
-  try { return childIsAlive(child) && platform.processEnvironmentHas(child.pid, marker) && childIsAlive(child); }
-  catch { return false; }
+/** A registration is necessary but not sufficient: check identity before and after reading the environment. */
+export function childMismatch(child: ChildRegistration) {
+  const live = platform.processIdentity(child.pid);
+  if (!live) return "identity_unavailable";
+  if (live.starttime !== child.starttime) return "starttime_mismatch";
+  const marker = child.kind === "candidate" ? handoffEnvironmentEntry(child.handoff_id) : `MCP_INSTANCE_ID=${child.instance_id}`;
+  let environmentMatches: boolean;
+  try { environmentMatches = platform.processEnvironmentHas(child.pid, marker); }
+  catch { return "environment_unreadable"; }
+  const after = platform.processIdentity(child.pid);
+  if (!after) return "identity_unavailable";
+  if (after.starttime !== child.starttime) return "starttime_mismatch";
+  if (!environmentMatches) return "environment_marker_missing_or_mismatched";
 }
+
+export const handoffEnvironmentEntry = (handoffId: string) => `JAXON_HANDOFF_ID=${handoffId}`;

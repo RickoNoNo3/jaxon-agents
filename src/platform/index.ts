@@ -12,6 +12,7 @@ export interface Platform {
   processIdentity(pid: number): ProcessIdentity | null;
   launcherStarttime(): string;
   processEnvironmentHas(pid: number, entry: string): boolean;
+  processesWithEnvironmentEntry(entry: string): ProcessIdentity[];
   processArgs(pid: number): string[];
   dataRoot(): string;
   otherUserHomes(): Iterable<string>;
