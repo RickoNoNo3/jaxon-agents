@@ -1,0 +1,47 @@
+import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { linux } from "./linux.ts";
+
+// The bootstrap launcher imports this before runtime dependencies exist.
+export interface ProcessIdentity { pid: number; starttime: string }
+
+export interface Platform {
+  readonly tag: NodeJS.Platform;
+  readonly systemRoot: string;
+  processIdentity(pid: number): ProcessIdentity | null;
+  launcherStarttime(): string;
+  processIds(): number[];
+  processEnvironmentHas(pid: number, entry: string): boolean;
+  processArgs(pid: number): string[];
+  dataRoot(): string;
+  otherUserHomes(): Iterable<string>;
+  createPrivateDirectory(dir: string): void;
+  assertPrivateDirectory(dir: string): void;
+  spawnDetached(command: string, args: string[], options: Omit<SpawnOptions, "detached">): ChildProcess;
+  signalProcess(pid: number, signal: NodeJS.Signals): void;
+  signalProcessGroup(pid: number, signal: NodeJS.Signals): void;
+  releaseId(version: string, content: string, abi: string): string;
+  isReleaseId(id: unknown): id is string;
+}
+
+function unsupportedError(tag: NodeJS.Platform, operation?: PropertyKey) {
+  return new Error(`PLATFORM_UNSUPPORTED: ${tag}${operation === undefined ? "" : ` does not implement ${String(operation)}`}`);
+}
+
+function unsupported(tag: NodeJS.Platform): Platform {
+  return new Proxy({ tag } as Platform, {
+    get(target, key) {
+      if (key === "tag") return target.tag;
+      throw unsupportedError(target.tag, key);
+    },
+  });
+}
+
+// X1/X2 provide the native implementations for these placeholders.
+const darwin = unsupported("darwin");
+const win32 = unsupported("win32");
+export const platform = process.platform === "linux" ? linux :
+  process.platform === "darwin" ? darwin : process.platform === "win32" ? win32 : unsupported(process.platform);
+
+export function assertSupportedPlatform() {
+  if (platform !== linux) throw unsupportedError(platform.tag);
+}

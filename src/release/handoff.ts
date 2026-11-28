@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireRootLock, readCurrent, writeCurrent, type ReleaseMarker } from "../launcher.ts";
+import { platform } from "../platform/index.ts";
 import { assertRestartable, releaseTier, sameNode } from "./meta.ts";
 import { attachBoot, containsEnv, file, forgetPending, isAlive, markBoot, pending, processIdentity, recordBoot, recordFailure, releaseFor,
   releasePath, sleep, storeLock, writeAtomic, type Pending, type ProcessIdentity } from "./store.ts";
@@ -20,7 +20,7 @@ function launch(command: string, args: string[], env: NodeJS.ProcessEnv, log: st
   fs.mkdirSync(path.dirname(log), { recursive: true, mode: 0o700 });
   const fd = fs.openSync(log, "a", 0o600);
   try {
-    const child = spawn(command, args, { env, cwd: "/", detached: true, stdio: ["ignore", fd, fd] });
+    const child = platform.spawnDetached(command, args, { env, cwd: platform.systemRoot, stdio: ["ignore", fd, fd] });
     child.on("error", error => console.error(error.message));
     child.unref();
     return child;
@@ -85,15 +85,14 @@ export async function armHandoff(root: string, from: ReleaseMarker, to: ReleaseM
 function matchingCandidate(identity: ProcessIdentity, id: string) { return containsEnv(identity, nonceKey(id)); }
 function signal(identity: ProcessIdentity, sig: NodeJS.Signals, marker?: string) {
   if (!isAlive(identity) || (marker && !matchingCandidate(identity, marker))) return;
-  try { process.kill(identity.pid, sig); }
+  try { platform.signalProcess(identity.pid, sig); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
 }
 
 function candidates(p: Pending) {
   const found: ProcessIdentity[] = [];
-  for (const name of fs.readdirSync("/proc")) {
-    if (!/^\d+$/.test(name)) continue;
-    const who = processIdentity(Number(name));
+  for (const pid of platform.processIds()) {
+    const who = processIdentity(pid);
     if (!who || !matchingCandidate(who, p.handoff_id)) continue;
     if (who.pid === p.candidate?.pid && who.starttime !== p.candidate.starttime) continue;
     found.push(who);
@@ -170,7 +169,7 @@ export async function watchdog(root: string, id: string) {
     if (Date.now() >= until) {
       if (!latest.retiring) return;
       let args: string[] = [];
-      try { args = fs.readFileSync(`/proc/${latest.from_daemon.pid}/cmdline`, "utf8").split("\0"); }
+      try { args = platform.processArgs(latest.from_daemon.pid); }
       catch { /* Cannot prove the old daemon is the recorded retiring process. */ }
       const entry = path.join(releasePath(root, latest.from), "dist/daemon/main.js");
       if (args[1] !== entry) throw new Error("HANDOFF_STUCK: retiring daemon identity unavailable");

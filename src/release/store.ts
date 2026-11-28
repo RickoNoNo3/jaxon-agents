@@ -3,7 +3,9 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { acquireRootLock, missing, readJson, readRelease, safeId, setWritable, unpublishedReleasePrefix, type ReleaseMarker } from "../launcher.ts";
 
-export interface ProcessIdentity { pid: number; starttime: string }
+import { platform, type ProcessIdentity } from "../platform/index.ts";
+
+export type { ProcessIdentity };
 export interface Pending {
   handoff_id: string;
   from: string;
@@ -42,13 +44,7 @@ export async function storeLock<T>(root: string, action: () => T | Promise<T>, t
 }
 
 export function processIdentity(pid: number): ProcessIdentity | null {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
-  try {
-    if (fs.statSync(`/proc/${pid}`).uid !== process.getuid?.()) return null;
-    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const fields = raw.slice(raw.lastIndexOf(")") + 2).trim().split(/\s+/);
-    return fields[0] !== "Z" && fields[0] !== "X" && /^\d+$/.test(fields[19] ?? "") ? { pid, starttime: fields[19] } : null;
-  } catch { return null; }
+  return platform.processIdentity(pid);
 }
 
 export function isAlive(identity?: ProcessIdentity) {
@@ -57,7 +53,7 @@ export function isAlive(identity?: ProcessIdentity) {
 
 export function containsEnv(identity: ProcessIdentity, keyValue: string) {
   try {
-    return isAlive(identity) && fs.readFileSync(`/proc/${identity.pid}/environ`, "utf8").split("\0").includes(keyValue) && isAlive(identity);
+    return isAlive(identity) && platform.processEnvironmentHas(identity.pid, keyValue) && isAlive(identity);
   } catch { return false; }
 }
 

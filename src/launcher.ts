@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 // This module is also the bootstrap library; its static imports must stay Node built-ins.
 import type { Upgrade } from "./upgrade/graph.ts";
 import type { NativeBuild } from "./release/install-runtime.ts";
+import { assertSupportedPlatform, platform } from "./platform/index.ts";
 
 export interface RuntimeMeta { pi: string; pty: string; protocol: number; state_schema: number; resumes_pi: string }
 export interface NodeStat { dev: string; ino: string; mtime: string; size: string }
@@ -59,12 +60,8 @@ export function compareVersions(a: string, b: string) {
   return xp.length - yp.length;
 }
 
-function releaseId(version: string, content: string, abi: string) {
-  return `${version}-${content.slice(0, 12)}-linux-${process.arch}-abi${abi}`;
-}
-
 export function safeId(id: unknown): id is string {
-  return typeof id === "string" && id.length < 200 && /^[0-9][0-9A-Za-z.+-]*-linux-[a-z0-9]+-abi[0-9]+$/.test(id);
+  return platform.isReleaseId(id);
 }
 
 export function readRelease(root: string, dataRoot: string): ReleaseMarker {
@@ -73,7 +70,7 @@ export function readRelease(root: string, dataRoot: string): ReleaseMarker {
   const m = readJson(path.join(root, ".jaxon-release.json"));
   if (m?.data_root !== dataRoot || !safeId(m.id) || root !== path.join(dataRoot, "runtime", "releases", m.id) ||
       typeof m.version !== "string" || !semverPattern.test(m.version) || typeof m.content_hash !== "string" || !/^[a-f0-9]{64}$/.test(m.content_hash) ||
-      typeof m.node?.abi !== "string" || !/^\d+$/.test(m.node.abi) || m.id !== releaseId(m.version, m.content_hash, m.node.abi) ||
+      typeof m.node?.abi !== "string" || !/^\d+$/.test(m.node.abi) || m.id !== platform.releaseId(m.version, m.content_hash, m.node.abi) ||
       typeof m.node.exec_path !== "string" || !path.isAbsolute(m.node.exec_path) ||
       !["dev", "ino", "mtime", "size"].every((key) => typeof m.node.stat?.[key] === "string") || !runtimeValid(m.runtime))
     throw new Error("Invalid release marker");
@@ -83,6 +80,7 @@ export function readRelease(root: string, dataRoot: string): ReleaseMarker {
 }
 
 export function codeContext(moduleUrl: string) {
+  assertSupportedPlatform();
   let codeRoot = path.dirname(fs.realpathSync(fileURLToPath(moduleUrl)));
   while (!fs.existsSync(path.join(codeRoot, "package.json"))) {
     const parent = path.dirname(codeRoot);
@@ -112,23 +110,19 @@ function projectPath(requested: string): string {
 
 const inside = (parent: string, dir: string) => dir === parent || dir.startsWith(parent + path.sep);
 function privateDirectory(dir: string, create: boolean) {
-  if (create) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (!pathExists(dir)) return;
-  const stat = fs.lstatSync(dir);
-  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
-    throw new Error("DATA_ROOT_INVALID: expected a private directory owned by the current user");
+  if (create) platform.createPrivateDirectory(dir);
+  if (pathExists(dir)) platform.assertPrivateDirectory(dir);
 }
 
 function validateDataRoot(dir: string, packageName: string, create: boolean) {
-  if (dir === "/" || dir.split(path.sep).includes("node_modules")) throw new Error("DATA_ROOT_INVALID: inside an installation");
-  for (let ancestor = dir; ancestor !== "/"; ancestor = path.dirname(ancestor)) {
+  if (dir === platform.systemRoot || dir.split(path.sep).includes("node_modules")) throw new Error("DATA_ROOT_INVALID: inside an installation");
+  for (let ancestor = dir; ancestor !== platform.systemRoot; ancestor = path.dirname(ancestor)) {
     if (pathExists(path.join(ancestor, ".git")) && pathExists(path.join(ancestor, "package.json")) &&
         readJson(path.join(ancestor, "package.json")).name === packageName)
       throw new Error("DATA_ROOT_INVALID: inside a source checkout");
   }
-  for (const line of fs.readFileSync("/etc/passwd", "utf8").split("\n")) {
-    const [, , uid, , , home] = line.split(":");
-    if (Number(uid) === process.getuid?.() || !home?.startsWith("/") || home === "/" || !pathExists(home)) continue;
+  for (const home of platform.otherUserHomes()) {
+    if (!pathExists(home)) continue;
     if (inside(fs.realpathSync(home), dir)) throw new Error("DATA_ROOT_INVALID: inside another user's home");
   }
   privateDirectory(dir, create);
@@ -281,11 +275,11 @@ export async function copyAndVerify(source: string, dest: string, packageName: s
 
 function runChild(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, log: number, timeout: number) {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env, detached: true, stdio: ["ignore", log, log] });
+    const child = platform.spawnDetached(command, args, { cwd, env, stdio: ["ignore", log, log] });
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      if (child.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* child already exited */ } }
+      if (child.pid) { try { platform.signalProcessGroup(child.pid, "SIGKILL"); } catch { /* child already exited */ } }
     }, timeout);
     child.once("error", (error) => { clearTimeout(timer); reject(error); });
     child.once("close", (code) => {
@@ -332,7 +326,7 @@ export async function installSelf(root: string, source: string, packageName: str
     if (meta.runtime.state_schema !== 1) throw new Error("STATE_SCHEMA_UNSUPPORTED");
     const stat = nodeStat(executable);
     const { abi, version: nodeVersion } = probeNodeIdentity(executable);
-    const id = releaseId(meta.version, meta.content_hash, abi);
+    const id = platform.releaseId(meta.version, meta.content_hash, abi);
     const final = path.join(runtime, "releases", id);
     if (pathExists(final)) {
       const existing = readRelease(final, root);
@@ -450,7 +444,7 @@ async function launch() {
   const context = codeContext(import.meta.url);
   if (context.mode !== "installed") { await import("./index.ts"); return; }
   const [major, minor] = process.versions.node.split(".").map(Number);
-  if (process.platform !== "linux" || major < 22 || (major === 22 && minor < 19))
+  if (major < 22 || (major === 22 && minor < 19))
     throw new Error("Linux and Node.js 22.19.0 or newer are required");
   const args = process.argv.slice(2);
   if (args[0] === "upgrade") {
@@ -458,8 +452,7 @@ async function launch() {
     if (args.includes("--allow-runtime-change")) throw new Error("RUNTIME_MAINTENANCE_UNAVAILABLE");
     if (args.includes("--repair-node") && !args.includes("--accept-no-rollback")) throw new Error("ROLLBACK_UNAVAILABLE_REQUIRES_CONSENT");
   }
-  const dataRoot = projectPath(path.resolve(process.env.JAXON_HOME ||
-    path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share"), "jaxon-agents")));
+  const dataRoot = projectPath(platform.dataRoot());
   const version = (args[0] === "--version" || args[0] === "version") && (args.length === 1 || args.length === 2 && args[1] === "--json");
   validateDataRoot(dataRoot, context.pkg.name, false);
   const current = readCurrent(dataRoot);
@@ -484,9 +477,7 @@ async function launch() {
     const refreshed = readCurrent(dataRoot);
     if (!refreshed) throw new Error("RUNTIME_STORE_CORRUPT");
     selected = refreshed;
-    const proc = fs.readFileSync("/proc/self/stat", "utf8");
-    const starttime = proc.slice(proc.lastIndexOf(")") + 2).split(/\s+/)[19];
-    if (!/^\d+$/.test(starttime ?? "")) throw new Error("Could not establish launcher release lease");
+    const starttime = platform.launcherStarttime();
     privateDirectory(leaseDir, true);
     const name = path.join(leaseDir, `${process.pid}-${starttime}.json`);
     fs.writeFileSync(name, JSON.stringify({ release: selected.marker.id, pid: process.pid, starttime }), { flag: "wx", mode: 0o600 });

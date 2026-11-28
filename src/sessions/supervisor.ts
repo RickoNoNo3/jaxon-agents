@@ -12,6 +12,7 @@ import { ReadinessService } from "../readiness/service.ts";
 import { fail } from "../ops/errors.ts";
 import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
+import { platform } from "../platform/index.ts";
 import type { Cue, CueDelivery, CueWake, PendingCues } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -104,7 +105,7 @@ const readJson = (file: string) => (fs.existsSync(file) ? JSON.parse(fs.readFile
 /** Kills a recorded PID only if that process really belongs to the given instance (PIDs get reused). */
 function killOwned(pid: number, instanceId: string) {
   try {
-    if (fs.readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`MCP_INSTANCE_ID=${instanceId}`)) process.kill(pid, "SIGKILL");
+    if (platform.processEnvironmentHas(pid, `MCP_INSTANCE_ID=${instanceId}`)) platform.signalProcess(pid, "SIGKILL");
   } catch {}
 }
 
