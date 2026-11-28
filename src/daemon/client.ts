@@ -71,26 +71,33 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = pla
   let lastError: unknown;
 
   for (;;) {
-    if (RELEASE && pathExists(file(DATA_ROOT, "pending.json"))) {
-      await settleOutstandingHandoff(DATA_ROOT, initialCall);
-      await sleep(250);
-      deadline = Date.now() + timeout;
-      continue;
-    }
     try {
+      if (RELEASE && pathExists(file(DATA_ROOT, "pending.json"))) {
+        await settleOutstandingHandoff(DATA_ROOT, initialCall);
+        await sleep(250);
+        deadline = Date.now() + timeout;
+        continue;
+      }
       return await connect(header);
     } catch (error: any) {
       lastError = error;
-      if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(error?.code)) throw error;
+      // Recovery can hold the store lock while the retiring daemon closes IPC.
+      if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "LOCK_BUSY"].includes(error?.code)) throw error;
       if (Date.now() >= deadline) break;
-      if (!starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
+      if (error?.code !== "LOCK_BUSY" && !starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
           fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })))) {
         starting = true;
         retrySpawnAt = Date.now() + 1_000;
         // Startup can cross the source dist/ exchange or an npm handoff.
-        const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name, rollback); })() : spawnDaemon();
-        if (child) child.once("close", () => { starting = false; });
-        else starting = false;
+        try {
+          const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name, rollback); })() : spawnDaemon();
+          if (child) child.once("close", () => { starting = false; });
+          else starting = false;
+        } catch (error) {
+          starting = false;
+          if ((error as NodeJS.ErrnoException)?.code !== "LOCK_BUSY") throw error;
+          lastError = error;
+        }
         if (RELEASE) { starting = false; retrySpawnAt = Date.now() + 1_000; }
       }
       await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
