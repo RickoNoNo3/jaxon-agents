@@ -6,8 +6,8 @@
       "format": 1,
       "from": [
         {
-          "id": "from-0-1-0",
-          "range": ">=0.1.0 <0.2.0",
+          "id": "from-0-2-0",
+          "range": ">=0.2.0 <0.3.0",
           "kind": "replace"
         }
       ]
