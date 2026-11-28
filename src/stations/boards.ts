@@ -51,7 +51,7 @@ export class BoardStore {
     if (!roster.has(owner) && !this.activeOwners(ref.station_id).has(owner) && !this.historical(ref, owner)) fail('BOARD_NOT_FOUND', owner, { owner });
   }
 
-  private stored(ref: StationRef, owner: string) {
+  private stored(ref: StationRef, owner: string, repair = true) {
     const file = this.file(ref, owner);
     const metaFile = `${file}.meta.json`;
     const metadata: Metadata = fs.existsSync(metaFile) ? JSON.parse(fs.readFileSync(metaFile, 'utf8'))
@@ -63,10 +63,10 @@ export class BoardStore {
       // A daemon may have died after publishing the body but before committing the version.
       const backup = fs.existsSync(prev) ? fs.readFileSync(prev, 'utf8') : '';
       if (hash(backup) !== metadata.sha256) fail('BOARD_CORRUPT', owner, { owner });
-      atomic(body, backup);
+      if (repair) atomic(body, backup);
       content = backup;
     }
-    if (fs.existsSync(prev)) fs.rmSync(prev);
+    if (repair && fs.existsSync(prev)) fs.rmSync(prev);
     return { owner, content, version: metadata.version, updated_at: metadata.updated_at, updated_by: metadata.updated_by };
   }
 
@@ -91,6 +91,11 @@ export class BoardStore {
   read(ref: StationRef, owner?: string) {
     const roster = this.roster(ref);
     if (owner !== undefined) {
+      const versioned = /^([A-Za-z0-9_-]+)@(\d{1,15})$/.exec(owner);
+      if (versioned) {
+        const board = this.dispatchBoard(ref, versioned[1]!, Number(versioned[2]));
+        return board ? { board } : fail('BOARD_NOT_FOUND', owner, { owner });
+      }
       this.check(ref, roster, owner);
       return { board: this.stored(ref, owner) };
     }
@@ -107,6 +112,49 @@ export class BoardStore {
         active_sessions: sessions.map((member) => ({ session_id: member.session_id })),
         ...(sessions[0] ? { owner_session_id: sessions[0].session_id } : {}) };
     });
+  }
+
+  private versions(ref: StationRef, owner: string) { return path.join(this.directory(ref), 'versions', owner); }
+
+  /** Independent references and relay checks must not repair or mutate boards on rejection. */
+  dispatchBoard(ref: StationRef, owner: string, version?: number) {
+    if (!/^[A-Za-z0-9_-]+$/.test(owner)) return;
+    const live = this.stored(ref, owner, false);
+    if (version === undefined || live.version === version) {
+      if (live.version || this.roster(ref).has(owner) || this.activeOwners(ref.station_id).has(owner)) return live;
+      return;
+    }
+    return this.archived(ref, owner, version);
+  }
+
+  private archived(ref: StationRef, owner: string, version: number): ReturnType<BoardStore['stored']> | undefined {
+    try { return JSON.parse(fs.readFileSync(path.join(this.versions(ref, owner), `${version}.json`), 'utf8')); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+
+  dispatchBoardTexts(ref: StationRef, target: string, since: number) {
+    const dir = this.directory(ref);
+    const versions = path.join(dir, 'versions');
+    const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+    const owners = new Set([
+      ...this.roster(ref), ...this.activeOwners(ref.station_id).keys(),
+      ...names.flatMap(name => /^([A-Za-z0-9_-]+)\.meta\.json$/.exec(name)?.[1] ?? []),
+    ]);
+    const texts: string[] = [];
+    for (const owner of owners) {
+      if (owner === 'master' || owner === target) continue;
+      const current = this.stored(ref, owner, false);
+      if (current.content) texts.push(current.content);
+      if (!fs.existsSync(versions) || !fs.existsSync(this.versions(ref, owner))) continue;
+      const candidates = fs.readdirSync(this.versions(ref, owner)).filter(name => /^\d+\.json$/.test(name));
+      for (const name of candidates) {
+        const filename = path.join(this.versions(ref, owner), name);
+        if ((fs.statSync(filename, { throwIfNoEntry: false })?.mtimeMs ?? -Infinity) < since) continue;
+        const prior = this.archived(ref, owner, Number.parseInt(name, 10));
+        if (prior?.content) texts.push(prior.content);
+      }
+    }
+    return texts;
   }
 
   private replace(ref: StationRef, owner: string, content: string, writer: Writer, expected?: number,
@@ -127,6 +175,10 @@ export class BoardStore {
     record?.(result);
     const file = this.file(ref, owner);
     platform.createPrivateDirectory(path.dirname(file));
+    const versions = this.versions(ref, owner);
+    platform.createPrivateDirectory(versions);
+    const archived = path.join(versions, `${current.version}.json`);
+    if (!fs.existsSync(archived)) atomic(archived, json(current));
     atomic(`${file}.prev`, current.content);
     atomic(`${file}.md`, content);
     atomic(`${file}.meta.json`, json({ version, updated_at: Date.now(), updated_by: writer, sha256: hash(content) }));

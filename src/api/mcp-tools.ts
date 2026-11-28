@@ -9,8 +9,8 @@ import type { OperationsCore } from "../ops/core.ts";
 
 export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start,
 follow up with session_send, answer blocking prompts with session_reply, and close
-sessions you no longer need. Delegate authority: pass the goal, hard boundaries and
-board references, and leave how to plan, code, test or review to the sub-agent.
+sessions you no longer need.
+Dispatch goals, not methods: a prompt to a Station member states the goal, refs, done_when and independently sourced limits, and the member decides how. The daemon rejects dispatches that prescribe where to edit, wording, structure, size or another member's text (DISPATCH_PRESCRIPTIVE).
 
 Waiting policy
 - session_list returns an immediate snapshot of all sessions; read it whenever you
@@ -20,13 +20,8 @@ Waiting policy
   finishes early.
 - After starting or sending, first start other independent sub-agents or do your own
   parallel work; block only when nothing else can proceed.
-- wait_ms is unlimited: try 60-120 s for research/coding and 20-40 s for a short
-  follow-up. After a timeout, roughly double during early/mid-stage work and shorten
-  to 20-30 s for final checks, a report or a closing summary.
-- While tools continue without a wrap-up, lengthen the next wait (60 -> 120 -> 240 s).
-  A board_write alone signals a normal step; shorten the wait for a closing summary.
-- Pass the latest cursor on every wait; after a client timeout, call again with the
-  same cursor.
+- wait_ms is unlimited. Lengthen waits while work continues, shorten them near
+  wrap-up, and retry a client timeout with the same cursor.
 
 What you see
 - History omits thinking by default and counts it in thinking_omitted. include_thinking
@@ -66,7 +61,6 @@ Stations
   Stop dispatching new turns, let busy turns finish, answer or close the blocked_by
   sessions, then read station_context(reason=revised). Remove temporary members once the
   task is done.
-- You alone decide every next step; boards inform that decision.
 - *_duplicate copies configuration or session context; runtime state belongs to the new object.`;
 
 const ok = (data: any, images: any[] = []) => ({
@@ -95,7 +89,9 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const { name, arguments: params = {} } = request;
       if (!names.has(name)) fail("UNKNOWN_OPERATION", name);
       const token = request._meta?.progressToken;
+      const client = server.server.getClientVersion();
       const options = {
+        dispatchClient: client ? { name: client.name, version: client.version } : undefined,
         signal: connectionSignal ? AbortSignal.any([connectionSignal, extra.signal]) : extra.signal,
         progress: token === undefined ? undefined : (progress: number, summary: unknown) => {
           void extra.sendNotification({ method: "notifications/progress", params: {

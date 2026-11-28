@@ -19,9 +19,23 @@ import {
   type StationSummary,
 } from "./station-pages.ts";
 import { PageQuery } from "./pagination.ts";
+import { dispatchGate, dispatchDirectory, setDispatchGate } from "../dispatch/settings.ts";
+import { dispatchSettingsPage, type DispatchPolicyEntry } from "./dispatch-settings.ts";
 
 const JSON_LIMIT = 2 * 1024 * 1024;
 const MCP_JSON_LIMIT = 4 * 1024 * 1024;
+
+function dispatchPolicyEntries(): DispatchPolicyEntry[] {
+  const file = path.join(dispatchDirectory, "policy.jsonl");
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8").split("\n").slice(-201).flatMap(line => {
+    if (!line.trim()) return [];
+    try {
+      const entry = JSON.parse(line);
+      return entry && typeof entry === "object" && !Array.isArray(entry) ? [entry as DispatchPolicyEntry] : [];
+    } catch { return []; }
+  }).reverse();
+}
 const MIME: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
   ".webp": "image/webp", ".gif": "image/gif",
@@ -30,7 +44,7 @@ const MIME: Record<string, string> = {
 const ALLOWED_OPERATIONS = new Set([
   "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
-  "connection_list", "service_status", "connection_create", "connection_relogin", "connection_test", "connection_delete",
+  "connection_list", "service_status", "dispatch_settings", "connection_create", "connection_relogin", "connection_test", "connection_delete",
   "connection_rename", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
   "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
@@ -154,6 +168,9 @@ export class WebConsole {
   }
 
   private async execute(name: string, params: any, signal?: AbortSignal) {
+    // This operation exists only behind the loopback, same-origin human console.
+    // It is deliberately absent from OperationsCore and every agent tool registry.
+    if (name === "dispatch_settings") return sanitize({ dispatch_gate: setDispatchGate(params?.gate) });
     const result = await this.ops.execute("human", name, params, "human", { signal });
     return sanitize(result, secretValues(name, params));
   }
@@ -255,6 +272,10 @@ export class WebConsole {
     }
 
     try {
+      if (pathname === "/settings") {
+        sendHtml(response, 200, dispatchSettingsPage(dispatchGate(), dispatchPolicyEntries(), pages));
+        return;
+      }
       if (pathname === "/") {
         if (this.ops.admission.closed) {
           const service = await this.execute("service_status", {});
