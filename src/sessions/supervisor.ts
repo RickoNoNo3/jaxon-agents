@@ -246,6 +246,11 @@ export class SessionSupervisor {
     for (const id of fs.readdirSync(SESSIONS)) {
       const meta = readJson(path.join(SESSIONS, id, "meta.json"));
       if (!meta) continue;
+      // A switch interrupted mid-flight resumes as pending; the record is already the target.
+      if (meta.source?.switch?.state === "applying") {
+        meta.source.switch = { ...meta.source.switch, state: "pending" };
+        writeJson(path.join(SESSIONS, id, "meta.json"), meta);
+      }
       const s = new ManagedSession(path.join(SESSIONS, id), meta, this.onSave);
       this.sessions.set(id, s);
       this.syncSessionLease(s);
@@ -1447,16 +1452,23 @@ export class SessionSupervisor {
 
   /** Applies one target source to several sessions, in order, one recorded outcome each. */
   async applySources(sessionIds: string[], target: SessionSource): Promise<SwitchOutcome[]> {
-    const outcomes: SwitchOutcome[] = [];
-    for (const sessionId of sessionIds) {
-      try { outcomes.push(await this.applySource(sessionId, target)); }
-      catch (error) {
-        const s = this.sessions.get(sessionId);
-        const code = (error as { code?: string })?.code ?? "START_FAILED";
-        outcomes.push({ session_id: sessionId, ...(s?.meta.station ? { station: stationRef(s.meta.station) } : {}),
-          state: "rejected", reason: code === "SESSION_NOT_FOUND" ? "session_closed" : "relaunch_failed", error_code: code });
+    const outcomes: SwitchOutcome[] = new Array(sessionIds.length);
+    let cursor = 0;
+    // A few sessions switch at once; results keep the caller's order.
+    const worker = async () => {
+      while (cursor < sessionIds.length) {
+        const index = cursor++;
+        const sessionId = sessionIds[index];
+        try { outcomes[index] = await this.applySource(sessionId, target); }
+        catch (error) {
+          const s = this.sessions.get(sessionId);
+          const code = (error as { code?: string })?.code ?? "START_FAILED";
+          outcomes[index] = { session_id: sessionId, ...(s?.meta.station ? { station: stationRef(s.meta.station) } : {}),
+            state: "rejected", reason: code === "SESSION_NOT_FOUND" ? "session_closed" : "relaunch_failed", error_code: code };
+        }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, sessionIds.length) }, worker));
     return outcomes;
   }
 
