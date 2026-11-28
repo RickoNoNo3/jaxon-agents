@@ -47,6 +47,7 @@ export interface Platform {
   readonly tarExtractOptions: readonly string[];
   readonly ptyPackage: string;
   probePty(root: string): Promise<void>;
+  prepareNativeRuntime?(root: string): void;
   runtimeLibc(): string | undefined;
   hasGui(): boolean;
   openUrl(url: string): void;

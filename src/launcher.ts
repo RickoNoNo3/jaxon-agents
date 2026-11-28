@@ -367,8 +367,10 @@ export async function installSelf(root: string, source: string, packageName: str
     if (native.headers_source === "prebuilt") fs.writeSync(log, `${JSON.stringify({ native })}\n`);
     marker.native = native;
     fs.renameSync(path.join(deps, "node_modules"), path.join(pkg, "node_modules"));
-    try { installer.verifyInstalled(pkg, runtimeLock, meta.runtime); }
-    catch (error) { return verificationFailure(error); }
+    try {
+      installer.verifyInstalled(pkg, runtimeLock, meta.runtime);
+      platform.prepareNativeRuntime?.(pkg);
+    } catch (error) { return verificationFailure(error); }
     try {
       await runChild(executable, [path.join(pkg, "dist/index.js"), "--self-test"], pkg,
         { PATH: `${path.dirname(executable)}${path.delimiter}${platform.systemPath}`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);

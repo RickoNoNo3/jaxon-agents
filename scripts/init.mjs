@@ -15,6 +15,7 @@ try {
   if (major < 22 || (major === 22 && minor < 19)) throw new Error("Node.js 22.19.0 or newer is required.");
   assertSupportedPlatform();
   run(platform.npmCommand, ["ci", "--include=dev"]);
+  platform.prepareNativeRuntime?.(root);
   run(platform.npmCommand, ["run", "build"]);
   run(process.execPath, ["dist/index.js", "console"]);
 } catch (error) {

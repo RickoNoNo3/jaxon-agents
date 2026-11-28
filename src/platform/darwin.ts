@@ -182,6 +182,18 @@ export const darwin: Platform = {
       }
     }
   },
+  prepareNativeRuntime(root) {
+    // The pinned npm prebuilds ship spawn-helper without execute bits.
+    const pkg = path.join(root, "node_modules", darwin.ptyPackage);
+    for (const dir of [path.join("prebuilds", "darwin-" + process.arch), path.join("build", "Release"), path.join("build", "Debug")]) {
+      const file = path.join(pkg, dir, "spawn-helper");
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!darwin.isOwnedNonWritableFile(stat) || fs.realpathSync(file) !== file)
+        throw new Error("RELEASE_VERIFY_FAILED: unsafe node-pty spawn-helper");
+      fs.chmodSync(file, (stat.mode & 0o777) | 0o100);
+    }
+  },
   probePty: root => probePosixPty(root, process.execPath, ["-e", "0"], systemPath),
   hasGui: () => Boolean(process.env.TERM_PROGRAM || process.env.DISPLAY),
   openUrl(url) {
