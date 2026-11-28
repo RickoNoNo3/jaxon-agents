@@ -28,6 +28,17 @@ export default function mcpBridge(pi: ExtensionAPI) {
     pi.on("before_agent_start", checkModel);
   }
 
+  // Pi appends a system message whenever a structured prompt section changes. The harness `mcp_servers`
+  // section alternates between with/without its one-line server descriptions while codemode
+  // connections settle, which otherwise adds an empty system entry on every turn. Canonicalise it to
+  // the stable name list: server names and their reach stay, only the advisory summary is dropped.
+  pi.on("before_agent_start", (event: any) => {
+    const sections = event?.systemPromptOptions?.sections;
+    if (sections && typeof sections.mcp_servers === "string")
+      sections.mcp_servers = sections.mcp_servers.split("\n")
+        .map((line: string) => line.startsWith("- ") ? line.replace(/: [\s\S]*$/, "") : line).join("\n");
+  });
+
   const eventFile = process.env.MCP_EVENT_FILE;
   const inboxDir = process.env.MCP_INBOX_DIR!;
   const instanceId = process.env.MCP_INSTANCE_ID ?? "inst_unknown";
@@ -37,6 +48,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let seq = 0;
   let turnId: string | null = null;
   let lastStreamActivity = 0;
+  let lastPreviewBucket = -1;
+  let lastPreviewWrite = 0;
   let pending: { turnId: string; matchKey: string; origin?: 'cue' } | null = null;
   const emit = (type: string, data: Record<string, unknown> = {}, ctx?: any) => {
     try {
@@ -47,6 +60,20 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const writeState = (p: string, rec: Record<string, unknown>) => {
     fs.writeFileSync(`${p}.tmp.${process.pid}`, JSON.stringify({ ...rec, instance_id: instanceId, updated_at: Date.now() }));
     fs.renameSync(`${p}.tmp.${process.pid}`, p);
+  };
+  // The preview feeds coarse topic fingerprints: write it at most once a second, but always
+  // the moment the streamed length crosses a 400-character bucket (chunks alone must not).
+  const writePreview = (message: any) => {
+    if (!activityPreview || !turnId) return;
+    const raw = assistantText(message).trim();
+    if (!raw) return;
+    const bucket = Math.floor(raw.length / 400);
+    const now = Date.now();
+    if (bucket === lastPreviewBucket && now - lastPreviewWrite < 1_000) return;
+    lastPreviewBucket = bucket;
+    lastPreviewWrite = now;
+    const full = [...raw];
+    try { writeState(activityPreview, { active_turn_id:turnId, turn_id:turnId, text:full.slice(-600).join(""), chars:raw.length }); } catch {}
   };
 
   pi.registerCommand("jaxon-submit", {
@@ -70,6 +97,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
       lastStreamActivity = 0;
+      lastPreviewBucket = -1;
+      lastPreviewWrite = 0;
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
         ...(envelope.origin === "cue" ? { origin: "cue" as const } : {}) };
       try {
@@ -92,19 +121,20 @@ export default function mcpBridge(pi: ExtensionAPI) {
   pi.on("tool_execution_end", (e, ctx) => emit("tool_execution_end", { tool: e.toolName }, ctx));
   pi.on("message_update", (e, ctx) => {
     // Lifecycle events remain text-free. The optional activity projection has its own bounded preview.
+    if (!turnId || e.message.role !== "assistant") return;
+    writePreview(e.message);
     const now = Date.now();
-    if (!turnId || e.message.role !== "assistant" || now - lastStreamActivity < 1_000) return;
+    if (now - lastStreamActivity < 1_000) return;
     lastStreamActivity = now;
     emit("stream_activity", {}, ctx);
-    if (activityPreview) {
-      const text = [...assistantText(e.message).trim()].slice(-600).join("");
-      if (text) try { writeState(activityPreview, { turn_id:turnId, text }); } catch {}
-    }
   });
 
   pi.on("message_end", async (e: any, ctx: any) => {
     const m = e.message;
-    if (m.role === "assistant") return void emit("assistant_message_end", { stop_reason: m.stopReason ?? null, error_message: m.errorMessage ?? null }, ctx);
+    if (m.role === "assistant") {
+      writePreview(m);
+      return void emit("assistant_message_end", { stop_reason: m.stopReason ?? null, error_message: m.errorMessage ?? null }, ctx);
+    }
     // Only the user message carrying our envelope gets the anchor; Pi appends it right after this handler,
     // so the intent becomes its direct parent. The full hash covers what Pi actually persists.
     if (m.role !== "user" || !pending || contentSha256(m.content, false) !== pending.matchKey) return;

@@ -36,13 +36,25 @@ const MAX_QUEUED_TURNS = 8;
 const MAX_PENDING_CUES = 20;
 const CUE_WAKE_COOLDOWN = 60_000;
 const CUE_WAKE_HOUR = 60 * 60_000;
+// v3.4: a continuous cue chain wakes at most 5 hops; the 5th only queues, never wakes or spawns.
+export const CUE_HOP_LIMIT = 5;
 const CUE_BLOCK_RETRY = 30_000;
 const BUSY = ["starting", "running", "stopping", "waiting_input"];
 const LIVE = [...BUSY, "idle"];
 const pollBusy = (status: string) => status === "starting" || status === "running" || status === "stopping";
 const endReason = (status: string) => status === "waiting_input" ? "waiting_input" as const : "turn_end" as const;
 const noCount = <T>(fn: () => T) => fn();
-const historyEntries = (entries: any[]) => entries.filter((e) => ["message", "compaction", "branch_summary"].includes(e.type));
+// Pi records a system message whenever a structured prompt section changes; those rows carry only
+// `sections`/`toolsAdded` metadata and an empty content string. They are not conversation history,
+// so the console/MCP projection drops them (see PLAN §20.1).
+const emptySystemMessage = (message: any) => {
+  if (message?.role !== "system") return false;
+  const content = typeof message.content === "string" ? message.content
+    : Array.isArray(message.content) ? message.content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join("") : "";
+  return !String(content ?? "").trim();
+};
+const historyEntries = (entries: any[]) => entries.filter((e) =>
+  ["message", "compaction", "branch_summary"].includes(e.type) && !emptySystemMessage(e.message));
 const milliseconds = (time: unknown) => typeof time === "number" ? time : typeof time === "string" ? Date.parse(time) : NaN;
 const tokenHash = (token: string) => createHash("sha256").update(token).digest();
 export const allocateSessionId = () => `ses_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -290,7 +302,7 @@ export class SessionSupervisor {
     if (connection && this.connections.getStatus(connection) !== "active") this.credentialBlock(s.meta.agent, connection, operation, args);
   }
 
-  private gatePreset(agent: string, operation: string, args: unknown) {
+  gatePreset(agent: string, operation: string, args: unknown) {
     const status = this.readiness.status(agent);
     if (status.readiness === "ready") return;
     const cur = store.current(agent);
@@ -321,6 +333,12 @@ export class SessionSupervisor {
       preset_revision: s.meta.preset_revision, status: s.meta.status, leaf_id: s.meta.leaf_id,
       ...(s.meta.station ? { station: stationRef(s.meta.station), seat: s.meta.station.seat ?? true,
         ...(membership?.renewedFrom ? { renewed_from: membership.renewedFrom } : {}) } : {}) };
+  }
+
+  /** Create a dormant member session for a cue; its first turn is started by triggerCueWake (16.10.5). */
+  createCueSession(agent: string, workspace: string,
+    membership: { ref: StationRef; session_id: string; seat: boolean; validate: () => void; started: () => void }) {
+    return this.createSession(agent, workspace, null, () => {}, membership);
   }
 
   async askJaXon(p: any, rec: Rec) {
@@ -419,7 +437,8 @@ export class SessionSupervisor {
     return [...this.sessions.values()].filter(({ meta: m }) =>
       (!p.agent || m.agent === p.agent) && (!p.status || this.effectiveStatus(m) === p.status) &&
       (!p.task_id || m.task_id === p.task_id) && (p.station === undefined || m.station?.station_id === p.station) &&
-      (p.seat === undefined || (m.station && (m.station.seat ?? true) === p.seat)));
+      (p.seat === undefined || (m.station && (m.station.seat ?? true) === p.seat)) &&
+      (!p.session_ids?.length || p.session_ids.includes(m.session_id)));
   }
 
   private sessionSummary(s: ManagedSession) {
@@ -429,7 +448,7 @@ export class SessionSupervisor {
       queue: (m.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
       queued_turns: m.queue?.length ?? 0, pending_cues: this.pendingCueSummary(m),
       last_turn_outcome: m.last_turn_outcome ?? null, abort_reason: m.abort_reason ?? null,
-      ...(m.station ? { station: { ...stationRef(m.station), seat: m.station.seat ?? true } } : {}),
+      ...(m.station ? { station: { ...stationRef(m.station), seat: m.station.seat ?? true, ...store.sessionSwitchFields(m.agent) } } : {}),
       turn_progress: this.turnProgress(s) };
   }
 
@@ -441,20 +460,65 @@ export class SessionSupervisor {
   async listSessions(p: any, options: WaitOptions = {}) {
     const counted = options.counted ?? noCount;
     const start = performance.now();
-    const initial = counted(() => this.matching(p).filter((s) => pollBusy(this.effectiveStatus(s.meta))));
     const created = (m: any) => milliseconds(m.created_at) || 0;
     const updated = (m: any) => milliseconds(m.updated_at) || created(m);
     const summary = () => ({ sessions: this.matching(p).sort(({ meta: a }, { meta: b }) =>
       updated(b) - updated(a) || created(b) - created(a) || a.session_id.localeCompare(b.session_id, "en")
     ).map((s) => this.sessionSummary(s)) });
-    if (p.wait_ms === undefined) return counted(summary);
-    let return_reason: string = initial.length ? "timeout" : "not_busy";
-    const left = () => initial.filter((s) => !pollBusy(this.effectiveStatus(s.meta))).map(({ meta: m }) => ({ session_id: m.session_id, status: this.effectiveStatus(m) }));
-    const changed = initial.length && p.wait_ms > 0 ? await waitForChange(p.wait_ms,
-      (notify) => this.subscribe(initial, notify), () => counted(() => { const items = left(); return items.length ? items : undefined; }),
-      () => counted(() => initial.map((s) => ({ session_id: s.meta.session_id, status: s.meta.status, turn_progress: this.turnProgress(s) }))), options) : undefined;
-    if (changed) return_reason = changed.some((m) => m.status === "waiting_input") ? "waiting_input" : "turn_end";
-    return counted(() => ({ ...summary(), return_reason, waited_ms: Math.round(performance.now() - start), changed: changed ?? [] }));
+    // 16.13: only agent / task_id / session_ids narrow; station and seat merely filter the list.
+    const sessionIds: string[] | undefined = Array.isArray(p.session_ids) ? p.session_ids : undefined;
+    const narrowed = Boolean(p.agent) || Boolean(p.task_id) || Boolean(sessionIds?.length);
+    const notFound = sessionIds?.filter((id) => !this.sessions.has(id));
+    const status = (meta: any) => this.effectiveStatus(meta);
+    const busy = (meta: any) => pollBusy(status(meta)) || status(meta) === "waiting_input";
+    const targets = () => this.matching(p).filter((s) => busy(s.meta));
+    const waitMs = Math.max(0, Number(p.wait_ms ?? 0) || 0);
+    const requested = p.wait_ms !== undefined && waitMs > 0;
+    const hintFor = (reason: string) => reason === "no_narrowing"
+      ? "wait_ms ignored: no agent/task_id/session_ids given; pass wait_any:true to wait for any busy session"
+      : reason === "no_match" ? "wait_ms ignored: no session matches the given filters"
+      : "wait_ms ignored: no matching session is busy right now";
+    // Keep the pre-16.13 top-level annotations for callers that already read them.
+    const legacy = (returnReason: string, waitedMs: number, changedList: any[]) => p.wait_ms === undefined ? {}
+      : { return_reason: returnReason, waited_ms: waitedMs, changed: changedList };
+    const snapshot = (reason?: string) => counted(() => ({
+      ...summary(), ...legacy("not_busy", 0, []),
+      wait: { result: "snapshot", requested_ms: waitMs, waited_ms: 0, mode: "none", ...(reason ? { reason } : {}),
+        ...(notFound?.length ? { not_found: notFound } : {}), ...(requested && reason ? { hint: hintFor(reason) } : {}) },
+      snapshot_at: new Date().toISOString(),
+    }));
+    if (!requested) return snapshot();
+    if (!narrowed && p.wait_any !== true) return snapshot("no_narrowing");
+    const mode = narrowed ? "narrowed" : "any";
+    const initial = counted(targets);
+    if (!initial.length) return snapshot(counted(() => this.matching(p)).length ? "nothing_to_wait" : "no_match");
+    const before = new Map(initial.map((s) => [s.meta.session_id, status(s.meta)]));
+    const wake = () => {
+      const woken = initial.flatMap((s) => {
+        const from = before.get(s.meta.session_id)!;
+        const to = status(s.meta);
+        return to !== from && (!busy(s.meta) || to === "waiting_input") ? [{ session_id: s.meta.session_id, from, to }] : [];
+      });
+      return woken.length ? woken : undefined;
+    };
+    // A target leaves its busy state, fails or closes, or blocks on input. Unrelated sessions never wake.
+    const changed = await waitForChange(waitMs, (notify) => this.subscribe(initial, notify),
+      () => counted(wake), () => counted(() => initial.map((s) => ({ session_id: s.meta.session_id, status: status(s.meta) }))), options);
+    const waitedMs = Math.round(performance.now() - start);
+    return counted(() => {
+      const pending = targets().map((s) => s.meta.session_id);
+      const needsInput = Boolean(changed?.some((m) => m.to === "waiting_input"));
+      return {
+        ...summary(),
+        ...legacy(changed ? (needsInput ? "waiting_input" : "turn_end") : "timeout", waitedMs,
+          changed ? changed.map((m) => ({ session_id: m.session_id, status: m.to })) : []),
+        wait: { result: changed ? "woken" : "timeout", requested_ms: waitMs, waited_ms: waitedMs, mode,
+          ...(needsInput ? { reason: "needs_input" } : {}),
+          ...(changed ? { woken_by: changed } : {}), ...(pending.length ? { pending } : {}),
+          ...(notFound?.length ? { not_found: notFound } : {}) },
+        snapshot_at: new Date().toISOString(),
+      };
+    });
   }
 
   private turnProgress(s: ManagedSession, entries?: any[]) {
@@ -789,8 +853,13 @@ export class SessionSupervisor {
       steered_turn_id: steeredTurnId, steered_turn_outcome: outcome, ...(forced ? { steer_forced: true } : {}) };
   }
 
-  private cueConfigEnabled() {
+  cueConfigEnabled() {
     try { return JSON.parse(fs.readFileSync(path.join(DATA_ROOT, "config.json"), "utf8"))?.cue?.wake !== "off"; }
+    catch { return true; }
+  }
+
+  cueSpawnEnabled() {
+    try { return JSON.parse(fs.readFileSync(path.join(DATA_ROOT, "config.json"), "utf8"))?.cue?.spawn !== "off"; }
     catch { return true; }
   }
 
@@ -813,7 +882,7 @@ export class SessionSupervisor {
     if (!meta.station || !cues.length || meta.status === "closed") return {};
     if (meta.status === "failed") return { wake: "not_runnable" };
     if (!this.cueConfigEnabled()) return {};
-    if (!cues.some(cue => (cue.hop ?? 0) < 3)) return { wake: "hop_limit" };
+    if (!cues.some(cue => (cue.hop ?? 0) < CUE_HOP_LIMIT)) return { wake: "hop_limit" };
     if (BUSY.includes(meta.status) || meta.queue?.length || meta.cue_wake_paused) return { wake: "scheduled" };
     if (!this.cueSchedulerStarted || this.admission.closed || this.cueWakePaused?.())
       return { wake: "scheduled", at: now + 1000 };
@@ -939,13 +1008,13 @@ export class SessionSupervisor {
           }
           this.gateSnapshot(s, "session_send", params);
           const cues: Cue[] = s.meta.pending_cues ?? [];
-          if (!cues.some(cue => (cue.hop ?? 0) < 3)) {
+          if (!cues.some(cue => (cue.hop ?? 0) < CUE_HOP_LIMIT)) {
             if (s.meta.status === "starting") s.set({ status: "idle" });
             return;
           }
           const content = cues.map(cue => `[cue] 来自 ${cue.from.agent}（${cue.from.session_id}，看板 v${cue.board.version}）：${cue.message || "（无文字）"}`)
             .concat("请查看发送者的看板并与之对齐；方向性问题以 master 看板为准。").join("\n");
-          const hop = Math.max(...cues.filter(cue => (cue.hop ?? 0) < 3).map(cue => cue.hop ?? 0), 0);
+          const hop = Math.max(...cues.filter(cue => (cue.hop ?? 0) < CUE_HOP_LIMIT).map(cue => cue.hop ?? 0), 0);
           turnId = `turn_${++s.meta.turn_seq}`;
           writeJson(s.file(path.join("inbox", `${turnId}.json`)), { turn_id: turnId, content, origin: "cue" });
           writeJson(s.turnState(turnId), { state: "staged", updated_at: Date.now(), origin: "cue", hop, cues, dropped: s.meta.dropped_cues ?? 0 });

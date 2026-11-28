@@ -1,7 +1,9 @@
 import * as store from "../agents/directory-store.ts";
+import { isDeepStrictEqual } from "node:util";
+import { sessionSwitchKey } from "../agents/session-switch.ts";
 import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
-import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
+import { allocateSessionId, CUE_HOP_LIMIT, SessionSupervisor } from "../sessions/supervisor.ts";
 import type { UsageBounds } from "../sessions/dashboard-usage.ts";
 import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
@@ -19,6 +21,13 @@ import { ActivityRegistry } from "../daemon/activity.ts";
 import { StationActivityGraph } from "../console/activity.ts";
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
+function samePiSettings(next: any, previous: any) {
+  if (!next || !previous || typeof next !== "object" || typeof previous !== "object" || Array.isArray(next) || Array.isArray(previous)) return false;
+  if (!Object.hasOwn(next, sessionSwitchKey) && !Object.hasOwn(previous, sessionSwitchKey)) return false;
+  const { [sessionSwitchKey]: _next, ...nextPi } = next;
+  const { [sessionSwitchKey]: _previous, ...previousPi } = previous;
+  return isDeepStrictEqual(nextPi, previousPi);
+}
 type Rec = (patch: Record<string, unknown>) => void;
 type Front = "master" | "human" | "jaxon";
 const jaxonOps = new Set([...operationDefs.filter(({ name }) => name.startsWith("agent_") || name.startsWith("station_")).map(({ name }) => name), "connection_list"]);
@@ -77,7 +86,8 @@ export class OperationsCore {
     const def = operationDefs.find((d) => d.name === name);
     if (!def) return params;
     const parsed = operationSchema(def).safeParse(params);
-    if (!parsed.success) fail(stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
+    if (!parsed.success) fail(parsed.error.issues.some(issue => issue.path[0] === "session_switch") ? "INVALID_ARGUMENT"
+      : stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
       parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
     return parsed.data;
   }
@@ -108,8 +118,9 @@ export class OperationsCore {
 
   consoleAgentList() {
     return this.counted(() => store.listPresets().map((agent) => {
-      const settings = store.settingsOf(store.current(agent.name, agent.revision).dir);
-      return { ...agent, readiness: this.readiness.status(agent.name).readiness,
+      const { dir } = store.current(agent.name, agent.revision);
+      const settings = store.settingsOf(dir);
+      return { ...agent, ...store.sessionSwitchFields(agent.name, dir), readiness: this.readiness.status(agent.name).readiness,
         model: typeof settings.defaultModel === "string" ? settings.defaultModel : "",
         provider: typeof settings.defaultProvider === "string" ? settings.defaultProvider : "" };
     }));
@@ -159,8 +170,13 @@ export class OperationsCore {
       const reply = name === "session_read" ? await this.supervisor.readSession(params, wait)
         : { result: await this.supervisor.listSessions(ref ? { ...params, station: ref.station_id } : params, wait), images: [] };
       if (ref && name === "session_read" && front === "master") this.activityGraph.recordReports(ref, params.session_id, reply.result);
-      if (params.wait_ms !== undefined && "waited_ms" in reply.result) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
-        waited_ms: reply.result.waited_ms, return_reason: reply.result.return_reason }));
+      const outcome: any = reply.result;
+      if (params.wait_ms !== undefined) {
+        if (name === "session_list" && outcome.wait) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
+          waited_ms: outcome.wait.waited_ms, return_reason: outcome.wait.result }));
+        else if ("waited_ms" in outcome) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
+          waited_ms: outcome.waited_ms, return_reason: outcome.return_reason }));
+      }
       if (!ref) return reply;
       return this.counted(() => {
         const current = this.findStation(ref.station_id);
@@ -267,6 +283,30 @@ export class OperationsCore {
     } finally { done(); }
   }
 
+  // Per-role 2/h and per-Station 6/h caps for cue-spawned sessions (16.10.5 item 4).
+  private cueSpawnLedger = new Map<string, { roles: Map<string, number[]>; station: number[] }>();
+  private cueSpawnAllowed(ref: StationRef, role: string) {
+    const now = Date.now();
+    const entry = this.cueSpawnLedger.get(ref.station_id) ?? { roles: new Map<string, number[]>(), station: [] };
+    for (const [key, times] of entry.roles) entry.roles.set(key, times.filter((at) => at > now - 3_600_000));
+    entry.station = entry.station.filter((at) => at > now - 3_600_000);
+    this.cueSpawnLedger.set(ref.station_id, entry);
+    return (entry.roles.get(role)?.length ?? 0) < 2 && entry.station.length < 6;
+  }
+  private cueSpawnRecord(ref: StationRef, role: string) {
+    const now = Date.now();
+    const entry = this.cueSpawnLedger.get(ref.station_id) ?? { roles: new Map<string, number[]>(), station: [] };
+    entry.roles.set(role, [...(entry.roles.get(role) ?? []), now]);
+    entry.station.push(now);
+    this.cueSpawnLedger.set(ref.station_id, entry);
+  }
+  private cueSpawnBlock(ref: StationRef, role: string, hop: number): { reason: string; error_code?: string } | null {
+    if (!this.supervisor.cueConfigEnabled() || !this.supervisor.cueSpawnEnabled()) return { reason: "no_session" };
+    if (hop >= CUE_HOP_LIMIT) return { reason: "hop_limit" };
+    if (!this.cueSpawnAllowed(ref, role)) return { reason: "spawn_rate_limited" };
+    return null;
+  }
+
   private async sendCue(member: { station: StationRef; session_id: string; agent: string; seat: boolean }, params: any) {
     const ref = member.station;
     if (!Array.isArray(params?.to)) fail("CUE_INVALID_TARGET", "to must contain 1-8 targets");
@@ -281,42 +321,83 @@ export class OperationsCore {
     if (message && [...message].length > 100) fail("CUE_MESSAGE_INVALID", "message exceeds 100 Unicode characters");
 
     const roster = new Set(this.activity.roster(ref));
+    const pending = this.activity.pending(ref);
+    // Roles that are known but not effective (e.g. queued to leave) must not spawn.
+    const knownRoles = new Set([...roster, ...(pending?.join ?? []), ...(pending?.leave ?? [])]);
     const metadata = this.supervisor.allMetadata().filter(m => m.station?.station_id === ref.station_id && m.status !== "closed")
       .sort((a, b) => Number(b.station.seat ?? true) - Number(a.station.seat ?? true) || b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
-    const plans: { target: string; sessions: string[] }[] = [];
-    const skipped: { target: string; reason: string }[] = [];
+    const hop = this.supervisor.cueHop(member.session_id);
+    const plans: { target: string; sessions: string[]; spawn: boolean }[] = [];
+    const skipped: { target: string; reason: string; error_code?: string }[] = [];
     if (targets.every((target) => target === member.session_id)) fail("CUE_SELF", "A cue must reach another member session");
     for (const target of targets) {
       if (roster.has(target)) {
         const sessions = metadata.filter((m) => m.agent === target && m.session_id !== member.session_id).map((m) => m.session_id);
-        if (sessions.length) plans.push({ target, sessions });
-        else skipped.push({ target, reason: "no_session" });
+        if (sessions.length) { plans.push({ target, sessions, spawn: false }); continue; }
+        // The sender's own role has no vacancy: it is itself a session of that role.
+        if (target === member.agent) { skipped.push({ target, reason: "no_session" }); continue; }
+        const blocked = this.cueSpawnBlock(ref, target, hop);
+        if (blocked) { skipped.push({ target, ...blocked }); continue; }
+        plans.push({ target, sessions: [], spawn: true });
         continue;
       }
+      if (knownRoles.has(target)) { skipped.push({ target, reason: "not_in_roster" }); continue; }
       const session = metadata.find((m) => m.session_id === target);
-      if (!session) fail("CUE_INVALID_TARGET", target, { target });
-      if (target === member.session_id) continue;
-      plans.push({ target, sessions: [target] });
+      if (session) {
+        if (target === member.session_id) continue;
+        plans.push({ target, sessions: [target], spawn: false });
+        continue;
+      }
+      const existing = this.supervisor.sessions.get(target);
+      if (existing?.meta.station?.station_id === ref.station_id) { skipped.push({ target, reason: "session_closed" }); continue; }
+      if (existing || !/^ses_/.test(target)) fail("CUE_INVALID_TARGET", target, { target });
+      skipped.push({ target, reason: "not_found" });
     }
 
     const board = this.boards.own(ref, member.agent);
-    const base = { hop: this.supervisor.cueHop(member.session_id), from: { agent: member.agent, session_id: member.session_id, seat: member.seat }, at: Date.now(),
+    const base = { hop, from: { agent: member.agent, session_id: member.session_id, seat: member.seat }, at: Date.now(),
       ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
-    const ids = new Set(plans.flatMap(plan => plan.sessions));
-    const recipients = metadata.filter(meta => ids.has(meta.session_id));
+
+    // 16.10.5: a role with no open session gets a fresh seat session whose first turn is the cue wake.
+    const spawnedIds = new Set<string>();
+    const workspace = this.supervisor.sessions.get(member.session_id)?.meta.workspace;
+    for (const plan of plans.filter((p) => p.spawn)) {
+      const session_id = allocateSessionId();
+      try {
+        if (!workspace) throw new OpError("INVALID_WORKSPACE", "The cue sender has no workspace to spawn into");
+        this.supervisor.gatePreset(plan.target, "session_start", { agent: plan.target, station: ref.station_id });
+        const admission = this.activity.admitStart(ref, plan.target, session_id, { reportPending: false, seat: "claim" });
+        try {
+          await this.supervisor.createCueSession(plan.target, workspace, { ref, session_id, seat: true,
+            validate: () => this.activity.validateAdmittedStart(ref, plan.target), started: () => {} });
+        } finally { admission.release(); }
+        this.cueSpawnRecord(ref, plan.target);
+        plan.sessions = [session_id];
+        spawnedIds.add(session_id);
+        this.supervisor.enqueueCue(session_id, cue);
+      } catch (error) {
+        plan.sessions = [];
+        skipped.push({ target: plan.target, reason: "spawn_blocked", error_code: (error as { code?: string })?.code ?? "START_FAILED" });
+      }
+    }
+
+    const recipientIds = [...new Set(plans.flatMap((plan) => plan.sessions))];
+    const recipients = metadata.filter((meta) => recipientIds.includes(meta.session_id));
     for (const { session_id } of recipients) this.supervisor.enqueueCue(session_id, cue);
-    for (const item of skipped) this.cues.append(ref, { ...cue, to: { target: item.target }, skipped: item.reason });
+    for (const item of skipped) this.cues.append(ref, { ...cue, to: { target: item.target }, skipped: item.reason,
+      ...(item.error_code ? { error_code: item.error_code } : {}) });
     const deliveries = new Map<string, Promise<CueDelivery>>();
     let reserved = 0;
-    for (const { session_id } of recipients) {
+    for (const session_id of recipientIds) {
       const delivery = this.supervisor.triggerCueWake(session_id, reserved < 4);
       deliveries.set(session_id, delivery.result);
       const { wake, error_code } = this.supervisor.pendingCueSummary(this.supervisor.sessions.get(session_id)!.meta);
       for (const plan of plans) {
         if (!plan.sessions.includes(session_id)) continue;
-        this.cues.append(ref, { ...cue, to: { target: plan.target, session_id }, delivery: "pending",
+        this.cues.append(ref, { ...cue, to: { target: plan.target, session_id },
+          delivery: spawnedIds.has(session_id) ? "spawned" : "pending",
           ...(wake ? { wake } : {}), ...(error_code ? { error_code } : {}) });
       }
       void delivery.result.then(status => {
@@ -327,14 +408,14 @@ export class OperationsCore {
       }).catch(error => console.error("Recording cue delivery", session_id, error));
       if (delivery.reserved) reserved++;
     }
-    const delivered_to = await Promise.all(plans.map(async ({ target, sessions }) => ({
+    const delivered_to = await Promise.all(plans.filter((plan) => plan.sessions.length).map(async ({ target, sessions }) => ({
       target,
       sessions: await Promise.all(sessions.map(async session_id => {
         const status = await deliveries.get(session_id)!;
-        return { session_id, ...status };
+        return { session_id, ...status, ...(spawnedIds.has(session_id) ? { delivery: "spawned" } : {}) };
       })),
     })));
-    return { cue_ids: recipients.length ? [cueId] : [], delivered_to, skipped };
+    return { cue_ids: recipientIds.length ? [cueId] : [], delivered_to, skipped };
   }
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void): Promise<any> {
@@ -409,8 +490,9 @@ export class OperationsCore {
         const roster = new Set(frozen?.agents ?? (p.revision === undefined ? version.agents : this.activity.roster(ref)));
         const members = this.activity.members(ref.station_id).map(({ session_id, agent, status }) => ({ session_id, agent, status, in_roster: roster.has(agent) }));
         return { ...version, agents: version.agents.map((agent) => {
-          try { return { name: agent, readiness: this.readiness.status(agent).readiness }; }
-          catch (e) { if (e instanceof OpError && e.code === "PRESET_NOT_FOUND") return { name: agent, readiness: "missing" }; throw e; }
+          const policy = store.sessionSwitchFields(agent);
+          try { return { name: agent, readiness: this.readiness.status(agent).readiness, ...policy }; }
+          catch (e) { if (e instanceof OpError && e.code === "PRESET_NOT_FOUND") return { name: agent, readiness: "missing", ...policy }; throw e; }
         }), revisions: this.stations.revisions(ref), members, station_context: stationContext(snapshot, "requested"),
         lint: lint(version.station_md), ...(front === "human" ? { cue_log: this.cues.list(ref) } : {}) };
       }
@@ -454,7 +536,17 @@ export class OperationsCore {
         return result;
       }
       case "ask_jaxon": return this.supervisor.askJaXon(p, rec);
-      case "agent_list": return { agents: store.listPresets().map((a) => ({ ...a, readiness: this.readiness.status(a.name).readiness })) };
+      case "agent_list": return { agents: store.listPresets().map(agent => {
+        const policy = store.sessionSwitchFields(agent.name);
+        try { return { ...agent, ...policy, readiness: this.readiness.status(agent.name).readiness }; }
+        catch (error) {
+          // A revision may disappear between enumeration and projection. A
+          // removed preset must not break the list or expose a stale policy.
+          if (error instanceof OpError && error.code === "PRESET_NOT_FOUND")
+            return { ...agent, ...store.sessionSwitchFields(agent.name), readiness: "missing" };
+          throw error;
+        }
+      }) };
       case "agent_get": return { ...store.getPresetRedacted(p.name), readiness: this.readiness.status(p.name) };
       case "agent_create": {
         const settings: any = {
@@ -469,7 +561,7 @@ export class OperationsCore {
           files["settings.json"] = json(custom.settings);
           if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
         }
-        const result = await store.createPreset(p.name, files, p.description);
+        const result = await store.createPreset(p.name, files, p.description, p.session_switch);
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
       case "agent_duplicate": {
@@ -478,19 +570,24 @@ export class OperationsCore {
       }
       case "agent_update": {
         const files: store.Patch = { ...(p.patch ?? {}) };
-        if (!Object.keys(files).length && p.description === undefined && p.connection === undefined && p.from_revision === undefined)
-          fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, or from_revision");
+        if (!Object.keys(files).length && p.description === undefined && p.connection === undefined && p.from_revision === undefined && p.session_switch === undefined)
+          fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, from_revision, or session_switch");
         if (p.connection !== undefined) files["harness.json"] = json({ connection: p.connection });
         const bound = p.connection !== undefined ? p.connection : store.harnessOf(store.current(p.name).dir).connection;
         if (bound && (p.connection !== undefined || files["settings.json"] || p.patch?.["harness.json"])) {
           const baseSettings = files["settings.json"]
             ? JSON.parse(files["settings.json"]!)
             : store.settingsOf(store.current(p.name, p.from_revision).dir);
-          const custom = store.revisionForConnection(baseSettings, bound);
-          files["settings.json"] = json(custom.settings);
-          if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
+          // Policy-only JSON writes must not regenerate a custom provider's models.json.
+          const policyOnly = p.connection === undefined && p.patch?.["harness.json"] === undefined && files["settings.json"] &&
+            samePiSettings(baseSettings, store.settingsOf(store.current(p.name, p.from_revision).dir));
+          if (!policyOnly) {
+            const custom = store.revisionForConnection(baseSettings, bound);
+            files["settings.json"] = json(custom.settings);
+            if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
+          }
         }
-        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision);
+        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch);
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
       case "agent_delete": return store.deletePreset(p.name, p.expected_rev);

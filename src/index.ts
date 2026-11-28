@@ -1,7 +1,11 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import * as net from "node:net";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { callDaemon, ensureDaemonConnection } from "./daemon/client.ts";
-import { builtVersion, DATA_ROOT, PACKAGE, PREFLIGHT, RELEASE } from "./root.ts";
+import { builtVersion, DATA_ROOT, PACKAGE, PREFLIGHT, RELEASE, STATE } from "./root.ts";
+import { consoleInfoFrom, consoleUrl, type ConsoleInfo } from "./console/console-info.ts";
 import { readCurrent } from "./launcher.ts";
 import { acquireLease, storeLock } from "./release/store.ts";
 import { upgradeCli } from "./release/cli.ts";
@@ -158,11 +162,70 @@ async function runRelay() {
   await connect(false);
 }
 
-async function runConsole() {
+const inSshSession = () => Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
+
+/** config.console.open_browser, overridden per run by --open/--no-open and JAXON_OPEN_BROWSER. */
+function openPreference(args: string[]): "never" | "first_run" | "always" {
+  if (args.includes("--no-open")) return "never";
+  if (args.includes("--open")) return "always";
+  const env = String(process.env.JAXON_OPEN_BROWSER ?? "").toLowerCase();
+  if (["0", "false", "no"].includes(env)) return "never";
+  if (["1", "true", "yes"].includes(env)) return "always";
+  try {
+    const value = JSON.parse(fs.readFileSync(path.join(DATA_ROOT, "config.json"), "utf8"))?.console?.open_browser;
+    if (value === "always" || value === "first_run" || value === "never") return value;
+  } catch {}
+  return "never";
+}
+
+function printConsoleGuide(info: ConsoleInfo, connectionsConfigured: boolean) {
+  const tty = Boolean(process.stdout.isTTY);
+  const lines: string[] = [`JaXon console:  ${info.console_url}`];
+  const rows: [string, string, string][] = [
+    ["Overview", consoleUrl(info, "/"), ""],
+    ["Stations", consoleUrl(info, "/stations"), ""],
+    ["Connections", consoleUrl(info, "/connections"), connectionsConfigured ? "" : "configure model credentials here first"],
+  ];
+  for (const [label, url, note] of rows) lines.push(`  ${label.padEnd(13)} ${url}${note ? `   ← ${note}` : ""}`);
+  if (inSshSession()) {
+    lines.push("");
+    lines.push(`SSH session detected. Forward the console port, then open ${info.console_url}`);
+    lines.push(`  ssh -L ${info.port}:127.0.0.1:${info.port} <user>@<host>`);
+  }
+  lines.push("");
+  lines.push("Open it in your browser. Run `jaxon-agents console` any time to see this again.");
+  if (!tty) { process.stdout.write(lines.join("\n") + "\n"); return; }
+  const color = (code: string, text: string) => `\u001b[${code}m${text}\u001b[0m`;
+  const width = Math.min(100, Math.max(...lines.map(line => [...line].length)) + 2);
+  const border = color("1;36", "─".repeat(width));
+  process.stdout.write([border, color("1", lines[0]!), ...lines.slice(1, -1), color("2", lines[lines.length - 1]!), border].join("\n") + "\n");
+}
+
+async function maybeOpenConsole(info: ConsoleInfo, args: string[]) {
+  const preference = openPreference(args);
+  if (preference === "never") return;
+  if (!process.stdout.isTTY || inSshSession() || process.env.CI || !(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) return;
+  if (preference === "first_run") {
+    const marker = path.join(STATE, "console-opened");
+    if (fs.existsSync(marker)) return;
+    try { fs.mkdirSync(STATE, { recursive: true }); fs.writeFileSync(marker, new Date().toISOString() + "\n", { mode: 0o600 }); } catch {}
+  }
+  try {
+    const child = spawn("xdg-open", [info.console_url], { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+  } catch { /* browser launch is best effort */ }
+}
+
+async function runConsole(args: string[]) {
   const result = await callDaemon("agent", "service_status", {});
-  const url = result?.console_url;
-  if (typeof url !== "string") throw new Error("service_status did not return a console URL");
-  process.stdout.write(url + "\n");
+  if (typeof result?.console_url !== "string") throw new Error("service_status did not return a console URL");
+  const info = consoleInfoFrom(result);
+  if (args.includes("--json")) { process.stdout.write(JSON.stringify(info, null, 2) + "\n"); return; }
+  let connectionsConfigured = true;
+  try { connectionsConfigured = Boolean((await callDaemon("agent", "connection_list", {}))?.connections?.length); } catch {}
+  printConsoleGuide(info, connectionsConfigured);
+  await maybeOpenConsole(info, args);
 }
 
 async function runStatus() {
@@ -204,7 +267,7 @@ try {
         process.stderr.write("jaxon-agents: SOURCE_MODE\n");
         process.exitCode = 2;
       }
-    } else if (command === "console" && process.argv.length === 3) await runConsole();
+    } else if (command === "console" && process.argv.slice(3).every((arg) => ["--json", "--open", "--no-open"].includes(arg))) await runConsole(process.argv.slice(3));
     else if (command === "status" && process.argv.length === 3) await runStatus();
     else {
       process.stderr.write("Usage: jaxon-agents [console|status|--version|upgrade]\n");

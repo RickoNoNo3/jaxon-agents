@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   acquireLock,
@@ -165,6 +166,8 @@ export async function main() {
     let restartTimer: NodeJS.Timeout | null = null;
     let restartCheckScheduled = false;
     const startedAt = Date.now();
+    // Identifies this running daemon process in `jaxon://console` (changes on restart).
+    const daemonInstance = randomUUID();
 
     const checkDiskFingerprint = (checkMtime: boolean) => {
       const current = computeFingerprint({ checkMtime });
@@ -278,8 +281,7 @@ export async function main() {
 
       const connection = new AbortController();
       const server = createMcpServer(ops, connection.signal);
-      // A relay replay of notifications/initialized must refresh the client's tools too.
-      server.server.oninitialized = () => server.server.sendToolListChanged().catch(() => {});
+      // oninitialized (including a relay replay) refreshes tools and resources; it is set by createMcpServer.
       activeMcp.add(server);
       socket.once("close", () => {
         connection.abort();
@@ -346,8 +348,12 @@ export async function main() {
     ops!.serviceInfo = () => ({
       version,
       fingerprint,
+      mode,
       outdated: updater?.outdated ?? outdated,
       console_url: web.url,
+      port,
+      bind: "127.0.0.1",
+      daemon_instance: daemonInstance,
       sessions: ops.supervisor.sessionCounts(),
       runtime: updater?.status() ?? { mode, version },
     });
@@ -362,6 +368,7 @@ export async function main() {
       version,
       fingerprint,
       port,
+      daemon_instance: daemonInstance,
       started_at: startedAt,
     });
     if (RELEASE) {

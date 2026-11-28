@@ -1,5 +1,6 @@
 import { copySkill, overlaySkills, skillEntries, skillsLocation, workingSkills } from "./skills-directory.ts";
 import { changeServer, serverChange } from "./mcp-server-config.ts";
+import { defaultSessionSwitch, isSessionSwitch, sessionSwitchKey, sessionSwitchValues, type SessionSwitch } from "./session-switch.ts";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
@@ -75,6 +76,18 @@ export function current(name: string, revision?: string): RevisionInfo {
 }
 
 export const settingsOf = (dir: string) => readJson(path.join(dir, "settings.json"), {});
+export function sessionSwitchFields(name: string, dir?: string): { session_switch?: SessionSwitch } {
+  if (name === JAXON) return {};
+  let source = dir;
+  if (!source) {
+    try { source = current(name).dir; }
+    catch (error) {
+      if ((error as { code?: string })?.code !== "PRESET_NOT_FOUND") throw error;
+    }
+  }
+  const value = source ? settingsOf(source)?.[sessionSwitchKey] : undefined;
+  return { session_switch: isSessionSwitch(value) ? value : defaultSessionSwitch };
+}
 export const harnessOf = (dir: string): { connection: string | null } => {
   const h = readJson(path.join(dir, "harness.json"), {});
   return { connection: typeof h.connection === "string" && h.connection ? h.connection : null };
@@ -170,7 +183,7 @@ export function getPresetRedacted(name: string, includeFiles = true) {
   try { mcp = Object.keys(JSON.parse(fs.readFileSync(path.join(mcpCredentialSource(name, presetId), "mcp-auth.json"), "utf8"))); } catch {}
   return {
     name, description: description(name), preset_id: presetId, revision: rev,
-    connection: harnessOf(dir).connection, files, mcp_credentials_configured: mcp,
+    connection: harnessOf(dir).connection, files, mcp_credentials_configured: mcp, ...sessionSwitchFields(name, dir),
     revisions: fs.readdirSync(path.join(presetDir(name), "revisions")).filter((r) => /^rev_/.test(r)).sort(),
   };
 }
@@ -192,6 +205,29 @@ function applyPatch(revDir: string, patch: Patch) {
   }
 }
 
+function validateSessionSwitch(name: string, value: unknown, present: boolean) {
+  if (!present) return;
+  if (name === JAXON) fail("INVALID_ARGUMENT", "Session switch policy does not apply to JaXon", { field: "session_switch" });
+  if (!isSessionSwitch(value)) fail("INVALID_ARGUMENT", `Session switch policy must be one of: ${sessionSwitchValues.join(", ")}`, { field: "session_switch" });
+}
+
+function applySessionSwitch(name: string, dir: string, value?: SessionSwitch | null) {
+  const settings = settingsOf(dir);
+  const hasSetting = settings != null && Object.hasOwn(settings, sessionSwitchKey);
+  validateSessionSwitch(name, settings?.[sessionSwitchKey], hasSetting);
+  if (value === undefined) return;
+  if (name === JAXON) fail("INVALID_ARGUMENT", "Session switch policy does not apply to JaXon", { field: "session_switch" });
+  if (value === null && !hasSetting) return;
+  if (!settings || typeof settings !== "object" || Array.isArray(settings))
+    fail("INVALID_ARGUMENT", "settings.json must be an object to set a session switch policy", { field: "session_switch" });
+  if (value === null) delete settings[sessionSwitchKey];
+  else {
+    validateSessionSwitch(name, value, true);
+    settings[sessionSwitchKey] = value;
+  }
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify(settings, null, 2) + "\n");
+}
+
 function validateRevision(dir: string) {
   const settings = settingsOf(dir);
   const { connection } = harnessOf(dir);
@@ -204,7 +240,7 @@ function validateRevision(dir: string) {
 }
 
 /** Builds a complete revision off to the side, validates it, then atomically switches CURRENT. */
-function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void) {
+function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void, sessionSwitch?: SessionSwitch | null) {
   const dir = presetDir(name);
   const rev = `rev_${String(revNo).padStart(4, "0")}`;
   const tmp = path.join(dir, `.tmp_${rev}_${process.pid}`);
@@ -218,6 +254,7 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
     else fs.mkdirSync(tmp, { recursive: true });
     applyPatch(tmp, patch);
     populate?.(tmp);
+    applySessionSwitch(name, tmp, sessionSwitch);
     validateRevision(tmp);
   } catch (e) {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -241,20 +278,20 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
   return rev;
 }
 
-function createFrom(name: string, fromDir: string | null, patch: Patch, desc: string) {
+function createFrom(name: string, fromDir: string | null, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null) {
   return withPresetLock(name, () => {
     const dir = presetDir(name);
     if (fs.existsSync(path.join(dir, "CURRENT"))) fail("PRESET_EXISTS", name);
     const presetId = `pst_${randomUUID().replace(/-/g, "")}`;
     fs.mkdirSync(dir, { recursive: true });
     try {
-      const rev = publish(name, fromDir, patch, 1);
+      const rev = publish(name, fromDir, patch, 1, undefined, sessionSwitch);
       fs.writeFileSync(path.join(dir, "PRESET_ID"), presetId + "\n");
       fs.writeFileSync(descriptionFile(name), desc.trim() + "\n");
       const cred = path.join(dir, "credentials");
       fs.mkdirSync(cred, { recursive: true, mode: 0o700 });
       if (!fs.existsSync(path.join(cred, "mcp-auth.json"))) fs.writeFileSync(path.join(cred, "mcp-auth.json"), "{}", { mode: 0o600 });
-      return { name, preset_id: presetId, revision: rev };
+      return { name, preset_id: presetId, revision: rev, ...sessionSwitchFields(name, path.join(dir, "revisions", rev)) };
     } catch (e) {
       fs.rmSync(dir, { recursive: true, force: true });
       throw e;
@@ -262,8 +299,8 @@ function createFrom(name: string, fromDir: string | null, patch: Patch, desc: st
   });
 }
 
-export function createPreset(name: string, patch: Patch, desc: string) {
-  return createFrom(name, null, patch, desc);
+export function createPreset(name: string, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null) {
+  return createFrom(name, null, patch, desc, sessionSwitch);
 }
 
 export interface DuplicateOverrides {
@@ -274,6 +311,7 @@ export interface DuplicateOverrides {
   thinking?: string;
   model?: string;
   connection?: string | null;
+  session_switch?: SessionSwitch | null;
   patch?: Patch;
 }
 
@@ -292,20 +330,21 @@ export async function duplicatePreset(source: string, name: string, o: Duplicate
     patch["settings.json"] = JSON.stringify(custom.settings, null, 2) + "\n";
     if (custom.modelsJson && !patch["models.json"]) patch["models.json"] = custom.modelsJson;
   }
-  const result = await createFrom(name, src.dir, patch, o.description ?? description(source));
+  const result = await createFrom(name, src.dir, patch, o.description ?? description(source), o.session_switch);
   let mcpAuth: string[] = [];
   try { mcpAuth = Object.keys(readJson(path.join(mcpCredentialSource(source, src.presetId), "mcp-auth.json"), {})); } catch {}
   return { ...result, not_copied: { mcp_auth: mcpAuth } };
 }
 
-export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string) {
+export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null) {
   return withPresetLock(name, () => {
     const cur = current(name);
     if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
     const base = fromRevision ? current(name, fromRevision) : cur;
+    const rev = Object.keys(patch).length || fromRevision || sessionSwitch !== undefined
+      ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1, undefined, sessionSwitch) : cur.rev;
     if (desc !== undefined) writeAtomic(descriptionFile(name), desc.trim() + "\n");
-    const rev = Object.keys(patch).length || fromRevision ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1) : cur.rev;
-    return { name, preset_id: cur.presetId, revision: rev, description: description(name) };
+    return { name, preset_id: cur.presetId, revision: rev, description: description(name), ...sessionSwitchFields(name) };
   });
 }
 
@@ -409,6 +448,14 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     const cur = current(name, revision);
     fs.rmSync(targetDir, { recursive: true, force: true });
     fs.cpSync(cur.dir, targetDir, { recursive: true, verbatimSymlinks: true });
+    // Only JaXon uses this key. Keep it out of Pi's runtime settings, including probe snapshots.
+    const settings = settingsOf(targetDir);
+    if (settings != null && Object.hasOwn(settings, sessionSwitchKey)) {
+      delete settings[sessionSwitchKey];
+      const file = path.join(targetDir, "settings.json");
+      fs.rmSync(file);
+      fs.writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
+    }
     if (!revision || read(path.join(presetDir(name), "CURRENT")) === revision) overlaySkills(cur.dir, targetDir);
     const { connection } = harnessOf(cur.dir);
     const auth = path.join(targetDir, "auth.json");

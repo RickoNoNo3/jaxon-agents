@@ -2,6 +2,7 @@ import { adminScope } from "./admin-scope.ts";
 import * as net from "node:net";
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
+import { sessionSwitchValues } from "./session-switch.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { computeFingerprint } from "../daemon/fingerprint.ts";
 import { RELEASE } from "../root.ts";
@@ -68,21 +69,23 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
       },
     } as any);
 
+  const session_switch = Type.Optional(Type.Union([...sessionSwitchValues.map(value => Type.Literal(value)), Type.Null()],
+    { description: "Advisory session reuse policy. Null clears it to Balanced. Not applicable to JaXon." }));
   tool("agent_list", "List presets with connections and readiness.", Type.Object({}));
   tool("agent_get", "Get a preset's redacted files, revisions and readiness.", Type.Object({ name: Type.String() }));
   tool("agent_create", "Create a preset. A connection is optional but required before it can become ready.", Type.Object({
     name: Type.String(), description: Type.String(), provider: Type.Optional(Type.String()), model: Type.Optional(Type.String()),
     connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), thinking: Type.Optional(Type.String()),
-    tools: Type.Optional(Type.Array(Type.String())), instructions: Type.Optional(Type.String()), files: Type.Optional(Patch),
+    tools: Type.Optional(Type.Array(Type.String())), instructions: Type.Optional(Type.String()), files: Type.Optional(Patch), session_switch,
   }));
   tool("agent_duplicate", "Duplicate a preset with optional overrides. Shared model auth is reused; MCP auth is not copied.", Type.Object({
     source: Type.String(), name: Type.String(), description: Type.Optional(Type.String()), from_revision: Type.Optional(Type.String()),
     instructions: Type.Optional(Type.String()), tools: Type.Optional(Type.Array(Type.String())), thinking: Type.Optional(Type.String()),
-    model: Type.Optional(Type.String()), connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), patch: Type.Optional(Patch),
+    model: Type.Optional(Type.String()), connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), patch: Type.Optional(Patch), session_switch,
   }));
   tool("agent_update", "Publish a revision, change description/connection, or roll back from_revision.", Type.Object({
     name: Type.String(), patch: Type.Optional(Patch), description: Type.Optional(Type.String()),
-    connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), from_revision: Type.Optional(Type.String()), expected_rev: Type.Optional(Type.String()),
+    connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), from_revision: Type.Optional(Type.String()), expected_rev: Type.Optional(Type.String()), session_switch,
   }));
   tool("agent_delete", "Delete a non-JaXon preset.", Type.Object({ name: Type.String(), expected_rev: Type.Optional(Type.String()) }));
   tool("agent_test", "Run or await a real Pi readiness test.", Type.Object({ name: Type.String(), wait_ms: Type.Optional(Type.Number()) }));

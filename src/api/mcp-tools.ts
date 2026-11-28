@@ -1,70 +1,72 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, SubscribeRequestSchema, UnsubscribeRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { fail, errorData } from "../ops/errors.ts";
 import { operationSchema } from "../ops/catalog.ts";
 import { APP_VERSION } from "../root.ts";
+import { consoleInfoFrom, consoleUrl } from "../console/console-info.ts";
 import type { OperationsCore } from "../ops/core.ts";
 
 export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start,
 follow up with session_send, answer blocking prompts with session_reply, and close
 sessions you no longer need. Delegate authority: pass the goal, hard boundaries and
-board references, never micromanage steps, specify which sections/lines to edit, or
-pre-write checklists—leave how to plan, code, test or review to the sub-agent.
+board references, and leave how to plan, code, test or review to the sub-agent.
 
 Waiting policy
-- Do not block right after starting or sending to a sub-agent. First start other
-  independent sub-agents or do your own parallel work.
-- Block only when nothing else can proceed: session_read(after=<latest cursor>,
-  wait_ms) or session_list(wait_ms). Both return on turn end, input or failure,
-  so a generous wait costs nothing when work finishes early.
+- After starting or sending, first start other independent sub-agents or do your own
+  parallel work; block with session_read and session_list only when nothing else can
+  proceed.
+- session_read waits on its cursor. session_list waits when narrowed by agent, task_id
+  or session_ids and returns immediately otherwise; wait_any:true waits for any busy
+  match. Both return on turn end, input or failure, so a generous wait costs nothing
+  when work finishes early.
 - wait_ms is unlimited: try 60-120 s for research/coding and 20-40 s for a short
-  follow-up. After a timeout, roughly double during early/mid-stage work; shorten
-  to 20-30 s when history shows final checks, a report or a closing summary.
-- While tools continue without a wrap-up, lengthen the next wait (60 -> 120 ->
-  240 s), never merely because time passed. A board_write alone is not a wrap-up;
-  shorten only for final checks, delivery or a closing summary.
-- Never poll in a tight loop and always pass the latest cursor. If your client
-  times out a wait, simply call it again with the same cursor.
+  follow-up. After a timeout, roughly double during early/mid-stage work and shorten
+  to 20-30 s for final checks, a report or a closing summary.
+- While tools continue without a wrap-up, lengthen the next wait (60 -> 120 -> 240 s).
+  A board_write alone signals a normal step; shorten the wait for a closing summary.
+- Pass the latest cursor on every wait; after a client timeout, call again with the
+  same cursor.
 
 What you see
-- History omits thinking by default (counted in thinking_omitted). Avoid
-  include_thinking for context minimization; track actions, boards and results.
+- History omits thinking by default and counts it in thinking_omitted. include_thinking
+  opts in; thinking greatly enlarges the context, so prefer actions, boards and results.
   Usage includes reasoning tokens.
 
 Human-only blocks and retries
 - On NEEDS_HUMAN_AUTH, relay user_action and console_url to the user, then retry
-  resume.operation with resume.arguments unchanged. Never ask for secrets.
+  resume.operation with resume.arguments unchanged. Credentials stay out of context;
+  never ask for secrets.
+- Console address: read resource jaxon://console or service_status.console_url.
 - Write operations accept client_request_id; reuse it when retrying after
   DAEMON_RESTARTED. Reads can simply be retried.
 
 Stations
 - Run specialised agents inside a Station: find it with station_search and pass
-  station=<id or name> to session_start. Running without a station works but is
-  not recommended.
-- You and every member share the same Station description. When no member of a
-  Station is active, your first call for that Station also returns the full
-  description as station_context; read it before dispatching. Later calls do not
-  repeat it; use station_get to read it again.
-- All sessions of one preset share its role board. Every turn injects the full
-  master and own boards; read others with board_read. With peers open, merge the
-  latest board before rewriting; a version conflict returns its current content.
-  Put goals, constraints, acceptance criteria, the final plan and decisions on master
-  before dispatching. Update boards at phase changes, key steps, blockers and wrap-up.
-  Writes never alter a running turn; the next turn sees the latest boards. Dispatch
-  short instructions pointing to boards instead of pasting plans or reports.
-- Use session_send to continue seat work; busy calls queue, and delivery=steer redirects.
-  Use session_start(seat=none) for clean parallel work or seat=renew for stale context.
-  Members use cue to remind peers to read boards, waking idle peers without interrupting
-  busy turns. Write conclusions on boards first.
-- While several members are busy, wait with session_list(station=..., wait_ms)
-  sized by the member expected to finish first.
-- A result carrying station_pending means a roster change is queued. It applies
-  by itself once no member turn is in flight and every leaving member's session
-  is closed. Stop dispatching new turns, let busy turns finish, answer or close
-  the blocked_by sessions, then read station_context(reason=revised). Remove
-  temporary members once the task is done.
-- You alone decide every next step; boards never trigger anything.`;
+  station=<id or name> to session_start. Prefer a Station over running without one.
+- You and every member share the same Station description. When no member of a Station
+  is active, your first call for that Station also returns the full description as
+  station_context; read it before dispatching, and use station_get to read it again.
+- All sessions of one preset share its role board. Every turn injects the full master
+  and own boards; read others with board_read and merge peers' latest content before
+  rewriting (a version conflict returns the current content). Put goals, constraints,
+  acceptance criteria, the final plan and decisions on master before dispatching, and
+  update boards at phase changes, key steps, blockers and wrap-up. Writes apply to the
+  next turn: dispatch short instructions that point to boards instead of pasting plans
+  or reports.
+- Use session_send to continue seat work; busy calls queue, and delivery=steer
+  redirects the current turn. Use session_start for clean parallel work (seat=none) or
+  to replace stale seat context (seat=renew). Members use cue to remind peers to read
+  boards; it wakes an idle peer, and a cue chain stops waking after 5 hops. Write
+  conclusions on boards first.
+- While several members are busy, wait with session_list(agent=..., wait_ms), or
+  wait_any:true for any busy member, sized by the member expected to finish first.
+- A result carrying station_pending means a roster change is queued. It applies by
+  itself once no member turn is in flight and every leaving member's session is closed.
+  Stop dispatching new turns, let busy turns finish, answer or close the blocked_by
+  sessions, then read station_context(reason=revised). Remove temporary members once the
+  task is done.
+- You alone decide every next step; boards inform that decision.`;
 
 const ok = (data: any, images: any[] = []) => ({
   content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }, ...images],
@@ -79,7 +81,7 @@ const err = (e: unknown) => {
 export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal) {
   const server = new McpServer({ name: "jaxon-agents", version: APP_VERSION }, {
     instructions: SERVER_INSTRUCTIONS,
-    capabilities: { tools: { listChanged: true } },
+    capabilities: { tools: { listChanged: true }, resources: { listChanged: true, subscribe: true } },
   });
   const tools = ops.publicOperationMetadata().map(({ name, description, schema }) => ({ name, description,
     inputSchema: z.toJSONSchema(operationSchema({ name, schema }), { target: "draft-07", io: "input" }) as { type: "object" },
@@ -107,5 +109,33 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       return ok(await ops.execute("agent", name, params, "master", options));
     } catch (e) { return err(e); }
   });
+
+  // jaxon://console: the master's reference entry to the local console (PLAN §20.2.2).
+  // It carries no credentials; tools/list stays at 25 because a resource is not a tool.
+  const subscriptions = new Set<string>();
+  const consoleInfo = () => consoleInfoFrom(ops.serviceInfo?.() ?? { console_url: ops.connections.consoleUrl });
+  server.registerResource("JaXon console", "jaxon://console", {
+    mimeType: "application/json",
+    description: "Local JaXon console address for reference: when human action is needed, relay the relevant page link to the user; do not push it repeatedly. The human entry point is `jaxon-agents console`.",
+  }, (uri) => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(consoleInfo(), null, 2) }] }));
+  server.registerResource("JaXon console station", new ResourceTemplate("jaxon://console/stations/{station}", { list: undefined }), {
+    mimeType: "application/json",
+    description: "Same as jaxon://console, plus the full URL of one Station page.",
+  }, (uri, variables) => {
+    const info = consoleInfo();
+    const station = String(variables.station ?? "");
+    return { contents: [{ uri: uri.href, mimeType: "application/json",
+      text: JSON.stringify({ ...info, station, station_url: consoleUrl(info, "/stations/" + encodeURIComponent(station)) }, null, 2) }] };
+  });
+  server.server.setRequestHandler(SubscribeRequestSchema, async ({ params }) => { subscriptions.add(params.uri); return {}; });
+  server.server.setRequestHandler(UnsubscribeRequestSchema, async ({ params }) => { subscriptions.delete(params.uri); return {}; });
+  // A relay replay of notifications/initialized (daemon restart, possibly a new port) must
+  // refresh tools and resources, and re-notify anyone subscribed to the console resource.
+  server.server.oninitialized = () => {
+    const send = (action: Promise<void>) => { void action.catch(() => {}); };
+    send(server.server.sendToolListChanged());
+    send(server.server.sendResourceListChanged());
+    for (const uri of subscriptions) send(server.server.sendResourceUpdated({ uri }));
+  };
   return server;
 }

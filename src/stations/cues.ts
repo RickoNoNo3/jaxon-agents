@@ -16,7 +16,7 @@ export interface PendingCues { count: number; senders: string[]; wake?: CueWake;
 export interface CueLog extends Cue {
   to: { target: string; session_id?: string };
   skipped?: string;
-  delivery?: CueDelivery['delivery'];
+  delivery?: CueDelivery['delivery'] | 'spawned';
   wake?: CueWake;
   error_code?: string;
   woken_turn_id?: string;

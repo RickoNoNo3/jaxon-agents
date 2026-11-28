@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sessionSwitchValues } from "../agents/session-switch.ts";
 
 const requestId = z.string().optional();
 const wait = z.number().min(0).optional();
@@ -14,6 +15,7 @@ const attachments = z.array(z.union([
 const patch = z.record(z.string(), z.string().nullable()).optional();
 const resolveUnknown = z.object({ turn_id: z.string(), action: z.enum(["retry", "abandon"]) }).optional();
 const tools = z.array(z.string()).optional();
+const session_switch = z.enum(sessionSwitchValues).nullable().optional().describe("Advisory session reuse policy; null clears it to the default Balanced. Not applicable to JaXon.");
 
 export interface OperationDef {
   name: string;
@@ -24,14 +26,14 @@ export interface OperationDef {
 }
 
 const defs: OperationDef[] = [
-  { name: "session_start", description: "Start a ready preset. With a Station, omit seat or use claim for its continuing seat, none for clean parallel work, or renew to replace stale seat context while keeping its board.", write: true, schema: {
+  { name: "session_start", description: "Start a ready preset. With a Station, seat omitted or claim uses its continuing seat, none starts clean parallel work, and renew replaces stale seat context while keeping its board.", write: true, schema: {
     agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(),
     seat: z.enum(["claim", "renew", "none"]).optional(), client_request_id: requestId,
   } },
   { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage.", write: false, schema: {
     session_id: z.string(), after: z.string().optional(), wait_ms: wait, wait_until: z.enum(["turn_end", "change"]).optional(),
     at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
-    include_thinking: z.boolean().optional().describe("Default false. Avoid unless you specifically need a sub-agent's reasoning: thinking blocks greatly enlarge the context and work against context minimization. Track actions, boards and results instead."),
+    include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
   { name: "session_send", description: "Send a follow-up. Busy turns queue by default; delivery=steer interrupts the current turn, preserves history and starts this instruction next.", write: true, schema: {
     session_id: z.string(), prompt: z.string(), attachments, delivery: z.enum(["queued", "steer"]).optional(),
@@ -41,14 +43,15 @@ const defs: OperationDef[] = [
     session_id: z.string(), request_id: z.string(),
     answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }), client_request_id: requestId,
   } },
-  { name: "session_interrupt", description: "Abort the specified turn and cancel queued messages without starting another. Use session_send delivery=steer to redirect instead.", write: true, schema: {
+  { name: "session_interrupt", description: "Abort the specified turn and clear its queued messages. Use session_send delivery=steer to redirect instead.", write: true, schema: {
     session_id: z.string(), turn_id: z.string(), client_request_id: requestId,
   } },
   { name: "session_close", description: "Close a session and terminate its processes; history and usage remain readable.", write: true, schema: {
     session_id: z.string(), client_request_id: requestId,
   } },
-  { name: "session_list", description: "List matching sessions; with wait_ms, wait for the first initially busy match to stop being busy.", write: false, schema: {
-    agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(), station: station.optional(), seat: z.boolean().optional(), wait_ms: wait,
+  { name: "session_list", description: "List matching sessions. wait_ms waits only when narrowed by agent, task_id or session_ids; otherwise it returns immediately (pass wait_any:true to wait for any busy match). Loop on wait.pending to wait for all.", write: false, schema: {
+    agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(), session_ids: z.array(z.string()).optional(),
+    station: station.optional(), seat: z.boolean().optional(), wait_ms: wait, wait_any: z.boolean().optional(),
   } },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
     text: z.string(), attachments, session_id: z.string().optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
@@ -57,17 +60,17 @@ const defs: OperationDef[] = [
   { name: "agent_get", description: "Get a preset's redacted files, revisions, connection and readiness.", write: false, schema: { name: z.string() } },
   { name: "agent_create", description: "Create a preset, optionally without a connection; readiness testing starts automatically.", write: true, schema: {
     name: z.string(), description: z.string(), provider: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(),
-    thinking: z.string().optional(), tools, instructions: z.string().optional(), files: patch, client_request_id: requestId,
+    thinking: z.string().optional(), tools, instructions: z.string().optional(), files: patch, session_switch, client_request_id: requestId,
   } },
   { name: "agent_duplicate", description: "Duplicate a preset revision with optional overrides. Model credentials stay shared; MCP credentials are not copied.", write: true, schema: {
     source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), instructions: z.string().optional(),
-    tools, thinking: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, client_request_id: requestId,
+    tools, thinking: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, session_switch, client_request_id: requestId,
   } },
   { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision.", write: true, schema: {
-    name: z.string(), patch, description: z.string().optional(), connection: z.string().nullable().optional(),
+    name: z.string(), patch, description: z.string().optional(), connection: z.string().nullable().optional(), session_switch,
     from_revision: z.string().optional(), expected_rev: z.string().optional(), client_request_id: requestId,
   } },
-  { name: "agent_delete", description: "Delete a non-JaXon preset without affecting existing session snapshots.", write: true, schema: {
+  { name: "agent_delete", description: "Delete a non-JaXon preset. Existing session snapshots keep working.", write: true, schema: {
     name: z.string(), expected_rev: z.string().optional(), client_request_id: requestId,
   } },
   { name: "agent_test", description: "Run or await a real one-shot Pi readiness test for a preset.", write: false, schema: { name: z.string(), wait_ms: wait } },

@@ -7,6 +7,7 @@ import { isSeatSession, type MemberSession, type StationActivity } from './activ
 
 export type Writer = { kind: 'master' | 'human' } | { kind: 'member'; session_id: string };
 interface Metadata { version: number; updated_at: number | null; updated_by: Writer | null; sha256: string }
+const BOARD_SOFT_LIMIT = 8 * 1024;
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 
 /** All mutations are synchronous; no awaited work can interleave the version check and commit. */
@@ -110,7 +111,13 @@ export class BoardStore {
     if (expected !== undefined && expected !== current.version)
       fail('BOARD_VERSION_CONFLICT', owner, { owner, current_version: current.version, current_content: current.content });
     const version = current.version + 1;
-    const result = { owner, version };
+    const warning = bytes > BOARD_SOFT_LIMIT ? {
+      code: 'BOARD_SOFT_LIMIT',
+      bytes,
+      soft_limit_bytes: BOARD_SOFT_LIMIT,
+      message: 'Board saved. It exceeds the 8 KiB recommended size; keep conclusions and links, and move lengthy detail elsewhere.',
+    } : undefined;
+    const result = { owner, version, ...(warning ? { warning } : {}) };
     record?.(result);
     const file = this.file(ref, owner);
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
