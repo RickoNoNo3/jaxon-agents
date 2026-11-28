@@ -27,7 +27,7 @@
 
 1. **不可变版本快照（`rev_xxxx`）**：每次调用 `agent_create` 或 `agent_update` 修改指令、工具或模型绑定时，系统都会原子发布一个新的不可变版本目录；正在运行的会话锁定各自启动时的版本快照，绝不会因中途改配置而发生上下文错乱。
 2. **预设配置与连接凭据彻底解耦**：`settings.json` 与 `models.json` 只声明模型路由与参数，真正的 OAuth 令牌或 API Key 存储在 `state/connections/<connection_id>/auth.json`（`0600` 权限）中，仅在守护进程拉起 `Pi` 子进程时按需注入。
-3. **独立会话并行（`seat="none"`）与预设克隆派生（`agent_duplicate`）**：同一角色需要并行执行多项独立任务时，直接调用 `session_start(seat="none")` 开启独立会话即可；当需要一个具备**不同系统指令、不同工具配置或不同模型连接**的新角色变体（如从编码预设派生出专职文档角色 `docs-specialist` 或异构模型席位 `coder-alt`）时，可调用 `agent_duplicate`——若模型与连接未变，新预设会自动复用原连接并**直接继承 `ready` 就绪状态**。
+3. **同角色多会话并行（`session_start` / `session_duplicate`）与预设克隆派生（`agent_duplicate`）**：同一角色需要并行执行多项独立任务时，直接调用 `session_start` 新开平等会话（或调用 `session_duplicate` 从已有上下文分叉）即可；当需要一个具备**不同系统指令、不同工具配置或不同模型连接**的新角色变体（如从编码预设派生出专职文档角色 `docs-specialist` 或异构模型席位 `coder-alt`）时，可调用 `agent_duplicate`——若模型与连接未变，新预设会自动复用原连接并**直接继承 `ready` 就绪状态**。
 4. **真实的一次性 `Pi` 就绪探针（Readiness Probe）**：绑定连接或声明本地免凭据端点后，守护进程会后台执行真实的 `pi --print --no-session` 最小探针，确保模型与工具链真正可用后才置为 `ready`。
 
 ---

@@ -42,4 +42,4 @@
    - `session_read` 与 `agent_test` 的 `wait_ms` 在子智能体轮次结束时会**毫秒级提前返回**（`session_list` 则为立即返回的纯集体状态快照），因此把客户端工具超时设大（如 `1800s`）不会增加正常等待时间，只会避免重度任务被客户端误杀；
    - 即便某次等待因客户端超时中断，主控也只需携带上一次返回的同一个 `cursor` 重新调用 `session_read`，增量历史消息不重不漏。
 3. **验证接入是否就绪**：
-   启动编码 CLI 后，确认 `jaxon-agents` MCP 服务已连接且工具列表包含完整的 **25 个工具**（17 个会话/预设/连接/状态工具 + 8 个 Station 与看板工具），主控上下文会自动收到 `SERVER_INSTRUCTIONS` 协同规范。
+   启动编码 CLI 后，确认 `jaxon-agents` MCP 服务已连接且工具列表包含完整的 **27 个工具**（会话 8 + 内置管家 1 + 预设 7 + 连接与状态 2 + Station 与看板 9，权威契约见 [`Manual for Master Agents` (`README.agent.md` `§2`)](../../README.agent.md)），主控上下文会自动收到 `SERVER_INSTRUCTIONS` 协同规范。

@@ -28,7 +28,7 @@
 |---|---|---|---|
 | **`planner`** | [`examples/agents/planner/`](../../agents/planner/) | 全读写 + `context7` MCP，`thinking: "high"` | 在 `PLAN.md` 中先行冻结跨模块共享的 TypeScript 类型与接口签名，并将任务拆分为**文件集合完全不相交**的模块 A 与模块 B。 |
 | **`coder`** | [`examples/agents/coder/`](../../agents/coder/) | 全读写 + `bash` + `context7` MCP | 专职负责模块 A。严格限制在模块 A 的文件边界内实现代码，**严禁触碰模块 B 的文件或擅自修改 `PLAN.md` / 公共接口**。 |
-| **`coder-alt`** | 绑定另一模型连接或不同配置的第二编码预设（可由 `coder` 经 `agent_duplicate` 派生；若仅需同配置并行也可直接对 `coder` 传 `seat="none"`） | 全读写 + `bash` + `context7` MCP | 专职负责模块 B。与 `coder` 对称隔离，若发现公共接口签名需调整，必须在自己看板写明硬阻塞并停手交主控裁决。 |
+| **`coder-alt`** | 绑定另一模型连接或不同配置的第二编码预设（可由 `coder` 经 `agent_duplicate` 派生；若仅需同配置并行也可直接对 `coder` 多开 `session_start`） | 全读写 + `bash` + `context7` MCP | 专职负责模块 B。与 `coder` 对称隔离，若发现公共接口签名需调整，必须在自己看板写明硬阻塞并停手交主控裁决。 |
 | **`reviewer`** | [`examples/agents/reviewer/`](../../agents/reviewer/) | **纯只读**（`read, grep, find, ls`） | 待两路编码均完成后介入，结合 `PLAN.md` 与两块编码看板，重点核查**跨模块接口对接一致性**与边界条件，按问题归属精准标明退回哪一路。 |
 
 ---

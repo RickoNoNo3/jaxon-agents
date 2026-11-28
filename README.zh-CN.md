@@ -25,7 +25,7 @@
 - **主控 Agent（Lead Agent / Master Agent / `master`）**：你日常使用的编码 CLI（**Claude Code**、**Codex** 或 **OpenCode**）。文档中的 *Lead Agent* 与 *Master Agent* 指同一角色——负责在 `master` 看板立项、向成员派单并裁决每一步走向。
 - **常驻守护进程（Daemon）与 `Pi` 会话**：本机唯一的后台服务（含 `127.0.0.1` Web 控制台），使用 **`Pi`** 编码智能体运行时托管每个子智能体的隔离持久会话（`session.jsonl`），主控终端关闭或重连不会中断成员工作。
 - **MCP（Model Context Protocol，模型上下文协议）**：将你的主控 CLI 接入 JaXon 守护进程（以及为子智能体挂载外部工具服务）的标准协议。
-- **协作站（Station）与席位（Seat）**：一座 **Station** 由自然语言协作规则（`STATION.md`）与成员名单（`station.json`）组成；每个角色拥有延续上下文的主**席位会话**（`seat="claim"`），也可开启干净的独立并行会话（`seat="none"`）。
+- **协作站（Station）与平等成员会话**：一座 **Station** 由自然语言协作规则（`STATION.md`）与成员名单（`station.json`）组成；每个角色可运行一个或多个平等的持久会话（`session_start` 新开、`session_send` 续用、`session_duplicate` 分叉上下文，共享该角色看板），且修改角色预设的模型或连接时可直接将新来源切换到已有存活会话（`agent_update`）。
 - **看板（Board）与同伴提醒（`cue`）**：`master` 与每个角色各有一块每轮自动注入 `system` 的 Markdown **看板**——写看板本身只被动保存结论与状态，绝不自动触发流程步骤；**`cue`** 则是成员更新看板后显式发出的平级提醒，用于唤醒空闲同伴查阅看板对齐进展。
 - **内置管家 `JaXon`（`ask_jaxon`）**：系统内置的管理角色预设，可根据主控的自然语言请求自动创建或调整角色预设与 Station。
 
@@ -167,7 +167,15 @@ tool_timeout_sec = 1800
   - **协作站模板（[`examples/stations/`](./examples/stations/)）**：[`dev-loop`](./examples/stations/dev-loop/)（规划 ⇄ 编码 ⇄ 评审闭环）、[`parallel-coders`](./examples/stations/parallel-coders/)（双编码并行 + 汇合评审）、[`research-writer`](./examples/stations/research-writer/)（调研 → 主笔 → 事实审校）。
   - **角色预设（[`examples/agents/`](./examples/agents/)）**：[`planner`](./examples/agents/planner/), [`coder`](./examples/agents/coder/), [`reviewer`](./examples/agents/reviewer/), [`local-qwen`](./examples/agents/local-qwen/)（本地免凭据 Ollama/vLLM）、[`custom-gateway`](./examples/agents/custom-gateway/)（企业自定义协议网关）。
   - **端到端轨迹（[`examples/workflows/`](./examples/workflows/)）**：[`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md)（看板交接与评审返工实录）与 [`02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md)（`NEEDS_HUMAN_AUTH` 原参续做与激活期 `station_pending` 排队一波切入）。
-- **[Manual for Master Agents](./README.agent.md)（`README.agent.md`）**：权威承载前门 MCP 工具清单与 `jaxon://console` 资源（`§2`）、全局不变量 `I1–I9`（`§1.4`）、角色会话换用策略（`session_switch`，`§7`）、守护进程/薄中继拓扑、三大状态机、激活期排队切换与 `src/ -> dist/` 原子热升级规范。
+- **[Manual for Master Agents](./README.agent.md)（`README.agent.md`）**：作为唯一权威源承载前门 **27 个 MCP 工具**契约与 `jaxon://console` 资源（`§2`）、全局不变量 `I1–I9`（`§1.4`）、存活会话的模型与连接切换（`§3.4`）、角色会话换用策略与「续用 / 分叉 / 新开 / 换源」权衡（`session_switch`，`§7`）、守护进程/薄中继拓扑、三大状态机、激活期排队切换与 `src/ -> dist/` 原子热升级规范。
+
+| 类别 | 数量 | MCP 前门工具速查（完整参数与返回契约见 [`README.agent.md` `§2`](./README.agent.md)） |
+|---|---|---|
+| **会话生命周期** | 8 | `session_start` · `session_duplicate`（已定稿历史分叉）· `session_read`（单会话长轮询等待，含 `source`）· `session_send` · `session_reply` · `session_interrupt` · `session_close` · `session_list`（立即返回的集体快照，含 `source`） |
+| **内置管家** | 1 | `ask_jaxon`（自然语言创建/调整角色预设与 Station） |
+| **Agent 预设** | 7 | `agent_list` · `agent_get` · `agent_create` · `agent_duplicate` · `agent_update`（含 `apply_to_sessions` 与 `source_revision` 存活会话换源）· `agent_delete` · `agent_test` |
+| **连接与服务状态** | 2 | `connection_list` · `service_status`（另提供 MCP Resource `jaxon://console`） |
+| **Station 与看板** | 9 | `station_search` · `station_get` · `station_create` · `station_duplicate`（复制配置、角色映射与可选看板）· `station_update` · `station_delete` · `board_read` · `board_write` · `board_clear` |
 
 ```bash
 node dist/index.js console   # 确保后台守护进程运行，并在终端打印 Web 控制台 URL

@@ -13,7 +13,7 @@
 ## ② 为什么用 JaXon 能良好实现这一角色？
 
 - **定稿契约自动注入**：`master` 看板每轮自动注入 `coder` 的 `system`，其中锁定的定稿 `PLAN.md` 路径与边界要求一目了然，无需主控在派单时粘贴大段设计文档。
-- **同角色独立会话并行（`seat="none"`）与差异化克隆（`agent_duplicate`）**：需要同一编码角色并行推进多项独立子任务时，直接调用 `session_start(agent="coder", station="...", seat="none")` 开启独立会话即可；仅当需要绑定不同模型连接或不同配置的第二编码预设（如 `coder-alt`）时，才通过 `agent_duplicate(source="coder", name="coder-alt", ...)` 克隆预设。
+- **同角色多会话并行（`session_start` / `session_duplicate`）与差异化克隆（`agent_duplicate`）**：需要同一编码角色并行推进多项独立子任务时，直接调用 `session_start(agent="coder", station="...")` 开启平等新会话（或用 `session_duplicate` 分叉既有上下文）即可；仅当需要绑定不同模型连接或不同配置的第二编码预设（如 `coder-alt`）时，才通过 `agent_duplicate(source="coder", name="coder-alt", ...)` 克隆预设。
 - **长耗时深水区作业与持久会话复用**：编码往往涉及密集的 `read / edit / bash` 工具调用；JaXon 的无上限 `wait_ms` 长轮询与每 15 秒进度心跳可稳定承载长轮次编码，且在评审打回修复时通过 `session_send` 原地复原上下文。
 
 ---

@@ -27,7 +27,7 @@
 | 成员席位 | 对应预设参考 | 工具权限配置 | 身份设计与边界理由 |
 |---|---|---|---|
 | **`planner`** | [`examples/agents/planner/`](../../agents/planner/) | 全读写 + `context7` MCP，`thinking: "high"` | 专职调研代码库、起草与维护 `PLAN.md`。回环时通过 `board_read` 读取阻塞方或评审方的看板，精准补齐接口契约与验收条件。 |
-| **`coder` / `coder-alt`** | [`examples/agents/coder/`](../../agents/coder/)（同配置并行用 `seat="none"`；需不同配置/连接时用 `agent_duplicate` 克隆 `coder-alt`） | 全读写 + `bash` + `context7` MCP，`thinking: "high"` | 专职按定稿 `PLAN.md` 实现生产代码。**硬边界：对 `PLAN.md` 保持严格只读**；遇到计划缺失或矛盾时立即在自己看板写清卡点与可选方案并停手，交回主控裁决；收尾前跑 `tsc --noEmit` 等轻量检查。适合绑定代码实现与数理分析能力强的模型。 |
+| **`coder` / `coder-alt`** | [`examples/agents/coder/`](../../agents/coder/)（同配置并行直接多开 `session_start`；需不同配置/连接时用 `agent_duplicate` 克隆 `coder-alt`） | 全读写 + `bash` + `context7` MCP，`thinking: "high"` | 专职按定稿 `PLAN.md` 实现生产代码。**硬边界：对 `PLAN.md` 保持严格只读**；遇到计划缺失或矛盾时立即在自己看板写清卡点与可选方案并停手，交回主控裁决；收尾前跑 `tsc --noEmit` 等轻量检查。适合绑定代码实现与数理分析能力强的模型。 |
 | **`reviewer`** | [`examples/agents/reviewer/`](../../agents/reviewer/) | **纯只读**（`read, grep, find, ls`），`thinking: "high"` | **从工具层剥离一切写权限与 `bash`**，杜绝评审员顺手改乱工作区。身份指令要求「抓大放小」，逐项给出「同意 / 不同意」，不同意时必须指明文件行号并区分「方案问题 vs 实现问题」。建议绑定与 `coder` 不同模型家族的模型以消除同源盲区。 |
 
 ---
