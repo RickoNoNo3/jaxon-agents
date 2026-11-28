@@ -7,6 +7,7 @@ import { PAGE_SIZE, PageQuery } from "./pagination.ts";
 import { activityPanel } from "./activity-page.ts";
 import { isSessionSwitch, sessionSwitchKey, sessionSwitchValues } from "../agents/session-switch.ts";
 import { duplicateDialog, duplicatedFromTag } from "./duplicate-forms.ts";
+import { dispatchGate } from "../dispatch/settings.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
 const CONSOLE_UI_VERSION = "station-ui-6";
@@ -19,6 +20,7 @@ export function viewNav(label: string, items: [string, string][], active: string
 }
 
 export function layout(title: string, body: string, page = "") {
+  const gate = dispatchGate();
   const nav = [
     ["/", "Overview", ["dashboard"]],
     ["/agents", "Agents", ["agents", "agent"]],
@@ -26,6 +28,7 @@ export function layout(title: string, body: string, page = "") {
     ["/sessions", "Sessions", ["sessions", "session"]],
     ["/connections", "Connections", ["connections", "flow"]],
     ["/usage", "Usage", ["usage"]],
+    ["/settings", "Settings", ["settings"]],
   ] as const;
   const links = nav.map(([href, label, pages]) => {
     const current = pages.some((id) => id === page);
@@ -40,7 +43,7 @@ export function layout(title: string, body: string, page = "") {
 <header class="rail"><a class="brand" href="/"><img class="brand-mark" src="${LOGO_SRC}" width="32" height="32" alt="">JaXon Agents</a>
 <nav aria-label="Console">${links}</nav></header>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-<main id="main" tabindex="-1">${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
+<main id="main" tabindex="-1">${gate === "enforce" ? "" : `<section class="banner warning dispatch-gate-banner" role="status"><strong>Dispatch checks are not enforced</strong><p>Current mode: <code>${esc(gate)}</code>. Prescriptive dispatches are ${gate === "advisory" ? "delivered with an advisory" : "not checked"}. <a href="/settings">Change dispatch policy</a></p></section>`}${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
 <button id="jaxon-launch" type="button" aria-expanded="false" aria-controls="jaxon-panel">${consoleIcon("spark")} Ask JaXon</button>
 <section id="jaxon-panel" class="jaxon-conversation" role="dialog" aria-label="Ask JaXon" hidden>
 </section></aside></body></html>`;

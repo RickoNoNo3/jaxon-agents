@@ -419,16 +419,16 @@ export class SessionSupervisor {
   }
 
   // ---------- public operations ----------
-  prepareStart(p: any) {
+  prepareStart(p: any, renderedPrompt?: string) {
     if (p.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     this.gatePreset(p.agent, "session_start", p);
     if (!path.isAbsolute(p.workspace)) fail("WORKSPACE_MUST_BE_ABSOLUTE");
     if (!fs.statSync(p.workspace, { throwIfNoEntry: false })?.isDirectory()) fail("INVALID_WORKSPACE");
-    return this.buildContent(p.prompt, p.attachments, p.workspace);
+    return this.buildContent(renderedPrompt ?? p.prompt, p.attachments, p.workspace);
   }
 
-  async startSession(p: any, rec: Rec, membership?: MemberStart) {
-    const content = this.prepareStart(p);
+  async startSession(p: any, rec: Rec, membership?: MemberStart, renderedPrompt?: string) {
+    const content = this.prepareStart(p, renderedPrompt);
     const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership);
     const turnId = await s.run(() => this.deliver(s, content, undefined, rec, "session_start", p, membership?.started, membership?.validate));
     return { session_id: s.meta.session_id, turn_id: turnId, task_id: s.meta.task_id, workspace: s.meta.workspace,
@@ -437,7 +437,7 @@ export class SessionSupervisor {
   }
 
   /** Fork a byte-exact settled history prefix into an equal, independent session (§23.4). */
-  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart) {
+  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart, renderedPrompt?: string) {
     const source = this.get(sourceId);
     if (source.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const sourceFile = source.file("session.jsonl");
@@ -506,7 +506,7 @@ export class SessionSupervisor {
       s.save();
       let turnId: string | undefined;
       if (p.prompt !== undefined) {
-        const content = this.buildContent(p.prompt, [], workspace);
+        const content = this.buildContent(renderedPrompt ?? p.prompt, [], workspace);
         turnId = await s.run(() => this.deliver(s!, content, undefined, () => {}, "session_duplicate", p,
           membership?.started, membership?.validate));
       }
@@ -563,10 +563,10 @@ export class SessionSupervisor {
     if (s?.meta.active_turn_id) s.checkpoints.board(s.meta.active_turn_id);
   }
 
-  async sendToSession(p: any, rec: Rec, started?: () => void, accepted?: () => void) {
+  async sendToSession(p: any, rec: Rec, started?: () => void, accepted?: () => void, renderedPrompt?: string) {
     const s = this.get(p.session_id);
     if (s.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
-    const content = this.buildContent(p.prompt, p.attachments, s.meta.workspace);
+    const content = this.buildContent(renderedPrompt ?? p.prompt, p.attachments, s.meta.workspace);
     if (p.delivery === "steer") s.cueSteer?.abort();
     return s.run(async () => {
       await this.refresh(s);

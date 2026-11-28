@@ -15,7 +15,9 @@ import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
-import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing } from "./catalog.ts";
+import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation } from "./catalog.ts";
+import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
+import { dispatchGate } from "../dispatch/settings.ts";
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
 import type { Actor } from "../connections/types.ts";
@@ -47,6 +49,7 @@ export class OperationsCore {
   stations = new StationStore();
   activity = new StationActivity(this.stations, () => this.supervisor.allMetadata(), undefined, this.admission);
   boards = new BoardStore(this.activity);
+  private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions);
   cues = new StationCueStore(this.activity.root);
   private stationListeners = new Set<(stationId: string) => void>();
   activityGraph = new StationActivityGraph(this);
@@ -169,7 +172,7 @@ export class OperationsCore {
     const def = operationDefs.find((d) => d.name === name);
     if (!def) return params;
     const parsed = operationSchema(def).safeParse(params);
-    if (!parsed.success) fail(parsed.error.issues.some(issue => issue.path[0] === "session_switch") ? "INVALID_ARGUMENT"
+    if (!parsed.success) fail(dispatchOperation(name) || parsed.error.issues.some(issue => issue.path[0] === "session_switch") ? "INVALID_ARGUMENT"
       : stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
       parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
     return parsed.data;
@@ -279,7 +282,8 @@ export class OperationsCore {
     return this.poll("session_read", this.parse("session_read", p), "master", options);
   }
 
-  async execute(actor: Actor, name: string, params: any = {}, front: Front = actor === "human" ? "human" : "master", options: WaitOptions = {}): Promise<any> {
+  async execute(actor: Actor, name: string, params: any = {}, front: Front = actor === "human" ? "human" : "master",
+    options: WaitOptions & { dispatchClient?: DispatchClient } = {}): Promise<any> {
     if (front === "human" && actor !== "human") fail("HUMAN_ONLY", name);
     if (front === "jaxon" && name.startsWith("board_")) fail("BOARD_FORBIDDEN", "JaXon cannot access boards", { owner: params?.owner });
     if (front === "jaxon" && !jaxonOps.has(name)) fail("JAXON_OP_FORBIDDEN", name);
@@ -296,6 +300,9 @@ export class OperationsCore {
             "`session_list` returns a snapshot and never waits; wait with `session_read(session_id, after, wait_ms)`",
             { parameter: retired });
     params = this.parse(name, params);
+    if (name === "session_duplicate" && params.prompt === undefined &&
+        (params.refs !== undefined || params.done_when !== undefined || params.limits !== undefined))
+      fail("INVALID_ARGUMENT", "A dispatch envelope requires a prompt");
     if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
     if (front === "master" && name === "board_write" && params.owner !== undefined && params.owner !== "master")
       fail("BOARD_FORBIDDEN", params.owner, { owner: params.owner });
@@ -307,9 +314,24 @@ export class OperationsCore {
       const requestId = !nonIdempotent.has(name) ? params?.client_request_id : undefined;
       const ref = this.stationFor(name, params);
       const cold = ref && front === "master" && stationColdOps.has(name) ? this.activity.cold(ref) : undefined;
+      const execute = async (rec: Rec) => {
+        const send = (rendered?: string) => this.dispatch(name, params, rec, front, claim, rendered);
+        if (front !== "master" || !dispatchOperation(name) || params.prompt === undefined) return send();
+        let target: DispatchTarget;
+        if (name === "session_start") {
+          target = { agent: params.agent, workspace: params.workspace,
+            station: params.station === undefined ? undefined : ref ?? this.stations.resolve(params.station) };
+        } else {
+          const meta = this.supervisor.sessions.get(params.session_id ?? params.source)?.meta;
+          if (!meta || (name === "session_send" && meta.status === "closed")) return send();
+          target = { agent: meta.agent, workspace: params.workspace ?? meta.workspace, station: ref ?? meta.station,
+            sessionId: name === "session_send" ? params.session_id : undefined };
+        }
+        return this.dispatchChecks.apply(params, target, name, options.dispatchClient, send);
+      };
       const result: any = requestId
-        ? await this.idempotency.execute(name, params, (rec) => this.dispatch(name, params, rec, front, claim), front, ref?.station_id)
-        : await this.dispatch(name, params, () => {}, front, claim);
+        ? await this.idempotency.execute(name, params, execute, front, ref?.station_id)
+        : await execute(() => {});
       if (ref && ["session_start", "session_send", "session_reply", "session_interrupt", "session_close"].includes(name)) {
         const meta = name === "session_start" ? undefined : this.supervisor.sessions.get(params.session_id)?.meta;
         const sessionId = name === "session_start" ? result.session_id : params.session_id;
@@ -499,12 +521,13 @@ export class OperationsCore {
       results: outcomes.slice(0, 100), summary, ...(outcomes.length > 100 ? { truncated: true } : {}) };
   }
 
-  private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void): Promise<any> {
+  private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
+    renderedPrompt?: string): Promise<any> {
     switch (name) {
       case "session_start": {
         if (p.station === undefined) {
           const stations = this.stations.all().filter((s) => s.agents.includes(p.agent)).map(({ station_id, name }) => ({ station_id, name }));
-          const result = await this.supervisor.startSession(p, rec);
+          const result = await this.supervisor.startSession(p, rec, undefined, renderedPrompt);
           return stations.length ? { ...result, station_hint: { stations, advice: "Prefer running this agent in a matching Station." } } : result;
         }
         const ref = this.stations.resolve(p.station);
@@ -513,7 +536,7 @@ export class OperationsCore {
         const admission = this.activity.admitStart(ref, p.agent, session_id, { reportPending: front === "master" });
         try {
           return await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
-            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release });
+            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release }, renderedPrompt);
         } catch (error) {
           const created = this.supervisor.sessions.get(session_id);
           if (created && created.meta.status !== "closed") {
@@ -526,7 +549,7 @@ export class OperationsCore {
       }
       case "session_duplicate": {
         const source = this.supervisor.sessions.get(p.source)?.meta;
-        if (!source?.station) return this.supervisor.duplicateSession(p.source, p, rec);
+        if (!source?.station) return this.supervisor.duplicateSession(p.source, p, rec, undefined, renderedPrompt);
         const ref = this.stations.resolve(source.station.station_id);
         const session_id = allocateSessionId();
         const admission = this.activity.admitStart(ref, source.agent, session_id, { reportPending: front === "master" });
@@ -534,7 +557,7 @@ export class OperationsCore {
           return await this.supervisor.duplicateSession(p.source, p, rec, {
             ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
             validate: () => this.activity.validateAdmittedStart(ref, source.agent), started: admission.release,
-          });
+          }, renderedPrompt);
         } catch (error) {
           this.memberBoardVersions.delete(session_id);
           throw error;
@@ -546,7 +569,7 @@ export class OperationsCore {
         const release = ref && meta.status !== "closed" ? this.activity.admit(ref, meta.agent, p.session_id) : undefined;
         // Publish on acceptance: a settle/status callback must not be able to publish first.
         const accepted = () => this.publishIntervention(meta, front === "human", previewLine(p.prompt));
-        try { return await this.supervisor.sendToSession(p, rec, release, accepted); }
+        try { return await this.supervisor.sendToSession(p, rec, release, accepted, renderedPrompt); }
         finally { release?.(); }
       }
       case "session_reply": {
@@ -754,7 +777,8 @@ export class OperationsCore {
         return status;
       }
       case "connection_list": return { connections: this.connections.list() };
-      case "service_status": return this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() };
+      case "service_status": return { ...(this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() }),
+        dispatch_gate: dispatchGate() };
       case "connection_create": return this.connections.startCreate(p);
       case "connection_relogin": return this.connections.startRelogin(p.connection_id, p);
       case "connection_test": return this.connections.checkConnection(p.connection_id);

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { sessionSwitchValues } from "../agents/session-switch.ts";
+import { dispatchFields, goal } from "../dispatch/envelope.ts";
 
 const requestId = z.string().optional();
 const wait = z.number().min(0).optional();
@@ -27,10 +28,10 @@ export interface OperationDef {
 
 const defs: OperationDef[] = [
   { name: "session_start", description: "Start a ready preset as a new member session. Starting a role that already has sessions creates another equal session and returns the others in same_role_sessions; to continue an existing session use session_send.", write: true, schema: {
-    agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
+    agent: z.string(), workspace: z.string(), prompt: goal, ...dispatchFields, attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
   } },
   { name: "session_duplicate", description: "Fork a session's byte-exact history through a settled leaf into an equal independent session. Without prompt it stays idle with a fresh usage ledger; preset_revision selects the source snapshot or CURRENT.", write: true, schema: {
-    source: z.string(), at_leaf: z.string().optional(), prompt: z.string().optional(), workspace: z.string().optional(), task_id: z.string().optional(),
+    source: z.string(), at_leaf: z.string().optional(), prompt: goal.optional().describe(goal.description!), ...dispatchFields, workspace: z.string().optional(), task_id: z.string().optional(),
     preset_revision: z.enum(["same", "latest"]).optional(), client_request_id: requestId,
   } },
   { name: "session_read", description: "Read a session after cursor and wait in short slices (wait_ms: 10000–20000, capped at 30000; default wait_until=\"checkpoint\"). Wakes early on board/cue updates, write-phase entry, step budget, tool/drift warnings, or same-station events so you can steer or interrupt mid-turn.", write: false, schema: {
@@ -41,7 +42,7 @@ const defs: OperationDef[] = [
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
   { name: "session_send", description: "Continue a session; it adapts to the session state. idle/dormant start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed session recovers first (recovered: true).", write: true, schema: {
-    session_id: z.string(), prompt: z.string(), attachments, delivery: z.enum(["queued", "steer"]).optional(),
+    session_id: z.string(), prompt: goal, ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
     resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
   } },
   { name: "session_reply", description: "Answer a blocking TUI prompt using the field required by its kind.", write: true, schema: {
@@ -110,7 +111,8 @@ const defs: OperationDef[] = [
 
 export const operationDefs = defs;
 export const stationPublishing = (name: string) => name === "station_create" || name === "station_update";
-const strictOperation = (name: string) => stationPublishing(name) || ["station_duplicate", "session_duplicate"].includes(name);
+export const dispatchOperation = (name: string) => ["session_start", "session_send", "session_duplicate"].includes(name);
+const strictOperation = (name: string) => stationPublishing(name) || name === "station_duplicate" || dispatchOperation(name);
 export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "schema">) =>
   strictOperation(name) ? z.strictObject(schema) : z.object(schema);
 export const operationNames = new Set([
