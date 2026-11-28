@@ -194,8 +194,15 @@ export const windows: Platform = {
   privateFileMode: 0o600,
   createPrivateDirectory: mkdir,
   assertPrivateDirectory(dir) {
-    try { if (!inspect(dir, "dir")) throw privateError("expected an owned private directory"); }
-    catch (error) { throw privateError("expected an owned private directory", error); }
+    try {
+      // Preserve ENOENT so optional callers (e.g. the first-boot child registry)
+      // can distinguish absence from an unsafe directory.
+      const entry = fs.lstatSync(dir);
+      if (!entry.isDirectory() || !inspect(dir, "dir")) throw new Error("Unsafe directory or ACL");
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") throw error;
+      throw privateError("expected an owned private directory", error);
+    }
   },
   isOwnedNonWritableFile: (stat, filename) => stat.isFile() && !!filename && inspect(filename, "file"),
   copyPermissions() { /* Destination inherits its private directory ACL. */ },
