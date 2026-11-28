@@ -17,10 +17,8 @@
   <img src="docs/assets/jaxon-demo.gif" width="100%" alt="Illustrative demo: role-driven collaboration through the JaXon station hub — planner, coders (with a temporary helper joining mid-run and stepping out when done), and reviewer coordinate on boards while the Master agent decides each next step live." />
 </p>
 <p align="center">
-  <sub>
-    <em><strong>Role-Driven Collaboration Demo</strong>: Planning, coding (plus a temporary helper joining mid-run), and review roles hand off work on shared boards. Your coding CLI acts as Master and decides each next step live—no pre-drawn workflow graph required.</em><br/>
-    <em><strong>角色协同示意动画</strong>：规划、编码（含中途按需加入、完成后退场的临时帮手）与评审通过共享看板交接。你的编码 CLI 坐镇主控（Master），根据每一步的新发现实时决定下一步，无需预先画死流程图。</em>
-  </sub>
+  <em><strong>Role-Driven Collaboration Demo</strong>: Roles hand off on shared boards, and your Master CLI steers each next step live.</em><br/>
+  <em><strong>角色协同示意动画</strong>：各角色通过共享看板交接，主控 CLI 按现场进展实时调度下一步。</em>
 </p>
 
 <div align="center">
@@ -33,24 +31,24 @@
 
 Single-agent sessions drown in context noise, while most multi-agent frameworks force you to pre-draw static DAGs or write workflow DSLs before reading a line of code—**JaXon Agents** skips pre-drawn flowcharts entirely, operating around three principles:
 
-### 1. No Plan Survives First Contact with the Codebase
+### 1. Plans Never Survive First Contact with the Codebase — Why We Don't Pre-Draw Flowcharts
 
 ![Live Station activity graph in the Web Console showing member nodes shaded by activity, one-line session topics, and time-decaying dispatch, report, and peer reminder links](docs/assets/station-activity.png)
 
-<sub><em><strong>It really works like this — captured live from the actual 10-role dogfooding Station building JaXon itself (<code>127.0.0.1</code> Web Console)</strong>: nodes show active and idle roles, while links trace live Master dispatches, role reports, and peer reminders (<code>cue</code>).</em></sub>
+<em><strong>Captured live from the real dogfooding Station building JaXon itself</strong>: the lines trace live Master dispatches, role reports, and peer reminders (<code>cue</code>).</em>
 
 > **No plan survives first contact with the codebase**: doing the work uncovers new knowledge, and that new knowledge has every right to redraw the boundaries of the job. JaXon refuses predetermined pipeline topologies and hardwired arrows—skipping brittle SOPs to stay focused on understanding the goal, judging new developments, and adjusting course live.
 
-- **Dispatches State the Goal; Roles Decide the Approach**: Inside a **Station** *(team workspace)*, the **Master** *(your coding CLI)* dispatches goals and acceptance criteria while the background daemon blocks step-by-step micromanagement.
-- **Shared Boards & Direct Peer Reminders (`cue`)**: Roles record conclusions on their shared **Board** and send peer reminders (**`cue`**) to wake colleagues for direct alignment without the Master copy-pasting in the middle.
-- **Live Course Correction**: Code slips go back to coding, spec flaws go back to planning, and heavy parallel work brings in temporary helpers via the built-in quartermaster **JaXon**.
+- **Dispatches State the Goal; Roles Decide the Approach**: The **Master** *(your coding CLI)* states the target goal and completion criteria, while step-by-step micromanagement is rejected at the gate so each role decides its own method.
+- **Shared Boards & Direct Peer Reminders (`cue`)**: Roles record conclusions on their **Shared Board** and send a **`cue`** *(peer reminder)* to wake a teammate for direct alignment without the Master copy-pasting in the middle.
+- **Live Course Correction**: Code slips go back to the coder, design flaws go back to the planner, and heavy parallel work brings in temporary helpers on the fly.
 
-### 2. The Boss Is the Boss; The Staff Are the Staff
+### 2. The Boss Is the Boss; The Staff Are the Staff — Switch Your Master CLI Anytime While the Team Keeps Running
 
 > **The boss is the boss, and the staff are the staff**: the boss can change while the crew keeps moving steadily forward. Carrying clear responsibilities, unbroken history, and shared records earns each role its seat—JaXon's master-agnostic, always-on MCP architecture lets you switch coding clients anytime while sub-agent workspaces keep running.
 
-- **Switch Master Clients Anytime**: The local background **Daemon** hosts every Station over **MCP**, so you can use **Claude Code**, **Codex**, or **OpenCode** as **Master** and switch clients mid-project.
-- **Persistent Sessions & Shared Boards**: Closing your terminal never wipes the team—idle member sessions and shared **Boards** persist on disk, while the daemon monitors context load to advise when to continue vs. rotate to a fresh session.
+- **Switch Master Clients Anytime**: A local background **Daemon** *(resident background service)* hosts your team **Station** over **MCP**, so you can use **Claude Code**, **Codex**, or **OpenCode** as Master and switch clients mid-project.
+- **Persistent Sessions & Shared Boards**: Closing your terminal never wipes the team—idle member sessions and shared boards persist on disk, ready to resume or rotate to a fresh session whenever context gets crowded.
 
 ### 3. Real Teamwork Takes Different Minds, Not Three Hats on One Brain
 

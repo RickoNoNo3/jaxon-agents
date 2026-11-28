@@ -17,10 +17,8 @@
   <img src="docs/assets/jaxon-demo.gif" width="100%" alt="示意动画：以角色为主导的 JaXon 协作站流转——规划、编码（含中途灵活加入协助、完成后退场的临时编码成员）与评审在各自看板交接，由主控（Master）实时裁决每一步。" />
 </p>
 <p align="center">
-  <sub>
-    <em><strong>角色协同示意动画</strong>：规划、编码（含中途按需加入、完成后退场的临时帮手）与评审通过共享看板交接。你的编码 CLI 坐镇主控（Master），根据每一步的新发现实时决定下一步，无需预先画死流程图。</em><br/>
-    <em><strong>Role-Driven Collaboration Demo</strong>: Planning, coding (plus a temporary helper joining mid-run), and review roles hand off work on shared boards. Your coding CLI acts as Master and decides each next step live—no pre-drawn workflow graph required.</em>
-  </sub>
+  <em><strong>角色协同示意动画</strong>：各角色通过共享看板交接，主控 CLI 按现场进展实时调度下一步。</em><br/>
+  <em><strong>Role-Driven Collaboration Demo</strong>: Roles hand off on shared boards, and your Master CLI steers each next step live.</em>
 </p>
 
 <div align="center">
@@ -33,24 +31,24 @@
 
 单智能体包揽全局容易被上下文噪音淹没，而主流多智能体框架又强迫你在看代码前先画死静态 DAG 或工作流 DSL——**JaXon Agents** 拒绝预画死流程图，只围绕三条核心理念运转：
 
-### 1. 计划永远赶不上变化：真实工程里没有照剧本演完的彩排
+### 1. 计划永远赶不上变化 —— 为什么我们不预先画死流程图
 
 ![Web 控制台中的真实协作站活动图：展示各角色节点的明暗活跃状态、会话单行主题（进行中与已完成）以及派单、汇报与同级提醒连线](docs/assets/station-activity.png)
 
-<sub><em><strong>真的是这样——上图直接截自开发 JaXon 本项目时的 10 角色自举协作站（<code>127.0.0.1</code> Web 控制台）真实运行现场</strong>：各节点为当前活跃/待命角色，连线实时呈现主控派单（Dispatch）、角色汇报（Report）与同级提醒（<code>cue</code>）的真实协作轨迹。</em></sub>
+<em><strong>上图截自开发 JaXon 本项目的真实自举运行现场</strong>：连线实时呈现各角色间的主控派单、工作汇报与同级提醒（<code>cue</code>）。</em>
 
 > **计划永远赶不上变化**：工作本身会产生新知识，而新知识有资格改写工作原有的边界。JaXon 拒绝预定的死板流水线与箭头指向，避开看似流畅实则总脱轨的 SOP 与 KPI，专注于目标的理解、研判与实时调整，是谓智能。
 
-- **派单只写目标，做法归角色**：在协作站（**Station**）中，主控（**Master**，你的编码 CLI）只下达目标与验收标准，后台守护进程自动拦截替下级规定步骤的微操指令。
-- **看板留痕，同级提醒（`cue`）直连**：各角色把方案与结论写在共享看板（**Board**）上，并发同级提醒（**`cue`**）直接唤醒同事查阅对齐，无需主控居中传话。
-- **按现场新发现随时转向**：代码小疏漏退回编码、方案硬伤退回规划改设计，遇到重活随时唤出内置管家 **JaXon** 临时增派帮手。
+- **派单只写目标，做法归角色**：主控（**Master**，你的编码 CLI）只下达目标与验收标准，替下级硬定具体步骤的微操指令会被当场拦截，做法由角色自己决定。
+- **看板留痕，同级提醒（`cue`）直连**：各角色把方案与结论写在**共享看板（Board）**上，并发同级提醒（**`cue`**）直接唤醒同事查阅对齐，无需主控居中传话。
+- **按现场新发现随时转向**：代码小疏漏直接退回编码角色，方案硬伤退回规划角色改设计，遇到重活随时临时增派帮手。
 
-### 2. 老板是老板，员工是员工
+### 2. 老板是老板，员工是员工 —— 随时切换主控 CLI，后台团队常驻不掉线
 
 > **老板是老板，员工是员工**：老板可以换，员工要一如既往稳步前行。当角色接下明确职责、带着延续的过往在案头留存记录并回应同伴期待，才真正拥有自己的席位；JaXon 采用主控无关、常驻活跃的 MCP 架构，任选你喜欢的人机交互软件，子智能体工作区随时继续推进。
 
-- **主控软件随时可换**：本机后台守护进程（**Daemon**）通过 **MCP** 持续托管所有协作站，你可以用 **Claude Code**、**Codex** 或 **OpenCode** 担任主控（Master）并随时切换软件。
-- **成员会话与共享看板常驻不掉线**：关掉终端后，成员会话与共享看板（**Board**）自动在本地磁盘休眠保存，守护进程还会跟踪上下文负荷，适时提示继续复用或换开新会话。
+- **主控软件随时可换**：本机后台守护进程（**Daemon**）通过 **MCP** 持续托管整座协作站（**Station**），你可以用 **Claude Code**、**Codex** 或 **OpenCode** 担任主控（Master）并随时切换软件。
+- **成员会话与共享看板常驻不掉线**：关掉终端后，成员会话与共享看板自动在本地磁盘休眠保存，随时可唤醒继续或换开干净的新会话。
 
 ### 3. 三个臭皮匠，顶个诸葛亮
 
