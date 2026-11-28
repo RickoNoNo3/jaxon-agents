@@ -121,14 +121,14 @@ function truncateForReason(value: string) {
 
 // ---------------------------------------------------------------- R1: position
 
-const EDIT_VERB = /(改成|改写成|改写|修改|重写|替换|插入|删除|删掉|去掉|移除|加入|加上|添加|补充|调整|移动|搬|提到|(?<!参)加|(?<!改)改(?![善进])|\bchange[ds]?\b|\bedit(?:ed|s)?\b|\brewrite\b|\brewrote\b|\breplace[ds]?\b|\binsert(?:ed|s)?\b|\bdelete[ds]?\b|\bremove[ds]?\b|\bdrop(?:ped|s)?\b|\badd(?:ed|s)?\b|\bupdate[ds]?\b|\bmove[ds]?\b|\brename[ds]?\b)/i;
-const SUBFILE_LOCATION = /(第\s*[0-9一二三四五六七八九十百]+\s*(?:小节|章节|节|章|段落|段|行|条|句|部分|层|块)|§\s*[0-9][0-9.]*|\bline\s+[0-9]+\b|行号|函数名|方法名|字段名|变量名|类名|[A-Za-z_$][\w.$]*\s*(?:函数|方法|字段)|(?:错误处理|安装|配置|认证|验证|解析|说明|文档)部分|小节|章节|段落|标题(?:栏)?|(?:这|那|该|本|此|前|后|上|下|整)(?:一)?段(?!落)|(?:这|那|该|本|此)(?:一)?部分|正文第|\bsection\b|\bparagraph\b|\bheading\b|\b(?:function|field)\s+name\b|\b[\w.$]+\s+(?:function|field)\b|\b(?:function|field)\s+[\w.$]+|\bline\s+number\b|\bthe\s+install\s+section\b)/i;
+const EDIT_VERB = /(改成|改写成|改写|修改|重写|替换|插入|删除|删掉|去掉|移除|加入|加上|添加|补充|调整|移动|搬|提到|(?<!参)加|(?<!改)改(?![善进良变])|\bchange[ds]?\b|\bedit(?:ed|s)?\b|\brewrite\b|\brewrote\b|\breplace[ds]?\b|\binsert(?:ed|s)?\b|\bdelete[ds]?\b|\bremove[ds]?\b|\b(?:drop(?:ped|s)?|strip(?:ped|s)?|trim(?:med|s)?|append(?:ed|s)?|prepend(?:ed|s)?|patch(?:ed|es)?|split)\b|\badd(?:ed|s)?\b|\bupdate[ds]?\b|\bmove[ds]?\b|\brename[ds]?\b)/i;
+const SUBFILE_LOCATION = /(第\s*[0-9一二三四五六七八九十百]+\s*(?:小节|章节|节|章|段落|段|行|条|句|部分|层|块)|§\s*[0-9][0-9.]*|\bline\s+[0-9]+\b|行号|函数名|方法名|字段名|变量名|类名|[A-Za-z_$][\w.$]*\s*(?:函数|方法|字段)|(?<!大)函数|方法|字段|(?:错误处理|安装|配置|认证|验证|解析|说明|文档)部分|小节|章节|段落|标题(?:栏)?|(?:这|那|该|本|此|前|后|上|下|整)(?:一)?段(?!落)|(?:这|那|该|本|此)(?:一)?部分|正文第|\bsection\b|\bparagraph\b|\bheading\b|\b(?:function|method|field)\s+name\b|\b[\w.$]+\s+(?:function|method|field)\b|\b(?:function|method|field)\s+[\w.$]+|\b(?:function|method|field)\b|\bline\s+number\b|\bthe\s+install\s+section\b)/i;
 const CLAUSE_SEPARATOR = /[，,；;。！？!?、\n]/u;
 
 function positionFindings(flat: string): DispatchFinding[] {
   const findings: DispatchFinding[] = [];
   // A leading location followed by a comma is still attached to the same edit.
-  const prose = flat.replace(/(\b(?:at|on|in)\s+(?:line\s+\d+|the\s+[\w-]+\s+section)|(?:第\s*[\d一二三四五六七八九十]+\s*[节行段]))\s*[,，]\s*/gi, "$1 ");
+  const prose = flat.replace(/(\b(?:at|on|in)\s+(?:line\s+\d+|(?:the|this|that)\s+(?:[\w.$+-]+\s+)?(?:section|paragraph|heading|function|method)|(?:section|paragraph|heading|function|method)\s+[\w.$+-]+)|(?:第\s*[\d一二三四五六七八九十百]+\s*(?:小节|章节|段落|部分|节|章|行|段))|(?:(?:这|那|该|本|此)(?:一|个)?(?:小节|章节|段落|部分|函数|方法)))\s*[,，]\s*/gi, "$1 ");
   for (const clause of prose.split(CLAUSE_SEPARATOR)) {
     if (!EDIT_VERB.test(clause) || !SUBFILE_LOCATION.test(clause)) continue;
     findings.push({ class: "D1", rule: "R1", span: span(clause), reason: "edit verb next to a sub-file location" });
@@ -139,7 +139,7 @@ function positionFindings(flat: string): DispatchFinding[] {
 
 // ---------------------------------------------------------------- R2: wording
 
-const STYLE_WORD = /(首句|第一句|结尾一句|开头一句|标题叫|小标题叫|措辞|语气|开头|结尾|起首|\bfirst sentence\b|\bopening line\b|\bclosing line\b|\btitle it\b|\bword it\b|\bphrase it\b|\bwording\b)/i;
+const STYLE_WORD = /(首句|第一句|结尾一句|开头一句|标题叫|小标题叫|措辞|语气|(?<!(?:以|由|从)[^，,；;。！？!?\n]{0,24})(?:开头|结尾)(?!(?:到|至)结尾)|起首|\bfirst sentence\b|\bopening line\b|\bclosing line\b|\btitle it\b|\bword it\b|\bphrase it\b|\bwording\b)/i;
 const FENCED_BLOCK = /(^|\n)\s*(?:```|~~~)/u;
 const BLOCKQUOTE_LINE = /(^|\n)\s*>\s?\S/u;
 /** Quote first, framing verb after it: `"…" 写成` / `"…" as`. */
@@ -179,9 +179,9 @@ function wordingFindings(lines: string, flat: string): DispatchFinding[] {
 
 const LIST_LINE = /^\s*(?:[-*+•·]|(?:\d+|[一二三四五六七八九十]+)[.)、](?!\d)\s*(?=\S))/u;
 /** Only counts enumerations, not decimals or version numbers ("1.2", "22.19"). */
-const INLINE_ENUM = /(?:^|[\s，,；;、])[0-9]+[.)、](?!\d)\s*(?=\S)/gu;
+const INLINE_ENUM = /(?:^|[\s，,；;、：:])[0-9]+[.)、](?!\d)\s*(?=\S)/gu;
 const SEGMENT_COUNT = /(分\s*[0-9一二三四五六七八九十百两]+\s*(?:个\s*)?(?:段|步骤?|部分|块|章)|拆成\s*[0-9一二三四五六七八九十百两]+\s*(?:个\s*)?(?:步骤?|段|部分|块)|共\s*[0-9一二三四五六七八九十百两]+\s*个?\s*部分|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:paragraphs?|sections?|steps?|parts?|bullets?)\b|\bin\s+\d+\s+(?:paragraphs?|sections?|steps?)\b)/i;
-const ORDER_CHAIN = /(先[\s\S]{0,200}?再[\s\S]{0,200}?最后|\bfirst\b[\s\S]{0,200}?\bthen\b[\s\S]{0,200}?\bfinally\b|\bstep\s*1\b[\s\S]{0,200}?\bstep\s*2\b)/i;
+const ORDER_CHAIN = /(先[\s\S]{0,200}?再[\s\S]{0,200}?最后|第一步[\s\S]{0,200}?第二步|\bfirst\b[\s\S]{0,200}?\bthen\b[\s\S]{0,200}?\bfinally\b|\bstep\s*1\b[\s\S]{0,200}?\bstep\s*2\b)/i;
 const STEP_LIST_INTRO = /(步骤\s*[:：]|清单(?:形式)?[^:\n]{0,12}\s*[:：]|checklist\s*:|\bsteps\s*:|\bprocedure\s*:)/i;
 
 function structureFindings(lines: string, flat: string): DispatchFinding[] {
