@@ -307,7 +307,7 @@ export class WebConsole {
         const [agent, connectionResult] = await Promise.all([
           this.execute("agent_get", { name }), this.execute("connection_list", {}),
         ]);
-        sendHtml(response, 200, agentDetailPage(agent, connectionResult?.connections ?? [], pages, view));
+        sendHtml(response, 200, agentDetailPage(agent, connectionResult?.connections ?? [], pages, view, url.searchParams.get("duplicate") === "1"));
         return;
       }
       if (pathname === "/stations") {
@@ -330,7 +330,7 @@ export class WebConsole {
         else {
           const selected = stationView(view);
           const { members, boards, presetNames } = await this.stationCollections(station.station_id, selected);
-          sendHtml(response, 200, stationDetailPage(station, members, boards, pages, selected, presetNames));
+          sendHtml(response, 200, stationDetailPage(station, members, boards, pages, selected, presetNames, url.searchParams.get("duplicate") === "1"));
         }
         return;
       }
@@ -368,7 +368,9 @@ export class WebConsole {
           sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history, language) });
         } else {
           const meta = this.ops.supervisor.sessions.get(id)?.meta;
-          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", language, atLeaf ? turn! : undefined));
+          const duplicate = meta?.agent === "JaXon" ? undefined : { open: url.searchParams.get("duplicate") === "1",
+            history: this.ops.supervisor.duplicationEstimate(id) };
+          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", language, atLeaf ? turn! : undefined, duplicate));
         }
         return;
       }

@@ -450,6 +450,8 @@ export const CHAT_JS = String.raw`
     var agentName = opts.agent || opts.title || state.agent || "Session";
     var openLink = h("a", { class: "jaxon-chat-open", attrs: { title: "Open details in a new tab", href: "/sessions/" + encodeURIComponent(id), target: "_blank", rel: "noopener" } },
       ["Open details", frag(${JSON.stringify(consoleIcon("external"))})]);
+    var duplicateLink = h("a", { class: "jaxon-chat-open", attrs: { title: "Duplicate session", href: "/sessions/" + encodeURIComponent(id) + "?duplicate=1#duplicate-session", target: "_blank", rel: "noopener" } },
+      ["Duplicate"]);
     var minimize = h("button", { class: "secondary jaxon-chat-icon", attrs: { type: "button" } });
     var close = h("button", { class: "secondary jaxon-chat-icon jaxon-chat-close", attrs: { type: "button", title: "Close", "aria-label": "Close chat" } },
       frag(${JSON.stringify(consoleIcon("close"))}));
@@ -457,7 +459,7 @@ export const CHAT_JS = String.raw`
       attrs: { role: "dialog", "aria-label": "Chat with " + agentName, "data-session-id": id } });
     el.style.width = geom.w + "px";
     el.style.height = geom.h + "px";
-    var rec = mountConversation(el, { id: id, agent: agentName, tools: [openLink, minimize, close],
+    var rec = mountConversation(el, { id: id, agent: agentName, tools: [openLink, duplicateLink, minimize, close],
       transport: memberTransport, draft: state.draft, retry: state.retry, save: function (patch) { saveState(id, patch); } });
     rec.minimize = minimize;
     minimize.addEventListener("click", function () { setMinimized(rec, !rec.minimized); });

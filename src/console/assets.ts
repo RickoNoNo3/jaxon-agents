@@ -917,6 +917,11 @@ document.addEventListener("submit", async event => {
   const buttons = [...form.querySelectorAll('button[type="submit"]')];
   let params;
   try { params = paramsFor(form); } catch (e) { toast(e.message, true); return; }
+  if (operation === "station_duplicate") {
+    const mappings = [...form.querySelectorAll("[data-agent-map-source]")].map(select => [select.dataset.agentMapSource, select.value]).filter(([, value]) => value);
+    if (mappings.length) params.agent_map = Object.fromEntries(mappings);
+    else delete params.agent_map;
+  }
   buttons.forEach(b => { b.disabled = true; });
   if (operation === "mcp_auth_set" || form.dataset.kind === "flow-response") {
     for (const el of form.elements) if (el.name === "answer" || el.name === "content" || el.name === "json") el.value = "";

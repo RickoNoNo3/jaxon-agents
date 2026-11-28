@@ -448,6 +448,14 @@ export class SessionSupervisor {
     }
   }
 
+  duplicationEstimate(sourceId: string) {
+    const source = this.get(sourceId);
+    if (!fs.existsSync(source.file("session.jsonl"))) return { entries: 0 };
+    const fork = readHistoryFork(source.file("session.jsonl"), undefined, source.meta.active_turn_id,
+      Boolean(source.meta.active_turn_id && source.meta.turn_outcomes?.[source.meta.active_turn_id]));
+    return { entries: fork.entries, ...(fork.tokensEst !== undefined ? { tokens_est: fork.tokensEst } : {}) };
+  }
+
   /** The role's other unclosed sessions, oldest first; siblings are peers, not successors (§16.3). */
   private sameRoleSessions(s: ManagedSession) {
     const ref = s.meta.station!;

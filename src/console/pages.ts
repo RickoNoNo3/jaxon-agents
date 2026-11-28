@@ -6,6 +6,7 @@ import { attrJson, esc, formatTime, readinessOf } from "./util.ts";
 import { PAGE_SIZE, PageQuery } from "./pagination.ts";
 import { activityPanel } from "./activity-page.ts";
 import { isSessionSwitch, sessionSwitchKey, sessionSwitchValues } from "../agents/session-switch.ts";
+import { duplicateDialog, duplicatedFromTag } from "./duplicate-forms.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
 const CONSOLE_UI_VERSION = "station-ui-6";
@@ -69,7 +70,8 @@ function agentActions(agent: any) {
         ${hidden("name", agent.name)}${hidden("expected_rev", agent.revision)}
         <button type="submit" class="secondary row-delete" aria-label="Delete ${name}">Delete</button></form>`;
   return `<td class="agent-action-cell"><div class="agent-row-actions">
-    <a class="quiet-link" href="/agents/${encodeURIComponent(agent.name)}?view=settings" aria-label="Edit ${name}">Edit</a>${removal}</div></td>`;
+    <a class="quiet-link" href="/agents/${encodeURIComponent(agent.name)}?view=settings" aria-label="Edit ${name}">Edit</a>
+    <a class="quiet-link" href="/agents/${encodeURIComponent(agent.name)}?view=advanced&amp;duplicate=1#duplicate-agent" aria-label="Duplicate ${name}">Duplicate</a>${removal}</div></td>`;
 }
 
 const sessionSwitchLabels = { strictly_eager: "Strictly eager", eager: "Eager", balanced: "Balanced", conservative: "Conservative" } as const;
@@ -98,7 +100,7 @@ function agentCards(agents: any[], showActions = false) {
   if (!agents.length) return empty("No agents have been created.");
   return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Agent</th><th>Readiness</th><th>Revision</th><th scope="col">Session switch</th>${showActions ? '<th class="agent-action-cell" scope="col">Actions</th>' : ""}</tr></thead>
   <tbody>${agents.map((agent) => `<tr>
-    <td><a href="/agents/${encodeURIComponent(agent.name)}">${esc(agent.name)}</a><small>${esc(agent.description)}</small></td>
+    <td><a href="/agents/${encodeURIComponent(agent.name)}">${esc(agent.name)}</a><small>${esc(agent.description)}</small>${duplicatedFromTag(agent.duplicated_from, `/agents/${encodeURIComponent(agent.duplicated_from?.name ?? "")}`)}</td>
     <td>${badge(readinessOf(agent))}${agent.readiness?.reason ? `<small>${esc(agent.readiness.reason)}</small>` : ""}</td>
     <td><code>${esc(agent.revision ?? "—")}</code></td><td>${sessionSwitchTag(agent.session_switch)}</td>${showActions ? agentActions(agent) : ""}
   </tr>`).join("")}</tbody></table></div>`;
@@ -106,7 +108,7 @@ function agentCards(agents: any[], showActions = false) {
 
 function sessionRows(sessions: any[]) {
   if (!sessions.length) return empty("No matching sessions.");
-  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}</td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}${duplicatedFromTag(s.duplicated_from, `/sessions/${encodeURIComponent(s.duplicated_from?.session_id ?? "")}`)}<small><a href="/sessions/${encodeURIComponent(s.session_id)}?duplicate=1#duplicate-session">Duplicate</a></small></td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 export function dashboardContent(data: { service: any; agents: any[]; sessions: any[] }, pages: PageQuery) {
@@ -463,7 +465,7 @@ function compactionFields(value: any) {
   </fieldset>`;
 }
 
-export function agentDetailPage(agent: any, connections: any[], pages: PageQuery, view = "") {
+export function agentDetailPage(agent: any, connections: any[], pages: PageQuery, view = "", openDuplicate = false) {
   const settings = typeof agent.files?.["settings.json"] === "string" ? (() => { try { return JSON.parse(agent.files["settings.json"]); } catch { return {}; } })() : (agent.files?.["settings.json"] ?? {});
   const switchPolicy: unknown = agent.session_switch;
   const instructions = agent.files?.["APPEND_SYSTEM.md"] ?? "";
@@ -508,11 +510,13 @@ export function agentDetailPage(agent: any, connections: any[], pages: PageQuery
       break;
     case "advanced":
       content = `<section class="card"><details><summary><h2>Advanced revision patch</h2></summary><p>JSON object mapping relative file paths to text content, or <code>null</code> to delete. Credential files are rejected.</p><form method="post" action="/api/op" data-op="agent_update" data-success="reload">${hidden("name", agent.name)}${hidden("expected_rev", rev)}<label>Patch JSON<textarea name="patch" data-json-required rows="12">{}</textarea></label>${submit("Publish advanced patch")}</form></details></section>
-<details class="drawer"><summary>Duplicate preset</summary><section class="card"><p>Configure separate MCP credentials for the new preset.</p><form method="post" action="/api/op" data-op="agent_duplicate" data-redirect="/agents/{name}" class="grid-form">${hidden("source", agent.name)}<label>New name<input name="name" required pattern="[A-Za-z0-9_-]+"></label><label>Description<input name="description" value="${esc(agent.description)}"></label><label>Source revision<select name="from_revision"><option value="">CURRENT (${esc(rev)})</option>${revisions.map((r) => `<option>${esc(r)}</option>`).join("")}</select></label><label>Connection override<select name="connection" data-omit-empty>${connectionOptions(connections, agent.connection, "Inherit source")}</select></label><label>Model override<input name="model" placeholder="inherit"></label>${reasoningSelect("", "Inherit from source revision")}<label class="toggle-tools"><input type="checkbox" data-override-tools> Customize allowed tools</label><div data-duplicate-tools hidden>${toolChoices(settings.defaultTools ?? TOOLS)}</div><label>Instructions override<textarea name="instructions" rows="5"${agent.name === "JaXon" ? " required" : ""}></textarea></label>${submit("Duplicate agent")}</form></section></details>
+${duplicateDialog({ kind: "agent", operation: "agent_duplicate", source: agent.name, redirect: "/agents/{name}", open: openDuplicate,
+  primaryFields: '<label>New name<input name="name" required pattern="[A-Za-z0-9_-]+"></label>',
+  moreOptions: `<label>Description<input name="description" value="${esc(agent.description)}"></label><label>Source revision<select name="from_revision"><option value="">CURRENT (${esc(rev)})</option>${revisions.map((r) => `<option>${esc(r)}</option>`).join("")}</select></label><label>Connection override<select name="connection" data-omit-empty>${connectionOptions(connections, agent.connection, "Inherit source")}</select></label><label>Model override<input name="model" placeholder="inherit"></label>${reasoningSelect("", "Inherit from source revision")}${agent.name === "JaXon" ? "" : sessionSwitchSelect(settings[sessionSwitchKey])}<label class="toggle-tools"><input type="checkbox" data-override-tools> Customize allowed tools</label><div data-duplicate-tools hidden>${toolChoices(settings.defaultTools ?? TOOLS)}</div><label>Instructions override<textarea name="instructions" rows="5"${agent.name === "JaXon" ? " required" : ""}></textarea></label><p class="muted">MCP credentials are not copied; shared model auth follows the selected connection.</p>` })}
 <details class="drawer destructive"><summary>Delete preset</summary><section class="card danger-zone"><form method="post" action="/api/op" data-op="agent_delete" data-redirect="/agents" data-confirm="Permanently delete ${esc(agent.name)}? Existing sessions keep their frozen snapshots.">${hidden("name", agent.name)}${hidden("expected_rev", rev)}${submit("Delete agent", "danger")}</form></section></details>`;
       break;
     default:
-      content = `<section class="card"><h2>Agent details</h2><dl class="details"><dt>Provider</dt><dd>${esc(settings.defaultProvider ?? "—")}</dd><dt>Model</dt><dd>${esc(settings.defaultModel ?? "—")}</dd><dt>Preset ID</dt><dd><code>${esc(agent.preset_id)}</code></dd><dt>Revision</dt><dd><code>${esc(rev)}</code></dd>${isSessionSwitch(switchPolicy) ? `<dt>Context redundancy tolerance</dt><dd>${sessionSwitchLabel(switchPolicy)}<small class="muted"> · ${sessionSwitchAdvice[switchPolicy]}</small></dd>` : ""}<dt>Connection</dt><dd>${esc(connections.find((c) => c.connection_id === agent.connection)?.label ?? agent.connection ?? "None")} · <a href="?view=settings">Configure</a></dd><dt>Readiness</dt><dd>${badge(readinessOf(agent))} ${esc(readiness?.reason ?? agent.last_test?.error ?? "")}</dd><dt>Last test</dt><dd>${esc(formatTime(readiness?.tested_at ?? agent.last_test?.tested_at))}</dd></dl><form method="post" action="/api/op" data-op="agent_test" data-success="reload" class="inline-form">${hidden("name", agent.name)}<details class="compact"><summary>Test timeout</summary><label>Wait (ms)<input type="number" name="wait_ms" data-number value="30000" min="0"></label></details>${submit("Run readiness test")}</form></section>`;
+      content = `<section class="card"><h2>Agent details</h2><dl class="details"><dt>Provider</dt><dd>${esc(settings.defaultProvider ?? "—")}</dd><dt>Model</dt><dd>${esc(settings.defaultModel ?? "—")}</dd><dt>Preset ID</dt><dd><code>${esc(agent.preset_id)}</code></dd><dt>Revision</dt><dd><code>${esc(rev)}</code></dd>${agent.duplicated_from ? `<dt>Duplicated from</dt><dd><a href="/agents/${encodeURIComponent(agent.duplicated_from.name)}">${esc(agent.duplicated_from.name)}</a> · <code>${esc(agent.duplicated_from.revision)}</code></dd>` : ""}${isSessionSwitch(switchPolicy) ? `<dt>Context redundancy tolerance</dt><dd>${sessionSwitchLabel(switchPolicy)}<small class="muted"> · ${sessionSwitchAdvice[switchPolicy]}</small></dd>` : ""}<dt>Connection</dt><dd>${esc(connections.find((c) => c.connection_id === agent.connection)?.label ?? agent.connection ?? "None")} · <a href="?view=settings">Configure</a></dd><dt>Readiness</dt><dd>${badge(readinessOf(agent))} ${esc(readiness?.reason ?? agent.last_test?.error ?? "")}</dd><dt>Last test</dt><dd>${esc(formatTime(readiness?.tested_at ?? agent.last_test?.tested_at))}</dd></dl><form method="post" action="/api/op" data-op="agent_test" data-success="reload" class="inline-form">${hidden("name", agent.name)}<details class="compact"><summary>Test timeout</summary><label>Wait (ms)<input type="number" name="wait_ms" data-number value="30000" min="0"></label></details>${submit("Run readiness test")}</form></section>`;
   }
   const startUrl = `/sessions?view=new&amp;agent=${encodeURIComponent(agent.name)}`;
   const body = `<a class="back" href="/agents">← Agents</a>
@@ -631,11 +635,19 @@ function usageBlock(usage: any) {
   return `<div class="usage-grid">${["current_turn", "session_total", "task_total", ...(usage?.by_origin?.cue ? ["by_origin"] : [])].map((key) => `<div><h3>${esc(key.replaceAll("_", " "))}</h3><pre>${esc(JSON.stringify(usage?.[key] ?? {}, null, 2))}</pre></div>`).join("")}</div>`;
 }
 
-export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, language: SessionLanguage, cueTurn?: string) {
+export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, language: SessionLanguage, cueTurn?: string,
+  duplicate?: { open: boolean; history: { entries: number; tokens_est?: number } }) {
   const labels = thinkingLabels;
+  const scale = duplicate?.history.tokens_est !== undefined
+    ? `Estimated copied history: ${duplicate.history.tokens_est.toLocaleString("en-US")} tokens. The first turn resends the full copied history.`
+    : "The first turn resends the full copied history.";
+  const duplicateForm = duplicateDialog({ kind: "session", operation: "session_duplicate", source: sessionId,
+    redirect: "/sessions/{session_id}", open: duplicate?.open,
+    primaryFields: `<p class="muted">${esc(scale)} Copied entries: ${esc(duplicate?.history.entries ?? 0)}.</p><label>First prompt (optional)<textarea name="prompt" rows="4"></textarea></label>`,
+    moreOptions: '<label>Fork leaf<input name="at_leaf" placeholder="Latest settled leaf"></label><label>Absolute workspace<input name="workspace" placeholder="Inherit source"></label><label>Task ID<input name="task_id" placeholder="Inherit source"></label><label>Preset revision<select name="preset_revision"><option value="same">Same source snapshot</option><option value="latest">Latest CURRENT</option></select></label>' });
   const body = `<a class="back" href="/sessions">← Sessions</a>
 ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href="/sessions/${encodeURIComponent(sessionId)}">Return to live session</a></p>` : ""}
-<header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p></div><span id="session-status">${badge(read.status)}</span></header>
+<header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${duplicatedFromTag(read.duplicated_from, `/sessions/${encodeURIComponent(read.duplicated_from?.session_id ?? "")}`)}</div><span id="session-status">${badge(read.status)}</span></header>
 <section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}"${cueTurn ? ` data-cue-turn="${esc(cueTurn)}"` : ""}>
   <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><div class="actions"><button type="button" class="secondary" id="session-thinking-toggle" aria-controls="session-history" lang="en" data-expand="${labels.expand}" data-collapse="${labels.collapse}" hidden>${labels.expand}</button><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div></div>
   <div id="session-scroll" role="region" aria-labelledby="conversation-heading" tabindex="0">
@@ -646,6 +658,7 @@ ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href=
 </section>
 ${isJaXon ? `<button type="button" data-ask-jaxon="${esc(sessionId)}">Open in Ask JaXon</button>` : `<section class="card" id="pending-prompt"${read.pending_request ? "" : " hidden"}><h2>Pending prompt</h2><div id="pending-body" data-signature="${esc(JSON.stringify(read.pending_request || null))}">${pendingPromptHtml(read.pending_request, sessionId)}</div></section>
 <div class="session-bar"><a href="#compose">Write a follow-up ↓</a><form method="post" action="/api/op" data-op="session_interrupt" data-success="none" id="interrupt-form">${hidden("session_id", sessionId)}<input type="hidden" name="turn_id" id="interrupt-turn" value="${esc(read.turn_id ?? "")}">${submit("Interrupt current turn", "secondary")}</form></div>`}
+${isJaXon ? "" : duplicateForm}
 ${isJaXon ? "" : `<section id="compose" class="card editor"><h2>Send a follow-up</h2><form method="post" action="/api/op" data-op="session_send" data-success="none" data-reset="prompt attachments">${hidden("session_id", sessionId)}<label>Prompt<textarea name="prompt" required rows="3"></textarea></label><small class="key-hint">Enter to send · Shift/Ctrl + Enter for a new line</small><details class="form-advanced"><summary>Attachments and recovery</summary><label>Attachments (optional JSON array)<textarea name="attachments" data-json></textarea></label><label><input type="checkbox" name="resolve_unknown" data-checkbox> Resolve the unknown turn by retrying it</label>${hidden("unknown_turn_id", read.unknown_turn?.turn_id ?? "")}</details><div class="actions">${submit("Send prompt")}</div></form></section>`}
 <details class="drawer"><summary>Session diagnostics</summary><section class="card"><dl class="details"><dt>Turn</dt><dd id="session-turn"><code>${esc(read.turn_id ?? "—")}</code></dd><dt>Outcome</dt><dd id="session-outcome">${esc(read.last_turn_outcome ?? "—")}</dd><dt>Leaf</dt><dd id="session-leaf"><code>${esc(read.leaf_id ?? "—")}</code></dd><dt>Error</dt><dd id="session-error">${esc(read.error_code ?? read.last_error ?? "—")}</dd></dl></section>
 <section class="card"><h2>Live terminal</h2><p id="terminal-alive">${screen?.alive ? "Process alive" : "No live process"}</p><pre id="terminal-screen" class="terminal">${esc(screen?.screen ?? read.screen ?? "")}</pre></section>
