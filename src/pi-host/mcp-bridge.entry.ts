@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
 
@@ -43,6 +44,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const inboxDir = process.env.MCP_INBOX_DIR!;
   const instanceId = process.env.MCP_INSTANCE_ID ?? "inst_unknown";
   if (!eventFile) return;
+  // The PTY protocol does not report a PID until Pi emits readiness.
+  if (process.env.MCP_INSTANCE_ID) {
+    const state = path.resolve(path.dirname(eventFile), "../..");
+    forgetSelfOnExit(state, registerChild(state, process.pid, { kind: "pi", instance_id: instanceId }));
+  }
   const activityPreview = process.env.MCP_MEMBER_TOKEN ? path.join(path.dirname(eventFile), 'activity-preview.json') : null;
 
   let seq = 0;

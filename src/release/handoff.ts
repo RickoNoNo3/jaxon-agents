@@ -3,11 +3,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireRootLock, readCurrent, writeCurrent, type ReleaseMarker } from "../launcher.ts";
 import { platform } from "../platform/index.ts";
+import { matchesChild, registeredChildren, trackCandidate } from "../platform/children.ts";
 import { assertRestartable, releaseTier, sameNode } from "./meta.ts";
-import { attachBoot, containsEnv, file, forgetPending, isAlive, markBoot, pending, processIdentity, recordBoot, recordFailure, releaseFor,
+import { attachBoot, file, forgetPending, isAlive, markBoot, pending, processIdentity, recordBoot, recordFailure, releaseFor,
   releasePath, sleep, storeLock, writeAtomic, type Pending, type ProcessIdentity } from "./store.ts";
 
-const nonceKey = (id: string) => `JAXON_HANDOFF_ID=${id}`;
 const logPath = (root: string, id: string) => file(root, `logs/handoff-${id}.log`);
 const defaultDeadline = 60_000;
 const deadlineDuration = () => {
@@ -38,6 +38,7 @@ export function startReleaseDaemon(root: string, target: ReleaseMarker, boot: st
   env.JAXON_BOOT_ID = boot;
   if (nonce) env.JAXON_HANDOFF_ID = nonce;
   const child = launch(target.node.exec_path, [path.join(releasePath(root, target.id), "dist/daemon/main.js")], env, log);
+  trackCandidate(path.join(root, "state"), child, nonce);
   attachBoot(root, boot, child.pid ? processIdentity(child.pid) : null);
   return child;
 }
@@ -82,22 +83,15 @@ export async function armHandoff(root: string, from: ReleaseMarker, to: ReleaseM
   }
 }
 
-function matchingCandidate(identity: ProcessIdentity, id: string) { return containsEnv(identity, nonceKey(id)); }
-function signal(identity: ProcessIdentity, sig: NodeJS.Signals, marker?: string) {
-  if (!isAlive(identity) || (marker && !matchingCandidate(identity, marker))) return;
+function signal(identity: ProcessIdentity, sig: NodeJS.Signals) {
+  if (!isAlive(identity)) return;
   try { platform.signalProcess(identity.pid, sig); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
 }
 
-function candidates(p: Pending) {
-  const found: ProcessIdentity[] = [];
-  for (const pid of platform.processIds()) {
-    const who = processIdentity(pid);
-    if (!who || !matchingCandidate(who, p.handoff_id)) continue;
-    if (who.pid === p.candidate?.pid && who.starttime !== p.candidate.starttime) continue;
-    found.push(who);
-  }
-  return found;
+function candidates(root: string, p: Pending) {
+  return registeredChildren(path.join(root, "state")).filter(who => who.kind === "candidate" && who.handoff_id === p.handoff_id &&
+    (who.pid !== p.candidate?.pid || who.starttime === p.candidate.starttime) && matchesChild(who));
 }
 
 export async function abortHandoff(root: string, id: string, reason: string) {
@@ -111,10 +105,10 @@ export async function abortHandoff(root: string, id: string, reason: string) {
     return p;
   });
   if (!abandoned) return;
-  for (const who of candidates(abandoned)) signal(who, "SIGTERM", id);
+  for (const who of candidates(root, abandoned)) if (matchesChild(who)) signal(who, "SIGTERM");
   const grace = Date.now() + 5_000;
-  while (Date.now() < grace && candidates(abandoned).length) await sleep(100);
-  for (const who of candidates(abandoned)) signal(who, "SIGKILL", id);
+  while (Date.now() < grace && candidates(root, abandoned).length) await sleep(100);
+  for (const who of candidates(root, abandoned)) if (matchesChild(who)) signal(who, "SIGKILL");
   let unlock: () => Promise<void>;
   try { unlock = await acquireRootLock(root, "host", 20_000); }
   catch { throw new Error(`HANDOFF_STUCK: could not release the candidate host lock (pid ${abandoned.candidate?.pid ?? "unknown"})`); }

@@ -2,17 +2,32 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { runtimeBin, runtimeNode } from "../environment/runtime-binaries.ts";
 import type { PiLaunchSpec } from "../environment/pi-launch-spec.ts";
-import { APP_VERSION } from "../root.ts";
+import { APP_VERSION, STATE } from "../root.ts";
+import { forgetExitedChild, registerChild, type ChildRegistration } from "../platform/children.ts";
+
+class RegisteredTransport extends StdioClientTransport {
+  registration?: ChildRegistration;
+  private readonly instanceId: string;
+  constructor(options: ConstructorParameters<typeof StdioClientTransport>[0], instanceId: string) {
+    super(options);
+    this.instanceId = instanceId;
+  }
+  override start() {
+    const started = super.start();
+    this.registration = registerChild(STATE, this.pid, { kind: "interactive-cli-mcp", instance_id: this.instanceId });
+    return started;
+  }
+}
 
 /** One private interactive-cli-mcp process (started with the sanitized env) driving one PTY running Pi. */
 export class PiTerminalHost {
   client = new Client({ name: "jaxon-agents", version: APP_VERSION });
-  transport: StdioClientTransport;
+  transport: RegisteredTransport;
   ptyId = "";
 
   constructor(spec: PiLaunchSpec) {
-    this.transport = new StdioClientTransport({ command: runtimeNode(), args: [runtimeBin("interactive-cli-mcp", "interactive-cli-mcp")],
-      env: spec.mcpServerEnv, cwd: spec.cwd, stderr: "ignore" });
+    this.transport = new RegisteredTransport({ command: runtimeNode(), args: [runtimeBin("interactive-cli-mcp", "interactive-cli-mcp")],
+      env: spec.mcpServerEnv, cwd: spec.cwd, stderr: "ignore" }, spec.mcpServerEnv.MCP_INSTANCE_ID);
   }
 
   async call(name: string, args: Record<string, unknown>): Promise<any> {
@@ -27,7 +42,10 @@ export class PiTerminalHost {
 
   async launch(spec: PiLaunchSpec) {
     runtimeNode();
-    this.client.onclose = () => (this.closed = true);
+    this.client.onclose = () => {
+      this.closed = true;
+      forgetExitedChild(STATE, this.transport.registration);
+    };
     await this.client.connect(this.transport);
     runtimeNode();
     this.ptyId = (await this.call("spawn", { command: spec.piCommand, cwd: spec.cwd, waitMs: 500 })).sessionId;
@@ -58,5 +76,6 @@ export class PiTerminalHost {
   async terminate() {
     await this.call("close", { sessionId: this.ptyId }).catch(() => {});
     await this.client.close().catch(() => {});
+    forgetExitedChild(STATE, this.transport.registration);
   }
 }

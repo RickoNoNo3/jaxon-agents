@@ -57,9 +57,6 @@ export const linux: Platform = {
     if (!/^\d+$/.test(starttime ?? "")) throw new Error("Could not establish launcher release lease");
     return starttime;
   },
-  processIds() {
-    return fs.readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number);
-  },
   processEnvironmentHas(pid, entry) {
     return fs.readFileSync(`${pidDirectory(pid)}/environ`, "utf8").split("\0").includes(entry);
   },

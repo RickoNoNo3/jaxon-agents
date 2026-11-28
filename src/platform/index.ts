@@ -11,7 +11,6 @@ export interface Platform {
   readonly systemRoot: string;
   processIdentity(pid: number): ProcessIdentity | null;
   launcherStarttime(): string;
-  processIds(): number[];
   processEnvironmentHas(pid: number, entry: string): boolean;
   processArgs(pid: number): string[];
   dataRoot(): string;

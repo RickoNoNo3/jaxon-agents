@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
+import { forgetSelfOnExit, registeredChildren } from "../platform/children.ts";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -116,6 +117,8 @@ export async function main() {
     checkStateSchema();
     const handoff = RELEASE && nonce ? await candidateHandoff(DATA_ROOT, RELEASE, nonce) : null;
     if (handoff) {
+      forgetSelfOnExit(STATE, registeredChildren(STATE).find(child => child.kind === "candidate" &&
+        child.handoff_id === nonce && child.pid === process.pid && child.starttime === handoff.candidate?.starttime));
       candidateTimer = candidateTimeout(handoff);
       readStateForHandoff();
     } else if (RELEASE) {
