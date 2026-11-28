@@ -37,24 +37,62 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  platform-verify:
-    name: Platform / ${{ matrix.os }} / Node ${{ matrix.node }}
-    needs: build
-    runs-on: ${{ matrix.os }}
-    # package.json currently advertises Linux only.
-    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
-    timeout-minutes: 18
+  platform-fixtures:
+    if: github.ref == 'refs/heads/feature/xplat-x1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ee3802a4dd4bad6fdf7e7c15813097e030120338
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+      - name: Build private XP7 fixtures on Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(mktemp -d "$RUNNER_TEMP/xp7.XXXXXX")
+          XP_PREFETCH=yes bash .github/platform-probes/build-xp7.sh "$GITHUB_WORKSPACE/candidate-source" "$out"
+          printf 'XP7_ARTIFACT_DIR=%s\n' "$out/artifacts" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: private-xp7-fixtures
+          path: ${{ env.XP7_ARTIFACT_DIR }}
+          retention-days: 7
+          if-no-files-found: error
+
+  platform-verify:
+    name: Platform / ${{ matrix.os }} / Node ${{ matrix.node }}
+    needs: platform-fixtures
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
-        # macos-13 is retired on GitHub-hosted runners. Use the current Intel image.
+        # macos-13 is retired on GitHub-hosted runners.
         os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
         node: ['22.x', '24.x']
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: runner.os != 'Windows'
+        with:
+          ref: ee3802a4dd4bad6fdf7e7c15813097e030120338
+          path: candidate-source
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -62,56 +100,60 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: npm-candidate
-          path: ${{ runner.temp }}/platform-candidate
-      - name: Install and bootstrap the Linux-built candidate (XP1)
+          path: ${{ runner.temp }}/xp-candidate
+          run-id: 46142650047
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: runner.os != 'Windows'
+        with:
+          name: private-xp7-fixtures
+          path: ${{ runner.temp }}/xp-fixtures
+      - name: Run XP probes against the fixed candidate
         shell: bash
         env:
-          CANDIDATE: ${{ runner.temp }}/platform-candidate
+          CANDIDATE: ${{ runner.temp }}/xp-candidate/jaxon-agents-0.3.0.tgz
+          CANDIDATE_SHA256: 95d8eaebbb5324b4abb2f0ed69f080452b7951085c4a85312aa7d9475f932c61
+          XP7: ${{ runner.temp }}/xp-fixtures
+          XP_REPORT: ${{ runner.temp }}/xp-report
         run: |
-          set -eu
+          set -euo pipefail
           umask 077
-          sandbox=$(mktemp -d "${RUNNER_TEMP}/x1.XXXXXX")
-          mkdir "$sandbox/h" "$sandbox/prefix"
-          export HOME="$sandbox/h" USERPROFILE="$sandbox/h" JAXON_HOME="$sandbox/data"
-          export npm_config_cache="$sandbox/npm-cache"
-          printf 'JAXON_PLATFORM_SANDBOX=%s\n' "$sandbox" >> "$GITHUB_ENV"
-          printf 'HOME=%s\nUSERPROFILE=%s\nJAXON_HOME=%s\nnpm_config_cache=%s\n' "$HOME" "$USERPROFILE" "$JAXON_HOME" "$npm_config_cache" >> "$GITHUB_ENV"
-          # This overrides the package's Linux-only metadata for this probe only.
-          npm install --global --force --ignore-scripts --no-audit --no-fund --prefix "$sandbox/prefix" "$CANDIDATE"/*.tgz
+          mkdir "$XP_REPORT"
+          probe=(node .github/platform-probes/probe.mjs --tgz="$CANDIDATE" --sha256="$CANDIDATE_SHA256")
           if [[ "$RUNNER_OS" == Windows ]]; then
-            launcher="$sandbox/prefix/node_modules/jaxon-agents/dist/launcher.js"
-          else
-            launcher="$sandbox/prefix/lib/node_modules/jaxon-agents/dist/launcher.js"
+            "${probe[@]}" > "$XP_REPORT/report-only.json"
+            tee < "$XP_REPORT/report-only.json"
+            exit
           fi
-          printf 'JAXON_PLATFORM_LAUNCHER=%s\n' "$launcher" >> "$GITHUB_ENV"
-          # First non-version command performs bootstrap and starts the daemon.
-          node "$launcher" console --no-open &
-          first=$!
-          node "$launcher" status
-          wait "$first"
-          node "$launcher" --version --json
-      - name: Read console endpoint over the installed control channel (XP3)
-        shell: bash
-        run: node "$JAXON_PLATFORM_LAUNCHER" console --json
-      - name: Check the platform boundary (XP9)
-        if: runner.os == 'Linux'
-        run: node scripts/check-platform-boundary.mjs
-      - name: Initialize from source in a disposable checkout (XP8)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -eu
-          umask 077
-          mkdir "$JAXON_PLATFORM_SANDBOX/source"
-          git archive HEAD | tar -xf - -C "$JAXON_PLATFORM_SANDBOX/source"
-          node "$JAXON_PLATFORM_SANDBOX/source/scripts/init.mjs"
-      - name: Show bootstrap diagnostics
-        if: failure() && runner.os != 'Windows'
-        shell: bash
-        run: |
-          for log in "$JAXON_HOME"/runtime/logs/install-*.log "$JAXON_HOME"/state/logs/daemon.log "$JAXON_PLATFORM_SANDBOX"/source/state/logs/daemon.log; do
-            if [ -f "$log" ]; then
-              printf '\n--- %s ---\n' "$log"
-              tail -n 100 "$log"
-            fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            case "${{ matrix.os }}:$RUNNER_ARCH" in
+              macos-latest:ARM64|macos-15-intel:X64) ;;
+              *) echo "Unexpected macOS runner architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+            esac
+          fi
+          (cd "$XP7" && shasum -a 256 -c SHA256SUMS)
+          for variant in next early hang; do
+            sha=$(awk -v name="$variant/jaxon-agents-0.3.1.tgz" '$2 == name {print $1}' "$XP7/SHA256SUMS")
+            probe+=("--$variant-tgz=$XP7/$variant/jaxon-agents-0.3.1.tgz" "--$variant-sha256=$sha")
           done
+          node_root=$(node -p 'require("node:path").dirname(require("node:path").dirname(process.execPath))')
+          if [[ -f "$node_root/include/node/node.h" ]]; then
+            probe+=(--nodedir="$node_root")
+          fi
+          status=0
+          "${probe[@]}" --source="$GITHUB_WORKSPACE/candidate-source" --prefetch=yes --strict=yes | tee "$XP_REPORT/probe.log" || status=$?
+          result=$(awk '/^XP_PROBE_RESULT=/{sub(/^XP_PROBE_RESULT=/,"");print}' "$XP_REPORT/probe.log")
+          if [[ -n "$result" && -f "$result" ]]; then
+            cp "$result" "$XP_REPORT/result.json"
+          else
+            echo "XP probe did not emit its result file" >&2
+            exit 1
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: xp-report-${{ matrix.os }}-${{ matrix.node }}
+          path: ${{ runner.temp }}/xp-report
+          retention-days: 7
+          if-no-files-found: warn
