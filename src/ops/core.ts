@@ -14,7 +14,7 @@ import { StationStore, lint, type StationRef } from "../stations/station-store.t
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
 import { stationMemberInstructions } from "../stations/member-instructions.ts";
-import { StationCueStore, type Cue, type CueDelivery, type CueSkipReason } from "../stations/cues.ts";
+import { StationCueStore, type Cue, type CueDelivery, type CueResult, type CueSkip } from "../stations/cues.ts";
 import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
@@ -85,7 +85,7 @@ export class OperationsCore {
     return false;
   }
 
-  private trackCueWait(from: string, target: string, result: Promise<CueDelivery>) {
+  private trackCueWait(from: string, target: string, result: Promise<CueResult>) {
     let targets = this.cueWaits.get(from);
     if (!targets) this.cueWaits.set(from, targets = new Map());
     targets.set(target, (targets.get(target) ?? 0) + 1);
@@ -103,8 +103,8 @@ export class OperationsCore {
     this.activity.onChange = (id) => this.stationChanged(id);
     this.cues.onChange = (id) => this.stationChanged(id);
     this.supervisor.onCueChange = ref => this.stationChanged(ref.station_id);
-    this.supervisor.onCueBlocked = (ref, session_id, cue_ids, error_code) =>
-      this.cues.event(ref, { session_id, cue_ids, wake: "blocked", error_code, at: Date.now() });
+    this.supervisor.onCueRejected = (ref, session_id, cue_ids, reason, error_code) =>
+      this.cues.event(ref, { session_id, cue_ids, reason, ...(error_code ? { error_code } : {}), at: Date.now() });
     this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id, steered_turn_id) =>
       this.cues.event(ref, { session_id, cue_ids, woken_turn_id, ...(steered_turn_id ? { steered_turn_id } : {}), at: Date.now() });
     this.activity.advise = (sessionId) => {
@@ -432,7 +432,7 @@ export class OperationsCore {
     const metadata = this.supervisor.allMetadata().filter(m => m.station?.station_id === ref.station_id && m.status !== "closed")
       .sort((a, b) => b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
     const plans: { target: string; sessions: string[] }[] = [];
-    const skipped: { target: string; reason: CueSkipReason }[] = [];
+    const skipped: CueSkip[] = [];
     if (targets.every((target) => target === member.session_id)) fail("CUE_SELF", "A cue must reach another member session");
     for (const target of targets) {
       if (roster.has(target)) {
@@ -453,62 +453,65 @@ export class OperationsCore {
     }
 
     const board = this.boards.own(ref, member.agent);
-    // A role nobody could reach is the signal peers need most; publish it before any delivery work
-    // that may fail, including the zero-recipient path.
     const from = { agent: member.agent, session_id: member.session_id };
-    for (const item of skipped)
-      this.stationFeed(ref.station_id).publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
-        cue: { from, to: { agent: item.target }, delivery: "undelivered", reason: item.reason, ...(message ? { message } : {}) } });
-    const base = { hop: this.supervisor.cueHop(member.session_id),
-      from: { agent: member.agent, session_id: member.session_id }, at: Date.now(),
+    const base = { hop: this.supervisor.cueHop(member.session_id), from, at: Date.now(),
       ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
-    for (const { target, reason } of skipped) this.cues.append(ref, { ...base, to: { target }, delivery: "undelivered", reason });
-    const hint = skipped.some(({ reason }) => reason === "no_session")
-      ? "Write the conclusion on your board so the master can open a session." : undefined;
-    // The whole call reports one reason: the shared skip reason, or "mixed" (16.10.1, C16).
-    if (!plans.length) {
-      const reasons = [...new Set(skipped.map(({ reason }) => reason))];
-      fail("CUE_NOT_DELIVERED", hint ?? "No target received the cue",
-        { skipped, reason: reasons.length === 1 ? reasons[0] : "mixed" });
-    }
+    const cueFeed = this.stationFeed(ref.station_id);
+    const publishSkipped = ({ target, session_id, reason, error_code }: CueSkip) => {
+      const to = { target, ...(session_id ? { session_id } : {}) };
+      this.cues.append(ref, { ...base, to, delivery: "undelivered", reason, ...(error_code ? { error_code } : {}) });
+      cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
+        cue: { from, to: { agent: target, ...(session_id ? { session_id } : {}) },
+          delivery: "undelivered", reason, ...(message ? { message } : {}) } });
+    };
+    for (const item of skipped) publishSkipped(item);
 
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
     const recipients = new Set(plans.flatMap(plan => plan.sessions));
-    const recipientIds = metadata.map(m => m.session_id).filter(id => recipients.has(id));
-    for (const session_id of recipientIds) this.supervisor.enqueueCue(session_id, cue);
-    const deliveries = new Map<string, Promise<CueDelivery>>();
-    let reserved = 0;
-    for (const session_id of recipientIds) {
+    const deliveries = new Map<string, Promise<CueResult>>();
+    const failed: CueSkip[] = [];
+    for (const { session_id } of metadata) {
+      if (!recipients.has(session_id)) continue;
       const sender = member.session_id;
-      const delivery = this.supervisor.triggerCueWake(session_id, reserved < 4, this.cueWaitCycle(sender, session_id), base.hop);
-      deliveries.set(session_id, delivery.reserved ? this.trackCueWait(sender, session_id, delivery.result) : delivery.result);
-      const { wake, error_code } = this.supervisor.pendingCueSummary(this.supervisor.sessions.get(session_id)!.meta);
-      for (const plan of plans) {
-        if (!plan.sessions.includes(session_id)) continue;
-        this.cues.append(ref, { ...cue, to: { target: plan.target, session_id },
-          delivery: "pending",
-          ...(wake ? { wake } : {}), ...(error_code ? { error_code } : {}) });
-      }
-      void delivery.result.then(status => {
-        if (status.delivery === "pending" && status.wake && status.wake !== "blocked" && (status.wake !== wake || status.error_code !== error_code)) {
-          this.cues.event(ref, { cue_ids: [cueId], session_id, at: Date.now(), wake: status.wake,
-            ...(status.error_code ? { error_code: status.error_code } : {}) });
+      const { waits, result } = this.supervisor.triggerCueWake(session_id, cue, this.cueWaitCycle(sender, session_id));
+      const tracked = waits ? this.trackCueWait(sender, session_id, result) : result;
+      deliveries.set(session_id, tracked.then(status => {
+        for (const { target, sessions } of plans) {
+          if (!sessions.includes(session_id)) continue;
+          if (!("delivery" in status)) {
+            publishSkipped({ target, session_id, ...status });
+            continue;
+          }
+          this.cues.append(ref, { ...cue, to: { target, session_id }, delivery: status.delivery,
+            ...("turn_id" in status ? { woken_turn_id: status.turn_id } : {}),
+            ...("steered_turn_id" in status ? { steered_turn_id: status.steered_turn_id } : {}) });
+          cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
+            cue: { from, to: { agent: target, session_id }, delivery: status.delivery, ...(message ? { message } : {}) } });
         }
-      }).catch(error => console.error("Recording cue delivery", session_id, error));
-      if (delivery.reserved) reserved++;
+        return status;
+      }));
     }
-    const delivered_to = await Promise.all(plans.map(async ({ target, sessions }) => ({
+
+    const delivered_to = (await Promise.all(plans.map(async ({ target, sessions }) => ({
       target,
       sessions: await Promise.all(sessions.map(async session_id => ({ session_id, ...await deliveries.get(session_id)! }))),
-    })));
-    // Peers watching this Station see the cue with its real delivery state; undelivered cues are the
-    // high-priority signal (a role nobody could reach), so they carry the reason.
-    const cueFeed = this.stationFeed(ref.station_id);
-    for (const item of delivered_to) for (const session of item.sessions)
-      cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
-        cue: { from, to: { agent: item.target, session_id: session.session_id }, delivery: session.delivery,
-          ...("wake" in session && session.wake ? { reason: session.wake } : {}), ...(message ? { message } : {}) } });
+    })))).flatMap(({ target, sessions }) => {
+      const accepted: ({ session_id: string } & CueDelivery)[] = [];
+      for (const session of sessions) {
+        if ("delivery" in session) accepted.push(session);
+        else failed.push({ target, ...session });
+      }
+      return accepted.length ? [{ target, sessions: accepted }] : [];
+    });
+    skipped.push(...failed);
+    const hint = skipped.some(({ reason }) => reason === "no_session")
+      ? "Write the conclusion on your board so the master can open a session." : undefined;
+    if (!delivered_to.length) {
+      const reasons = [...new Set(skipped.map(({ reason }) => reason))];
+      fail("CUE_NOT_DELIVERED", hint ?? "No target received the cue",
+        { skipped, reason: reasons.length === 1 ? reasons[0] : "mixed" });
+    }
     return { cue_ids: [cueId], delivered_to, skipped, ...(hint ? { hint } : {}) };
   }
 

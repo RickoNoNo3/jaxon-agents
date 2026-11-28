@@ -122,17 +122,10 @@ function mountStationActivity() {
     if (session.status === 'failed') return ['failed', 'Failed'];
     return ['idle', 'Idle'];
   }
-  const cueLabels = {
-    scheduled: 'Will be delivered on the next turn', cooldown: 'Wake cooling down',
-    rate_limited: 'Wake limit reached', deferred_cap: 'Wake deferred',
-    hop_limit: 'No wake: relay limit', blocked: 'Wake blocked',
-    not_runnable: 'Session cannot run',
-  };
   const unread = count => count + ' unread cues';
   function cueDescription(cue) {
     if (!cue?.count) return '';
-    const state = cueLabels[cue.wake];
-    return [unread(cue.count), cue.senders?.join(', '), state].filter(Boolean).join(' · ');
+    return [unread(cue.count), cue.senders?.join(', ')].filter(Boolean).join(' · ');
   }
 
   function setChatTarget(trigger, agent, session) {

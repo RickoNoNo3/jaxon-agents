@@ -169,9 +169,8 @@ const cueWakeLabels: Record<CueWake, string> = {
 };
 function pendingCueBadge(pending: PendingCues | undefined) {
   if (!pending?.count) return "";
-  const wake = pending.wake ? cueWakeLabels[pending.wake] : undefined;
-  const title = [`${pending.count} unread cues`, pending.senders.join(", "), wake].filter(Boolean).join(" · ");
-  return `<span class="cue-badge" title="${esc(title)}" aria-label="${esc(title)}">${pending.count}</span>${wake ? `<small>${esc(wake)}</small>` : ""}`;
+  const title = [`${pending.count} unread cues`, pending.senders.join(", ")].filter(Boolean).join(" · ");
+  return `<span class="cue-badge" title="${esc(title)}" aria-label="${esc(title)}">${pending.count}</span>`;
 }
 
 function continuityBlocksContent(events: ContinuityEvent[], pages: PageQuery) {
@@ -278,7 +277,7 @@ function cueSkipLabel(reason: string) {
 
 function cueLogRow(cue: CueLog) {
   const undelivered = cue.delivery === "undelivered";
-  const to = undelivered ? esc(cue.to.target) : `<a href="${sessionUrl(cue.to.session_id)}">${esc(cue.to.target)}</a> <small><code>${esc(cue.to.session_id)}</code></small>`;
+  const to = !cue.to.session_id ? esc(cue.to.target) : `<a href="${sessionUrl(cue.to.session_id)}">${esc(cue.to.target)}</a> <small><code>${esc(cue.to.session_id)}</code></small>`;
   const outcome = undelivered
     ? `Undelivered (${esc(cueSkipLabel(cue.reason))})`
     : cue.woken_turn_id ? `<a href="${sessionUrl(cue.to.session_id)}?turn=${encodeURIComponent(cue.woken_turn_id)}">${cue.delivery === 'steered' ? `<code>${cue.delivery}</code>` : 'Woken'} · ${esc(cue.woken_turn_id)}</a>`
