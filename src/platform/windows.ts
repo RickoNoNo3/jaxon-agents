@@ -1,10 +1,11 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { linux, probePosixPty } from "./linux.ts";
+import { promisify } from "node:util";
+import { linux } from "./linux.ts";
 import type { Platform, ProcessIdentity } from "./index.ts";
 
 const systemRoot = process.env.SystemRoot || "C:\\Windows";
@@ -147,7 +148,11 @@ export const windows: Platform = {
     return entry.toLowerCase();
   },
   ptyPackage: "node-pty",
-  probePty: root => probePosixPty(root, process.execPath, ["-e", "0"], systemPath, runtimeEnv()),
+  async probePty(root) {
+    const probe = fileURLToPath(new URL("./windows-pty-probe.js", import.meta.url));
+    await promisify(execFile)(process.execPath, [probe, root], { cwd: root, timeout: 12_000, windowsHide: true,
+      env: { ...runtimeEnv(), PATH: systemPath } });
+  },
   runtimeLibc: () => undefined,
   processIdentity(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) return null;
