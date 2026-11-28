@@ -2,6 +2,7 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { Stats } from "node:fs";
 import type { Server, Socket } from "node:net";
 import { linux } from "./linux.ts";
+import { darwin } from "./darwin.ts";
 
 // The bootstrap launcher imports this before runtime dependencies exist.
 export interface ProcessIdentity { pid: number; starttime: string }
@@ -11,8 +12,9 @@ export interface Platform {
   readonly systemRoot: string;
   processIdentity(pid: number): ProcessIdentity | null;
   launcherStarttime(): string;
-  processEnvironmentHas(pid: number, entry: string): boolean;
-  processesWithEnvironmentEntry(entry: string): ProcessIdentity[];
+  processEnvironmentHas?(pid: number, entry: string): boolean;
+  signalIdentifiedProcess?(identity: ProcessIdentity, signal: "SIGTERM" | "SIGKILL"): boolean;
+  processesWithEnvironmentEntry?(entry: string): ProcessIdentity[];
   processArgs(pid: number): string[];
   dataRoot(): string;
   otherUserHomes(): Iterable<string>;
@@ -34,6 +36,8 @@ export interface Platform {
   makeExecutable(file: string): void;
   sealReadOnly(dir: string): void;
   unsealReadOnly(dir: string): void;
+  publishSealedRelease(incoming: string, final: string): void;
+  isSealedRelease?(dir: string): boolean;
   spawnDetached(command: string, args: string[], options: Omit<SpawnOptions, "detached">): ChildProcess;
   signalProcess(pid: number, signal: NodeJS.Signals | 0): void;
   runForeground(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number>;
@@ -42,8 +46,12 @@ export interface Platform {
   readonly systemPath: string;
   readonly npmCommand: string;
   readonly tarCommand: string;
+  readonly tarListOptions: readonly string[];
+  readonly tarExtractOptions: readonly string[];
   readonly ptyPackage: string;
   probePty(root: string): Promise<void>;
+  prepareNativeRuntime?(root: string): void;
+  handoffPreflightEnv?(): Record<string, string>;
   runtimeLibc(): string | undefined;
   hasGui(): boolean;
   openUrl(url: string): void;
@@ -66,12 +74,11 @@ function unsupported(tag: NodeJS.Platform): Platform {
   });
 }
 
-// X1/X2 provide the native implementations for these placeholders.
-const darwin = unsupported("darwin");
+// Windows remains an explicit placeholder until X2.
 const win32 = unsupported("win32");
 export const platform = process.platform === "linux" ? linux :
   process.platform === "darwin" ? darwin : process.platform === "win32" ? win32 : unsupported(process.platform);
 
 export function assertSupportedPlatform() {
-  if (platform !== linux) throw unsupportedError(platform.tag);
+  if (platform !== linux && platform !== darwin) throw unsupportedError(platform.tag);
 }

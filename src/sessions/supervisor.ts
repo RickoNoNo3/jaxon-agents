@@ -128,7 +128,10 @@ function killOwned(instanceId: unknown, children: ChildRegistration[], recordedP
   for (const child of owned) {
     const reason = childMismatch(child);
     if (!reason) {
-      try { platform.signalProcess(child.pid, "SIGKILL"); } catch { /* already exited or inaccessible */ }
+      try {
+        if (platform.signalIdentifiedProcess) platform.signalIdentifiedProcess(child, "SIGKILL");
+        else platform.signalProcess(child.pid, "SIGKILL");
+      } catch { /* already exited or inaccessible */ }
       setTimeout(() => forgetExitedChild(STATE, child), 1000).unref();
     } else if (reason !== "identity_unavailable") {
       console.warn("Skipping session child:", { pid: child.pid, kind: child.kind, reason });

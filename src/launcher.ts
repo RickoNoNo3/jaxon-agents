@@ -65,6 +65,7 @@ export function safeId(id: unknown): id is string {
 export function readRelease(root: string, dataRoot: string): ReleaseMarker {
   if (fs.realpathSync(root) !== root || fs.realpathSync(path.join(root, ".jaxon-release.json")) !== path.join(root, ".jaxon-release.json"))
     throw new Error("Invalid release directory");
+  if (platform.isSealedRelease && !platform.isSealedRelease(root)) throw new Error("Invalid writable release directory");
   const m = readJson(path.join(root, ".jaxon-release.json"));
   if (m?.data_root !== dataRoot || !safeId(m.id) || root !== path.join(dataRoot, "runtime", "releases", m.id) ||
       typeof m.version !== "string" || !semverPattern.test(m.version) || typeof m.content_hash !== "string" || !/^[a-f0-9]{64}$/.test(m.content_hash) ||
@@ -367,8 +368,10 @@ export async function installSelf(root: string, source: string, packageName: str
     if (native.headers_source === "prebuilt") fs.writeSync(log, `${JSON.stringify({ native })}\n`);
     marker.native = native;
     fs.renameSync(path.join(deps, "node_modules"), path.join(pkg, "node_modules"));
-    try { installer.verifyInstalled(pkg, runtimeLock, meta.runtime); }
-    catch (error) { return verificationFailure(error); }
+    try {
+      installer.verifyInstalled(pkg, runtimeLock, meta.runtime);
+      platform.prepareNativeRuntime?.(pkg);
+    } catch (error) { return verificationFailure(error); }
     try {
       await runChild(executable, [path.join(pkg, "dist/index.js"), "--self-test"], pkg,
         { PATH: `${path.dirname(executable)}${path.delimiter}${platform.systemPath}`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);
@@ -380,8 +383,7 @@ export async function installSelf(root: string, source: string, packageName: str
     const incoming = path.join(path.dirname(final), `${unpublishedReleasePrefix}${randomUUID()}`);
     fs.renameSync(pkg, incoming);
     unpublished = incoming;
-    platform.sealReadOnly(incoming);
-    fs.renameSync(incoming, final);
+    platform.publishSealedRelease(incoming, final);
     unpublished = undefined;
     return marker;
   } finally {
@@ -428,7 +430,7 @@ async function launch() {
   if (context.mode !== "installed") { await import("./index.ts"); return; }
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 19))
-    throw new Error("Linux and Node.js 22.19.0 or newer are required");
+    throw new Error("Node.js 22.19.0 or newer is required");
   const args = process.argv.slice(2);
   if (args[0] === "upgrade") {
     if (args.includes("--restore-state")) throw new Error("STATE_RESTORE_UNAVAILABLE");

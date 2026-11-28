@@ -85,7 +85,10 @@ export async function armHandoff(root: string, from: ReleaseMarker, to: ReleaseM
 
 function signal(identity: ProcessIdentity, sig: NodeJS.Signals) {
   if (!isAlive(identity)) return;
-  try { platform.signalProcess(identity.pid, sig); }
+  try {
+    if (platform.signalIdentifiedProcess && (sig === "SIGTERM" || sig === "SIGKILL")) platform.signalIdentifiedProcess(identity, sig);
+    else platform.signalProcess(identity.pid, sig);
+  }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
 }
 
@@ -148,7 +151,7 @@ export async function abortHandoff(root: string, id: string, reason: string) {
     // Unregistered PIDs discovered by the marker are diagnostic-only, never signal targets.
     const registeredPids = new Set(registered.map(who => who.pid));
     try {
-      for (const who of platform.processesWithEnvironmentEntry(handoffEnvironmentEntry(id)))
+      for (const who of platform.processesWithEnvironmentEntry?.(handoffEnvironmentEntry(id)) ?? [])
         if (!registeredPids.has(who.pid)) warn(who.pid, "missing_registration");
     } catch (error) { console.warn("Could not inspect handoff environment markers:", error); }
   };

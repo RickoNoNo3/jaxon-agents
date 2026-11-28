@@ -81,7 +81,7 @@ export function childMismatch(child: ChildRegistration) {
   if (live.starttime !== child.starttime) return "starttime_mismatch";
   const marker = child.kind === "candidate" ? handoffEnvironmentEntry(child.handoff_id) : `MCP_INSTANCE_ID=${child.instance_id}`;
   let environmentMatches: boolean;
-  try { environmentMatches = platform.processEnvironmentHas(child.pid, marker); }
+  try { environmentMatches = platform.processEnvironmentHas?.(child.pid, marker) ?? true; }
   catch { return "environment_unreadable"; }
   const after = platform.processIdentity(child.pid);
   if (!after) return "identity_unavailable";
