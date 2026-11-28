@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { platform } from "../src/platform/index.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -48,7 +49,7 @@ function outputDirectory(requested) {
     catch (error) { if (error.code !== "ENOENT") throw error; }
     if (path.dirname(ancestor) === ancestor) break;
   }
-  fs.mkdirSync(out, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(out, { recursive: true, mode: platform.privateDirectoryMode });
   return out;
 }
 
@@ -63,7 +64,7 @@ function exportTree(dir, flags, commit) {
   if (!flags.has("--worktree")) {
     const archive = path.join(dir, ".git-export.tar");
     run("git", ["archive", "--format=tar", `--output=${archive}`, commit], checkout, false, gitEnv);
-    run("tar", ["-xf", archive], dir);
+    run(platform.tarCommand, ["-xf", archive], dir);
     fs.unlinkSync(archive);
     return;
   }
@@ -118,7 +119,7 @@ function pack() {
   const flags = args(process.argv.slice(2));
   const out = outputDirectory(flags.get("--out"));
   const dir = path.join(out, "export");
-  fs.mkdirSync(dir, { mode: 0o700 }); // Never reuse previous export contents.
+  fs.mkdirSync(dir, { mode: platform.privateDirectoryMode }); // Never reuse previous export contents.
   const source = provenance(flags);
   const epoch = process.env.SOURCE_DATE_EPOCH;
   if (epoch !== undefined && !/^\d+$/.test(epoch)) throw new Error("Invalid SOURCE_DATE_EPOCH");
@@ -129,10 +130,10 @@ function pack() {
   const manifest = json(manifestFile);
   const version = validateVersions(manifest, JSON.parse(lock));
   const upgrade = sourceUpgrade(manifest);
-  run("npm", ["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"], dir);
+  run(platform.npmCommand, ["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"], dir);
   // The source build keeps its local timestamp/ID semantics. Normalize only
   // exported package bytes, before creating the publication manifest.
-  run("npm", ["run", "build"], dir);
+  run(platform.npmCommand, ["run", "build"], dir);
   const stampPath = path.join(dir, "dist/BUILD_INFO.json");
   const { content_hash } = json(stampPath);
   writeJson(stampPath, { build_id: `pkg-${content_hash.slice(0, 16)}`, built_at: builtAt, content_hash });
@@ -153,15 +154,15 @@ function pack() {
   const integrityFile = "dist/PACKAGE_MANIFEST.json";
   writeJson(path.join(dir, integrityFile), Object.fromEntries(names.map((name) => [name, digest(fs.readFileSync(path.join(dir, name)))])));
   const expected = [...names, integrityFile].sort();
-  const packed = JSON.parse(run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", dir], dir, true).toString())[0];
+  const packed = JSON.parse(run(platform.npmCommand, ["pack", "--ignore-scripts", "--json", "--pack-destination", dir], dir, true).toString())[0];
   const tarball = path.join(dir, path.basename(packed.filename));
-  const listing = run("tar", ["-tzf", tarball], dir, true).toString().trimEnd().split("\n").sort();
+  const listing = run(platform.tarCommand, ["-tzf", tarball], dir, true).toString().trimEnd().split("\n").sort();
   if (JSON.stringify(listing) !== JSON.stringify(expected.map((name) => `package/${name}`)))
     throw new Error("Tarball does not match candidate manifest");
   const bytes = fs.readFileSync(tarball);
   const extracted = fs.mkdtempSync(path.join(dir, ".verify-pack-"));
   try {
-    run("tar", ["-xzf", tarball], extracted);
+    run(platform.tarCommand, ["-xzf", tarball], extracted);
     for (const name of expected) {
       if (digest(fs.readFileSync(path.join(extracted, "package", name))) !== digest(fs.readFileSync(path.join(dir, name))))
         throw new Error("Published bytes differ from candidate manifest");

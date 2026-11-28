@@ -51,12 +51,6 @@ export function isAlive(identity?: ProcessIdentity) {
   return identity !== undefined && processIdentity(identity.pid)?.starttime === identity.starttime;
 }
 
-export function containsEnv(identity: ProcessIdentity, keyValue: string) {
-  try {
-    return isAlive(identity) && platform.processEnvironmentHas(identity.pid, keyValue) && isAlive(identity);
-  } catch { return false; }
-}
-
 export function pending(root: string): Pending | null {
   const p = readOptional<Pending>(file(root, "pending.json"));
   if (p && (!/^[a-f\d-]{36}$/.test(p.handoff_id) || !safeId(p.from) || !safeId(p.to) || p.from === p.to ||

@@ -22,6 +22,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
+      - run: node scripts/check-platform-boundary.mjs
       - run: npm run typecheck
       - run: npm run build
       - run: node scripts/release.mjs check --strict

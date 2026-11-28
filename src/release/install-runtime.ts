@@ -6,8 +6,8 @@ import { platform } from "../platform/index.ts";
 interface Pin { name?: string; version: string; integrity: string; dev?: boolean; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }
 interface Lock { packages: Record<string, Pin> }
 const leaf = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
-const ptyPath = "node_modules/node-pty";
 export const nativePackage = platform.ptyPackage;
+const ptyPath = "node_modules/" + nativePackage;
 
 function compatible(values: string[] | undefined, actual: string | undefined) {
   if (values === undefined) return true;

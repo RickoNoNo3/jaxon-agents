@@ -30,6 +30,7 @@ export interface Platform {
   isOwnedNonWritableFile(stat: Stats): boolean;
   copyPermissions(dest: string, stat: Stats): void;
   makePrivateFile(file: string): void;
+  makeExecutable(file: string): void;
   sealReadOnly(dir: string): void;
   unsealReadOnly(dir: string): void;
   spawnDetached(command: string, args: string[], options: Omit<SpawnOptions, "detached">): ChildProcess;

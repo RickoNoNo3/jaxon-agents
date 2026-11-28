@@ -49,7 +49,7 @@ function build() {
     for (const name of ["DESCRIPTION", "settings.json", "APPEND_SYSTEM.md"]) {
       fs.copyFileSync(path.join(root, jaxonTemplate, name), path.join(templateDest, name), fs.constants.COPYFILE_EXCL);
     }
-    for (const bin of ["index.js", "launcher.js"]) fs.chmodSync(path.join(staging, bin), 0o755);
+    for (const bin of ["index.js", "launcher.js"]) platform.makeExecutable(path.join(staging, bin));
 
     const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
     const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8"));

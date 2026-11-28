@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { platform } from "../src/platform/index.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -52,7 +53,7 @@ export async function ciBuild(check, verify, out) {
   const report = json(path.join(out, "pack-report.json"));
   const verified = await verify(path.join(out, report.filename), ref, kind);
   const artifact = path.join(out, "artifact");
-  fs.mkdirSync(artifact, { mode: 0o700 });
+  fs.mkdirSync(artifact, { mode: platform.privateDirectoryMode });
   for (const file of [report.filename, "pack-report.json"]) fs.copyFileSync(path.join(out, file), path.join(artifact, file), fs.constants.COPYFILE_EXCL);
   fs.copyFileSync(local("scripts/ci-publish-check.mjs"), path.join(artifact, "ci-publish-check.mjs"), fs.constants.COPYFILE_EXCL);
   fs.writeFileSync(path.join(artifact, "verify.json"), JSON.stringify(verified, null, 2) + "\n", { flag: "wx" });
@@ -64,7 +65,7 @@ function fetchNpm(name, version, dir) {
   const info = npmInfo(name, version, dir);
   if (!info) return null;
   const filename = tarballName(name, version);
-  const candidate = JSON.parse(run("npm", ["pack", `${name}@${version}`, "--ignore-scripts", "--json", "--pack-destination", dir], dir));
+  const candidate = JSON.parse(run(platform.npmCommand, ["pack", `${name}@${version}`, "--ignore-scripts", "--json", "--pack-destination", dir], dir));
   if (candidate?.[0]?.filename !== filename) throw new Error("npm pack returned an unexpected filename");
   return { ...info, tgz: path.join(dir, filename) };
 }
@@ -88,7 +89,7 @@ export async function mirror(check, verify, tag, dir, artifact) {
   const baseline = json(path.join(artifact, "verify.json"));
   if (baseline.kind !== "release" || baseline.commit !== gate.commit || baseline.name !== gate.name || baseline.version !== gate.version ||
       baseline.tag !== gate.tag) throw new Error("Build artifact is for a different tag");
-  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.mkdirSync(dir, { mode: platform.privateDirectoryMode });
   const pkg = await npmBytes(verify, gate.name, tag, dir, baseline);
   if (!pkg) { outputs({ mirrored: "false" }); summary("The release is not on npm; rerun after the manual first release."); return; }
   const { tgz, ...verified } = pkg;
@@ -123,6 +124,6 @@ export async function registryCatalog(check, verify, out) {
     source_commit: commitOf("HEAD"), releases: releases.sort((a, b) => compare(a.version, b.version)) }, null, 2) + "\n";
   if (Buffer.byteLength(data) > 1024 * 1024) throw new Error("Catalog exceeds the client size limit");
   fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.writeFileSync(out, data, { mode: 0o600, flag: "wx" });
+  fs.writeFileSync(out, data, { mode: platform.privateFileMode, flag: "wx" });
   fs.writeFileSync(`${out}.sha512`, createHash("sha512").update(data).digest("hex") + "  " + path.basename(out) + "\n", { flag: "wx" });
 }

@@ -128,6 +128,7 @@ export const linux: Platform = {
   isOwnedNonWritableFile: stat => stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o022),
   copyPermissions: (dest, stat) => fs.chmodSync(dest, stat.mode & 0o777),
   makePrivateFile: file => fs.chmodSync(file, privateFileMode),
+  makeExecutable: file => fs.chmodSync(file, 0o755),
   sealReadOnly: dir => setWritable(dir, false),
   unsealReadOnly: dir => setWritable(dir, true),
   createPrivateDirectory(dir) {

@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { platform } from "../src/platform/index.ts";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -125,7 +126,7 @@ function bump(step, flags) {
   if (compare(version, old) <= 0) throw new Error("Version must increase");
   noTag(version);
   if (flags.has("--check-registry")) {
-    const found = spawnSync("npm", ["view", `${pkg.name}@${version}`, "version", "--json"], { cwd: root, encoding: "utf8", timeout: 25_000 });
+    const found = spawnSync(platform.npmCommand, ["view", `${pkg.name}@${version}`, "version", "--json"], { cwd: root, encoding: "utf8", timeout: 25_000 });
     if (!found.error && found.status === 0) throw new Error("Version is already present in the registry");
     let code;
     try { code = JSON.parse(found.stdout).error?.code; } catch { /* not a valid registry reply */ }
@@ -134,7 +135,7 @@ function bump(step, flags) {
   try {
     const { pid, mode } = json(local("state/daemon.json"));
     if (mode !== "npm" && Number.isInteger(pid) && pid > 1) {
-      process.kill(pid, 0);
+      platform.signalProcess(pid, 0);
       console.error("Warning: changing the lock may trigger the live source daemon's normal quiet restart");
     }
   } catch { /* no live daemon detected */ }
@@ -266,7 +267,7 @@ async function main() {
     }
     if (!nodes.length) throw new Error("No official release tarballs found");
     fs.writeFileSync(out, JSON.stringify({ format: "jaxon-upgrade-catalog/1", package: get("package.json").name, generated_at: new Date().toISOString(), source_commit: commitOf("HEAD"),
-      releases: nodes.sort((a, b) => compare(a.version, b.version)) }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      releases: nodes.sort((a, b) => compare(a.version, b.version)) }, null, 2) + "\n", { mode: platform.privateFileMode, flag: "wx" });
   } else if (cmd === "plan") {
     const requested = flags.get("--catalog");
     if (!requested) throw new Error("Specify --catalog");
