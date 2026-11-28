@@ -121,9 +121,12 @@ function killOwned(instanceId: unknown, children: ChildRegistration[]) {
   for (const child of children) {
     if (child.kind === "candidate" || child.instance_id !== instanceId) continue;
     if (matchesChild(child)) {
-      try { platform.signalProcess(child.pid, "SIGKILL"); } catch { /* already exited or inaccessible */ }
+      try {
+        if (platform.signalIdentifiedProcess) platform.signalIdentifiedProcess(child, "SIGKILL");
+        else platform.signalProcess(child.pid, "SIGKILL");
+      } catch { /* already exited or inaccessible */ }
       setTimeout(() => forgetExitedChild(STATE, child), 1000).unref();
-    } else if (childIsAlive(child)) console.warn("Skipping session child with mismatched environment:", child.pid);
+    } else if (childIsAlive(child)) console.warn("Skipping session child with mismatched identity or environment:", child.pid);
     forgetExitedChild(STATE, child);
   }
 }

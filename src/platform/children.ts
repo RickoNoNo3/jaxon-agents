@@ -77,6 +77,6 @@ export function trackCandidate(state: string, child: ChildProcess, handoffId: st
 /** A registration is necessary but not sufficient: Linux also checks the environment, then the identity again. */
 export function matchesChild(child: ChildRegistration) {
   const marker = child.kind === "candidate" ? `JAXON_HANDOFF_ID=${child.handoff_id}` : `MCP_INSTANCE_ID=${child.instance_id}`;
-  try { return childIsAlive(child) && platform.processEnvironmentHas(child.pid, marker) && childIsAlive(child); }
+  try { return childIsAlive(child) && (platform.processEnvironmentHas?.(child.pid, marker) ?? true) && childIsAlive(child); }
   catch { return false; }
 }

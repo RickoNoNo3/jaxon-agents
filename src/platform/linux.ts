@@ -23,30 +23,34 @@ function setWritable(dir: string, writable: boolean) {
 
 const shellEscape = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`;
 
+export function probePosixPty(root: string, command: string, args: string[], systemPath: string) {
+  const require = createRequire(path.join(root, "package.json"));
+  if (!require.resolve(linux.ptyPackage).startsWith(path.join(root, "node_modules") + path.sep))
+    throw new Error("PTY native binding is outside the staged release");
+  const pty = require(linux.ptyPackage);
+  return new Promise<void>((resolve, reject) => {
+    const terminal = pty.spawn(command, args, { cwd: root, env: { PATH: systemPath, TERM: "xterm" } });
+    const timer = setTimeout(() => {
+      try { terminal.kill("SIGKILL"); } catch { /* already closed */ }
+      reject(new Error("PTY preflight timed out"));
+    }, 5_000);
+    terminal.onExit(({ exitCode }: { exitCode: number }) => {
+      clearTimeout(timer);
+      if (exitCode === 0) resolve();
+      else reject(new Error(`PTY preflight exited ${exitCode}`));
+    });
+  });
+}
+
 export const linux: Platform = {
   tag: "linux",
   systemPath: "/usr/bin:/bin",
   npmCommand: "npm",
   tarCommand: "tar",
+  tarListOptions: ["--quoting-style=escape"],
+  tarExtractOptions: ["--no-same-owner", "--no-same-permissions", "--delay-directory-restore"],
   ptyPackage: "node-pty",
-  probePty(root) {
-    const require = createRequire(path.join(root, "package.json"));
-    if (!require.resolve(linux.ptyPackage).startsWith(path.join(root, "node_modules") + path.sep))
-      throw new Error("PTY native binding is outside the staged release");
-    const pty = require(linux.ptyPackage);
-    return new Promise<void>((resolve, reject) => {
-      const terminal = pty.spawn("/bin/true", [], { cwd: root, env: { PATH: linux.systemPath, TERM: "xterm" } });
-      const timer = setTimeout(() => {
-        try { terminal.kill("SIGKILL"); } catch { /* already closed */ }
-        reject(new Error("PTY preflight timed out"));
-      }, 5_000);
-      terminal.onExit(({ exitCode }: { exitCode: number }) => {
-        clearTimeout(timer);
-        if (exitCode === 0) resolve();
-        else reject(new Error(`PTY preflight exited ${exitCode}`));
-      });
-    });
-  },
+  probePty: root => probePosixPty(root, "/bin/true", [], linux.systemPath),
   runtimeLibc: () => (process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime ? "glibc" : undefined,
   hasGui: () => Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY),
   openUrl(url) {

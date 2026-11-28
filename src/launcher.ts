@@ -428,7 +428,7 @@ async function launch() {
   if (context.mode !== "installed") { await import("./index.ts"); return; }
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 19))
-    throw new Error("Linux and Node.js 22.19.0 or newer are required");
+    throw new Error("Node.js 22.19.0 or newer is required");
   const args = process.argv.slice(2);
   if (args[0] === "upgrade") {
     if (args.includes("--restore-state")) throw new Error("STATE_RESTORE_UNAVAILABLE");

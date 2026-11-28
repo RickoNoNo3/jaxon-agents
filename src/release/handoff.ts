@@ -85,7 +85,10 @@ export async function armHandoff(root: string, from: ReleaseMarker, to: ReleaseM
 
 function signal(identity: ProcessIdentity, sig: NodeJS.Signals) {
   if (!isAlive(identity)) return;
-  try { platform.signalProcess(identity.pid, sig); }
+  try {
+    if (platform.signalIdentifiedProcess && (sig === "SIGTERM" || sig === "SIGKILL")) platform.signalIdentifiedProcess(identity, sig);
+    else platform.signalProcess(identity.pid, sig);
+  }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
 }
 

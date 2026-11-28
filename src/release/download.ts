@@ -32,13 +32,13 @@ export async function integrityOf(name: string) {
 export async function extractArchive(archive: string, dir: string) {
     const tar = (args: string[]) => run(platform.tarCommand, args, { cwd: dir, timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
       env: { PATH: platform.systemPath, LANG: "C", LC_ALL: "C" } });
-    const list = async (option: string) => (await tar([option, archive, "--quoting-style=escape"])).stdout.trimEnd().split("\n");
+    const list = async (option: string) => (await tar([option, archive, ...platform.tarListOptions])).stdout.trimEnd().split("\n");
     const names = await list("-tzf");
     const entries = await list("-tvzf");
     if (names.length !== entries.length || names.length !== new Set(names).size ||
         names.some(n => !/^package\/[0-9A-Za-z_@+./ -]+$/.test(n) || n.split("/").some(s => !s || s === "." || s === "..")) ||
         entries.some(e => !e.startsWith("-"))) throw new Error("RELEASE_VERIFY_FAILED: unsafe archive entries");
-    await tar(["-xzf", archive, "--no-same-owner", "--no-same-permissions", "--delay-directory-restore"]);
+    await tar(["-xzf", archive, ...platform.tarExtractOptions]);
     return path.join(dir, "package");
 }
 
