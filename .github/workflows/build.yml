@@ -37,6 +37,54 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  windows-bootstrap:
+    # Development diagnostic; the original XP probes will replace this entry.
+    if: github.ref == 'refs/heads/feature/xplat-x2'
+    name: Windows bootstrap / Node ${{ matrix.node }} (diagnostic)
+    needs: build
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.x', '24.x']
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-candidate
+          path: ${{ runner.temp }}/win-candidate
+      - name: Start the packaged launcher from a disposable prefix
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP ('jaxon-x2-' + [Guid]::NewGuid().ToString('N'))
+          $env:HOME = Join-Path $root home
+          $env:USERPROFILE = $env:HOME
+          $env:LOCALAPPDATA = Join-Path $env:HOME Local
+          $env:APPDATA = Join-Path $env:HOME Roaming
+          $env:JAXON_HOME = Join-Path $root data
+          $env:npm_config_cache = Join-Path $root npm-cache
+          New-Item -ItemType Directory -Path $env:LOCALAPPDATA,$env:APPDATA | Out-Null
+          $tgz = Get-Item (Join-Path $env:RUNNER_TEMP 'win-candidate/jaxon-agents-*.tgz')
+          Get-FileHash -Algorithm SHA256 $tgz.FullName
+          try {
+            npm.cmd install --global --force --ignore-scripts --no-audit --no-fund --prefix "$root/prefix" $tgz.FullName
+            if ($LASTEXITCODE) { throw 'Candidate installation failed' }
+            $launcher = Join-Path $root 'prefix/node_modules/jaxon-agents/dist/launcher.js'
+            node $launcher console --json
+            if ($LASTEXITCODE) { throw 'Candidate bootstrap failed' }
+            node $launcher --version --json
+            if ($LASTEXITCODE) { throw 'Version query failed' }
+          } finally {
+            Get-ChildItem "$env:JAXON_HOME/runtime/logs/*","$env:JAXON_HOME/state/logs/*" -File -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Output "--- $($_.Name) ---"; Get-Content -LiteralPath $_.FullName -Tail 80 }
+          }
+
   platform-fixtures:
     if: github.ref == 'refs/heads/feature/xplat-x1'
     runs-on: ubuntu-latest
