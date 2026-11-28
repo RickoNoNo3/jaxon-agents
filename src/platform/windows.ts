@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { linux } from "./linux.ts";
-import type { Platform, ProcessIdentity } from "./index.ts";
+import type { Platform } from "./index.ts";
 
 const systemRoot = process.env.SystemRoot || "C:\\Windows";
 const system32 = path.join(systemRoot, "System32");
@@ -31,6 +31,7 @@ function nativeHelper() {
   const base = fs.realpathSync.native(process.env.JAXON_WINDOWS_NATIVE_HOME || process.env.LOCALAPPDATA || os.homedir());
   const dir = path.join(base, "JaXonNative");
   const binary = path.join(dir, `helper-${digest(fs.readFileSync(source)).slice(0, 24)}.exe`);
+  if (fs.lstatSync(binary, { throwIfNoEntry: false })?.isFile()) return helper = binary;
   // Node does not expose process creation times or handle-based termination.
   // Keep that lifecycle support in a small helper cached under the user's profile.
   fs.mkdirSync(dir, { recursive: true });
@@ -102,6 +103,7 @@ function npmInvocation(executable: string, args: string[], env: NodeJS.ProcessEn
 
 export const windows: Platform = {
   tag: "win32",
+  daemonStartupTimeoutMs: 30_000,
   systemRoot: path.parse(systemRoot).root,
   systemPath,
   npmCommand: "npm.cmd",

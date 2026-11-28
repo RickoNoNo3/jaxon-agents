@@ -63,7 +63,7 @@ function nativeUpgradeInProgress() {
   } catch { return false; }
 }
 
-export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000, initialCall = true,
+export async function ensureDaemonConnection(header: DaemonHeader, timeout = platform.daemonStartupTimeoutMs ?? 15_000, initialCall = true,
   rollback: "automatic" | "explicit" = "automatic"): Promise<net.Socket> {
   let deadline = Date.now() + timeout;
   let starting = false;

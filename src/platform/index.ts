@@ -9,6 +9,7 @@ import { windows } from "./windows.ts";
 export interface ProcessIdentity { pid: number; starttime: string }
 
 export interface Platform {
+  readonly daemonStartupTimeoutMs?: number;
   readonly tag: NodeJS.Platform;
   readonly systemRoot: string;
   processIdentity(pid: number): ProcessIdentity | null;
@@ -31,7 +32,7 @@ export interface Platform {
   assertPrivateDirectory(dir: string): void;
   readonly privateDirectoryMode: number;
   readonly privateFileMode: number;
-  isOwnedNonWritableFile(stat: Stats, filename?: string): boolean;
+  isOwnedNonWritableFile(stat: Stats): boolean;
   copyPermissions(dest: string, stat: Stats): void;
   makePrivateFile(file: string): void;
   makeExecutable(file: string): void;

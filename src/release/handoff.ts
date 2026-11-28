@@ -111,7 +111,7 @@ function logSkippedCandidate(root: string, id: string, pid: number, reason: stri
     const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
     const fd = fs.openSync(log, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, platform.privateFileMode);
     try {
-      if (!platform.isOwnedNonWritableFile(fs.fstatSync(fd), log)) throw new Error("Unexpected handoff log permissions or file type");
+      if (!platform.isOwnedNonWritableFile(fs.fstatSync(fd))) throw new Error("Unexpected handoff log permissions or file type");
       fs.appendFileSync(fd, row + "\n");
     } finally { fs.closeSync(fd); }
   } catch (error) { console.warn("Could not append handoff cleanup diagnostic:", row, error); }
