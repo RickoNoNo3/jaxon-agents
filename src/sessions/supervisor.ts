@@ -87,6 +87,7 @@ const CUE_WAKE_HOUR = 60 * 60_000;
 // v3.4: a continuous cue chain wakes at most 5 hops; the 5th only queues, never wakes or spawns.
 export const CUE_HOP_LIMIT = 5;
 const CUE_BLOCK_RETRY = 30_000;
+const CUE_RECONCILE_MS = 5_000;
 const BUSY = ["starting", "running", "stopping", "waiting_input"];
 const LIVE = [...BUSY, "idle"];
 const pollBusy = (status: string) => status === "starting" || status === "running" || status === "stopping";
@@ -359,6 +360,7 @@ export class SessionSupervisor {
   admitCueWake?: (ref: StationRef, agent: string, sessionId: string) => () => void;
   cueWakePaused?: () => boolean;
   private cueSchedulerStarted = false;
+  private lastCueReconcile = -Infinity;
   private cueTimers = new Map<string, { at: number; timer: NodeJS.Timeout }>();
   beforeMemberLaunch?: (ref: StationRef) => StationRef;
   private readonly admission: ActivityRegistry;
@@ -1004,6 +1006,11 @@ export class SessionSupervisor {
 
   /** Background: consume events without waiting for callers, then put long-idle sessions to sleep. */
   private tick() {
+    const now = performance.now();
+    if (this.cueSchedulerStarted && now - this.lastCueReconcile >= CUE_RECONCILE_MS) {
+      this.lastCueReconcile = now;
+      this.reconcileCueWakes();
+    }
     for (const s of this.sessions.values()) if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
     for (const s of this.sessions.values()) {
       if (!s.host || s.ticking) continue;
@@ -1300,7 +1307,14 @@ export class SessionSupervisor {
   startCueScheduler() {
     if (this.cueSchedulerStarted) return;
     this.cueSchedulerStarted = true;
-    for (const s of this.sessions.values()) this.scheduleCueWake(s);
+    this.lastCueReconcile = performance.now();
+    this.reconcileCueWakes();
+  }
+
+  private reconcileCueWakes() {
+    // Saved inboxes are authoritative. Re-arm deadlines when no save occurs, e.g. after a config change.
+    for (const s of this.sessions.values())
+      if (s.meta.pending_cues?.length) this.scheduleCueWake(s);
   }
 
   private scheduleCueWake(s: ManagedSession) {
