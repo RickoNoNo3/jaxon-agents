@@ -8,7 +8,7 @@ import type { BoardStore } from "../stations/boards.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { dispatchDirectory, dispatchGate } from "./settings.ts";
 import { renderDispatch, type DispatchInput } from "./envelope.ts";
-import { DISPATCH_RULESET_VERSION, inspectDispatch, type DispatchFinding } from "./rules.ts";
+import { DISPATCH_RULESET_VERSION, blocksDispatch, inspectDispatch, type DispatchFinding } from "./rules.ts";
 import { checkReferences, DispatchOutputIndex, type SessionSources } from "./references.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -26,7 +26,7 @@ const files = {
 export type DispatchClient = { name: string; version: string };
 export type DispatchTarget = { agent: string; workspace: string; station?: StationRef; sessionId?: string };
 type WindowItem = { sessionId: string; at: number; text: string };
-type Rejected = { at: number; request_key: string; request_sha: string; findings: DispatchFinding[] };
+type Rejected = { at: number; request_key: string; request_sha: string; hard_only?: true; findings: DispatchFinding[] };
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
 function read(filename: string) {
@@ -107,7 +107,7 @@ export class DispatchGateService {
     const previous = retry && this.rejected.get(retry.request_key);
     if (mode === "enforce" && target.station && previous && previous.at > Date.now() - RETENTION) {
       if (previous.request_sha !== retry!.request_sha) fail("REQUEST_ID_CONFLICT", client_request_id);
-      fail("DISPATCH_PRESCRIPTIVE", MESSAGE, { findings: previous.findings, allowed: ALLOWED, fix: FIX });
+      if (previous.hard_only) fail("DISPATCH_PRESCRIPTIVE", MESSAGE, { findings: previous.findings, allowed: ALLOWED, fix: FIX });
     }
     const rendered = renderDispatch(input);
     const prompt = target.station || input.refs?.length || input.done_when?.length || input.limits ? rendered : undefined;
@@ -124,16 +124,20 @@ export class DispatchGateService {
       ...this.outputs.otherRoleTexts(target.station, target.agent, this.sessions),
     ] : [];
     const findings: DispatchFinding[] = [...inspectDispatch({ text: input.prompt, rendered, doneWhen: input.done_when ?? [],
-      priorTexts, otherRoleTexts }), ...refs];
+      priorTexts, otherRoleTexts }, true), ...refs];
     const summary = { at: now, source: "master", ...(client ? { client } : {}), op, ruleset_version: DISPATCH_RULESET_VERSION,
       check_ms: performance.now() - started,
       target: { agent: target.agent, station_id: target.station?.station_id, session_id: target.sessionId } };
     const advice = { findings, allowed: ALLOWED, fix: FIX };
-    if (findings.length && mode === "enforce" && target.station) {
-      const { prompt: text, refs, done_when, limits } = input;
-      append(files.rejected, { ...summary, ...retry, findings, original: { text, refs, done_when, limits } });
-      if (retry) this.rejected.set(retry.request_key, { at: now, ...retry, findings });
-      fail("DISPATCH_PRESCRIPTIVE", MESSAGE, advice);
+    if (mode === "enforce" && target.station) {
+      const blocking = findings.filter(blocksDispatch);
+      if (blocking.length) {
+        const { prompt: text, refs, done_when, limits } = input;
+        const rejected = { hard_only: true as const, findings: blocking };
+        append(files.rejected, { ...summary, ...retry, ...rejected, original: { text, refs, done_when, limits } });
+        if (retry) this.rejected.set(retry.request_key, { at: now, ...retry, ...rejected });
+        fail("DISPATCH_PRESCRIPTIVE", MESSAGE, { ...advice, findings: blocking });
+      }
     }
     const advisory = findings.length ? { code: "DISPATCH_PRESCRIPTIVE", ...advice } : undefined;
     const pending = target.sessionId ? { sessionId: target.sessionId, at: now, text: input.prompt } : undefined;

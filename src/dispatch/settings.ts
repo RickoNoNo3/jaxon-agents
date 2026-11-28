@@ -6,7 +6,7 @@ import { platform } from "../platform/index.ts";
 import { atomic, json } from "../stations/station-store.ts";
 
 export type DispatchGate = "enforce" | "advisory" | "off";
-const DEFAULT_GATE: DispatchGate = "advisory";
+const DEFAULT_GATE: DispatchGate = "enforce";
 const configFile = path.join(DATA_ROOT, "config.json");
 export const dispatchDirectory = path.join(STATE, "dispatch");
 const policyLog = path.join(dispatchDirectory, "policy.jsonl");

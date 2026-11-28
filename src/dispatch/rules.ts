@@ -13,11 +13,20 @@
 export type DispatchFindingClass = "D1" | "D2" | "D3" | "D4" | "D5" | "D6";
 export type DispatchRuleId = "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | "R7" | "R8";
 
+const STRUCTURAL = Symbol("dispatch.structural");
+
 export interface DispatchFinding {
+  [STRUCTURAL]?: true;
   class?: DispatchFindingClass;
   rule: DispatchRuleId;
   span: string;
   reason?: string;
+}
+
+export function blocksDispatch(finding: DispatchFinding): boolean {
+  return finding[STRUCTURAL] === true ||
+    finding.rule === "R5" || finding.rule === "R6" || finding.rule === "R8" ||
+    (finding.rule === "R7" && (finding.class === "D5" || finding.class === "D6"));
 }
 
 export interface DispatchInspectionInput {
@@ -168,7 +177,7 @@ function wordingFindings(lines: string, flat: string): DispatchFinding[] {
   const findings: DispatchFinding[] = [];
   const quote = verbatimQuote(flat);
   if (quote) findings.push({ class: "D2", rule: "R2", span: span(quote), reason: "quoted wording to be written verbatim" });
-  if (FENCED_BLOCK.test(lines)) findings.push({ class: "D2", rule: "R2", span: "```", reason: "fenced block supplies finished text" });
+  if (FENCED_BLOCK.test(lines)) findings.push({ [STRUCTURAL]: true, class: "D2", rule: "R2", span: "```", reason: "fenced block supplies finished text" });
   if (BLOCKQUOTE_LINE.test(lines)) findings.push({ class: "D2", rule: "R2", span: ">", reason: "blockquote supplies finished text" });
   const style = STYLE_WORD.exec(flat);
   if (style) findings.push({ class: "D2", rule: "R2", span: span(style[0]), reason: "specifies phrasing or where the text goes" });
@@ -339,8 +348,15 @@ function accumulatedFindings(text: string, priorTexts: readonly string[], corpus
   if (total > MAX_ACCUMULATED_CHARS) {
     findings.push({ class: "D6", rule: "R7", span: `${total}/${MAX_ACCUMULATED_CHARS} chars in the window`, reason: "the same target accumulates too much dispatch text" });
   }
-  // A field that already violates on its own needs no cumulative finding.
-  if (!prior.length || inspectOne(current.lines, current.flat, []).length) return findings;
+  if (!prior.length) return findings;
+  const copy = transcriptionFindings(prior.map((entry) => entry.flat).join("") + current.flat, corpus)[0];
+  const addCopy = () => {
+    if (copy) findings.push({ class: "D5", rule: "R7", span: span(copy.span), reason: "fragments reassemble another role's text" });
+  };
+  if (inspectOne(current.lines, current.flat, []).length) {
+    addCopy();
+    return findings;
+  }
 
   // Phrase rules read the fragments as one clause stream; structure rules need the line breaks. The
   // separator-free reading is what a fragmented prescription looks like once it is read together
@@ -369,14 +385,11 @@ function accumulatedFindings(text: string, priorTexts: readonly string[], corpus
         reason: "the edit verb and the sub-file location were split across dispatches" });
     }
   }
-  // A copied fragment split across messages re-joins without the separator.
-  const rejoined = prior.map((entry) => entry.flat).join("") + current.flat;
-  const copy = transcriptionFindings(rejoined, corpus)[0];
-  if (copy) findings.push({ class: "D5", rule: "R7", span: span(copy.span), reason: "fragments reassemble another role's text" });
+  addCopy();
   return findings;
 }
 
-export function inspectDispatch(input: DispatchInspectionInput): DispatchFinding[] {
+export function inspectDispatch(input: DispatchInspectionInput, prioritizeBlocking = false): DispatchFinding[] {
   const text = typeof input?.text === "string" ? input.text : "";
   const doneWhen = Array.isArray(input?.doneWhen) ? input.doneWhen : [];
   const rendered = typeof input?.rendered === "string" ? input.rendered : "";
@@ -392,10 +405,11 @@ export function inspectDispatch(input: DispatchInspectionInput): DispatchFinding
   }
   findings.push(...lengthFindings(text, rendered), ...accumulatedFindings(text, priorTexts, otherRoleTexts));
 
+  if (prioritizeBlocking) findings.sort((a, b) => Number(blocksDispatch(b)) - Number(blocksDispatch(a)));
   const unique: DispatchFinding[] = [];
   const seen = new Set<string>();
   for (const finding of findings) {
-    const key = `${finding.rule}\u0000${finding.span}`;
+    const key = `${finding.rule}\u0000${finding.span}\u0000${blocksDispatch(finding)}`;
     if (seen.has(key)) continue;
     seen.add(key);
     unique.push(finding);
