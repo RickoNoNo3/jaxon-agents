@@ -326,7 +326,12 @@ export class OperationsCore {
     for (const { target, reason } of skipped) this.cues.append(ref, { ...base, to: { target }, delivery: "undelivered", reason });
     const hint = skipped.some(({ reason }) => reason === "no_session")
       ? "Write the conclusion on your board so the master can open a session." : undefined;
-    if (!plans.length) fail("CUE_NOT_DELIVERED", hint ?? "No target received the cue", { skipped });
+    // The whole call reports one reason: the shared skip reason, or "mixed" (16.10.1, C16).
+    if (!plans.length) {
+      const reasons = [...new Set(skipped.map(({ reason }) => reason))];
+      fail("CUE_NOT_DELIVERED", hint ?? "No target received the cue",
+        { skipped, reason: reasons.length === 1 ? reasons[0] : "mixed" });
+    }
 
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
@@ -614,7 +619,12 @@ export class OperationsCore {
         return { ...result, readiness: this.readiness.status(p.name).readiness, ...(switchResult ? { switch: switchResult } : {}) };
       }
       case "agent_delete": return store.deletePreset(p.name, p.expected_rev);
-      case "agent_test": return this.readiness.test(p.name, p.wait_ms);
+      case "agent_test": {
+        const status = await this.readiness.test(p.name, p.wait_ms);
+        // A finished test decides awaiting_ready switches now, not on the next background tick.
+        await this.supervisor.settlePendingSourceSwitches(p.name);
+        return status;
+      }
       case "connection_list": return { connections: this.connections.list() };
       case "service_status": return this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() };
       case "connection_create": return this.connections.startCreate(p);

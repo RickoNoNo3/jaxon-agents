@@ -128,14 +128,37 @@ export default function mcpBridge(pi: ExtensionAPI) {
     const change = lastModelChange(ctx);
     return Boolean(change && change.provider === source.provider && change.modelId === source.model);
   };
+  /**
+   * The model the session file itself restores: the last model_change or assistant message.
+   * Pi may come back on settings.json defaults while the history still names the old model,
+   * so both must agree with the record before the source counts as applied (MS4/MS5/MS12).
+   */
+  const persistedModel = (ctx: any) => {
+    const entries: any[] = ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const entry = entries[index];
+      if (entry?.type === "model_change" && typeof entry.provider === "string" && typeof entry.modelId === "string")
+        return { provider: entry.provider, model: entry.modelId };
+      const message = entry?.message;
+      if (message?.role === "assistant" && typeof message.provider === "string" && typeof message.model === "string")
+        return { provider: message.provider, model: message.model };
+    }
+    return null;
+  };
+  const persistedOn = (ctx: any, source: any) => {
+    const persisted = persistedModel(ctx);
+    // A session without history has nothing to restore, so only the live model has to match.
+    return persisted === null || (persisted.provider === source.provider && persisted.model === source.model);
+  };
 
   /**
    * Puts the live model on one source. `audit` makes the session file record the switch even when
    * Pi already restored the target model from settings: a relaunch or a recorded switch must leave
    * a model_change for the target before the first delivered turn (§16.14.4 step 6, MS4/MS5).
+   * `from` is the persisted model, so an event never reports the switch as from === to.
    */
   const applySource = async (ctx: any, source: any, audit = false) => {
-    const from = liveModel(ctx);
+    const from = persistedModel(ctx) ?? liveModel(ctx);
     const find = () => ctx?.modelRegistry?.find?.(source.provider, source.model);
     let target = find();
     if (!target) {
@@ -144,7 +167,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       target = find();
     }
     if (!target) return { ok: false as const, error_code: "model_unavailable", from };
-    if (!runsOn(ctx, source) || (audit && !historyOn(ctx, source))) {
+    const aligned = runsOn(ctx, source) && persistedOn(ctx, source);
+    if (!aligned || (audit && !historyOn(ctx, source))) {
       let switched = false;
       try { switched = await pi.setModel(target); } catch { switched = false; }
       if (!switched) return { ok: false as const, error_code: "model_unavailable", from };
@@ -174,17 +198,16 @@ export default function mcpBridge(pi: ExtensionAPI) {
     return true;
   };
 
-  /** Compares the live model with the record; a divergence is aligned before the next turn. */
+  /** Compares the persisted model with the record; a divergence is aligned before the next turn. */
   const reconcileSource = async (ctx: any) => {
     const source = recordSource();
     if (!source) return;
-    // An unconfirmed record (relaunch in flight, recorded switch awaiting its wake) also needs
-    // the audit entry when Pi already came back on the target model.
-    const settling = source.confirmed === false || ["pending", "applying", "recorded"].includes(source.switch?.state);
-    if (runsOn(ctx, source) && (!settling || historyOn(ctx, source))) return;
-    const from = liveModel(ctx);
-    const result = await applySource(ctx, source, settling);
-    emitSource(result.ok ? "source_reconciled" : "source_switch_rejected", { from,
+    // An unconfirmed record belongs to the daemon: it drives the switch through a request, so a
+    // passive reconcile here would perform it first and report from === to (MS4/MS5).
+    if (source.confirmed === false) return;
+    if (runsOn(ctx, source) && persistedOn(ctx, source)) return;
+    const result = await applySource(ctx, source);
+    emitSource(result.ok ? "source_reconciled" : "source_switch_rejected", { from: result.from,
       to: result.ok ? result.to : desired(source), result: result.ok ? "reconciled" : "rejected",
       model_change_id: result.ok ? result.model_change_id : null, ...(result.ok ? {} : { error_code: result.error_code }) }, ctx);
   };
