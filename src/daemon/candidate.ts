@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import { platform } from "../platform/index.ts";
+import { ipcHeader } from "../platform/ipc.ts";
 import { trackCandidate } from "../platform/children.ts";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -61,7 +62,7 @@ export function candidateTimeout(expected: Pending) {
 export async function checkReleaseRuntime(node: Pending["node"], nonce?: string) {
   checkPinnedNode(node);
   const probe = promisify(execFile)(node.exec_path, [path.join(CODE_ROOT, "dist/index.js"), "--self-test"], {
-    cwd: CODE_ROOT, timeout: nonce ? 25_000 : 10_000, env: { PATH: `${path.dirname(node.exec_path)}${path.delimiter}${platform.systemPath}`,
+    cwd: CODE_ROOT, timeout: platform.runtimePreflightTimeoutMs ?? (nonce ? 25_000 : 10_000), env: { ...platform.runtimeEnv?.(), PATH: `${path.dirname(node.exec_path)}${path.delimiter}${platform.systemPath}`,
       HOME: CODE_ROOT, JAXON_DAEMON_PREFLIGHT: "1", ...(nonce ? { JAXON_HANDOFF_ID: nonce,
         ...platform.handoffPreflightEnv?.() } : {}) },
   });
@@ -76,10 +77,15 @@ export async function checkCandidate(socketPath: string, expected: Pending) {
     const timer = setTimeout(() => socket.destroy(new Error("handoff probe timed out")), 3_000);
     let answer = "";
     socket.on("error", reject);
-    socket.once("connect", () => socket.write('{"type":"control","identity":"agent"}\n'));
-    socket.setEncoding("utf8").on("data", chunk => {
-      answer += chunk;
-      if (answer.length > 4096) socket.destroy(new Error("unexpected handoff probe reply"));
+    socket.once("connect", async () => {
+      try {
+        const header = await ipcHeader(socket, STATE, { type: "control", identity: "agent" });
+        socket.setEncoding("utf8").on("data", chunk => {
+          answer += chunk;
+          if (answer.length > 4096) socket.destroy(new Error("unexpected handoff probe reply"));
+        });
+        socket.write(JSON.stringify(header) + "\n");
+      } catch (error) { reject(error); socket.destroy(); }
     });
     socket.once("end", () => {
       try {

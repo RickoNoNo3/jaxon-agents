@@ -25,6 +25,7 @@ export function piEnvironment(agentDir: string, _home?: string, extra: Record<st
   const userHome = process.env.HOME || os.homedir();
   const shell = platform.piShellEnvironment(userHome);
   return {
+    ...platform.runtimeEnv?.(),
     PATH: shell.PATH,
     LANG: process.env.LANG ?? "C.UTF-8",
     TERM: "xterm-256color",
