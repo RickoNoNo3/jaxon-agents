@@ -23,13 +23,13 @@ function setWritable(dir: string, writable: boolean) {
 
 const shellEscape = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`;
 
-export function probePosixPty(root: string, command: string, args: string[], systemPath: string) {
+export function probePosixPty(root: string, command: string, args: string[], systemPath: string, extraEnv?: Record<string, string>) {
   const require = createRequire(path.join(root, "package.json"));
   if (!require.resolve(linux.ptyPackage).startsWith(path.join(root, "node_modules") + path.sep))
     throw new Error("PTY native binding is outside the staged release");
   const pty = require(linux.ptyPackage);
   return new Promise<void>((resolve, reject) => {
-    const terminal = pty.spawn(command, args, { cwd: root, env: { PATH: systemPath, TERM: "xterm" } });
+    const terminal = pty.spawn(command, args, { cwd: root, env: { ...extraEnv, PATH: systemPath, TERM: "xterm" } });
     const timer = setTimeout(() => {
       try { terminal.kill("SIGKILL"); } catch { /* already closed */ }
       reject(new Error("PTY preflight timed out"));
@@ -108,8 +108,8 @@ export const linux: Platform & Required<Pick<Platform, "processEnvironmentHas">>
       yield home;
     }
   },
-  async instanceLock(root, name, timeoutMs, { discardConnections, referenced = false }) {
-    const address = "\0jaxon-agents:" + createHash("sha256").update(`${root}:${name}`).digest("hex");
+  async instanceLock(root, name, timeoutMs, { discardConnections, referenced = false }, endpoint) {
+    const address = endpoint ?? "\0jaxon-agents:" + createHash("sha256").update(`${root}:${name}`).digest("hex");
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const server = discardConnections ? net.createServer(connection => connection.destroy()) : net.createServer();

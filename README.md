@@ -29,15 +29,13 @@ You watch the team move forward live in a local browser console while your lead 
 
 Cramming architecture, multi-file edits, and self-review into a single chat quickly derails the context—yet the moment you try splitting work across throwaway subtasks or extra terminals, state evaporates as soon as a task returns, a window closes, or you switch CLIs, leaving every role lumped onto one billing path with no visibility to step in mid-flight.
 
-When you need a crew that is still there days later after you close your laptop, or you launch a team in **Claude Code** on Monday and want to drive that exact same crew from **Codex** or **OpenCode** on Wednesday, one-shot subagents hit their limit—and **JaXon Agents** steps in: members stay resident in the background across terminal restarts and CLI switches; every role runs on its own model, credentials, and billing path (even switching sources live mid-session); and teammates coordinate on shared boards with `cue` nudges while you watch and step in anytime from the local Web Console. Already using `pi-subagents`? Keep it for quick throwaway subtasks and add JaXon for multi-day, cross-CLI teamwork—or switch straight over. Next up on the roadmap: native Windows support.
+When you need a crew that is still there days later after you close your laptop, or you launch a team in **Claude Code** on Monday and want to drive that exact same crew from **Codex** or **OpenCode** on Wednesday, one-shot subagents hit their limit—and **JaXon Agents** steps in: members stay resident in the background across terminal restarts and CLI switches; every role runs on its own model, credentials, and billing path (even switching sources live mid-session); and teammates coordinate on shared boards with `cue` nudges while you watch and step in anytime from the local Web Console. Already using `pi-subagents`? Keep it for quick throwaway subtasks and add JaXon for multi-day, cross-CLI teamwork—or switch straight over.
 
 ---
 
 <h2 id="quick-start">⚡ Quick Start</h2>
 
-> **Requirements:**
-> - **OS:** Linux (including Windows WSL2) or macOS (Apple Silicon/arm64 or Intel/x64), on an OS release from **2022 or later**.
-> - **Runtime:** **Node.js `>= 22.19.0`** (macOS uses **Xcode Command Line Tools** via `xcode-select --install` for its process-identity helper). *On Windows, run via WSL2 (**Roadmap**: native Windows support is in progress).*
+> **Requirements:** Linux, macOS (Apple Silicon/arm64 or Intel/x64), or native Windows x64, on an OS release from **2022 or later**, with **Node.js `>= 22.19.0`** including npm. macOS needs **Xcode Command Line Tools** (`xcode-select --install`). Windows needs NTFS, Windows PowerShell, .NET Framework 4, Git and the built-in `tar.exe`; enable Developer Mode or grant the file symbolic-link privilege so sessions can share credentials.
 
 ### 1. Build & Start the Background Daemon
 
@@ -50,6 +48,10 @@ cd jaxon-agents
 `./init.sh` checks Node.js, installs dependencies (`npm ci --include=dev`), atomically builds `dist/`, starts the singleton background daemon (seeding the unconfigured built-in `JaXon` preset), and **prints the local Web Console URL** to your terminal (starting from `http://127.0.0.1:7391` and choosing the first available loopback port; it prints the URL without auto-opening a browser).
 
 On macOS, either `./init.sh` or `node scripts/init.mjs` performs the same ordinary `npm ci`, build, and daemon startup—no platform override is needed. Application data lives under `~/Library/Application Support/jaxon-agents`, and short IPC sockets under `~/Library/Caches/jaxon-agents/r`.
+
+On Windows, use `node scripts/init.mjs` or `.\init.cmd` in PowerShell. The script installs dependencies, builds and starts the source daemon, then prints its local console URL. Source mode stores data in the checkout; the npm-installed launcher defaults to `%LOCALAPPDATA%\jaxon-agents` (overridable with `JAXON_HOME`) and uses authenticated named pipes for IPC. A standalone clone on Windows keeps Git metadata local to that operating system.
+
+Windows data files inherit access from their containing directory. Release publication uses an atomic directory rename; the Windows adapter does not apply custom ACLs or recursively make releases read-only. A small process helper provides creation-time identity and termination of the same process handle for reliable restart and orphan cleanup.
 
 Open that printed URL in your browser to inspect the console. *(On a remote Linux host, forward the printed port via `ssh -L 7391:127.0.0.1:7391 user@example-host`.)*
 

@@ -136,7 +136,7 @@ export async function healthCheckProvider(
     platform.createPrivateDirectory(agentDir);
     platform.createPrivateDirectory(home);
     platform.createPrivateDirectory(cwd);
-    fs.symlinkSync(path.resolve(authFile), path.join(agentDir, "auth.json"));
+    (platform.createCredentialLink ?? fs.symlinkSync)(path.resolve(authFile), path.join(agentDir, "auth.json"));
     const run = await runPi(
       [...piExec(), "auth", "check", "--provider", provider, "--json"],
       agentDir,

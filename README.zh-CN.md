@@ -29,15 +29,13 @@
 
 把大活塞进单个对话，上下文很快就会在“写方案、改代码、自己审自己”之间失焦；可一旦想把活拆出去，临时派出的子任务用完即散，关掉终端或换个 CLI 现场就断了，所有消耗还混在同一本账单里，既没法按职责分流订阅与 API，也看不见后台交接、没法半路插手。
 
-当你手头的活需要一支合上电脑隔天回来还能接着跑的团队，或者周一在 **Claude Code** 里拉起班子、周三切到 **Codex** 或 **OpenCode** 还要继续带同一班人马时，一次性子任务就够不着了——这正是 **JaXon Agents** 接手的地方：所有成员与进度常驻后台，跨天、关终端、换主控 CLI 都不会断；每个角色各走独立的模型、凭据与账单路径（还能在会话中途原地换源）；成员之间靠共享看板与 `cue` 交接，你在本地控制台全程看得见、随时能插手。已经在用 `pi-subagents`？随手即焚的小活可以留着它，跨天、跨 CLI 的团队仗加上 JaXon——或者直接换过来。下一步（Roadmap）：原生 Windows 支持。
+当你手头的活需要一支合上电脑隔天回来还能接着跑的团队，或者周一在 **Claude Code** 里拉起班子、周三切到 **Codex** 或 **OpenCode** 还要继续带同一班人马时，一次性子任务就够不着了——这正是 **JaXon Agents** 接手的地方：所有成员与进度常驻后台，跨天、关终端、换主控 CLI 都不会断；每个角色各走独立的模型、凭据与账单路径（还能在会话中途原地换源）；成员之间靠共享看板与 `cue` 交接，你在本地控制台全程看得见、随时能插手。已经在用 `pi-subagents`？随手即焚的小活可以留着它，跨天、跨 CLI 的团队仗加上 JaXon——或者直接换过来。
 
 ---
 
 <h2 id="quick-start">⚡ 立即试用（Quick Start）</h2>
 
-> **环境要求**：
-> - **支持系统**：Linux（含 Windows WSL2）或 macOS（Apple Silicon/arm64、Intel/x64），系统为 **2022 年及之后发布的版本**。
-> - **运行时与工具**：**Node.js `>= 22.19.0`**（macOS 进程身份助手配合 **Xcode Command Line Tools**：`xcode-select --install` 使用）。*Windows 环境当前通过 WSL2 运行（**Roadmap**：原生 Windows 支持正在推进中）。*
+> **环境要求**：Linux、macOS（Apple Silicon/arm64、Intel/x64）或原生 Windows x64，系统须为 **2022 年及之后发布的版本**，另需含 npm 的 **Node.js `>= 22.19.0`**。macOS 依赖 **Xcode Command Line Tools**（`xcode-select --install`）。Windows 需要 NTFS、Windows PowerShell、.NET Framework 4、Git 和系统自带的 `tar.exe`；启用开发者模式或授予文件符号链接权限，以便会话共享凭据。
 
 ### 1. 构建并启动后台常驻守护进程
 
@@ -50,6 +48,10 @@ cd jaxon-agents
 `./init.sh` 会校验 Node.js 版本、安装依赖（`npm ci --include=dev`）、原子编译 `dist/`、拉起全机唯一的后台守护进程（首次启动生成未绑定模型的内置系统预设 `JaXon`），并在终端**打印本地 Web 控制台 URL**（默认从 `http://127.0.0.1:7391` 起自动选取可用环回端口；脚本仅打印 URL，不会自动弹出浏览器）。
 
 macOS 下运行 `./init.sh` 或 `node scripts/init.mjs` 都会走普通的 `npm ci`、构建和守护进程启动流程，无需额外平台绕过参数。应用数据位于 `~/Library/Application Support/jaxon-agents`，较短的 IPC Socket 位于 `~/Library/Caches/jaxon-agents/r`。
+
+Windows 下在 PowerShell 中执行 `node scripts/init.mjs` 或 `.\init.cmd`，即可安装依赖、构建并启动源码守护进程，然后获取本地控制台 URL。源码模式的数据位于仓库目录；通过 npm 安装的启动器默认将数据保存在 `%LOCALAPPDATA%\jaxon-agents`（可用 `JAXON_HOME` 指定），进程间通信使用经过认证的命名管道。在 Windows 上独立克隆仓库，可确保 Git 元数据中的路径属于当前操作系统。
+
+Windows 数据文件继承所在目录的访问权限，发布版本通过原子目录重命名完成；Windows 适配器使用系统默认权限，不设置自定义访问控制列表（ACL），也不递归锁定发布目录。轻量进程助手提供创建时间识别和同一句柄终止，用于可靠重启与孤儿进程清理。
 
 复制终端打印的 URL 到浏览器即可查看控制台。*（若在远程 Linux 主机运行，可通过 `ssh -L 7391:127.0.0.1:7391 user@example-host` 转发对应端口。）*
 

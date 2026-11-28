@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
+import { ipcProof } from "../platform/ipc.ts";
 import { forgetSelfOnExit, registeredChildren } from "../platform/children.ts";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -30,6 +31,8 @@ interface ConnectionHeader extends MemberCredentials {
   fingerprint?: string;
   identity?: string;
   relay_protocol?: number;
+  ipc_token?: string;
+  nonce?: string;
   offer?: { node?: string };
 }
 
@@ -289,11 +292,23 @@ export async function main() {
       }
     };
 
+    const ipcToken = platform.issueIpcToken?.(STATE);
     socketServer = platform.createIpcServer((socket) => {
       connections.add(socket);
       socket.once("close", () => connections.delete(socket));
       socket.on("error", () => {});
+      if (ipcToken !== undefined) socket.setTimeout(5_000, () => socket.destroy());
       void readHeader(socket).then(async (header) => {
+        if (ipcToken !== undefined && header?.type === "ipc_challenge") {
+          const proof = ipcProof(ipcToken, header.nonce);
+          if (!proof) { socket.destroy(); return; }
+          socket.write(JSON.stringify({ proof }) + "\n");
+          const response = readHeader(socket);
+          socket.resume();
+          header = await response;
+        }
+        if (ipcToken !== undefined && !platform.verifyIpcToken?.(ipcToken, header?.ipc_token)) { socket.destroy(); return; }
+        if (ipcToken !== undefined) socket.setTimeout(0);
         if (RELEASE && !startupComplete) {
           socket.end(JSON.stringify({ type: "handoff_pending", retry_after_ms: 500 }) + "\n");
           return;

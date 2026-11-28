@@ -5,7 +5,8 @@ import { Type } from "typebox";
 import { sessionSwitchValues } from "./session-switch.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { computeFingerprint } from "../daemon/fingerprint.ts";
-import { RELEASE } from "../root.ts";
+import { ipcHeader } from "../platform/ipc.ts";
+import { RELEASE, STATE } from "../root.ts";
 
 // Old daemons only check client fingerprints on MCP connections.
 function probeDaemonFingerprint(): string | undefined {
@@ -16,7 +17,10 @@ function probeDaemonFingerprint(): string | undefined {
     if (!fingerprint) return;
     const socket = platform.connectIpc(socketPath);
     const timeout = setTimeout(() => socket.destroy(), 1_000).unref();
-    socket.once("connect", () => socket.end(JSON.stringify({ type: "mcp", fingerprint }) + "\n"));
+    socket.once("connect", async () => {
+      try { socket.end(JSON.stringify(await ipcHeader(socket, STATE, { type: "mcp", fingerprint })) + "\n"); }
+      catch { socket.destroy(); }
+    });
     socket.once("error", () => socket.destroy());
     socket.once("close", () => clearTimeout(timeout));
     return fingerprint;
@@ -33,12 +37,15 @@ async function operation(op: string, params: Record<string, unknown>, fingerprin
     const id = randomUUID();
     const timer = setTimeout(() => { socket.destroy(); reject(new Error("DAEMON_CONTROL_TIMEOUT")); }, 65_000);
     let buffer = "";
-    socket.on("connect", () => {
-      socket.write(JSON.stringify({ type: "control", identity: "jaxon", fingerprint }) + "\n");
-      socket.write(JSON.stringify({ id, op, params }) + "\n");
+    socket.on("connect", async () => {
+      try {
+        const header = await ipcHeader(socket, STATE, { type: "control", identity: "jaxon", fingerprint });
+        socket.on("data", onData);
+        socket.write(JSON.stringify(header) + "\n" + JSON.stringify({ id, op, params }) + "\n");
+      } catch (error) { clearTimeout(timer); socket.destroy(); reject(error); }
     });
     socket.setEncoding("utf8");
-    socket.on("data", (chunk: string) => {
+    const onData = (chunk: string) => {
       buffer += chunk;
       const end = buffer.indexOf("\n");
       if (end < 0) return;
@@ -49,7 +56,7 @@ async function operation(op: string, params: Record<string, unknown>, fingerprin
         if (response.error) reject(new Error(`${response.error.code}: ${response.error.message}`));
         else resolve(response.result);
       } catch (e) { reject(e); }
-    });
+    };
     socket.on("error", (e) => { clearTimeout(timer); reject(e); });
     socket.on("end", () => { clearTimeout(timer); reject(new Error("DAEMON_CONTROL_DISCONNECTED")); });
   });

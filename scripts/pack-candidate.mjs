@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { platform } from "../src/platform/index.ts";
+import { npmInvocation } from "../src/platform/commands.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -63,7 +64,7 @@ function walk(base, prefix) {
 function exportTree(dir, flags, commit) {
   if (!flags.has("--worktree")) {
     const archive = path.join(dir, ".git-export.tar");
-    run("git", ["archive", "--format=tar", `--output=${archive}`, commit], checkout, false, gitEnv);
+    run("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar", `--output=${archive}`, commit], checkout, false, gitEnv);
     run(platform.tarCommand, ["-xf", archive], dir);
     fs.unlinkSync(archive);
     return;
@@ -130,10 +131,10 @@ function pack() {
   const manifest = json(manifestFile);
   const version = validateVersions(manifest, JSON.parse(lock));
   const upgrade = sourceUpgrade(manifest);
-  run(platform.npmCommand, ["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"], dir);
+  run(...npmInvocation(["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"]), dir);
   // The source build keeps its local timestamp/ID semantics. Normalize only
   // exported package bytes, before creating the publication manifest.
-  run(platform.npmCommand, ["run", "build"], dir);
+  run(...npmInvocation(["run", "build"]), dir);
   const stampPath = path.join(dir, "dist/BUILD_INFO.json");
   const { content_hash } = json(stampPath);
   writeJson(stampPath, { build_id: `pkg-${content_hash.slice(0, 16)}`, built_at: builtAt, content_hash });
@@ -154,9 +155,9 @@ function pack() {
   const integrityFile = "dist/PACKAGE_MANIFEST.json";
   writeJson(path.join(dir, integrityFile), Object.fromEntries(names.map((name) => [name, digest(fs.readFileSync(path.join(dir, name)))])));
   const expected = [...names, integrityFile].sort();
-  const packed = JSON.parse(run(platform.npmCommand, ["pack", "--ignore-scripts", "--json", "--pack-destination", dir], dir, true).toString())[0];
+  const packed = JSON.parse(run(...npmInvocation(["pack", "--ignore-scripts", "--json", "--pack-destination", dir]), dir, true).toString())[0];
   const tarball = path.join(dir, path.basename(packed.filename));
-  const listing = run(platform.tarCommand, ["-tzf", tarball], dir, true).toString().trimEnd().split("\n").sort();
+  const listing = run(platform.tarCommand, ["-tzf", tarball], dir, true).toString().trimEnd().split(/\r?\n/).sort();
   if (JSON.stringify(listing) !== JSON.stringify(expected.map((name) => `package/${name}`)))
     throw new Error("Tarball does not match candidate manifest");
   const bytes = fs.readFileSync(tarball);
