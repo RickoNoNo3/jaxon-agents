@@ -85,6 +85,68 @@ jobs:
               ForEach-Object { Write-Output "--- $($_.Name) ---"; Get-Content -LiteralPath $_.FullName -Tail 80 }
           }
 
+  windows-xp-diagnostic:
+    if: github.ref == 'refs/heads/feature/xplat-x2'
+    name: Windows XP1/pin diagnostic / Node ${{ matrix.node }}
+    runs-on: windows-latest
+    continue-on-error: true # platform-verify is the strict gate.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.x', '24.x']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-candidate
+          path: ${{ runner.temp }}/xp-candidate
+          run-id: 46148480267
+          github-token: ${{ github.token }}
+      - name: Diagnose the fixed candidate without changing the XP gate
+        shell: pwsh
+        env:
+          CANDIDATE: ${{ runner.temp }}/xp-candidate/jaxon-agents-0.3.0.tgz
+          CANDIDATE_SHA256: e2086177112a859a8fe75d1542dc5634522cf8cd68760c73ce60411f0b74bb00
+          XP_DIAGNOSTIC: ${{ runner.temp }}/xp-diagnostic
+        run: |
+          New-Item -ItemType Directory -Path $env:XP_DIAGNOSTIC | Out-Null
+          $cliArgs = @("--tgz=$env:CANDIDATE", "--sha256=$env:CANDIDATE_SHA256", '--prefetch=yes', '--strict=yes')
+          $nodeRoot = node -p 'require("node:path").dirname(require("node:path").dirname(process.execPath))'
+          if (Test-Path -LiteralPath (Join-Path $nodeRoot 'include/node/node.h')) {
+            $cliArgs += "--nodedir=$nodeRoot"
+          }
+          $lines = & node .github/platform-probes/probe-x2-diagnostic.mjs @cliArgs
+          $resultCode = $LASTEXITCODE
+          foreach ($line in $lines) {
+            if ($line -match '^XP_PROBE_RESULT=(.+[\\/]result\.json)$') {
+              Copy-Item -LiteralPath $Matches[1] -Destination (Join-Path $env:XP_DIAGNOSTIC 'result.json')
+            } elseif ($line -match '^XP_DIAGNOSTIC_RESULT=(.+[\\/]diagnostic\.json)$') {
+              Copy-Item -LiteralPath $Matches[1] -Destination (Join-Path $env:XP_DIAGNOSTIC 'diagnostic.json')
+            }
+          }
+          foreach ($name in 'result.json','diagnostic.json') {
+            if (!(Test-Path -LiteralPath (Join-Path $env:XP_DIAGNOSTIC $name))) { throw "Missing diagnosis output: $name" }
+          }
+          exit $resultCode
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: xp-diagnostic-windows-${{ matrix.node }}
+          path: |
+            ${{ runner.temp }}/xp-diagnostic/result.json
+            ${{ runner.temp }}/xp-diagnostic/diagnostic.json
+          retention-days: 7
+          if-no-files-found: warn
+
   platform-fixtures:
     if: github.ref == 'refs/heads/feature/xplat-x2'
     runs-on: ubuntu-latest
