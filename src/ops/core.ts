@@ -431,7 +431,14 @@ export class OperationsCore {
       if (typeof ref?.file === "string" && ref.file)
         out.push({ object: fileObject(meta.workspace ?? "/", ref.file), ...(typeof ref.sha256 === "string" ? { version: ref.sha256 } : {}) });
       else if (typeof ref?.board === "string" && ref.board) {
-        const [owner, version] = String(ref.board).split("@");
+        const [owner, explicit] = String(ref.board).split("@");
+        // §22.9.4: an explicit version wins; otherwise the version at dispatch time is recorded.
+        let current: unknown;
+        if (!explicit && meta.station) {
+          try { current = this.boards.own(stationRef(meta.station), owner!)?.version; }
+          catch { /* an unknown board is a reference problem, not a continuity one */ }
+        }
+        const version = explicit ?? (typeof current === "number" && current > 0 ? String(current) : undefined);
         out.push({ object: boardObject(owner!), ...(version ? { version } : {}) });
       } else if (typeof ref?.session === "string" && ref.session)
         out.push({ object: sessionObject(ref.session), ...(typeof ref.leaf === "string" ? { version: ref.leaf } : {}) });
@@ -644,7 +651,8 @@ export class OperationsCore {
       case "session_duplicate": {
         const sourceSession = this.supervisor.sessions.get(p.source);
         if (sourceSession) {
-          const facts = this.supervisor.factsOf(sourceSession);
+          // §22.11.7: judge the bytes that are actually copied, so an earlier at_leaf can pass.
+          const facts = this.supervisor.forkFacts(sourceSession, p.at_leaf);
           const fork = evaluateContinuity({ tier: this.supervisor.sessionTier(sourceSession.meta.agent), facts });
           const exhausted = fork.signals.find((signal) => signal.code === "exhausted");
           if (exhausted)
