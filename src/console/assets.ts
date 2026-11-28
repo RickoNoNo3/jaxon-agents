@@ -908,6 +908,42 @@ for (const input of document.querySelectorAll('form[data-op="session_send"] text
   });
 }
 
+for (const form of document.querySelectorAll('form[data-kind="agent-source-apply"]')) {
+  const panel = form.closest("#agent-sessions");
+  const selectAll = panel?.querySelector("[data-source-select-all]");
+  const boxes = [...(panel?.querySelectorAll('input[name="apply_to_sessions"]') ?? [])];
+  const sync = () => {
+    if (!selectAll) return;
+    const selected = boxes.filter(box => box.checked).length;
+    selectAll.checked = boxes.length > 0 && selected === boxes.length;
+    selectAll.indeterminate = selected > 0 && selected < boxes.length;
+  };
+  selectAll?.addEventListener("change", () => { for (const box of boxes) box.checked = selectAll.checked; sync(); });
+  for (const box of boxes) box.addEventListener("change", sync);
+  sync();
+}
+
+function showSourceApplyResults(form, result) {
+  const panel = form.closest("#agent-sessions");
+  const change = result?.switch;
+  if (!panel || !change) return;
+  for (const cell of panel.querySelectorAll("[data-source-result]")) cell.replaceChildren();
+  for (const outcome of change.results ?? []) {
+    const cell = panel.querySelector('[data-source-result="' + outcome.session_id + '"]');
+    if (!cell) continue;
+    const detail = [outcome.path, outcome.reason, outcome.error_code].filter(Boolean).join(" · ");
+    const state = el("span", {className: "badge " + outcome.state, text: outcome.state});
+    cell.classList.toggle("warning", outcome.state === "rejected");
+    cell.replaceChildren(state, document.createTextNode(detail ? " " + detail : ""));
+    if (outcome.console_url) {
+      const link = el("a", {text: "Open Connections", attrs: {href: outcome.console_url}});
+      cell.append(document.createTextNode(" · "), link);
+    }
+  }
+  const counts = Object.entries(change.summary ?? {}).filter(([, count]) => count).map(([state, count]) => count + " " + state).join(" · ");
+  toast("Source " + change.target.preset_revision + ": " + (counts || "no sessions selected") + (change.truncated ? " · additional results omitted" : ""), (change.summary?.rejected ?? 0) > 0);
+}
+
 document.addEventListener("submit", async event => {
   const form = event.target.closest("form[data-op]");
   if (!form) return;
@@ -922,12 +958,21 @@ document.addEventListener("submit", async event => {
     if (mappings.length) params.agent_map = Object.fromEntries(mappings);
     else delete params.agent_map;
   }
+  if (form.dataset.kind === "agent-source-apply") {
+    if (params.apply_scope === "selected") {
+      const selected = [...(form.closest("#agent-sessions")?.querySelectorAll('input[name="apply_to_sessions"]:checked') ?? [])].map(input => input.value);
+      if (!selected.length) { toast("Select at least one session on this page.", true); return; }
+      params.apply_to_sessions = selected;
+    } else params.apply_to_sessions = "all";
+    delete params.apply_scope;
+  }
   buttons.forEach(b => { b.disabled = true; });
   if (operation === "mcp_auth_set" || form.dataset.kind === "flow-response") {
     for (const el of form.elements) if (el.name === "answer" || el.name === "content" || el.name === "json") el.value = "";
   }
   try {
     const result = await api(operation, params);
+    if (form.dataset.kind === "agent-source-apply") { showSourceApplyResults(form, result); return; }
     if (operation === "connection_create" || operation === "connection_relogin") {
       const id = resultValue(result, "flow_id");
       if (id) {
