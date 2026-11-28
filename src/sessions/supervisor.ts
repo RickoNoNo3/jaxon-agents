@@ -1311,7 +1311,7 @@ export class SessionSupervisor {
       if (ev.type === "ready") {
         s.ready = true;
         m.pids = [...new Set([...(m.pids ?? []), ev.pid])];
-      } else if (ev.type === "source_switched" || ev.type === "source_reconciled") {
+      } else if ((ev.type === "source_switched" || ev.type === "source_reconciled") && ev.result !== "recorded") {
         // The bridge confirms the live model; the record already holds the target source.
         if (m.source) {
           m.source.confirmed = true;
@@ -1538,7 +1538,9 @@ export class SessionSupervisor {
     }
     s.set({ source: { ...target, confirmed: false,
       switch: { state: "recorded", target, from, path: "recorded", since: Date.now() } } });
-    this.emitSessionEvent(s, "source_switched", { from: sourceFields(from), to: sourceFields(target), path: "recorded", result: "recorded" });
+    // A recorded switch is unconfirmed until the bridge reports it on the next wake.
+    this.emitSessionEvent(s, "source_switched", { from: sourceFields(from), to: sourceFields(target), path: "recorded",
+      result: "recorded", model_change_id: null });
     return this.outcome(s, { state: "recorded", path: "recorded" });
   }
 
