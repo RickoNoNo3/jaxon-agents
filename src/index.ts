@@ -9,6 +9,7 @@ import { consoleInfoFrom, consoleUrl, type ConsoleInfo } from "./console/console
 import { readCurrent } from "./launcher.ts";
 import { acquireLease, storeLock } from "./release/store.ts";
 import { upgradeCli } from "./release/cli.ts";
+import { CLI_HELP, CONSOLE_HELP, isHelp } from "./cli-help.ts";
 
 type JsonRpcId = string | number | null;
 type QueueEntry = { raw: string; message: any };
@@ -244,7 +245,9 @@ function runVersion(json: boolean) {
 
 try {
   const command = process.argv[2];
-  if (PREFLIGHT || (RELEASE && process.env.JAXON_DAEMON_PREFLIGHT === "1" && command === "--self-test" && process.argv.length === 3)) {
+  if (isHelp(process.argv.slice(2))) process.stdout.write(CLI_HELP);
+  else if (command === "console" && isHelp(process.argv.slice(3))) process.stdout.write(CONSOLE_HELP);
+  else if (PREFLIGHT || (RELEASE && process.env.JAXON_DAEMON_PREFLIGHT === "1" && command === "--self-test" && process.argv.length === 3)) {
     const { preflight } = await import("./daemon/preflight.ts");
     await preflight();
   } else {
@@ -265,7 +268,7 @@ try {
     } else if (command === "console" && process.argv.slice(3).every((arg) => ["--json", "--open", "--no-open"].includes(arg))) await runConsole(process.argv.slice(3));
     else if (command === "status" && process.argv.length === 3) await runStatus();
     else {
-      process.stderr.write("Usage: jaxon-agents [console|status|--version|upgrade]\n");
+      process.stderr.write(CLI_HELP);
       process.exitCode = 1;
     }
   }

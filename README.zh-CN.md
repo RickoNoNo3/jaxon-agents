@@ -72,7 +72,7 @@
 
 <h2 id="quick-start">⚡ 立即试用（Quick Start）</h2>
 
-> **环境要求**：Linux（或 Windows WSL2），**Node.js `>= 22.19.0`**。
+> **环境要求**：Linux（含 Windows WSL2）或 macOS（Apple Silicon/arm64、Intel/x64），系统须为 **2022 年及之后发布的版本**，不支持 2021 年及更早的系统版本；另需 **Node.js `>= 22.19.0`**。macOS 的进程身份助手还依赖 **Xcode Command Line Tools**（`xcode-select --install`）。暂不支持 Windows 原生环境，请使用 WSL2。
 
 ### 1. 构建并启动后台常驻守护进程
 
@@ -83,6 +83,8 @@ cd jaxon-agents
 ```
 
 `./init.sh` 会校验 Node.js 版本、安装依赖（`npm ci --include=dev`）、原子编译 `dist/`、拉起全机唯一的后台守护进程（首次启动生成未绑定模型的内置系统预设 `JaXon`），并在终端**打印本地 Web 控制台 URL**（默认从 `http://127.0.0.1:7391` 起自动选取可用环回端口；脚本仅打印 URL，不会自动弹出浏览器）。
+
+macOS 下运行 `./init.sh` 或 `node scripts/init.mjs` 都会走普通的 `npm ci`、构建和守护进程启动流程，无需额外平台绕过参数。应用数据位于 `~/Library/Application Support/jaxon-agents`，较短的 IPC Socket 位于 `~/Library/Caches/jaxon-agents/r`。
 
 复制终端打印的 URL 到浏览器即可查看控制台。*（若在远程 Linux 主机运行，可通过 `ssh -L 7391:127.0.0.1:7391 user@example-host` 转发对应端口。）*
 
@@ -178,8 +180,12 @@ tool_timeout_sec = 1800
 | **Station 与看板** | 9 | `station_search` · `station_get` · `station_create` · `station_duplicate`（复制配置、角色映射与可选看板）· `station_update` · `station_delete` · `board_read` · `board_write` · `board_clear` |
 
 ```bash
-node dist/index.js console   # 确保后台守护进程运行，并在终端打印 Web 控制台 URL
-node dist/index.js status    # 以 JSON 打印守护进程状态、代码指纹与活跃会话统计
-npm run typecheck            # 仅运行 TypeScript 类型检查（不改动 dist/，不触发重启）
-npm run build                # 原子编译 src/ -> dist/（守护进程在静默窗口自动原地热升级）
+node dist/index.js --help          # 查看可用命令，退出码为 0
+node dist/index.js console --help  # 说明 --json、--open 与 --no-open
+node dist/index.js console         # 确保后台守护进程运行，并在终端打印 Web 控制台 URL
+node dist/index.js status          # 以 JSON 打印守护进程状态、代码指纹与活跃会话统计
+npm run typecheck                  # 仅运行 TypeScript 类型检查（不改动 dist/，不触发重启）
+npm run build                      # 原子编译 src/ -> dist/（守护进程在静默窗口自动原地热升级）
 ```
+
+不知道下一步该执行什么时，先运行 `node dist/index.js --help`（全局 npm 安装则运行 `jaxon-agents --help`）。
