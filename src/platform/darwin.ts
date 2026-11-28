@@ -159,7 +159,12 @@ export const darwin: Platform = {
     const deadline = Date.now() + timeoutMs;
     const listen = async () => {
       const server = discardConnections ? net.createServer(wire => wire.destroy()) : net.createServer();
-      await linux.listenIpc(server, socket);
+      try { await linux.listenIpc(server, socket); }
+      catch (error) {
+        // Darwin can report a concurrent Unix socket bind as EEXIST.
+        if (code(error) === "EEXIST") (error as NodeJS.ErrnoException).code = "EADDRINUSE";
+        throw error;
+      }
       if (!referenced) server.unref();
       return server;
     };

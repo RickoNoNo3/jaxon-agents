@@ -105,3 +105,13 @@ jobs:
           mkdir "$JAXON_PLATFORM_SANDBOX/source"
           git archive HEAD | tar -xf - -C "$JAXON_PLATFORM_SANDBOX/source"
           node "$JAXON_PLATFORM_SANDBOX/source/scripts/init.mjs"
+      - name: Show bootstrap diagnostics
+        if: failure() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          for log in "$JAXON_HOME"/runtime/logs/install-*.log "$JAXON_HOME"/state/logs/daemon.log "$JAXON_PLATFORM_SANDBOX"/source/state/logs/daemon.log; do
+            if [ -f "$log" ]; then
+              printf '\n--- %s ---\n' "$log"
+              tail -n 100 "$log"
+            fi
+          done
