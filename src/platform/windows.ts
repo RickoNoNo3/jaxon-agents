@@ -17,6 +17,7 @@ const errorCode = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 const encoded = (script: string) => Buffer.from(script, "utf16le").toString("base64");
 const psQuote = (arg: string) => "'" + arg.replaceAll("'", "''") + "'";
 const samePath = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+const deleting = new Set<string>();
 
 function runtimeEnv(): Record<string, string> {
   return Object.fromEntries(["SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
@@ -197,10 +198,16 @@ export const windows: Platform = {
   publishSealedRelease(incoming, final) {
     fs.renameSync(incoming, final);
   },
-  removeCollectedDirectory(dir) {
+  removeCollectedDirectory(dir, collected) {
+    if (deleting.has(dir)) return;
     try {
       if (!fs.existsSync(dir)) return;
-      fs.rmSync(dir, { recursive: true, force: true });
+      // Isolate unleased data under the store lock; deletion must not block IPC.
+      fs.renameSync(dir, collected);
+      deleting.add(collected);
+      void fs.promises.rm(collected, { recursive: true, force: true })
+        .catch(error => console.warn("Release GC deferred until files are no longer in use:", collected, error.code))
+        .finally(() => deleting.delete(collected));
     } catch (error) {
       if (!["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"].includes(errorCode(error) ?? "")) throw error;
       console.warn("Release GC deferred until files are no longer in use:", dir);

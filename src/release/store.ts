@@ -121,7 +121,10 @@ export function collect(root: string, keep: Iterable<string>) {
 }
 
 function removeCollectedDirectory(dir: string) {
-  if (platform.removeCollectedDirectory) { platform.removeCollectedDirectory(dir); return; }
+  if (platform.removeCollectedDirectory) {
+    platform.removeCollectedDirectory(dir, path.join(path.dirname(dir), `${unpublishedReleasePrefix}${randomUUID()}`));
+    return;
+  }
   platform.unsealReadOnly(dir);
   fs.rmSync(dir, { recursive: true, force: true });
 }

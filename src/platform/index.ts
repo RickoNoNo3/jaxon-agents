@@ -53,7 +53,7 @@ export interface Platform {
   issueIpcToken?(state: string): string;
   readIpcToken?(state: string): string;
   verifyIpcToken?(token: string, actual: unknown): boolean;
-  removeCollectedDirectory?(dir: string): void;
+  removeCollectedDirectory?(dir: string, collected: string): void;
   samePath?(left: string, right: string): boolean;
   createCredentialLink?(source: string, destination: string): void;
   createDirectoryLink?(source: string, destination: string): void;
