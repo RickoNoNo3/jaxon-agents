@@ -50,12 +50,12 @@ Single-agent sessions drown in context noise, while most multi-agent frameworks 
 - **Switch Master Clients Anytime**: A local background **Daemon** *(resident background service)* hosts your team **Station** over **MCP**, so you can use **Claude Code**, **Codex**, or **OpenCode** as Master and switch clients mid-project.
 - **Persistent Sessions & Shared Boards**: Closing your terminal never wipes the team—idle member sessions and shared boards persist on disk, ready to resume or rotate to a fresh session whenever context gets crowded.
 
-### 3. Real Teamwork Takes Different Minds, Not Three Hats on One Brain
+### 3. Real Teamwork Takes Different Minds, Not Three Hats on One Brain — Freely Configure Each Role's Model, Prompt, Tools, Skills & Memory to Grow Freely
 
 > **Real teamwork takes different minds, not three hats on the same brain**: collective intelligence never comes from pinning different job titles onto one identical setup, but from giving every role room to grow with different knowledge, fitting tools, and independent judgment. JaXon opens the full "Model — Prompt — Tools — Skills — Memory" chain for recursive self-improvement (RSI) on every sub-agent.
 
 - **Heterogeneous Model Freedom**: Bind each role in the same Station to its best-fit model—freely mixing **subscription OAuth** *(Anthropic, OpenAI, Codex)*, **built-in APIs** *(Claude, GPT, Gemini, OpenRouter, DeepSeek, xAI, Groq, etc.)*, **compatible custom gateways**, and **zero-auth local `127.0.0.1` models** *(Ollama / vLLM)* with daemon-isolated credentials.
-- **Independent Role Evolution (RSI)**: Each role independently evolves its own versioned instructions, tool permissions (e.g., locking reviewers to read-only), external MCP servers, skill packages, and long-lived board memory across iterations.
+- **Full-Stack Role Configuration & Free Growth (RSI)**: Freely configure each role's model, prompt instructions, tool boundaries (e.g., locking reviewers to read-only), external MCP servers, and skill packages; across iterations, each role grows freely by accumulating versioned instructions, skills, and long-lived board memory.
 
 ---
 

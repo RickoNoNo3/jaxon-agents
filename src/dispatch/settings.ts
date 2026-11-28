@@ -6,6 +6,7 @@ import { platform } from "../platform/index.ts";
 import { atomic, json } from "../stations/station-store.ts";
 
 export type DispatchGate = "enforce" | "advisory" | "off";
+const DEFAULT_GATE: DispatchGate = "advisory";
 const configFile = path.join(DATA_ROOT, "config.json");
 export const dispatchDirectory = path.join(STATE, "dispatch");
 const policyLog = path.join(dispatchDirectory, "policy.jsonl");
@@ -22,6 +23,7 @@ function readConfig() {
 }
 
 function mode(value: unknown): DispatchGate {
+  if (value === undefined) return DEFAULT_GATE;
   return value === "advisory" || value === "off" ? value : "enforce";
 }
 
@@ -30,8 +32,8 @@ function lastObservedGate(): DispatchGate {
     const rows = fs.readFileSync(policyLog, "utf8").trimEnd().split("\n");
     const last = rows.at(-1);
     if (last) return mode(JSON.parse(last).gate);
-  } catch { /* No prior policy record, or an unreadable tail: fail closed to enforce. */ }
-  return "enforce";
+  } catch { /* No usable prior policy record. */ }
+  return DEFAULT_GATE;
 }
 
 // Initial reads are observations, not policy changes. Resume from the last recorded
