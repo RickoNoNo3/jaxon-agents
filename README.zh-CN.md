@@ -1,9 +1,15 @@
 <div align="center">
   <img src="assets/jaxon-logo.svg" width="80" height="80" alt="JaXon Agents Logo" />
   <h1>JaXon Agents</h1>
-  <p><strong>拒绝 DAG / DSL 死流水线——让你的编码 CLI 坐镇主控，统领常驻多模型团队现场研判、灵活协同。</strong></p>
   <p>
-    🌐 <a href="./README.md">English Version (<code>README.md</code>)</a> · <strong>简体中文（当前）</strong> · 🧭 <a href="#core-principles"><strong>核心理念</strong></a> · 🎯 <a href="#three-scenarios"><strong>三大场景</strong></a> · ⚡ <a href="#quick-start"><strong>立即试用</strong></a> · 📦 <a href="./examples/"><strong>实战示例</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
+    <strong>让你的 AI 编码 CLI 带领一支常驻多模型小团队——拒绝预画死流程图（无 DAG / 无 DSL），看板留痕、现场研判。</strong><br/>
+    <sub><strong>Your AI coding CLI leads a persistent multi-model team on shared boards—with no pre-drawn workflow graph (no DAG / no DSL).</strong></sub>
+  </p>
+  <p>
+    🌐 <a href="./README.md"><strong>English (<code>README.md</code>)</strong></a> · <strong>简体中文（当前）</strong>
+  </p>
+  <p>
+    🧭 <a href="#core-principles"><strong>核心理念</strong></a> · 🎯 <a href="#three-scenarios"><strong>三大场景</strong></a> · ⚡ <a href="#quick-start"><strong>立即试用</strong></a> · 📦 <a href="./examples/"><strong>实战示例</strong></a> · 🤖 <a href="./README.agent.md"><strong>主控 Agent 技术手册 (<code>README.agent.md</code>)</strong></a>
   </p>
 </div>
 
@@ -11,67 +17,79 @@
   <img src="docs/assets/jaxon-demo.gif" width="100%" alt="示意动画：以角色为主导的 JaXon 协作站流转——规划、编码（含中途灵活加入协助、完成后退场的临时编码成员）与评审在各自看板交接，由主控实时裁决每一步。" />
 </p>
 <p align="center">
-  <sub><em><strong>角色协同示意动画</strong>：围绕 <strong>JaXon</strong> 协作枢的动态流转——<code>planner</code>、<code>coder</code>、中途按需加入并在收尾后退场的临时帮手，以及 <code>reviewer</code> 通过共享看板（Board）与同伴请求（<code>cue</code>）交接，由你的编码 CLI 主控根据现场产出的新知识实时裁决每一步，绝无预画死的工作流图。</em></sub>
+  <sub>
+    <em><strong>角色协同示意动画</strong>：规划、编码（含中途按需加入、完成后退场的临时帮手）与评审通过共享看板交接。你的编码 CLI 坐镇主控，根据每一步的新发现实时决定下一步，无需预先画死流程图。</em><br/>
+    <em><strong>Role-Driven Collaboration Demo</strong>: Planning, coding (plus a temporary helper joining mid-run), and review roles hand off work on shared boards. Your coding CLI leads the crew and decides each next step live—no pre-drawn workflow graph required.</em>
+  </sub>
 </p>
 
 ---
 
 <h2 id="core-principles">🧭 核心设计理念：为什么拒绝 DAG / DSL 死流水线</h2>
 
-单智能体独自包揽规划、连改几十个文件与自我审查时，上下文很快会被噪音淹没；而主流多智能体框架往往走向另一个极端——强迫你在看第一行代码之前，先用有向无环图（DAG）或工作流 DSL 把分支与箭头写死。**JaXon Agents** 从设计原则上不提供可执行流程图，也不把自然语言偷偷编译成隐藏调度器，而是建立在以下三条核心理念之上：
+单智能体包揽规划、编码与自审时上下文极易被噪音淹没，而主流多智能体框架却强迫你在看第一行代码前先画死静态流程图（DAG）或工作流脚本（DSL）（即预先画死任何流程图）。**JaXon Agents** 不设预画流程图，也不会把自然语言编译成隐藏的死板流水线，而是建立在以下三条核心理念之上：
 
 ### 1. 现实工作中，没有伊甸园
 
-> **现实工作中，没有伊甸园**：计划赶不上变化。工作会产生新知识，而新知识有资格改变这项工作原本的边界定义。JaXon 不给工作流程设置预定的（甚至严格卡死的）流水线拓扑结构，拒绝箭头指向，拥抱灵活变化——避开充斥着异常的、看似流畅实则磕磕绊绊总脱轨的 SOP 和 KPI，专注于目标的理解、研判、调整，是谓智能。
+> **现实工作中，没有伊甸园**：计划赶不上变化。工作会产生新知识，而新知识有资格改变这项工作原本的边界定义。
+>
+> JaXon 不给工作流程设置预定的（甚至严格卡死的）流水线拓扑结构，拒绝箭头指向，拥抱灵活变化——避开充斥着异常的、看似流畅实则磕磕绊绊总脱轨的 SOP 和 KPI，专注于目标的理解、研判、调整，是谓智能。
 
-在 JaXon 的协作站（**Station**）中，团队在运行前用自然语言立好职责边界与验收准则（`STATION.md`），运行中通过每轮自动注入 `system` 的 **Markdown 看板（Boards）** 沉淀进展：
-- **派单只写目标，做法归角色**：主控（`master`）派单只传目标、参考指针（`refs`）与完成条件（`done_when`），守护进程入口门禁会自动拒收替下级硬定实现步骤的越界派单（`DISPATCH_PRESCRIPTIVE`）；具体做法由角色自己写在看板上。
-- **看板沉淀状态，`cue` 直连协同**：写看板本身只保存结论而不自动触发流程步骤；成员更新看板后可向同伴发送平级请求 **`cue`**（空闲时唤醒、运行中可在工具步边界即时切入对齐），无需主控居中转抄。
-- **主控依据现场新知识实时转向**：当 `reviewer` 发现单纯实现疏漏时直接退回 `coder`；发现 `PLAN.md` 方案有误时退回 `planner` 改设计（避免打回 `coder` 原地死循环）；遇到重度攻坚时调用内置管家 `ask_jaxon` 临时增派帮手；遇到需求歧义时直接停手交人类拍板。
+**一句话讲清：真实工程没有“按完美图纸一跑到底”的伊甸园——不预先画死流程图，而是让团队通过共享看板留痕、根据现场新发现实时决定下一步。**
+- **派单只写目标，做法归角色**：在 **Station**（团队共享的协作空间）中，你的编码 CLI 主控只下达目标与验收标准，本机后台 **Daemon**（常驻后台服务）会自动拦截替下级硬定具体步骤的微操指令，把做法留给各角色自己写上共享看板（**Board**）。
+- **看板留痕，同级提醒（`cue`）直连**：写看板只记录结论而不自动触发流程步骤；角色更新看板后可向同事发送同级提醒（**`cue`**，直接唤醒空闲同事看最新看板的短请求），省去主控在中间来回传话。
+- **按现场新情况随时转向**：遇到代码小疏漏直接退回编码角色；发现方案本身有硬伤则退回规划角色改设计（避免编码角色原地死循环）；遇到重活随时唤出内置管家 **JaXon** 临时加派帮手。
 
-![Web 控制台中的真实 Station 活动图：展示各角色节点的明暗活跃状态、会话单行主题（进行中与已完成）以及派单、汇报与互 cue 连线](docs/assets/station-activity.png)
+![Web 控制台中的真实协作站活动图：展示各角色节点的明暗活跃状态、会话单行主题（进行中与已完成）以及派单、汇报与同级提醒连线](docs/assets/station-activity.png)
 
-<sub><em>上图是 Web 控制台（<code>127.0.0.1</code>）中真实运行的 <strong>Station 活动图</strong>：每个角色对应一个节点，按活跃度明暗区分；节点内实时展示各会话的一行主题（运行中为进行态、结束后转为完成态）；角色间的派单（dispatch）、汇报（report）与同伴请求（<code>cue</code>）连线随时间衰减，支持 <code>1m / 10m / 1h / 1d</code> 窗口切换。</em></sub>
+<sub><em><strong>Web 控制台（<code>127.0.0.1</code>）实况活动图</strong>：每个圆点代表一个角色，亮起表示正在干活，框内显示它当前在做什么（进行中 / 已完成）。角色之间的派单、汇报与同级提醒（<code>cue</code>）连线随时间自然淡出，可按 <code>1m / 10m / 1h / 1d</code> 切换时间窗。</em></sub>
 
 ### 2. 老板是老板，员工是员工
 
-> **老板是老板，员工是员工**：老板可以换，员工要一如既往稳步前行。当他接下明确的职责，带着一段延续的过往，在案头留存记录、回应同伴的期待，他才真正有自己的席位。JaXon 采用主控无关、保持活跃的 MCP 架构，任选你喜欢的人机交互软件，任何子智能体工作区都可以随时继续工作。
+> **老板是老板，员工是员工**：老板可以换，员工要一如既往稳步前行。当他接下明确的职责，带着一段延续的过往，在案头留存记录、回应同伴的期待，他才真正有自己的席位。
+>
+> JaXon 采用主控无关、保持活跃的 MCP 架构，任选你喜欢的人机交互软件，任何子智能体工作区都可以随时继续工作。
 
-- **主控客户端自由切换**：本机单实例后台守护进程（Daemon）持续托管所有协作站，你可以用 **Claude Code**、**Codex** 或 **OpenCode** 任意接入担任主控，甚至中途换客户端继续指挥同一批角色。
-- **成员会话与看板持久在线**：主控终端关闭后，成员的 `Pi` 会话自动休眠落盘（`dormant`），完整的会话历史（`session.jsonl`）、角色看板（`<your_board>`）与独立工作区原样保留；守护进程还在续用入口提供按角色容忍度（`session_switch`）的上下文负荷评估与一键换新会话交接（`on_replace`）。
+**一句话讲清：团队常驻在本机后台服务里，关掉终端或换个编码 CLI 都能随时接着指挥原班人马。**
+- **主控软件随时可换**：本机后台常驻守护进程（**Daemon**）持续托管所有协作站，通过开放的模型上下文协议（**MCP**），你可以任选 **Claude Code**、**Codex** 或 **OpenCode** 接入指挥，甚至中途换软件接着带同一队人。
+- **成员记忆与案头看板常驻不掉线**：关掉终端后，成员会话自动在本地磁盘休眠保存，角色看板与工作区原样保留；守护进程还会跟踪每个会话的上下文负荷，适时提醒主控继续复用或一键换开新会话。
 
 ### 3. 三个臭皮匠，顶个诸葛亮
 
-> **三个臭皮匠，顶个诸葛亮**：真正的集思广益、各显其能，从来不是靠一纸头衔分出来的，而是要给每个人留出独立生长的空间，接触不同的知识、握住趁手的工具、养成自己的判断。JaXon 为每个子智能体开放“模型-提示-工具-技能-记忆”全自由的 RSI 完备链路，让智能生长。
+> **三个臭皮匠，顶个诸葛亮**：真正的集思广益、各显其能，从来不是靠一纸头衔分出来的，而是要给每个人留出独立生长的空间，接触不同的知识、握住趁手的工具、养成自己的判断。
+>
+> JaXon 为每个子智能体开放“模型-提示-工具-技能-记忆”全自由的 RSI 完备链路，让智能生长。
 
-- **模型自由（Model）**：同一座 Station 内的每个角色可独立绑定最契合的模型与计费通道——**订阅制 OAuth**（Anthropic、OpenAI、OpenAI Codex）、**内置提供商 API**（Claude、GPT、Gemini、OpenRouter、DeepSeek、xAI、Groq 等）、**任意 OpenAI / Anthropic / Google 兼容自定义端点**（`baseUrl` + `modelId`）与 **`127.0.0.1` 免凭据本地模型**（Ollama / vLLM）自由混编，且支持存活会话原地切换模型与连接来源（`agent_update`）。所有凭据以 `0600` 权限锁在守护进程内（缺失时返回 `NEEDS_HUMAN_AUTH`），永不进入模型上下文。
-- **提示、工具、技能与记忆自由（Prompt — Tools — Skills — Memory）**：每个角色预设拥有独立版本化的系统提示（`APPEND_SYSTEM.md`）、专属工具集权限（`settings.json`，如将 `reviewer` 从工具层锁死为纯只读）、独立外部 MCP 服务（`mcp.json`）、专属技能目录（`skills/`）以及跨轮次沉淀的会话与看板记忆。
-
-> 💡 **作者实测提醒**：根据作者的亲身实测，对 **GPT 6 及以上模型**，除**代码实现与数学分析**外请谨慎用于其他工作（尤其不要让它担任主控 Agent），否则它会把工作区越搞越乱。
+**一句话讲清：即每个角色的模型、提示词、工具、技能与记忆都可以单独配置，构成递归自我改进（Recursive Self-Improvement, RSI）完备链路。**
+- **模型自由**：同一座协作站内可按角色混编 **订阅制 OAuth**（Anthropic、OpenAI、Codex）、**内置提供商 API**（Claude、GPT、Gemini、OpenRouter、DeepSeek、xAI、Groq 等）、**任意兼容自定义网关**与 **`127.0.0.1` 免凭据本地模型**（Ollama / vLLM），并支持运行中会话原地切换模型；所有密钥由本机守护进程隔离保管，永不暴露给模型上下文。
+- **提示、工具、技能与记忆自由**：每个角色拥有独立版本化的角色指令、专属工具权限（如将评审角色从底层锁死为纯只读）、独立外部工具服务、专属技能包以及跨轮次延续的会话与看板记忆。
 
 ---
 
 <h2 id="three-scenarios">🎯 三大核心场景（每个场景三句话看懂）</h2>
 
-### 场景 A：无 DAG / 无 DSL，现场改边界与守护进程派单把关
-1. 任务推进中一旦浮现新知识（如接口契约缺失或需临时拆分子模块），无需修改任何流程图，成员直接在看板写明阻塞或发送平级 `cue` 对齐，由主控实时裁决退回规划或调用 `ask_jaxon` 动态增减角色。
-2. 当主控试图在派单里替成员写具体做法（如“把第 3 节改成……，分三段，每段两句”）时，守护进程会当场拒收（`DISPATCH_PRESCRIPTIVE`）并给出“目标 + 参考指针 `refs` + 验收条件 `done_when`”的改写形状。
-3. **自己试**：用任意客户端向 Station 成员发送上面那句越界派单，查看拒收信息并按返回形状改写一次，观察成员如何把自定做法写上看板。
+### 场景 A：不画死流程图，现场改方案与派单把关
+1. 任务推进中一旦发现接口不够用或需拆分新模块，不用重画任何流程图：成员直接在共享看板写明新情况或发同级提醒找同事对齐，主控当场退回规划或让内置管家增减人手。
+2. 如果主控在派单里替下级硬定具体步骤（如“把第 3 节改成……，分三段，每段两句”），守护进程会当场拦截，并引导主控改为“目标 + 参考资料 + 验收条件”。
+3. **自己试**：让主控向协作站成员发一句替下级规定做法的指令，观察守护进程如何拦截并引导成员在看板上自定方案。
 
-### 场景 B：关掉终端或切换编码 CLI，常驻团队随时接着干
-1. 周一在 Claude Code 里派出 `coder` 和 `reviewer` 后关掉终端，周三换用 Codex 或 OpenCode 接入同一个后台守护进程，同一座 Station 里的角色、看板与工作区都在原地等你。
-2. 成员会话在空闲时自动转入休眠落盘（`dormant`），调用 `session_send` 即可带着完整历史上下文唤醒原会话继续推进，或在上下文冗余超标时通过 `on_replace` 一键换开新会话并由看板交接。
-3. **自己试**：在客户端甲派发任务后退出终端，再用客户端乙调用 `session_list` 查看 `dormant` 会话并对其调用 `session_send` 继续对话。
+### 场景 B：关掉终端或换个编码 CLI，原班人马接着干
+1. 周一在 Claude Code 里派出编码与评审角色后关掉电脑，周三换用 Codex 或 OpenCode 连上同一个后台守护进程，原来的团队、看板与进度都在原地等你。
+2. 成员空闲时会自动在本地磁盘休眠保存，随时可带着完整历史记忆唤醒接着干；若多轮改版后历史太杂，也可一键换开干净新会话并靠看板交接。
+3. **自己试**：在客户端 A 派完活后退出终端，打开客户端 B 就能直接查看原团队状态并接着派活。
 
-### 场景 C：与会话内子智能体工具“可换可加”
-1. **换（Switch）**：如果你日常需要跨客户端接力、跨天保留团队现场、让异构模型在各自专属工具与看板上交叉把关，把这支团队放到 JaXon 守护进程中常驻运行。
-2. **加（Add）**：你完全可以继续在单次会话内用 `pi-subagents` 跑轻量临时并行，同时把跨会话、跨客户端的常驻多角色工程团队交给 JaXon，两套工具各管一层、互不干扰。
+### 场景 C：与单会话子智能体工具“可换可加”
+1. **换（Switch）**：如果你日常需要跨天保留团队记忆、换客户端不断线、让不同模型在各自看板上交叉把关，直接把团队放进 JaXon 常驻运行。
+2. **加（Add）**：你也可以继续用 `pi-subagents` 处理单次终端会话里的轻量临时并行，同时把跨会话、跨客户端的长期工程团队交给 JaXon，各管一层、互不干扰。
 
 ---
 
 <h2 id="quick-start">⚡ 立即试用（Quick Start）</h2>
 
-> **环境要求**：Linux、macOS（Apple Silicon/arm64、Intel/x64）或 Windows x64（PowerShell 直接运行，无需 WSL），系统须为 **2022 年及之后发布的版本**，另需含 npm 的 **Node.js `>= 22.19.0`**。macOS 依赖 **Xcode Command Line Tools**（`xcode-select --install`）。Windows 需要 NTFS、Windows PowerShell、.NET Framework 4、Git 和系统自带的 `tar.exe`；启用开发者模式或授予文件符号链接权限，以便会话共享凭据。
+> **环境要求**：
+> - **核心环境**：Linux、macOS（Apple Silicon `arm64` / Intel `x64`）或 Windows `x64`（2022 年及之后发布的系统版本），需安装含 `npm` 的 **Node.js `>= 22.19.0`**。
+> - **macOS 附加要求**：需安装 **Xcode Command Line Tools**（终端运行 `xcode-select --install`）。
+> - **Windows `x64` 附加要求**：PowerShell 直接运行（无需 WSL），需 NTFS 分区、.NET Framework 4、Git 与系统内置 `tar.exe`，并开启“开发者模式”（或授予文件符号链接权限）以便会话共享凭据。
 
 ### 1. 构建并启动后台常驻守护进程
 
@@ -81,15 +99,15 @@ cd jaxon-agents
 ./init.sh
 ```
 
-`./init.sh` 会校验 Node.js 版本、安装依赖（`npm ci --include=dev`）、原子编译 `dist/`、拉起本机单实例后台守护进程（首次启动生成未绑定模型的内置系统预设 `JaXon`），并在终端**打印本地 Web 控制台 URL**（默认从 `http://127.0.0.1:7391` 起自动选取可用环回端口；脚本仅打印 URL，不会自动弹出浏览器）。
+`./init.sh` 会校验 Node.js 版本、安装依赖、完成构建、拉起本机后台守护进程，并在终端**打印本地 Web 控制台 URL**（默认从 `http://127.0.0.1:7391` 起自动选取可用环回端口；仅打印 URL，不自动弹出浏览器）。
 
-- **macOS**：运行 `./init.sh` 或 `node scripts/init.mjs` 即可完成依赖安装、构建与守护进程启动；应用数据位于 `~/Library/Application Support/jaxon-agents`，IPC Socket 位于 `~/Library/Caches/jaxon-agents/r`。
-- **Windows**：在 PowerShell 中执行 `node scripts/init.mjs` 或 `.\init.cmd` 即可构建并启动守护进程。源码模式数据保存在仓库目录，npm 安装模式默认保存在 `%LOCALAPPDATA%\jaxon-agents`（可用 `JAXON_HOME` 覆盖），进程间通信采用经认证的命名管道（Named Pipes）。
-- **打开控制台**：复制终端打印的 URL 到浏览器即可查看控制台。*（远程 Linux 主机可通过 `ssh -L 7391:127.0.0.1:7391 user@example-host` 转发端口。）*
+- **macOS**：运行 `./init.sh` 或 `node scripts/init.mjs` 即可完成构建并启动后台守护进程。
+- **Windows**：在 PowerShell 中执行 `node scripts/init.mjs` 或 `.\init.cmd` 即可构建并启动后台守护进程。
+- **打开控制台**：复制终端打印的 URL 到浏览器即可打开 Web 控制台。*（远程 Linux 主机可通过 `ssh -L 7391:127.0.0.1:7391 user@example-host` 转发端口。）*
 
 ### 2. 将 `jaxon-agents` 挂载到你的编码 CLI
 
-将你的 MCP 客户端指向 `node /path/to/jaxon-agents/dist/index.js`（完整示例与超时说明见 [`examples/mcp-clients/`](./examples/mcp-clients/)）：
+将你的 MCP 客户端指向 `node /path/to/jaxon-agents/dist/index.js`（完整模板见 [`examples/mcp-clients/`](./examples/mcp-clients/)）：
 
 <details open>
 <summary><strong>Claude Code (<code>~/.claude.json</code> 或 <code>.mcp.json</code>)</strong></summary>
@@ -140,24 +158,17 @@ tool_timeout_sec = 1800
 ```
 </details>
 
-### 3. 绑定模型连接，直接 Ask JaXon 装配协作站
+### 3. 在控制台绑定模型，对你的 CLI 说一句人话即可开工
 
-默认干净启动仅包含内置的 `JaXon` 预设，无需手动预建角色或协作站：
+干净启动后无需手动预建角色或协作站：
 
-1. 在 Web 控制台 → **Connections（连接）** 中添加你的模型连接——支持 **OAuth**、**API** 或 **Custom**（填入 `baseUrl` + `modelId` 即可接入任意 OpenAI / Anthropic / Google 兼容端点），也可参考 [`examples/agents/local-qwen/`](./examples/agents/local-qwen/) 直接使用本机 `127.0.0.1` 免凭据 Ollama/vLLM 模型。
-2. 在 **Agents（预设）** 中为内置管家 **`JaXon`** 绑定模型（绑定时会自动执行真实的一次性 `Pi` 就绪检测，通过后变为 `ready`）。
-3. 将你的编码 CLI 通过 MCP 连上后，**直接复制下方提示词模板发送给你的主控 CLI**（把 `<你的需求...>` 替换为实际任务）。主控会直接调用 `ask_jaxon`，由 **`JaXon`** 根据你的需求与可用连接自动创建角色预设、装配专属 Station 并启动团队协作：
+1. 打开本地 Web 控制台 → **Connections（连接）**，添加你的模型连接（支持 **OAuth**、**API**、任意 OpenAI / Anthropic / Google 兼容的 **Custom** 自定义端点，或参考 [`examples/agents/local-qwen/`](./examples/agents/local-qwen/) 使用本机 `127.0.0.1` 免凭据 Ollama / vLLM 模型）。
+2. 在 **Agents（预设）** 中为内置管家 **`JaXon`** 绑定一个模型（保存时会自动完成连通性自检）。
+   > 💡 **作者个人选模提醒**：根据作者自己的实测经验，对 **GPT 6 及以上模型**，建议专用于**代码实现与数学分析**类角色，请谨慎用于其他工作（尤其不要让它担任主控 Agent），否则容易把工作区搞乱。
+3. 打开你挂载好 MCP 的编码 CLI，直接用日常自然语言下达任务（你的 CLI 会自动发现并调用 JaXon 工具）：
 
 ```text
-请作为主控（master），使用 jaxon-agents MCP 协作完成以下任务：
-
-【任务目标与工作区】
-<你的需求，例如：工作区位于 /path/to/your-project，请完成……（写明核心目标、技术约束与期望交付物）>
-
-【协作与执行要求】
-1. 找 JaXon 装配团队与协作站：先调用 `ask_jaxon`，把上述需求告诉内置管家 `JaXon`，让它结合当前已配置的模型连接，按需创建或复用合适的角色预设（分别配置好系统提示、工具集与契合的模型并通过就绪检测），并装配一座专属 Station（在 `STATION.md` 中写明各角色职责边界、交接与验收准则，不预设死板流程图）。
-2. 主控立项与目标式派单：在 Station 的 `master` 看板（`board_write`）写清本次任务的最终目标、工作区路径、硬边界与当前计划；彻底放权给各专业角色（派单只传目标、参考指针 `refs` 与完成条件 `done_when`，把具体做法留给角色自己写上看板），能并行的工作优先并行派出（`session_start` / `session_send`），查看全体状态快照用 `session_list`，巡检与等待某个成员进展用 `session_read(session_id, after=cursor, wait_ms=15000)`（默认 `wait_until="checkpoint"` 分段检查点唤醒）。
-3. 看板协同与动态演进：每次检查点唤醒时结合 `wake_detail`、`turn_progress`、`station_digest` 与角色看板（`board_read`）跟进实际进展，根据工作推进中浮现的新知识实时决定下一步（如派回修复、用 `delivery="steer"` 纠偏、调整方案，或在需要增援时再次调用 `ask_jaxon` 动态调整 Station 成员名单），直至完成独立验收后向我汇报最终交付结果。
+请连接 JaXon，让内置管家为 /path/to/your-project 组建一个包含规划、编码与独立评审的协作站，并带领团队完成：<你的需求>
 ```
 
 ---
@@ -165,42 +176,33 @@ tool_timeout_sec = 1800
 ### 核心概念速览（Key Concepts）
 
 <details>
-<summary><strong>📖 展开查看核心概念与术语表（了解后台服务、协作站、看板与角色预设的底层机制）</strong></summary>
+<summary><strong>📖 展开查看核心概念（30 秒了解各部分如何配合）</strong></summary>
 
-| 核心概念 | 首次解释与运行机制 |
+| 核心概念 | 一句话说明 |
 |---|---|
-| **主控 Agent（Lead Agent / Master Agent / `master`）** | 你日常使用的编码 CLI（**Claude Code**、**Codex** 或 **OpenCode**）。文档中的 *Lead Agent* 与 *Master Agent* 指同一角色——负责在 `master` 看板立项、向成员派单并裁决每一步走向。 |
-| **常驻守护进程（Daemon）与 `Pi` 会话** | **Daemon（常驻守护进程）** 是本机单实例后台持续运行的服务（提供 `127.0.0.1` 实时 Web 控制台）；**`Pi`** 是底层的编码智能体运行时。守护进程用隔离的 `Pi` 持久会话（`session.jsonl`，主控调用 `session_read` 读取时自动剥离庞大的 `thinking` 推理噪音）托管每个子智能体，主控终端关闭或重连不会中断成员工作。 |
-| **MCP（Model Context Protocol，模型上下文协议）** | 将你的主控编码 CLI 接入 JaXon 守护进程（以及为子智能体挂载外部工具服务）的开放标准协议。 |
-| **协作站（Station）与平等成员会话（无 `DAG` / `DSL`）** | 主流多智能体框架常强迫人们在开工前先画死静态流程图（**DAG**，有向无环图）或编写工作流专用语言（**DSL**）。JaXon 的 **Station（协作站）** 由自然语言协作规则（`STATION.md`）与成员名单（`station.json`）组成，**从设计原则上不提供可执行流程图，也不把自然语言偷偷编译成隐藏的后台调度器**。每个角色可运行一个或多个平等的持久会话（`session_start` 新开、`session_send` 续用、`session_duplicate` 分叉上下文，共享该角色看板），且修改角色预设的模型或连接时可直接将新来源切换到已有存活会话（`agent_update`）。 |
-| **看板（Board）与同伴请求（`cue`）** | `master` 与每个角色各有一块每轮自动注入 `system` 的 **Markdown 看板（Board）**——写看板本身只被动保存结论与状态，绝不自动触发流程步骤；**`cue`** 则是成员更新看板后显式发给同伴的平级请求，空闲同伴会立即被唤醒、运行中同伴会在当前工具步边界以 `steer` 切入对齐看板。 |
-| **内置管家 `JaXon`（`ask_jaxon`）与全链路角色预设** | **`JaXon`**（`ask_jaxon`）是系统内置的管理角色预设，可根据自然语言请求创建或更新角色预设与 Station；每个角色在**「模型 — 提示 — 工具 — 技能 — 记忆」（Model — Prompt — Tools — Skills — Memory）**全链路独立运行。 |
+| **主控（Lead Agent / Master）** | 你日常使用的编码 CLI（**Claude Code**、**Codex** 或 **OpenCode**），负责立项、派单并根据看板进展决定每一步走向。 |
+| **后台守护进程（Daemon）** | 本机常驻后台服务（含 `127.0.0.1` Web 控制台），托管所有成员的隔离会话与工作区，关掉 CLI 终端也不会丢失现场。 |
+| **角色协作站（Station）** | 用自然语言团队规则加角色名单组成的协作空间，不预画静态流程图（无 DAG / 无 DSL）。 |
+| **共享看板（Board）与同级提醒（`cue`）** | 每个角色拥有一块自动同步的 Markdown 看板用来记录方案与结论（写看板不自动触发步骤）；角色之间发一条同级提醒（`cue`）即可唤醒同伴看看板对齐。 |
+| **内置管家（JaXon）** | 系统内置的团队装配管家，可根据主控的自然语言描述自动创建角色预设与协作站。 |
 
 </details>
 
 ---
 
-## 实战示例、Manual for Master Agents 与日常 CLI
+## 实战示例、主控 Agent 技术手册与日常 CLI
 
 - **实战示例库（[`examples/`](./examples/)）**（每个示例均按「需求对应的团队结构 → JaXon 实现机制 → 成员身份与配置理由 → 具体设计与注意事项」展开）：
   - **协作站模板（[`examples/stations/`](./examples/stations/)）**：[`dev-loop`](./examples/stations/dev-loop/)（规划 ⇄ 编码 ⇄ 评审闭环）、[`parallel-coders`](./examples/stations/parallel-coders/)（双编码并行 + 汇合评审）、[`research-writer`](./examples/stations/research-writer/)（调研 → 主笔 → 事实审校）。
   - **角色预设（[`examples/agents/`](./examples/agents/)）**：[`planner`](./examples/agents/planner/)、[`coder`](./examples/agents/coder/)、[`reviewer`](./examples/agents/reviewer/)、[`local-qwen`](./examples/agents/local-qwen/)（本地免凭据 Ollama/vLLM）、[`custom-gateway`](./examples/agents/custom-gateway/)（企业自定义协议网关）。
-  - **端到端轨迹（[`examples/workflows/`](./examples/workflows/)）**：[`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md)（看板交接与评审返工实录）与 [`02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md)（`NEEDS_HUMAN_AUTH` 原参续做与激活期 `station_pending` 排队一波切入）。
-- **[Manual for Master Agents](./README.agent.md)（`README.agent.md`）**：作为权威规范承载主控侧 **27 个对外 MCP 工具**契约与 `jaxon://console` 资源、全局不变量、存活会话的模型与连接切换、角色会话换用策略与「续用 / 分叉 / 新开 / 换源」权衡（`session_switch`）、守护进程/薄中继拓扑、三大状态机、激活期排队切换与 `src/ -> dist/` 原子热升级规范。
-
-| 类别 | 数量 | 主控侧 MCP 工具速查（完整参数与返回契约见 [`README.agent.md`](./README.agent.md)） |
-|---|---|---|
-| **会话生命周期** | 8 | `session_start` · `session_duplicate`（已定稿历史分叉）· `session_read`（单会话分段检查点等待，含 `source` / `wake_detail` / `station_digest`）· `session_send`（含 `follows` / `proceed` / `on_replace`）· `session_reply` · `session_interrupt` · `session_close` · `session_list`（立即返回的集体快照，含 `snapshot_at` / `source` / `advice`） |
-| **内置管家** | 1 | `ask_jaxon`（自然语言创建/调整角色预设与 Station） |
-| **Agent 预设** | 7 | `agent_list` · `agent_get` · `agent_create` · `agent_duplicate` · `agent_update`（含 `apply_to_sessions` 与 `source_revision` 存活会话换源）· `agent_delete` · `agent_test` |
-| **连接与服务状态** | 2 | `connection_list` · `service_status`（另提供 MCP Resource `jaxon://console`） |
-| **Station 与看板** | 9 | `station_search` · `station_get` · `station_create` · `station_duplicate`（复制配置、角色映射与可选看板）· `station_update` · `station_delete` · `board_read` · `board_write` · `board_clear` |
+  - **端到端轨迹（[`examples/workflows/`](./examples/workflows/)）**：[`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md)（看板交接与评审返工实录）与 [`02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md)（凭据恢复与运行中动态换阵）。
+- **[主控 Agent 技术手册](./README.agent.md)（`README.agent.md`）**：面向主控 Agent 与工程实现者的完整 MCP 工具契约、状态机与协议手册。
 
 ```bash
-node dist/index.js --help          # 查看可用命令，退出码为 0
-node dist/index.js console --help  # 说明 --json、--open 与 --no-open
+node dist/index.js --help          # 查看可用命令
+node dist/index.js console --help  # 查看控制台启动参数（--json / --open / --no-open）
 node dist/index.js console         # 确保后台守护进程运行，并在终端打印 Web 控制台 URL
-node dist/index.js status          # 以 JSON 打印守护进程状态、代码指纹与活跃会话统计
+node dist/index.js status          # 以 JSON 打印守护进程健康状态、代码指纹与活跃会话统计
 npm run typecheck                  # 仅运行 TypeScript 类型检查（不改动 dist/，不触发重启）
 npm run build                      # 原子编译 src/ -> dist/（守护进程在静默窗口自动原地热升级）
 ```
