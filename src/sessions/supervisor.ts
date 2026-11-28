@@ -1827,11 +1827,19 @@ export class SessionSupervisor {
   /** Asks the bridge to put the live model on one source and waits for its answer. */
   private async requestSource(s: ManagedSession, source: SessionSource, route: SwitchPath) {
     const requestId = `src_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const requestFile = path.join(s.dir, "inbox", "source-request.json");
     const resultFile = path.join(s.dir, "inbox", "source-result.json");
     fs.rmSync(resultFile, { force: true });
-    writeJson(path.join(s.dir, "inbox", "source-request.json"), { request_id: requestId, path: route, source: { ...sourceFields(source), preset_revision: source.preset_revision } });
-    const arrived = await this.waitFor(s, () => readJson(resultFile)?.request_id === requestId, SOURCE_TIMEOUT_MS);
-    const result = arrived ? readJson(resultFile) : null;
+    writeJson(requestFile, { request_id: requestId, path: route, source: { ...sourceFields(source), preset_revision: source.preset_revision } });
+    let result: any = null;
+    try {
+      const arrived = await this.waitFor(s, () => readJson(resultFile)?.request_id === requestId, SOURCE_TIMEOUT_MS);
+      result = arrived ? readJson(resultFile) : null;
+    } finally {
+      // A finished request never replays on the next launch, which could otherwise resurrect a
+      // target that a rollback already abandoned.
+      fs.rmSync(requestFile, { force: true });
+    }
     if (!result) return { ok: false as const, error_code: "SOURCE_TIMEOUT" };
     return { ok: Boolean(result.ok), error_code: (result.error_code as string | undefined) ?? null,
       model_change_id: (result.model_change_id as string | null | undefined) ?? null };

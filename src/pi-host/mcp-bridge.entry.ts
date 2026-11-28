@@ -170,6 +170,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
     emitSource(result.ok ? "source_switched" : "source_switch_rejected", { from: result.from,
       to: result.ok ? result.to : desired(source), path: route, result: result.ok ? "switched" : "rejected",
       model_change_id: result.ok ? result.model_change_id : null, ...(result.ok ? {} : { error_code: result.error_code }) }, ctx);
+    try { fs.rmSync(sourceRequestFile, { force: true }); } catch {}
     return true;
   };
 
