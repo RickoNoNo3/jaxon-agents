@@ -936,7 +936,10 @@ export class SessionSupervisor {
     const message = error instanceof Error ? error.message : String(error);
     for (const item of [first, ...rest]) this.recordOutcome(s, item.turn_id, "not_delivered", code, null);
     s.meta.queue = [];
-    s.set({ status: preserveFailed ? "failed" : "idle", active_turn_id: first.turn_id, last_turn_outcome: "not_delivered", abort_reason: null,
+    // A queue that cannot start leaves the session where a later call expects it: dormant without
+    // a process, idle with one, never `starting`.
+    s.set({ status: preserveFailed ? "failed" : s.host ? "idle" : "dormant", active_turn_id: first.turn_id,
+      last_turn_outcome: "not_delivered", abort_reason: null,
       error_code: code, last_error: message, pending_request: null, queue: [] });
   }
 
@@ -1244,31 +1247,69 @@ export class SessionSupervisor {
     }
     if (s.meta.status === "closed") fail("SESSION_CLOSED");
     if (BUSY.includes(s.meta.status)) fail("SESSION_BUSY", s.meta.status);
-    // A switch that became due at this boundary runs before the turn that is about to start.
-    if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
-    this.gateSnapshot(s, operation, originalParams);
-    if (s.meta.error_code === "DELIVERY_UNKNOWN") {
-      const unknown = s.meta.unknown_turn.turn_id;
-      if (resolve?.turn_id !== unknown) fail("DELIVERY_UNKNOWN", `resolve turn ${unknown} with resolve_unknown_turn first`);
-      s.set({ error_code: null, unknown_turn: null, last_error: null });
-      if (resolve!.action === "retry") {
-        writeJson(s.turnState(unknown), { ...readJson(s.turnState(unknown)), state: "staged", updated_at: Date.now() });
-        if (!s.host) await this.launch(s, started);
-        rec({ turn_id: unknown });
-        await this.submit(s, unknown, started);
-        return unknown;
+    const hadHost = Boolean(s.host);
+    const priorStatus = s.meta.status;
+    let assignedTurn: string | undefined = queuedId;
+    try {
+      // A switch that became due at this boundary runs before the turn that is about to start.
+      if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
+      this.gateSnapshot(s, operation, originalParams);
+      if (s.meta.error_code === "DELIVERY_UNKNOWN") {
+        const unknown = s.meta.unknown_turn.turn_id;
+        if (resolve?.turn_id !== unknown) fail("DELIVERY_UNKNOWN", `resolve turn ${unknown} with resolve_unknown_turn first`);
+        s.set({ error_code: null, unknown_turn: null, last_error: null });
+        if (resolve!.action === "retry") {
+          writeJson(s.turnState(unknown), { ...readJson(s.turnState(unknown)), state: "staged", updated_at: Date.now() });
+          if (!s.host) await this.launch(s, started);
+          rec({ turn_id: unknown });
+          assignedTurn = unknown;
+          await this.submit(s, unknown, started);
+          return unknown;
+        }
+        writeJson(s.turnState(unknown), { state: "abandoned", updated_at: Date.now() });
       }
-      writeJson(s.turnState(unknown), { state: "abandoned", updated_at: Date.now() });
+      if (!s.host) await this.launch(s, started, operation === "session_start");
+      // A recorded switch is confirmed on the new source before the first input is delivered (§16.14.4).
+      await this.confirmSourceBeforeTurn(s, operation, originalParams);
+    } catch (error) {
+      // A gate may reject before a turn exists (wake-up plus a rolled-back source switch). The
+      // attempt still needs a recorded outcome and a state a retry can start from.
+      await this.rejectedDelivery(s, error, { hadHost, priorStatus, queued: Boolean(queuedId), turnId: assignedTurn });
+      throw error;
     }
-    if (!s.host) await this.launch(s, started, operation === "session_start");
-    // A recorded switch is confirmed on the new source before the first input is delivered (§16.14.4).
-    await this.confirmSourceBeforeTurn(s, operation, originalParams);
     const turnId = queuedId ?? `turn_${++s.meta.turn_seq}`;
     if (!queuedId) writeJson(path.join(s.dir, "inbox", `${turnId}.json`), { turn_id: turnId, content });
     writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : {}), state: "staged", updated_at: Date.now() });
     rec({ turn_id: turnId });
     await this.submit(s, turnId, started);
     return turnId;
+  }
+
+  /**
+   * Records a delivery that was refused before its turn was staged: the caller keeps the error
+   * (e.g. NEEDS_HUMAN_AUTH), while the session reports `not_delivered` and returns to a state a
+   * later call can start from instead of staying `starting` (16.9.1, 16.14.4).
+   */
+  private async rejectedDelivery(s: ManagedSession, error: unknown,
+    context: { hadHost: boolean; priorStatus: string; queued: boolean; turnId?: string }) {
+    const code = (error as { code?: string })?.code ?? "START_FAILED";
+    const message = error instanceof Error ? error.message : String(error);
+    if (context.turnId) this.recordOutcome(s, context.turnId, "not_delivered", code, null);
+    const patch: Record<string, unknown> = {
+      last_turn_outcome: "not_delivered", error_code: code, last_error: message, abort_reason: null, pending_request: null,
+    };
+    // A queued turn is settled by rejectQueued, which owns the queue and the resulting status.
+    if (context.queued) return;
+    if (!context.hadHost) {
+      // This delivery woke the session; leave it as a retry expects, with no orphan process.
+      try { await this.stopProcess(s); } catch { /* already gone */ }
+      const restore = s.meta.status === "failed" || context.priorStatus === "failed" ? "failed"
+        : context.priorStatus === "dormant" ? "dormant" : "idle";
+      s.set({ ...patch, status: restore, instance_id: null, pids: [], delivery: null });
+      return;
+    }
+    // An already running session keeps its process; a rollback relaunch must not leave it starting.
+    s.set({ ...patch, ...(["starting", "stopping"].includes(s.meta.status) ? { status: "idle", delivery: null } : {}) });
   }
 
   private recordCueWake(s: ManagedSession, turnId: string, state: any) {
@@ -1548,9 +1589,18 @@ export class SessionSupervisor {
         this.recordOutcome(s, turnId, "not_delivered", reason, null);
         return s.set({ status: "dormant", instance_id: null, pending_request: null, pids: [], last_turn_outcome: "not_delivered" });
       }
-      await this.launch(s);
-      // A staged turn is the first input after a restart: settle its source before submitting it.
-      await this.confirmSourceBeforeTurn(s, "session_send", { session_id: s.meta.session_id });
+      try {
+        await this.launch(s);
+        // A staged turn is the first input after a restart: settle its source before submitting it.
+        await this.confirmSourceBeforeTurn(s, "session_send", { session_id: s.meta.session_id });
+      } catch (error) {
+        const code = (error as { code?: string })?.code ?? "START_FAILED";
+        await this.stopProcess(s).catch(() => {});
+        this.recordOutcome(s, turnId, "not_delivered", code, null);
+        s.set({ status: "failed", error_code: code, last_turn_outcome: "not_delivered", last_error: error instanceof Error ? error.message : String(error),
+          instance_id: null, pids: [], pending_request: null });
+        return;
+      }
       return this.submit(s, turnId);
     }
     if (state?.state === "dispatched" && m.delivery?.stage !== "persisted") return this.markUnknown(s, turnId, reason);
