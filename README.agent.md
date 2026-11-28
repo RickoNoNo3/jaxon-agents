@@ -1,6 +1,6 @@
 # JaXon Agents — Manual for Master Agents
 
-> 🤖 **本文档是主控 Agent（Master Agent / Lead Agent，即通过 MCP 接入的 Claude Code、Codex、OpenCode 等编码客户端）的技术与协议手册**；Station 成员子 Agent 与系统预设 `JaXon` 的契约作为参考章节一并保留。👤 **首次了解本项目的读者请先阅读主 README**：[**English (`README.md`)**](./README.md) · [**简体中文 (`README.zh-CN.md`)**](./README.zh-CN.md) · 📦 [**实战示例库 (`examples/`)**](./examples/)。
+> 🤖 **本文档是主控 Agent（Master Agent，即通过 MCP 接入的 Claude Code、Codex、OpenCode 等编码客户端）的技术与协议手册**；Station 成员子 Agent 与系统预设 `JaXon` 的契约作为参考章节一并保留。👤 **首次了解本项目的读者请先阅读主 README**：[**English (`README.md`)**](./README.md) · [**简体中文 (`README.zh-CN.md`)**](./README.zh-CN.md) · 📦 [**实战示例库 (`examples/`)**](./examples/)。
 >
 > **单一权威源索引**：本手册与设计基线（`PLAN.md` §0.1 / §0.3 / §23.6）遵循“同一事实只在一处权威声明、其余位置按章节引用”原则：
 > - **全局安全与隔离不变量（`I1–I9`）**：见 `§1.4`
