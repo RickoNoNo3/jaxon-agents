@@ -5,9 +5,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// This module is also the bootstrap library; its static imports must stay Node built-ins.
+// Bootstrap imports must run without installed third-party dependencies.
 import type { Upgrade } from "./upgrade/graph.ts";
 import type { NativeBuild } from "./release/install-runtime.ts";
+import { npmInvocation } from "./platform/commands.ts";
 import { assertSupportedPlatform, platform } from "./platform/index.ts";
 import { CLI_HELP, CONSOLE_HELP, isHelp } from "./cli-help.ts";
 
@@ -108,15 +109,16 @@ function projectPath(requested: string): string {
   }
 }
 
-const inside = (parent: string, dir: string) => dir === parent || dir.startsWith(parent + path.sep);
+const samePath = (a: string, b: string) => platform.samePath?.(a, b) ?? a === b;
+const inside = (parent: string, dir: string) => samePath(dir, parent) || samePath(dir.slice(0, parent.length + 1), parent + path.sep);
 function privateDirectory(dir: string, create: boolean) {
   if (create) platform.createPrivateDirectory(dir);
   if (pathExists(dir)) platform.assertPrivateDirectory(dir);
 }
 
 function validateDataRoot(dir: string, packageName: string, create: boolean) {
-  if (dir === platform.systemRoot || dir.split(path.sep).includes("node_modules")) throw new Error("DATA_ROOT_INVALID: inside an installation");
-  for (let ancestor = dir; ancestor !== platform.systemRoot; ancestor = path.dirname(ancestor)) {
+  if (path.dirname(dir) === dir || dir.split(path.sep).some(leaf => samePath(leaf, "node_modules"))) throw new Error("DATA_ROOT_INVALID: inside an installation");
+  for (let ancestor = dir; path.dirname(ancestor) !== ancestor; ancestor = path.dirname(ancestor)) {
     if (pathExists(path.join(ancestor, ".git")) && pathExists(path.join(ancestor, "package.json")) &&
         readJson(path.join(ancestor, "package.json")).name === packageName)
       throw new Error("DATA_ROOT_INVALID: inside a source checkout");
@@ -176,7 +178,7 @@ export function checkPinnedNode(pin: ReleaseMarker["node"], previous = pin.stat)
   try {
     const stat = nodeStat(pin.exec_path);
     if (sameStat(stat, previous)) return stat;
-    const probe = spawnSync(pin.exec_path, ["-p", "process.versions.modules"], { encoding: "utf8", timeout: 3_000, env: { PATH: process.env.PATH } });
+    const probe = spawnSync(pin.exec_path, ["-p", "process.versions.modules"], { encoding: "utf8", timeout: 3_000, env: { ...platform.runtimeEnv?.(), PATH: process.env.PATH } });
     if (!probe.error && probe.status === 0 && probe.stdout.trim() === pin.abi && sameStat(stat, nodeStat(pin.exec_path))) return stat;
   } catch { /* Drift and removal both fail closed. */ }
   throw new Error("NODE_RUNTIME_CHANGED: the pinned Node is missing or has an incompatible ABI");
@@ -189,7 +191,7 @@ function minimumNode(version: string) {
 
 function probeNodeIdentity(command: string) {
   const probe = spawnSync(command, ["-p", "JSON.stringify({ abi: process.versions.modules, arch: process.arch, version: process.versions.node })"],
-    { encoding: "utf8", timeout: 5_000, env: { PATH: process.env.PATH } });
+    { encoding: "utf8", timeout: 5_000, env: { ...platform.runtimeEnv?.(), PATH: process.env.PATH } });
   if (probe.error || probe.status !== 0) throw new Error("NODE_RUNTIME_INCOMPATIBLE: pinned Node probe failed");
   const node = JSON.parse(probe.stdout);
   if (typeof node.abi !== "string" || !/^\d+$/.test(node.abi) || node.arch !== process.arch || !minimumNode(node.version))
@@ -324,6 +326,8 @@ export async function installSelf(root: string, source: string, packageName: str
     const marker: ReleaseMarker = { version: meta.version, runtime: meta.runtime, content_hash: meta.content_hash, id, data_root: root, source: options.origin ?? "self", verified_at: new Date().toISOString(),
       node: { exec_path: executable, abi, stat } };
     log = fs.openSync(logPath, "wx", platform.privateFileMode);
+    const started = Date.now();
+    const phase = (name: string) => fs.writeSync(log!, JSON.stringify({ install_phase: name, elapsed_ms: Date.now() - started }) + "\n");
     fs.mkdirSync(deps, { mode: platform.privateDirectoryMode });
     fs.copyFileSync(path.join(pkg, "runtime/runtime-package.json"), path.join(deps, "package.json"));
     fs.copyFileSync(path.join(pkg, "runtime/runtime-lock.json"), path.join(deps, "package-lock.json"));
@@ -335,10 +339,11 @@ export async function installSelf(root: string, source: string, packageName: str
     const offline = options.offline === true || config?.catalog?.kind === "file" ||
       Object.entries(env).some(([key, value]) => key.toLowerCase() === "npm_config_offline" && /^(?:true|1)$/i.test(value ?? ""));
     if (offline) env.npm_config_offline = "true";
-    const npm = (args: string[]) => runChild(platform.npmCommand, ["--prefix", deps, "--global=false", "--workspaces=false", ...(offline ? ["--offline"] : []), ...args], deps, env, log!, 90_000);
+    const npm = (args: string[]) => runChild(...npmInvocation(["--prefix", deps, "--global=false", "--workspaces=false", ...(offline ? ["--offline"] : []), ...args], env, executable), deps, env, log!, 90_000);
     const loadPty = () => runChild(executable, ["-e", `require('${platform.ptyPackage}')`], deps, env, log!, 10_000);
     try { await npm(["ci", "--package-lock-only=false", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--no-update-notifier", "--prefer-offline"]); }
     catch { throw new Error(`RELEASE_INSTALL_FAILED: npm ci (see ${logPath})`); }
+    phase("dependencies_installed");
     let installer: typeof import("./release/install-runtime.ts");
     const runtimeLock = path.join(pkg, "runtime/runtime-lock.json");
     const verificationFailure = (error: unknown): never => {
@@ -350,6 +355,7 @@ export async function installSelf(root: string, source: string, packageName: str
       // Check before loading/building any native code, then again in its final layout.
       installer.verifyInstalled(deps, runtimeLock, meta.runtime);
     } catch (error) { return verificationFailure(error); }
+    phase("dependencies_verified");
     let native: NativeBuild = { pkg: installer.nativePackage, headers_source: "prebuilt", node_version: nodeVersion };
     try { await loadPty(); }
     catch {
@@ -358,7 +364,7 @@ export async function installSelf(root: string, source: string, packageName: str
           policy: process.env.JAXON_NATIVE_HEADERS ?? config?.native_headers, offline });
         native = rebuild.native;
         fs.writeSync(log, `${JSON.stringify({ native })}\n`);
-        await runChild(platform.npmCommand, rebuild.args, deps, rebuild.env, log, 90_000);
+        await runChild(...npmInvocation(rebuild.args, rebuild.env, executable), deps, rebuild.env, log, 90_000);
         await loadPty();
       } catch (error) {
         const detail = error instanceof Error && error.message === "headers_unavailable" ? "; detail: headers_unavailable" : "";
@@ -368,6 +374,7 @@ export async function installSelf(root: string, source: string, packageName: str
     }
     if (native.headers_source === "prebuilt") fs.writeSync(log, `${JSON.stringify({ native })}\n`);
     marker.native = native;
+    phase("native_loaded");
     fs.renameSync(path.join(deps, "node_modules"), path.join(pkg, "node_modules"));
     try {
       installer.verifyInstalled(pkg, runtimeLock, meta.runtime);
@@ -375,8 +382,9 @@ export async function installSelf(root: string, source: string, packageName: str
     } catch (error) { return verificationFailure(error); }
     try {
       await runChild(executable, [path.join(pkg, "dist/index.js"), "--self-test"], pkg,
-        { PATH: `${path.dirname(executable)}${path.delimiter}${platform.systemPath}`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);
+        { ...platform.runtimeEnv?.(), PATH: `${path.dirname(executable)}${path.delimiter}${platform.systemPath}`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);
     } catch { throw new Error(`RELEASE_VERIFY_FAILED: preflight_failed (see ${logPath})`); }
+    phase("preflight_verified");
     if (!sameStat(stat, nodeStat(executable))) throw new Error("NODE_RUNTIME_CHANGED: Node changed during installation");
     fs.writeFileSync(path.join(pkg, ".jaxon-release.json"), JSON.stringify(marker) + "\n", { flag: "wx", mode: platform.privateFileMode });
     // Linux requires a moved directory to be writable when its parent changes.
@@ -385,11 +393,12 @@ export async function installSelf(root: string, source: string, packageName: str
     fs.renameSync(pkg, incoming);
     unpublished = incoming;
     platform.publishSealedRelease(incoming, final);
+    phase("release_published");
     unpublished = undefined;
     return marker;
   } finally {
     if (log !== undefined) fs.closeSync(log);
-    if (unpublished) {
+    if (unpublished && pathExists(unpublished)) {
       platform.unsealReadOnly(unpublished);
       fs.rmSync(unpublished, { force: true, recursive: true });
     }

@@ -104,7 +104,7 @@ async function runRelay() {
     if (connecting || stdinClosed) return;
     connecting = true;
     try {
-      const connection = await ensureDaemonConnection({ type: "mcp" }, 15_000, !reconnect);
+      const connection = await ensureDaemonConnection({ type: "mcp" }, undefined, !reconnect);
       if (stdinClosed) {
         connection.destroy();
         return;

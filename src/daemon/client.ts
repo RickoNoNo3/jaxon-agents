@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
+import { ipcHeader } from "../platform/ipc.ts";
 import * as path from "node:path";
 import { checkStateSchema, DATA_ROOT, PACKAGE, RELEASE, STATE } from "../root.ts";
 import { pathExists } from "../launcher.ts";
@@ -24,9 +25,9 @@ function spawnDaemon() {
   try {
     const child = platform.spawnDetached(process.execPath, [daemonEntry()], {
       stdio: ["ignore", log, log],
-      env: Object.fromEntries(["PATH", "LANG", "LC_ALL", "LC_MESSAGES", "HOME", "XDG_RUNTIME_DIR"]
+      env: { ...platform.runtimeEnv?.(), ...Object.fromEntries(["PATH", "LANG", "LC_ALL", "LC_MESSAGES", "HOME", "XDG_RUNTIME_DIR"]
         .filter((name) => process.env[name] !== undefined)
-        .map((name) => [name, process.env[name]])),
+        .map((name) => [name, process.env[name]])) },
     });
     child.on("error", () => {});
     child.unref();
@@ -41,12 +42,13 @@ function connect(header: DaemonHeader): Promise<net.Socket> {
     const socket = platform.connectIpc(daemonSocketPath());
     const onError = (error: Error) => reject(error);
     socket.once("error", onError);
-    socket.once("connect", () => {
-      socket.off("error", onError);
+    socket.once("connect", async () => {
       const handshake = RELEASE ? { ...header, relay_protocol: RELEASE.runtime.protocol, release: RELEASE.id,
         offer: { package: process.env.JAXON_OFFER_PACKAGE, node: process.env.JAXON_OFFER_NODE } }
         : header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
-      socket.write(JSON.stringify(handshake) + "\n");
+      try { socket.write(JSON.stringify(await ipcHeader(socket, STATE, handshake)) + "\n"); }
+      catch (error) { socket.destroy(); reject(error); return; }
+      socket.off("error", onError);
       resolve(socket);
     });
   });
@@ -61,7 +63,7 @@ function nativeUpgradeInProgress() {
   } catch { return false; }
 }
 
-export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_000, initialCall = true,
+export async function ensureDaemonConnection(header: DaemonHeader, timeout = platform.daemonStartupTimeoutMs ?? 15_000, initialCall = true,
   rollback: "automatic" | "explicit" = "automatic"): Promise<net.Socket> {
   let deadline = Date.now() + timeout;
   let starting = false;
@@ -69,26 +71,33 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = 15_
   let lastError: unknown;
 
   for (;;) {
-    if (RELEASE && pathExists(file(DATA_ROOT, "pending.json"))) {
-      await settleOutstandingHandoff(DATA_ROOT, initialCall);
-      await sleep(250);
-      deadline = Date.now() + timeout;
-      continue;
-    }
     try {
+      if (RELEASE && pathExists(file(DATA_ROOT, "pending.json"))) {
+        await settleOutstandingHandoff(DATA_ROOT, initialCall);
+        await sleep(250);
+        deadline = Date.now() + timeout;
+        continue;
+      }
       return await connect(header);
     } catch (error: any) {
       lastError = error;
-      if (error?.code !== "ENOENT" && error?.code !== "ECONNREFUSED") throw error;
+      // Recovery can hold the store lock while the retiring daemon closes IPC.
+      if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "LOCK_BUSY"].includes(error?.code)) throw error;
       if (Date.now() >= deadline) break;
-      if (!starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
+      if (error?.code !== "LOCK_BUSY" && !starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
           fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })))) {
         starting = true;
         retrySpawnAt = Date.now() + 1_000;
         // Startup can cross the source dist/ exchange or an npm handoff.
-        const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name, rollback); })() : spawnDaemon();
-        if (child) child.once("close", () => { starting = false; });
-        else starting = false;
+        try {
+          const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name, rollback); })() : spawnDaemon();
+          if (child) child.once("close", () => { starting = false; });
+          else starting = false;
+        } catch (error) {
+          starting = false;
+          if ((error as NodeJS.ErrnoException)?.code !== "LOCK_BUSY") throw error;
+          lastError = error;
+        }
         if (RELEASE) { starting = false; retrySpawnAt = Date.now() + 1_000; }
       }
       await sleep(Math.min(100, Math.max(0, deadline - Date.now())));

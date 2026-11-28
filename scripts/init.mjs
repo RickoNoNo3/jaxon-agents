@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { assertSupportedPlatform, platform } from "../src/platform/index.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -13,10 +12,12 @@ function run(command, args) {
 try {
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 19)) throw new Error("Node.js 22.19.0 or newer is required.");
+  const { npmInvocation } = await import("../src/platform/commands.ts");
+  const { assertSupportedPlatform, platform } = await import("../src/platform/index.ts");
   assertSupportedPlatform();
-  run(platform.npmCommand, ["ci", "--include=dev"]);
+  run(...npmInvocation(["ci", "--include=dev"]));
   platform.prepareNativeRuntime?.(root);
-  run(platform.npmCommand, ["run", "build"]);
+  run(...npmInvocation(["run", "build"]));
   run(process.execPath, ["dist/index.js", "console"]);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
