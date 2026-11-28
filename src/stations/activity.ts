@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { STATE } from '../agents/directory-store.ts';
+import { DATA_ROOT } from '../root.ts';
 import { fail } from '../ops/errors.ts';
 import type { ActivityRegistry } from '../daemon/activity.ts';
 import { atomic, json, type Snapshot, type StationRef, type StationStore, type StationVersion } from './station-store.ts';
@@ -11,12 +12,17 @@ export interface MemberSession {
   session_id: string;
   agent: string;
   status: string;
-  station?: StationRef & { seat?: boolean };
-  renewal?: boolean;
+  station?: StationRef;
 }
-export type SeatMode = 'claim' | 'renew' | 'none';
-export const MAX_INDEPENDENT = 4;
-export const isSeatSession = (member: MemberSession) => member.station?.seat ?? true;
+const DEFAULT_MAX_SESSIONS_PER_ROLE = 5;
+/** Ceiling on unclosed sessions per (Station, role); PLAN-MCP-SESSIONS v4.0 §16.2. Configurable via config.json. */
+function maxSessionsPerRole() {
+  try {
+    const value = JSON.parse(fs.readFileSync(path.join(DATA_ROOT, 'config.json'), 'utf8'))?.sessions?.max_per_role;
+    if (Number.isInteger(value) && value >= 1) return value;
+  } catch { /* no config */ }
+  return DEFAULT_MAX_SESSIONS_PER_ROLE;
+}
 export type MemberCredentials = { session_id?: string; instance_id?: string; member_token?: string };
 const busyStates = new Set(['starting', 'running', 'stopping', 'waiting_input']);
 const activeStates = new Set([...busyStates, 'idle']);
@@ -74,7 +80,6 @@ export class StationActivity {
   members(id: string) { return this.metadata().filter((m) => m.station?.station_id === id && m.status !== 'closed'); }
   activeMembers(id: string) { return this.members(id).filter((m) => activeStates.has(m.status)); }
   private admitting(id: string) { return [...this.admissions].filter((m) => m.station?.station_id === id); }
-  private renewing(id: string) { return this.admitting(id).some((member) => member.renewal); }
   inUse(id: string) {
     const members = this.members(id);
     const seen = new Set(members.map((m) => m.session_id));
@@ -85,34 +90,24 @@ export class StationActivity {
     return members;
   }
 
-  admitStart(ref: StationRef, agent: string, session_id: string, options: { reportPending: boolean; seat: SeatMode }) {
+  admitStart(ref: StationRef, agent: string, session_id: string, options: { reportPending: boolean }) {
     const pending = this.pending(ref);
     const agents = this.roster(ref).filter((a) => !pending?.leave.includes(a));
     if (!agents.includes(agent)) fail('AGENT_NOT_IN_STATION', agent, { station_id: ref.station_id, agent, agents,
       ...(options.reportPending && pending && (pending.join.includes(agent) || pending.leave.includes(agent)) ? { station_pending: pending } : {}) });
     const existing = this.inUse(ref.station_id).filter((m) => m.agent === agent);
-    const currentSeat = existing.find(isSeatSession);
-    if (options.seat === 'none') {
-      const independent = existing.filter((m) => !isSeatSession(m));
-      if (independent.length >= MAX_INDEPENDENT) fail('STATION_SESSION_LIMIT', `${agent} already has ${MAX_INDEPENDENT} independent sessions`, {
-        limit: MAX_INDEPENDENT, sessions: independent.map((m) => m.session_id),
-      });
-    } else if (currentSeat && options.seat === 'claim') {
-      fail('STATION_AGENT_TAKEN', agent, { station_id: ref.station_id, agent, session_id: currentSeat.session_id, status: currentSeat.status,
-        options: ['session_send', 'seat:renew', 'seat:none'],
-        advice: 'Use session_send to continue the seat, seat:renew to replace stale context, or seat:none for an independent session.' });
-    } else if (currentSeat && options.seat === 'renew' && !['idle', 'dormant', 'failed'].includes(currentSeat.status)) {
-      fail('STATION_SEAT_BUSY', 'The current seat session is busy', { session_id: currentSeat.session_id, status: currentSeat.status });
-    }
-    const seat = options.seat !== 'none';
-    const admission: MemberSession = { session_id, agent, status: 'pending', renewal: options.seat === 'renew' && Boolean(currentSeat), station: { ...ref, seat } };
+    const limit = maxSessionsPerRole();
+    if (existing.length >= limit) fail('STATION_SESSION_LIMIT', `${agent} already has ${existing.length} open sessions`, {
+      limit, sessions: existing.map((m) => ({ session_id: m.session_id, status: m.status })),
+    });
+    const admission: MemberSession = { session_id, agent, status: 'pending', station: ref };
     this.admissions.add(admission);
     this.onChange?.(ref.station_id);
-    return { release: () => this.release(ref, admission), renewed: options.seat === 'renew' ? currentSeat : undefined };
+    return { release: () => this.release(ref, admission) };
   }
 
   admit(ref: StationRef, agent: string, session_id: string, start?: { reportPending: boolean }) {
-    if (start) return this.admitStart(ref, agent, session_id, { ...start, seat: 'claim' }).release;
+    if (start) return this.admitStart(ref, agent, session_id, start).release;
     const admission = { session_id, agent, status: 'pending', station: ref };
     this.admissions.add(admission);
     this.onChange?.(ref.station_id);
@@ -196,7 +191,7 @@ export class StationActivity {
   }
 
   statusChanged(ref: StationRef, before: string, after: string) {
-    if (activeStates.has(before) && !activeStates.has(after) && !this.activeMembers(ref.station_id).length && !this.renewing(ref.station_id)) {
+    if (activeStates.has(before) && !activeStates.has(after) && !this.activeMembers(ref.station_id).length) {
       this.snapshots.delete(ref.station_id);
       this.delivery.delete(ref.station_id);
       this.discard(this.activeDir(ref.station_id), true);
@@ -216,7 +211,7 @@ export class StationActivity {
   }
 
   private frozenState(ref: StationRef) {
-    return this.activeMembers(ref.station_id).length || this.renewing(ref.station_id) ? this.activeSnapshot(ref) : undefined;
+    return this.activeMembers(ref.station_id).length ? this.activeSnapshot(ref) : undefined;
   }
   frozen(ref: StationRef) { return this.frozenState(ref)?.snapshot; }
   effective(ref: StationRef) { return this.frozen(ref) ?? this.store.snapshot(this.currentVersion(ref)); }
@@ -231,8 +226,8 @@ export class StationActivity {
     if (!join.length && !leave.length && !rules_changed) return;
 
     const blockers = new Map<string, StationPending['blocked_by'][number]>();
-    for (const { session_id, agent, status, renewal } of this.admitting(s.station_id))
-      if (!renewal || join.length > 0 || leave.length > 0) blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
+    for (const { session_id, agent, status } of this.admitting(s.station_id))
+      blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
     for (const { session_id, agent, status } of this.members(s.station_id)) {
       if (busyStates.has(status)) blockers.set(session_id, { session_id, agent, status, reason: 'busy_turn' });
       else if (!blockers.has(session_id) && !next.has(agent) && old.has(agent))

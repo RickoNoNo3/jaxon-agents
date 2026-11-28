@@ -124,7 +124,7 @@ export function topicInput(meta: any, entries: any[], language: TopicLanguage, t
   const progressSource: 'preview' | 'settled' = preview ? 'preview' : 'settled';
   const last = preview ? preview.text : settledText;
   const normalized = { progress_source: progressSource, output: '', board: { text: '', version: board.version },
-    agent: meta.agent, seat: meta.station?.seat ?? true, status: meta.status, tense, language };
+    agent: meta.agent, status: meta.status, tense, language };
   const budget = Math.max(0, 1300 - bytes(JSON.stringify({ session_id: meta.session_id, input: normalized })));
   const boardLimit = Math.floor(budget / 2);
   const output = inputText(last, budget - boardLimit, true);

@@ -319,12 +319,10 @@ export const CHAT_JS = String.raw`
     var index = openIds().length;
     var head = h("header", { class: "jaxon-chat-head" });
     var agentName = (opts && (opts.agent || opts.title)) || state.agent || "Session";
-    var seat = (opts && opts.seat !== undefined) ? opts.seat : state.seat;
     var badge = h("span", { class: "jaxon-chat-status" });
     var identity = h("div", { class: "jaxon-chat-identity" }, [
       h("strong", { text: agentName, attrs: { title: agentName } }),
-      h("span", { class: "jaxon-chat-meta" }, [badge,
-        typeof seat === "boolean" ? h("small", { text: seat ? "Seat" : "Independent" }) : null])
+      h("span", { class: "jaxon-chat-meta" }, [badge])
     ]);
     var emblem = h("span", { class: "jaxon-chat-emblem" }, frag(${JSON.stringify(consoleIcon("chat"))}));
     var openLink = h("a", { class: "jaxon-chat-open", attrs: { title: "Open details in a new tab", href: "/sessions/" + encodeURIComponent(id), target: "_blank", rel: "noopener" } },
@@ -352,7 +350,7 @@ export const CHAT_JS = String.raw`
 
     el.style.width = geom.w + "px";
     el.style.height = geom.h + "px";
-    var rec = { id: id, el: el, agent: agentName, seat: seat, minimize: minimize, history: history, empty: empty, older: older, scroll: scroll, queueEl: queueEl, error: error,
+    var rec = { id: id, el: el, agent: agentName, minimize: minimize, history: history, empty: empty, older: older, scroll: scroll, queueEl: queueEl, error: error,
       input: input, send: sendBtn, stop: stop, badge: badge, note: note, cursor: null, before: null, status: "unknown",
       turnId: null, busy: false, closed: false, queued: 0, queuePosition: 0, minimized: false, open: true, loading: false,
       loadingOlder: false, sending: false, lastPoll: 0 };
@@ -474,7 +472,7 @@ export const CHAT_JS = String.raw`
     rec.trigger = opts.trigger;
     wins[id] = rec;
     touch(id, opts.restore);
-    saveState(id, { open: true, agent: rec.agent, seat: rec.seat, minimized: rec.minimized });
+    saveState(id, { open: true, agent: rec.agent, minimized: rec.minimized });
     refresh(rec, true);
     if (!opts.restore) focusWindow(rec);
     return rec;
@@ -489,7 +487,6 @@ export const CHAT_JS = String.raw`
     event.preventDefault();
     open(target.getAttribute("data-jaxon-chat"), {
       agent: target.getAttribute("data-jaxon-chat-agent") || target.getAttribute("data-jaxon-chat-title") || "",
-      seat: target.getAttribute("data-jaxon-chat-seat") === "1",
       trigger: target
     });
   });
@@ -520,7 +517,7 @@ export const CHAT_JS = String.raw`
       openStates.sort(function (a, b) { return (a.state.usedAt || 0) - (b.state.usedAt || 0); });
       openStates.forEach(function (entry) {
         lastUsed = Math.max(lastUsed, entry.state.usedAt || 0);
-        open(entry.id, { agent: entry.state.agent, seat: entry.state.seat, restore: true });
+        open(entry.id, { agent: entry.state.agent, restore: true });
       });
     } catch (e) {}
   }

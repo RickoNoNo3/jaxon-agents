@@ -125,7 +125,7 @@ export class StationActivityGraph {
     for (const outcome of outcomes) {
       if (!outcome.turn_id || !outcome.outcome || outcome.origin === 'cue') continue;
       this.interactions.append(ref, { at: new Date().toISOString(), kind: 'report', op: 'session_read', agent: session.agent,
-        session_id: sessionId, seat: session.station.seat ?? true, turn_id: outcome.turn_id, source: 'master' });
+        session_id: sessionId, turn_id: outcome.turn_id, source: 'master' });
     }
   }
 
@@ -237,7 +237,7 @@ export class StationActivityGraph {
         pending_cues: sessions.reduce((sum, row) => sum + row.pendingCues.count, 0),
         sessions: sessions.slice(0, 12).map((row) => {
           const meta = row.meta;
-          return { session_id: meta.session_id, seat: meta.station.seat ?? true, status: meta.status, queued_turns: meta.queue?.length ?? 0,
+          return { session_id: meta.session_id, status: meta.status, queued_turns: meta.queue?.length ?? 0,
             turn_started_at: iso(row.startedAt), last_activity_at: iso(row.lastAt), closed_at: iso(row.closedAt),
             pending_cues: row.pendingCues,
             ...(row.active && BUSY.has(meta.status) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),

@@ -222,7 +222,7 @@ export class OperationsCore {
         const meta = name === "session_start" ? undefined : this.supervisor.sessions.get(params.session_id)?.meta;
         const sessionId = name === "session_start" ? result.session_id : params.session_id;
         this.activityGraph.recordDispatch(ref, { op: name as any, agent: name === "session_start" ? params.agent : meta.agent,
-          session_id: sessionId, seat: name === "session_start" ? result.seat : meta.station.seat ?? true,
+          session_id: sessionId,
           turn_id: result.turn_id ?? meta?.active_turn_id ?? undefined, delivery: result.delivery ?? (name === "session_start" ? "started" : undefined),
           source: front === "human" ? "human" : "master" });
       }
@@ -252,8 +252,8 @@ export class OperationsCore {
           const now = Date.now();
           this.cues.event(ref, { session_id: member.session_id, cue_ids: cues.map(cue => cue.cue_id), at: now, delivered_at: now });
         }
-        return { station, agent: member.agent, session_id: member.session_id, seat: member.seat,
-          member_instructions: stationMemberInstructions(member.agent, member.seat), master_board, board, cues, dropped_cues: dropped };
+        return { station, agent: member.agent, session_id: member.session_id,
+          member_instructions: stationMemberInstructions(member.agent), master_board, board, cues, dropped_cues: dropped };
       }
       if (params?.station !== undefined || (name === "board_write" && params?.owner !== undefined && params.owner !== member.agent))
         fail("BOARD_FORBIDDEN", "The board is outside the member's scope", { owner: params?.owner });
@@ -279,7 +279,7 @@ export class OperationsCore {
     } finally { done(); }
   }
 
-  private async sendCue(member: { station: StationRef; session_id: string; agent: string; seat: boolean }, params: any) {
+  private async sendCue(member: { station: StationRef; session_id: string; agent: string }, params: any) {
     const ref = member.station;
     if (!Array.isArray(params?.to)) fail("CUE_INVALID_TARGET", "to must contain 1-8 targets");
     const targets = [...new Set(params.to)] as string[];
@@ -296,7 +296,7 @@ export class OperationsCore {
     const pending = this.activity.pending(ref);
     const knownRoles = new Set([...roster, ...(pending?.join ?? []), ...(pending?.leave ?? [])]);
     const metadata = this.supervisor.allMetadata().filter(m => m.station?.station_id === ref.station_id && m.status !== "closed")
-      .sort((a, b) => Number(b.station.seat ?? true) - Number(a.station.seat ?? true) || b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
+      .sort((a, b) => b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
     const plans: { target: string; sessions: string[] }[] = [];
     const skipped: { target: string; reason: CueSkipReason }[] = [];
     if (targets.every((target) => target === member.session_id)) fail("CUE_SELF", "A cue must reach another member session");
@@ -320,7 +320,7 @@ export class OperationsCore {
 
     const board = this.boards.own(ref, member.agent);
     const base = { hop: this.supervisor.cueHop(member.session_id),
-      from: { agent: member.agent, session_id: member.session_id, seat: member.seat }, at: Date.now(),
+      from: { agent: member.agent, session_id: member.session_id }, at: Date.now(),
       ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
     for (const { target, reason } of skipped) this.cues.append(ref, { ...base, to: { target }, delivery: "undelivered", reason });
     const hint = skipped.some(({ reason }) => reason === "no_session")
@@ -362,28 +362,17 @@ export class OperationsCore {
     switch (name) {
       case "session_start": {
         if (p.station === undefined) {
-          if (p.seat !== undefined) fail("INVALID_ARGUMENT", "seat is only valid with station", { seat: p.seat });
           const stations = this.stations.all().filter((s) => s.agents.includes(p.agent)).map(({ station_id, name }) => ({ station_id, name }));
           const result = await this.supervisor.startSession(p, rec);
           return stations.length ? { ...result, station_hint: { stations, advice: "Prefer running this agent in a matching Station." } } : result;
         }
         const ref = this.stations.resolve(p.station);
-        const mode = p.seat ?? "claim";
         const session_id = allocateSessionId();
-        const seat = mode !== "none";
-        const admission = this.activity.admitStart(ref, p.agent, session_id, { reportPending: front === "master", seat: mode });
-        let renewedFrom: string | undefined;
+        // One lock covers the per-role limit and creation; a full role fails before any session exists.
+        const admission = this.activity.admitStart(ref, p.agent, session_id, { reportPending: front === "master" });
         try {
-          // Busy renewal fails during admission; every other start gate still precedes the close.
-          if (mode === "renew") this.supervisor.prepareStart(p);
-          if (admission.renewed) {
-            await this.supervisor.closeSession(admission.renewed.session_id, claimRevised ? () => claimRevised(ref) : undefined);
-            renewedFrom = admission.renewed.session_id;
-            this.memberBoardVersions.delete(renewedFrom);
-            rec({ renewed_from: renewedFrom });
-          }
-          return await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id, seat,
-            renewedFrom, validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release });
+          return await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
+            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release });
         } catch (error) {
           const created = this.supervisor.sessions.get(session_id);
           if (created && created.meta.status !== "closed") {
@@ -391,8 +380,6 @@ export class OperationsCore {
             catch (cleanupError) { console.error("Closing failed session start", session_id, cleanupError); }
           }
           this.memberBoardVersions.delete(session_id);
-          if (renewedFrom && error instanceof OpError) error.details.renewed_from ??= renewedFrom;
-          else if (renewedFrom) throw new OpError("START_FAILED", error instanceof Error ? error.message : String(error), { renewed_from: renewedFrom });
           throw error;
         } finally { admission.release(); }
       }

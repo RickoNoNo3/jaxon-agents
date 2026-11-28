@@ -106,7 +106,7 @@ const within = (root: string, file: string) => {
 };
 
 type Rec = (patch: Record<string, unknown>) => void;
-type MemberStart = { ref: StationRef; session_id: string; seat: boolean; renewedFrom?: string; validate: () => void; started: () => void };
+type MemberStart = { ref: StationRef; session_id: string; validate: () => void; started: () => void };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const writeJson = (file: string, data: unknown) => {
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2));
@@ -331,8 +331,16 @@ export class SessionSupervisor {
     const turnId = await s.run(() => this.deliver(s, content, undefined, rec, "session_start", p, membership?.started, membership?.validate));
     return { session_id: s.meta.session_id, turn_id: turnId, task_id: s.meta.task_id, workspace: s.meta.workspace,
       preset_revision: s.meta.preset_revision, status: s.meta.status, leaf_id: s.meta.leaf_id,
-      ...(s.meta.station ? { station: stationRef(s.meta.station), seat: s.meta.station.seat ?? true,
-        ...(membership?.renewedFrom ? { renewed_from: membership.renewedFrom } : {}) } : {}) };
+      ...(s.meta.station ? { station: stationRef(s.meta.station), same_role_sessions: this.sameRoleSessions(s) } : {}) };
+  }
+
+  /** The role's other unclosed sessions, oldest first; siblings are peers, not successors (§16.3). */
+  private sameRoleSessions(s: ManagedSession) {
+    const ref = s.meta.station!;
+    return [...this.sessions.values()]
+      .filter((other) => other !== s && other.meta.status !== "closed" && other.meta.agent === s.meta.agent && other.meta.station?.station_id === ref.station_id)
+      .sort((a, b) => (a.meta.created_at ?? 0) - (b.meta.created_at ?? 0))
+      .map((other) => ({ session_id: other.meta.session_id, status: this.effectiveStatus(other.meta), last_activity_at: other.meta.updated_at ?? null }));
   }
 
   async askJaXon(p: any, rec: Rec) {
@@ -355,6 +363,7 @@ export class SessionSupervisor {
     const content = this.buildContent(p.prompt, p.attachments, s.meta.workspace);
     return s.run(async () => {
       await this.refresh(s);
+      if (s.meta.status === "closed") fail("SESSION_CLOSED");
       const mode = p.delivery ?? "queued";
       if (BUSY.includes(s.meta.status)) {
         if (mode === "steer") return this.steer(s, p, content, rec);
@@ -363,8 +372,21 @@ export class SessionSupervisor {
         return { turn_id: queued.turn_id, status: s.meta.status, leaf_id: s.meta.leaf_id,
           delivery: "queued", queued: true, queue_position: queued.position };
       }
-      const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "session_send", p, started);
-      return { turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id, delivery: "started" };
+      // A failed session recovers on the same session.jsonl before the new turn (§16.9).
+      const recovered = s.meta.status === "failed";
+      if (recovered) {
+        await this.stopProcess(s);
+        s.set({ status: "dormant", error_code: null, last_error: null, last_turn_outcome: null, abort_reason: null });
+      }
+      try {
+        const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "session_send", p, started);
+        return { turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id, delivery: "started", ...(recovered ? { recovered: true } : {}) };
+      } catch (error) {
+        if (!recovered) throw error;
+        const code = (error as { code?: string })?.code ?? "START_FAILED";
+        s.set({ status: "failed", error_code: code, last_turn_outcome: "not_delivered" });
+        return { turn_id: null, status: "failed", leaf_id: s.meta.leaf_id, delivery: "not_delivered", recovered: false, error_code: code };
+      }
     });
   }
 
@@ -387,16 +409,18 @@ export class SessionSupervisor {
     });
   }
 
+  /** No turn_id: a session is single-threaded, so the live turn is the interrupt target (§16.9.4). */
   interruptSession(p: any) {
     const s = this.get(p.session_id);
     return s.run(async () => {
       await this.refresh(s);
-      if (s.meta.active_turn_id !== p.turn_id)
-        return { status: s.meta.status, last_turn_outcome: s.meta.last_turn_outcome, abort_reason: s.meta.abort_reason ?? null };
+      const turnId = s.meta.active_turn_id;
+      if (!turnId || !BUSY.includes(s.meta.status)) return { interrupted: false, status: s.meta.status };
       if (s.meta.pending_cues?.length) s.set({ cue_wake_paused: true });
       this.cancelQueued(s);
-      await this.requestInterrupt(s, p.turn_id, "interrupt");
-      return { status: s.meta.status, last_turn_outcome: s.meta.last_turn_outcome, abort_reason: s.meta.abort_reason ?? null };
+      await this.requestInterrupt(s, turnId, "interrupt");
+      return { interrupted: true, turn_id: turnId, outcome: s.meta.turn_outcomes?.[turnId]?.outcome ?? null,
+        status: s.meta.status, abort_reason: s.meta.abort_reason ?? null };
     });
   }
 
@@ -430,9 +454,7 @@ export class SessionSupervisor {
   private matching(p: any) {
     return [...this.sessions.values()].filter(({ meta: m }) =>
       (!p.agent || m.agent === p.agent) && (!p.status || this.effectiveStatus(m) === p.status) &&
-      (!p.task_id || m.task_id === p.task_id) && (p.station === undefined || m.station?.station_id === p.station) &&
-      (p.seat === undefined || (m.station && (m.station.seat ?? true) === p.seat)) &&
-      (!p.session_ids?.length || p.session_ids.includes(m.session_id)));
+      (!p.task_id || m.task_id === p.task_id) && (p.station === undefined || m.station?.station_id === p.station));
   }
 
   private sessionSummary(s: ManagedSession) {
@@ -442,7 +464,7 @@ export class SessionSupervisor {
       queue: (m.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
       queued_turns: m.queue?.length ?? 0, pending_cues: this.pendingCueSummary(m),
       last_turn_outcome: m.last_turn_outcome ?? null, abort_reason: m.abort_reason ?? null,
-      ...(m.station ? { station: { ...stationRef(m.station), seat: m.station.seat ?? true, ...store.sessionSwitchFields(m.agent) } } : {}),
+      ...(m.station ? { station: { ...stationRef(m.station), ...store.sessionSwitchFields(m.agent) } } : {}),
       turn_progress: this.turnProgress(s) };
   }
 
@@ -605,8 +627,7 @@ export class SessionSupervisor {
         !["starting", "running", "waiting_input"].includes(m.status) ||
         !timingSafeEqual(tokenHash(credentials.member_token), Buffer.from(m.station.member_token_sha256, "hex")))
       return fail("MEMBER_NOT_ACTIVE", "Member identity is invalid or not active", { session_id: credentials.session_id });
-    return { station: stationRef(m.station), session_id: m.session_id as string, agent: m.agent as string,
-      seat: m.station.seat ?? true };
+    return { station: stationRef(m.station), session_id: m.session_id as string, agent: m.agent as string };
   }
 
   /** Background: consume events without waiting for callers, then put long-idle sessions to sleep. */
@@ -651,7 +672,7 @@ export class SessionSupervisor {
       status: "dormant", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: null,
       event_offset: 0, event_seq: 0, delivery: null, pending_request: null, pids: [], turn_seq: 0, created_at: Date.now(),
       queue: [], turn_outcomes: {}, abort_reason: null, pending_cues: [], dropped_cues: 0,
-      ...(membership ? { station: { ...membership.ref, seat: membership.seat } } : {}),
+      ...(membership ? { station: { ...membership.ref } } : {}),
     }, this.onSave);
     s.save();
     this.sessions.set(id, s);
@@ -1096,7 +1117,7 @@ export class SessionSupervisor {
     s.lastScreen = undefined;
     const effective = member ? this.beforeMemberLaunch?.(s.meta.station) : undefined;
     const station = member ? { ...(firstLaunch && effective ? effective : stationRef(s.meta.station)),
-      seat: s.meta.station.seat ?? true, member_token_sha256: tokenHash(member.token).toString("hex") } : undefined;
+      member_token_sha256: tokenHash(member.token).toString("hex") } : undefined;
     s.set({ status: "starting", instance_id: instanceId, turn_started_at: Date.now(), turn_event_at: null,
       ...(station ? { station } : {}), ...(RELEASE ? { last_runtime_release: RELEASE.id } : {}), event_offset: fs.existsSync(spec.eventFile) ? fs.statSync(spec.eventFile).size : 0, error_code: null });
     started?.();

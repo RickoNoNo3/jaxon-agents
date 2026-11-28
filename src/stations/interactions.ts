@@ -8,7 +8,6 @@ export interface Interaction {
   op: 'session_start' | 'session_send' | 'session_reply' | 'session_interrupt' | 'session_close' | 'session_read';
   agent: string;
   session_id: string;
-  seat: boolean;
   turn_id?: string;
   delivery?: 'started' | 'queued' | 'steered';
   source: 'master' | 'human';
