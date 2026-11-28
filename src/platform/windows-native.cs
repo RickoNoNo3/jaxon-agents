@@ -83,7 +83,8 @@ internal static class WindowsNative {
         bool directory = (flags & FileAttributes.Directory) != 0;
         if (directory != (kind == "dir" || kind == "sealed")) return false;
         var acl = Acl(path, directory);
-        if (!User.Equals(acl.GetOwner(typeof(SecurityIdentifier)))) return false;
+        var owner = (SecurityIdentifier)acl.GetOwner(typeof(SecurityIdentifier));
+        if (!User.Equals(owner) && (kind != "file" || !AdminSid.Equals(owner) || !WindowsIdentity.GetCurrent().Owner.Equals(owner))) return false;
         FileSystemRights denied = 0, allowed = 0;
         foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
             if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
@@ -134,11 +135,21 @@ internal static class WindowsNative {
         if ((flags & FileAttributes.ReparsePoint) != 0) return;
         bool directory = (flags & FileAttributes.Directory) != 0;
         var acl = Acl(root, directory);
-        if (!User.Equals(acl.GetOwner(typeof(SecurityIdentifier)))) throw new UnauthorizedAccessException("unexpected owner");
+        var owner = (SecurityIdentifier)acl.GetOwner(typeof(SecurityIdentifier));
+        // Elevated npm/Node can create staging files under the token's default Administrators owner.
+        // Only the checked private release tree is passed here; assign its final owner before publication.
+        if (!User.Equals(owner) && (!AdminSid.Equals(owner) || !WindowsIdentity.GetCurrent().Owner.Equals(owner)))
+            throw new UnauthorizedAccessException("Unexpected owner: " + root);
+        if (seal && !User.Equals(owner)) acl.SetOwner(User);
         var deny = new FileSystemAccessRule(User, ModifyData, AccessControlType.Deny);
         if (!seal) {
-            acl.RemoveAccessRuleSpecific(deny);
-            SetAcl(root, directory, acl);
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier))) {
+                if (rule.AccessControlType != AccessControlType.Deny || !User.Equals(rule.IdentityReference) ||
+                    rule.InheritanceFlags != InheritanceFlags.None || rule.FileSystemRights != deny.FileSystemRights) continue;
+                acl.RemoveAccessRuleSpecific(rule);
+                SetAcl(root, directory, acl);
+                break;
+            }
             if ((flags & FileAttributes.ReadOnly) != 0) File.SetAttributes(root, flags & ~FileAttributes.ReadOnly);
         }
         if (directory) foreach (var child in Directory.GetFileSystemEntries(root)) SealTree(child, seal);
