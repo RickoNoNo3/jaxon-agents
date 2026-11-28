@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as net from "node:net";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import type { Platform } from "./index.ts";
 
@@ -28,7 +29,24 @@ export const linux: Platform = {
   npmCommand: "npm",
   tarCommand: "tar",
   ptyPackage: "node-pty",
-  ptyProbe: { command: "/bin/true", args: [] },
+  probePty(root) {
+    const require = createRequire(path.join(root, "package.json"));
+    if (!require.resolve(linux.ptyPackage).startsWith(path.join(root, "node_modules") + path.sep))
+      throw new Error("PTY native binding is outside the staged release");
+    const pty = require(linux.ptyPackage);
+    return new Promise<void>((resolve, reject) => {
+      const terminal = pty.spawn("/bin/true", [], { cwd: root, env: { PATH: linux.systemPath, TERM: "xterm" } });
+      const timer = setTimeout(() => {
+        try { terminal.kill("SIGKILL"); } catch { /* already closed */ }
+        reject(new Error("PTY preflight timed out"));
+      }, 5_000);
+      terminal.onExit(({ exitCode }: { exitCode: number }) => {
+        clearTimeout(timer);
+        if (exitCode === 0) resolve();
+        else reject(new Error(`PTY preflight exited ${exitCode}`));
+      });
+    });
+  },
   runtimeLibc: () => (process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime ? "glibc" : undefined,
   hasGui: () => Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY),
   openUrl(url) {

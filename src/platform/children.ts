@@ -6,8 +6,7 @@ import { platform, type ProcessIdentity } from "./index.ts";
 
 type ChildInfo =
   { kind: "pi" | "interactive-cli-mcp"; instance_id: string; handoff_id?: never } |
-  { kind: "candidate"; instance_id: string; handoff_id: string }
-;
+  { kind: "candidate"; instance_id: string; handoff_id: string };
 export type ChildRegistration = ProcessIdentity & ChildInfo;
 const directory = (state: string) => path.join(state, "children");
 const filename = (identity: ProcessIdentity) => `${identity.pid}-${identity.starttime}.json`;

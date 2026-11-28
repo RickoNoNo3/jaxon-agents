@@ -42,7 +42,7 @@ export interface Platform {
   readonly npmCommand: string;
   readonly tarCommand: string;
   readonly ptyPackage: string;
-  readonly ptyProbe: { command: string; args: string[] };
+  probePty(root: string): Promise<void>;
   runtimeLibc(): string | undefined;
   hasGui(): boolean;
   openUrl(url: string): void;
