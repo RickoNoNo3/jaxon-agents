@@ -1,35 +1,45 @@
-<div align="center">
-  <img src="assets/jaxon-logo.svg" width="72" height="72" alt="JaXon Agents Logo" />
-  <h1>JaXon Agents</h1>
-  <p><strong>Your coding agent is the lead. JaXon runs the station.</strong></p>
-  <p>
-    🌐 <strong>English (current)</strong> · <a href="./README.zh-CN.md">简体中文版 (<code>README.zh-CN.md</code>)</a> · ⚡ <a href="#quick-start"><strong>Quick Start</strong></a> · 📦 <a href="./examples/"><strong>Examples</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
-  </p>
-</div>
+# <img src="assets/jaxon-logo.svg" width="28" height="28" align="absmiddle" alt="JaXon Agents Logo" /> JaXon Agents
 
-## Abstract: What You Can Do with JaXon
+**Dispatch states the goal; each role writes its own approach—checked by the daemon, not requested by prompts.** On Monday you dispatch `coder` and `reviewer` from Claude Code; on Wednesday you switch to Codex and keep directing the same roles—JaXon hosts your AI team Station (team workspace), persistent role sessions, and shared Markdown Boards in a local background daemon so any MCP (Model Context Protocol) coding CLI can lead them.
+🌐 **English (current)** · [简体中文版 (`README.zh-CN.md`)](./README.zh-CN.md) · 🎬 [60-Second Story](#60-second-story) · ⚡ [Quick Start](#quick-start) · 📦 [Examples](./examples/) · 🤖 [Manual for Master Agents (`README.agent.md`)](./README.agent.md)
 
-One AI session trying to plan, edit dozens of files, and review its own work quickly loses focus—**JaXon Agents** turns that into a team you can watch live and steer at any moment, so you stop babysitting one overloaded conversation.
-You state a goal in the **Claude Code**, **Codex**, or **OpenCode** terminal you already use, and it leads dedicated roles—a planner, one or more coders working in parallel (even bringing in a temporary coding helper mid-run and letting them step out when done), and an independent reviewer—each using its own best-fit model and writing conclusions onto shared boards.
-You watch the team move forward live in a local browser console while your lead judges new findings as they emerge and decides every next step on the spot—without forcing you to pre-draw any workflow chart before a single line of code is inspected.
+### Scenario A: Switch Clients and Keep Leading the Same Team
+- **Scenario**: On Monday you dispatch `coder` and `reviewer` from Claude Code; on Wednesday you want to switch to Codex and keep directing the same roles.
+- **JaXon**: Any MCP client connects to the same Station; roles, sessions, and boards stay in the local background daemon.
+- **Other docs**: [tintinweb/pi-subagents README](https://github.com/tintinweb/pi-subagents/blob/3ebbb5ff0460/README.md) (read 2026-11-28) states `"This extension is developed and tested against [pi](https://pi.dev)."` and for other hosts `"Third-party adapters report running it elsewhere. These are maintained independently of this project: not tested here, not covered by our CI, and compatibility may break with any release."`; [Claude Code sub-agents docs](https://code.claude.com/docs/en/sub-agents.md) (read 2026-11-28) state `"Subagents work within a single session."`
+- **Try it yourself**: Dispatch a task from Client A and exit, then call `session_list` (list team sessions) from Client B and call `session_send` (send a task) on the same session.
 
-- **Keep the coding tool you already use**: Command the team from **Claude Code**, **Codex**, or **OpenCode**; a local background service keeps every team member's workspace and working history alive even if you close or switch your terminal.
-- **Assemble or adjust your team in plain language**: Tell the built-in quartermaster what you want to build, and it scaffolds or updates the needed roles and team rules for you.
-- **Coordinate on shared boards, not pre-wired flowcharts**: Roles establish clear boundaries up front and post conclusions on shared boards (writing a board note never auto-triggers a rigid next step, while teammates can explicitly nudge an idle colleague to read new notes)—so your lead decides every move live.
-- **Give each role its own model, instructions, and tools**: Freely mix subscription accounts, cloud APIs, custom gateways, and zero-auth local models in the same team, with independent instructions, tool permissions, skills, and memory per role.
+### Scenario B: Close the Terminal and Pick Up Days Later
+- **Scenario**: On Monday `reviewer` is halfway through a review when you close the terminal; on Thursday you return and want the same `reviewer` to continue.
+- **JaXon**: Sessions go `dormant` (saved on disk while idle), role boards persist on disk, and the daemon stays resident; `session_send` wakes the original session.
+- **Other docs**: [Claude Code agent-teams docs](https://code.claude.com/docs/en/agent-teams.md) (read 2026-11-28, scope: agent teams) state `"Claude Code removes the team config directory when the session ends."`; [tintinweb/pi-subagents workflows docs](https://github.com/tintinweb/pi-subagents/blob/3ebbb5ff0460/docs/workflows.md) (read 2026-11-28, scope: workflows) state `"Journals are per session."`, while its [README](https://github.com/tintinweb/pi-subagents/blob/3ebbb5ff0460/README.md) (read 2026-11-28, scope: individual subagent session reopening) states `"Because subagent sessions are persisted by default (rememberAgents), a handle keeps working after the agent's in-memory record is evicted: @explore anything else? reopens the conversation from disk."`
+- **Try it yourself**: Dispatch a task, close the client, and reopen it the next day: `session_list` shows the session as `dormant`, and `session_send` continues it with its prior context.
+
+### Scenario C: The Lead Tries to Prescribe a Member's Implementation Steps
+- **Scenario**: The lead agent tries to write in a dispatch: `"Rewrite Section 3 as ..., split into three paragraphs of two sentences each."`
+- **JaXon**: The daemon rejects the dispatch and returns a rewrite shape (state the goal, reference pointers, and completion criteria); the member writes its own approach on its board.
+- **Other docs**: The dispatch body is written by the calling model ([tintinweb/pi-subagents README](https://github.com/tintinweb/pi-subagents/blob/3ebbb5ff0460/README.md) `Agent` parameter table: `"prompt | string | yes | The task for the agent"`; [Claude Code sub-agents docs](https://code.claude.com/docs/en/sub-agents.md): `"Your full message still goes to Claude, which writes the subagent's task prompt based on what you asked."`; [mvschwarz/openrig README](https://github.com/mvschwarz/openrig/blob/06f6dc9597b9/README.md) example: `"rig send dev-build@starter 'Implement <one useful change>. Track the task in the queue and return its ID. Keep it local, verify the behavior, ask dev-review in this rig to check…'"`; [boadij/pi-herdsman README](https://github.com/boadij/pi-herdsman/blob/3ca0f9c44697/README.md): `"Herdsman enforces delegation permissions, ownership, project assignments, and supervision"`—all read 2026-11-28); a check on dispatch body form was not found in the documents read on 2026-11-28.
+- **Try it yourself**: Send that sentence from any client, read the rejection message, and rewrite it once following the returned shape.
+
+### Switch or Add
+- **Switch**: Scenario A or B is your daily routine—put that team on JaXon so roles and boards stay in the daemon across client switches and multi-day breaks.
+- **Add**: Keep `pi-subagents` for in-session parallelism; put cross-session, cross-client teams on JaXon, each handling its own layer.
+
+---
+
+<h2 id="60-second-story">🎬 60-Second Story: From a Rejected Dispatch to Direct Board Handoff</h2>
+
+1. **Prescriptive dispatch rejected**: The lead sends `"Rewrite Section 3 as ..., split into three paragraphs of two sentences each"` to a Station member; the daemon rejects it (`DISPATCH_PRESCRIPTIVE`) and returns a goal-and-criteria rewrite shape.
+2. **Rewritten as goal and acceptance criteria**: The lead resends the goal, reference pointers (`refs`), and completion criteria (`done_when`); the daemon delivers the normalized dispatch envelope.
+3. **Member writes its own approach and cues a peer**: The member executes the work, records its approach and conclusions on its own Markdown Board (`board_write`), and sends a peer `cue` (an explicit nudge waking an idle teammate) so `reviewer` reads the board directly without the lead copy-pasting transcripts.
+4. **Live visibility in the Web Console**: The local Web Console (`127.0.0.1`) and its `Topology` panel surface lead text length, relay count, and direct peer-to-peer handoffs as the run unfolds.
 
 <p align="center">
   <img src="docs/assets/jaxon-demo.gif" width="100%" alt="Illustrative demo: role-driven collaboration through the JaXon station hub — planner, coders (with a temporary helper joining mid-run and stepping out when done), and reviewer coordinate on boards while the lead agent decides each next step live." />
 </p>
 <p align="center">
-  <sub><em><strong>Concept Animation</strong>: Role-driven teamwork across the <strong>JaXon</strong> X-hub—<code>planner</code>, <code>coder</code>, a temporary coding helper joining mid-run and stepping out cleanly when done, and <code>reviewer</code> hand off work on boards while your lead agent decides every move live, surfacing the run's collaboration trajectory as it unfolds.</em></sub>
+  <sub><em><strong>Concept Animation</strong>: Role-driven teamwork across the <strong>JaXon</strong> hub—<code>planner</code>, <code>coder</code>, a temporary coding helper joining mid-run and stepping out cleanly when done, and <code>reviewer</code> hand off work on boards while your lead agent decides every move live.</em></sub>
 </p>
-
-### The Missing Team Layer—Whether You Already Use `pi-subagents` or Are Starting Fresh
-
-Cramming architecture, multi-file edits, and self-review into a single chat quickly derails the context—yet the moment you try splitting work across throwaway subtasks or extra terminals, state evaporates as soon as a task returns, a window closes, or you switch CLIs, leaving every role lumped onto one billing path with no visibility to step in mid-flight.
-
-When you need a crew that is still there days later after you close your laptop, or you launch a team in **Claude Code** on Monday and want to drive that exact same crew from **Codex** or **OpenCode** on Wednesday, one-shot subagents hit their limit—and **JaXon Agents** steps in: members stay resident in the background across terminal restarts and CLI switches; every role runs on its own model, credentials, and billing path (even switching sources live mid-session); and teammates coordinate on shared boards with `cue` nudges while you watch and step in anytime from the local Web Console. Already using `pi-subagents`? Keep it for quick throwaway subtasks and add JaXon for multi-day, cross-CLI teamwork—or switch straight over.
 
 ---
 
@@ -205,9 +215,9 @@ To make that real, **JaXon** opens the full **Model — Prompt — Tools — Ski
   - **Stations ([`examples/stations/`](./examples/stations/))**: [`dev-loop`](./examples/stations/dev-loop/) (Plan ⇄ Code ⇄ Review), [`parallel-coders`](./examples/stations/parallel-coders/) (parallel coding + review), [`research-writer`](./examples/stations/research-writer/) (research → writing → fact check).
   - **Agent Presets ([`examples/agents/`](./examples/agents/))**: [`planner`](./examples/agents/planner/), [`coder`](./examples/agents/coder/), [`reviewer`](./examples/agents/reviewer/), [`local-qwen`](./examples/agents/local-qwen/) (zero-auth local Ollama/vLLM), [`custom-gateway`](./examples/agents/custom-gateway/) (enterprise `models.json`).
   - **End-to-End Traces ([`examples/workflows/`](./examples/workflows/))**: [`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md) (board handoffs & review bounce-back) and [`02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md) (`NEEDS_HUMAN_AUTH` resume & live `station_pending` roster cutover).
-- **[Manual for Master Agents](./README.agent.md) (`README.agent.md`)**: Single authoritative specification for the **27 MCP front-door tools** & `jaxon://console` resource (`§2`), global invariants `I1–I9` (`§1.4`), live session model/connection switching (`§3.4`), session-switching policy & continue / fork / fresh-start / source-switch trade-offs (`session_switch`, `§7`), daemon/relay topology, state machines, live roster switching, and atomic `src/ -> dist/` hot upgrades.
+- **[Manual for Master Agents](./README.agent.md) (`README.agent.md`)**: Authoritative specification for the **27 master-side MCP tools** & `jaxon://console` resource, global invariants, live session model/connection switching, session-switching policy & continue / fork / fresh-start / source-switch trade-offs (`session_switch`), daemon/relay topology, state machines, live roster switching, and atomic `src/ -> dist/` hot upgrades.
 
-| Category | Count | MCP Front-Door Tools (full schemas & return contracts in [`README.agent.md` `§2`](./README.agent.md)) |
+| Category | Count | Master-Side MCP Tools (full schemas & return contracts in [`README.agent.md`](./README.agent.md)) |
 |---|---|---|
 | **Session Lifecycle** | 8 | `session_start` · `session_duplicate` *(fork settled history)* · `session_read` *(waits on one session; includes `source`)* · `session_send` · `session_reply` · `session_interrupt` · `session_close` · `session_list` *(immediate collective snapshot; includes `source`)* |
 | **Quartermaster** | 1 | `ask_jaxon` *(natural-language preset & Station management)* |
