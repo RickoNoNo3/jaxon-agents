@@ -18,7 +18,7 @@ export function npmSelector(input: string) {
 export async function npmQuery(args: string[], cwd: string, timeout = 25_000) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(JAXON_|NODE_PATH$|NODE_OPTIONS$)/.test(key)) delete env[key];
-  const { stdout } = await run("npm", ["--global=false", "--workspaces=false", "--ignore-scripts", "--no-update-notifier", "--fetch-retries=0", ...args],
+  const { stdout } = await run(platform.npmCommand, ["--global=false", "--workspaces=false", "--ignore-scripts", "--no-update-notifier", "--fetch-retries=0", ...args],
     { cwd, env, timeout, maxBuffer: 8 * 1024 * 1024 });
   return JSON.parse(stdout);
 }
@@ -30,8 +30,8 @@ export async function integrityOf(name: string) {
 }
 
 export async function extractArchive(archive: string, dir: string) {
-    const tar = (args: string[]) => run("tar", args, { cwd: dir, timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
-      env: { PATH: "/usr/bin:/bin", LANG: "C", LC_ALL: "C" } });
+    const tar = (args: string[]) => run(platform.tarCommand, args, { cwd: dir, timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
+      env: { PATH: platform.systemPath, LANG: "C", LC_ALL: "C" } });
     const list = async (option: string) => (await tar([option, archive, "--quoting-style=escape"])).stdout.trimEnd().split("\n");
     const names = await list("-tzf");
     const entries = await list("-tvzf");

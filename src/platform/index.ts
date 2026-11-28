@@ -39,6 +39,13 @@ export interface Platform {
   reexecSelf(entry: string, env: NodeJS.ProcessEnv): void;
   signalProcessGroup(pid: number, signal: NodeJS.Signals): void;
   readonly systemPath: string;
+  readonly npmCommand: string;
+  readonly tarCommand: string;
+  readonly ptyPackage: string;
+  readonly ptyProbe: { command: string; args: string[] };
+  runtimeLibc(): string | undefined;
+  hasGui(): boolean;
+  openUrl(url: string): void;
   piShellEnvironment(home: string): { PATH: string; SHELL: string };
   shellExec(args: string[]): string;
   releaseId(version: string, content: string, abi: string): string;

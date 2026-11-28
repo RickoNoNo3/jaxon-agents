@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { platform } from "../platform/index.ts";
 
 interface Pin { name?: string; version: string; integrity: string; dev?: boolean; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }
 interface Lock { packages: Record<string, Pin> }
 const leaf = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
 const ptyPath = "node_modules/node-pty";
-export const nativePackage = "node-pty";
+export const nativePackage = platform.ptyPackage;
 
 function compatible(values: string[] | undefined, actual: string | undefined) {
   if (values === undefined) return true;
@@ -65,8 +66,8 @@ export function verifyInstalled(root: string, filename: string, versions: { pi: 
   for (const [key, pin] of expected) {
     if (checked.has(key)) continue;
     if (pin.optional && pin.libc && libc === undefined)
-      libc = (process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime ? "glibc" : undefined;
-    const incompatible = !compatible(pin.os, process.platform) || !compatible(pin.cpu, process.arch) || !compatible(pin.libc, libc);
+      libc = platform.runtimeLibc();
+    const incompatible = !compatible(pin.os, platform.tag) || !compatible(pin.cpu, process.arch) || !compatible(pin.libc, libc);
     if (pin.optional !== true || !incompatible) throw new Error(`missing locked package: ${key}`);
   }
   if (checked.get("node_modules/@earendil-works/pi-coding-agent") !== versions.pi || checked.get(ptyPath) !== versions.pty)
@@ -80,7 +81,7 @@ function npmValue(key: string, cwd: string, env: NodeJS.ProcessEnv) {
   const read = Object.entries(env).find(([name, value]) => name.toLowerCase() === `npm_config_${key}` && value?.trim())?.[1];
   if (read) return read;
   // config get is local-only already; passing --offline would mask the real setting.
-  const text = execFileSync("npm", ["--prefix", cwd, "--global=false", "--no-update-notifier", "config", "get", key], {
+  const text = execFileSync(platform.npmCommand, ["--prefix", cwd, "--global=false", "--no-update-notifier", "config", "get", key], {
     cwd, env, encoding: "utf8", timeout: 5_000, maxBuffer: 8192, stdio: ["ignore", "pipe", "pipe"],
   }).trim();
   if (/[\r\n]/.test(text)) throw new Error("invalid native npm configuration");

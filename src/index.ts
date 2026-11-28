@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import { platform } from "./platform/index.ts";
 import * as net from "node:net";
 import * as fs from "node:fs";
@@ -205,17 +204,13 @@ function printConsoleGuide(info: ConsoleInfo, connectionsConfigured: boolean) {
 async function maybeOpenConsole(info: ConsoleInfo, args: string[]) {
   const preference = openPreference(args);
   if (preference === "never") return;
-  if (!process.stdout.isTTY || inSshSession() || process.env.CI || !(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) return;
+  if (!process.stdout.isTTY || inSshSession() || process.env.CI || !platform.hasGui()) return;
   if (preference === "first_run") {
     const marker = path.join(STATE, "console-opened");
     if (fs.existsSync(marker)) return;
     try { fs.mkdirSync(STATE, { recursive: true }); fs.writeFileSync(marker, new Date().toISOString() + "\n", { mode: platform.privateFileMode }); } catch {}
   }
-  try {
-    const child = spawn("xdg-open", [info.console_url], { detached: true, stdio: "ignore" });
-    child.on("error", () => {});
-    child.unref();
-  } catch { /* browser launch is best effort */ }
+  platform.openUrl(info.console_url);
 }
 
 async function runConsole(args: string[]) {

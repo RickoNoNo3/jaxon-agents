@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { platform } from "../platform/index.ts";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -10,11 +11,11 @@ export async function preflight() {
   await import("./host.ts"); // Load the production daemon graph without starting it.
   runtimeBin("interactive-cli-mcp", "interactive-cli-mcp");
   const require = createRequire(path.join(CODE_ROOT, "package.json"));
-  if (!require.resolve("node-pty").startsWith(path.join(CODE_ROOT, "node_modules") + path.sep))
+  if (!require.resolve(platform.ptyPackage).startsWith(path.join(CODE_ROOT, "node_modules") + path.sep))
     throw new Error("PTY native binding is outside the staged release");
-  const pty = require("node-pty");
+  const pty = require(platform.ptyPackage);
   await new Promise<void>((resolve, reject) => {
-    const terminal = pty.spawn("/bin/true", [], { cwd: CODE_ROOT, env: { PATH: "/usr/bin:/bin", TERM: "xterm" } });
+    const terminal = pty.spawn(platform.ptyProbe.command, platform.ptyProbe.args, { cwd: CODE_ROOT, env: { PATH: platform.systemPath, TERM: "xterm" } });
     const timer = setTimeout(() => {
       try { terminal.kill("SIGKILL"); } catch { /* already closed */ }
       reject(new Error("PTY preflight timed out"));

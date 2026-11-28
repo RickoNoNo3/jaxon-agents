@@ -60,7 +60,7 @@ export function candidateTimeout(expected: Pending) {
 export async function checkReleaseRuntime(node: Pending["node"], nonce?: string) {
   checkPinnedNode(node);
   await promisify(execFile)(node.exec_path, [path.join(CODE_ROOT, "dist/index.js"), "--self-test"], {
-    cwd: CODE_ROOT, timeout: nonce ? 25_000 : 10_000, env: { PATH: `${path.dirname(node.exec_path)}:/usr/bin:/bin`,
+    cwd: CODE_ROOT, timeout: nonce ? 25_000 : 10_000, env: { PATH: `${path.dirname(node.exec_path)}${path.delimiter}${platform.systemPath}`,
       HOME: CODE_ROOT, JAXON_DAEMON_PREFLIGHT: "1", ...(nonce ? { JAXON_HANDOFF_ID: nonce } : {}) },
   });
 }

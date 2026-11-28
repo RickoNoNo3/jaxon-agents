@@ -25,6 +25,19 @@ const shellEscape = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`;
 export const linux: Platform = {
   tag: "linux",
   systemPath: "/usr/bin:/bin",
+  npmCommand: "npm",
+  tarCommand: "tar",
+  ptyPackage: "node-pty",
+  ptyProbe: { command: "/bin/true", args: [] },
+  runtimeLibc: () => (process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime ? "glibc" : undefined,
+  hasGui: () => Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY),
+  openUrl(url) {
+    try {
+      const child = linux.spawnDetached("xdg-open", [url], { stdio: "ignore" });
+      child.on("error", () => {});
+      child.unref();
+    } catch { /* browser launch is best effort */ }
+  },
   piShellEnvironment(home) {
     const basePath = [path.dirname(process.execPath), path.join(home, ".local", "bin"), "/usr/local/bin", linux.systemPath].join(path.delimiter);
     return { PATH: process.env.PATH ? basePath + path.delimiter + process.env.PATH : basePath, SHELL: "/bin/bash" };
