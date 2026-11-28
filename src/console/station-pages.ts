@@ -25,7 +25,7 @@ interface MemberSession {
   updated_at: number;
   turn_progress: { elapsed_ms: number; tool_calls: number; last_tool: string | null; origin?: "cue" } | null;
   pending_cues?: PendingCues;
-  station: { seat: boolean; session_switch?: string };
+  station: { session_switch?: string };
 }
 
 export interface StationDetails extends Omit<StationSummary, "agents"> {
@@ -189,11 +189,11 @@ function memberPresetsContent(station: StationDetails, members: MemberSession[],
 
 function memberSessionsContent(station: StationDetails, members: MemberSession[], pages: PageQuery) {
   const orderedMembers = members.slice().sort((a, b) => a.agent.localeCompare(b.agent) ||
-    Number(b.station.seat) - Number(a.station.seat) || b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
+    b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
   return `<section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2><a href="/sessions?station=${encodeURIComponent(station.station_id)}">All sessions →</a></div>
     ${pages.list("members_page", "Member sessions", orderedMembers, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
     <th scope="col">Member session</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col">Turn progress</th></tr></thead>
-    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${m.station.seat ? "" : "↳ "}${esc(m.agent)}</a>${badge(m.station.seat ? "Seat" : "Independent")}<small><code>${esc(m.session_id)}</code></small></td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}</div></td>
+    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small></td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}</div></td>
     <td>${esc(formatTime(m.updated_at))}</td><td>${m.turn_progress ? `${esc(m.turn_progress.elapsed_ms)} ms · ${esc(m.turn_progress.tool_calls)} tool calls${m.turn_progress.last_tool ? `<small>Last tool: ${esc(m.turn_progress.last_tool)}</small>` : ""}` : "—"}</td></tr>`).join("")}</tbody></table></div>` : empty("No open member sessions."), "member-sessions")}</section>`;
 }
 

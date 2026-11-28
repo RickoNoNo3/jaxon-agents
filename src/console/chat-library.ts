@@ -371,13 +371,12 @@ export const CHAT_JS = String.raw`
 
   // Both shells mount the same conversation, changing only the send operation and chrome.
   function mountConversation(el, options) {
-    var agentName = options.agent, seat = options.seat;
+    var agentName = options.agent;
     var head = h("header", { class: "jaxon-chat-head" });
     var badge = h("span", { class: "jaxon-chat-status", attrs: { role: "status" } });
     var identity = h("div", { class: "jaxon-chat-identity" }, [
       h("strong", { text: agentName, attrs: { title: agentName } }),
-      h("span", { class: "jaxon-chat-meta" }, [badge,
-        typeof seat === "boolean" ? h("small", { text: seat ? "Seat" : "Independent" }) : null])
+      h("span", { class: "jaxon-chat-meta" }, [badge])
     ]);
     var emblem = h("span", { class: "jaxon-chat-emblem" }, frag(${JSON.stringify(consoleIcon("chat"))}));
     head.append(emblem, identity, h("div", { class: "jaxon-chat-tools" }, options.tools));
@@ -397,7 +396,7 @@ export const CHAT_JS = String.raw`
     var note = h("p", { class: "jaxon-chat-note", text: NOTE });
     var footer = h("footer", { class: "jaxon-chat-footer" }, [queueEl, error, composer, note]);
     el.replaceChildren(head, scroll, footer);
-    var rec = { el: el, head: head, id: options.id, agent: agentName, seat: seat, transport: options.transport,
+    var rec = { el: el, head: head, id: options.id, agent: agentName, transport: options.transport,
       save: options.save, onSession: options.onSession, retry: options.retry,
       history: history, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
       queueEl: queueEl, error: error, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
@@ -449,7 +448,6 @@ export const CHAT_JS = String.raw`
     var geom = state.w && state.h ? { w: state.w, h: state.h } : defaultGeom();
     var index = openIds().length;
     var agentName = opts.agent || opts.title || state.agent || "Session";
-    var seat = opts.seat === undefined ? state.seat : opts.seat;
     var openLink = h("a", { class: "jaxon-chat-open", attrs: { title: "Open details in a new tab", href: "/sessions/" + encodeURIComponent(id), target: "_blank", rel: "noopener" } },
       ["Open details", frag(${JSON.stringify(consoleIcon("external"))})]);
     var minimize = h("button", { class: "secondary jaxon-chat-icon", attrs: { type: "button" } });
@@ -459,7 +457,7 @@ export const CHAT_JS = String.raw`
       attrs: { role: "dialog", "aria-label": "Chat with " + agentName, "data-session-id": id } });
     el.style.width = geom.w + "px";
     el.style.height = geom.h + "px";
-    var rec = mountConversation(el, { id: id, agent: agentName, seat: seat, tools: [openLink, minimize, close],
+    var rec = mountConversation(el, { id: id, agent: agentName, tools: [openLink, minimize, close],
       transport: memberTransport, draft: state.draft, retry: state.retry, save: function (patch) { saveState(id, patch); } });
     rec.minimize = minimize;
     minimize.addEventListener("click", function () { setMinimized(rec, !rec.minimized); });
@@ -567,7 +565,7 @@ export const CHAT_JS = String.raw`
     rec.trigger = opts.trigger;
     wins[id] = rec;
     touch(id, opts.restore);
-    saveState(id, { open: true, agent: rec.agent, seat: rec.seat, minimized: rec.minimized });
+    saveState(id, { open: true, agent: rec.agent, minimized: rec.minimized });
     refresh(rec, true);
     if (!opts.restore) focusWindow(rec);
     return rec;
@@ -637,7 +635,6 @@ export const CHAT_JS = String.raw`
     event.preventDefault();
     open(target.getAttribute("data-jaxon-chat"), {
       agent: target.getAttribute("data-jaxon-chat-agent") || target.getAttribute("data-jaxon-chat-title") || "",
-      seat: target.getAttribute("data-jaxon-chat-seat") === "1",
       trigger: target
     });
   });
@@ -677,7 +674,7 @@ export const CHAT_JS = String.raw`
       openStates.sort(function (a, b) { return (a.state.usedAt || 0) - (b.state.usedAt || 0); });
       openStates.forEach(function (entry) {
         lastUsed = Math.max(lastUsed, entry.state.usedAt || 0);
-        open(entry.id, { agent: entry.state.agent, seat: entry.state.seat, restore: true });
+        open(entry.id, { agent: entry.state.agent, restore: true });
       });
     } catch (e) {}
   }

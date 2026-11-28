@@ -139,7 +139,6 @@ function mountStationActivity() {
     trigger.href = '/sessions/' + encodeURIComponent(session.session_id);
     trigger.dataset.jaxonChat = session.session_id;
     trigger.dataset.jaxonChatAgent = agent;
-    trigger.dataset.jaxonChatSeat = session.seat ? '1' : '0';
   }
   function sessionRow(session) {
     const badge = el('span', {className:'activity-state-dot', attrs:{'aria-hidden':'true'}});

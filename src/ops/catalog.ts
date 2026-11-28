@@ -15,7 +15,7 @@ const attachments = z.array(z.union([
 const patch = z.record(z.string(), z.string().nullable()).optional();
 const resolveUnknown = z.object({ turn_id: z.string(), action: z.enum(["retry", "abandon"]) }).optional();
 const tools = z.array(z.string()).optional();
-const session_switch = z.enum(sessionSwitchValues).nullable().optional().describe("Advisory session reuse policy; null clears it to the default Balanced. Not applicable to JaXon.");
+const session_switch = z.enum(sessionSwitchValues).nullable().optional().describe("How much context redundancy this role tolerates, from strictly_eager (lowest) to conservative (highest); null clears it to the default Balanced. It belongs to the role and applies to all its sessions. Not applicable to JaXon.");
 
 export interface OperationDef {
   name: string;
@@ -26,9 +26,8 @@ export interface OperationDef {
 }
 
 const defs: OperationDef[] = [
-  { name: "session_start", description: "Start a ready preset. With a Station, seat omitted or claim uses its continuing seat, none starts clean parallel work, and renew replaces stale seat context while keeping its board.", write: true, schema: {
-    agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(),
-    seat: z.enum(["claim", "renew", "none"]).optional(), client_request_id: requestId,
+  { name: "session_start", description: "Start a ready preset as a new member session. Starting a role that already has sessions creates another equal session and returns the others in same_role_sessions; to continue an existing session use session_send.", write: true, schema: {
+    agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
   } },
   { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage. With wait_ms it waits for the turn to end, the session to block on input, or the session to fail or close.", write: false, schema: {
     session_id: z.string(), after: z.string().optional(), wait_ms: wait,
@@ -36,7 +35,7 @@ const defs: OperationDef[] = [
     at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
-  { name: "session_send", description: "Send a follow-up. Busy turns queue by default; delivery=steer interrupts the current turn, preserves history and starts this instruction next.", write: true, schema: {
+  { name: "session_send", description: "Continue a session; it adapts to the session state. idle/dormant start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed session recovers first (recovered: true).", write: true, schema: {
     session_id: z.string(), prompt: z.string(), attachments, delivery: z.enum(["queued", "steer"]).optional(),
     resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
   } },
@@ -44,15 +43,15 @@ const defs: OperationDef[] = [
     session_id: z.string(), request_id: z.string(),
     answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }), client_request_id: requestId,
   } },
-  { name: "session_interrupt", description: "Abort the specified turn and clear its queued messages. Use session_send delivery=steer to redirect instead.", write: true, schema: {
-    session_id: z.string(), turn_id: z.string(), client_request_id: requestId,
+  { name: "session_interrupt", description: "Stop the session's live turn and clear its queue. Use session_send delivery=steer to redirect instead.", write: true, schema: {
+    session_id: z.string(), client_request_id: requestId,
   } },
   { name: "session_close", description: "Close a session and terminate its processes; history and usage remain readable.", write: true, schema: {
     session_id: z.string(), client_request_id: requestId,
   } },
-  { name: "session_list", description: "List matching sessions as an immediate snapshot. Filter by agent, status, task_id, session_ids, station or seat; to wait for one session use session_read.", write: false, schema: {
-    agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(), session_ids: z.array(z.string()).optional(),
-    station: station.optional(), seat: z.boolean().optional(),
+  { name: "session_list", description: "List matching sessions as an immediate snapshot. Filter by agent, status, task_id or station; to wait for one session use session_read.", write: false, schema: {
+    agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(),
+    station: station.optional(),
   } },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
     text: z.string(), attachments, session_id: z.string().optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,

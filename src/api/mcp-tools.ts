@@ -54,11 +54,11 @@ Stations
   update boards at phase changes, key steps, blockers and wrap-up. Writes apply to the
   next turn: dispatch short instructions that point to boards instead of pasting plans
   or reports.
-- Use session_send to continue seat work; busy calls queue, and delivery=steer
-  redirects the current turn. Use session_start for clean parallel work (seat=none) or
-  to replace stale seat context (seat=renew). Members use cue to remind peers to read
-  boards; it wakes an idle peer, and a cue chain stops waking after 5 hops. Write
-  conclusions on boards first.
+- Use session_send to continue a session; busy calls queue, and delivery=steer
+  redirects the current turn. Use session_start for a fresh, parallel context; a role
+  may hold several equal sessions that all share its board. Members use cue to remind
+  peers to read boards; it wakes an idle peer, and a cue chain stops waking after 5
+  hops. Write conclusions on boards first.
 - While several members are busy, wait on the member expected to finish first with
   session_read(after=<its cursor>, wait_ms).
 - A result carrying station_pending means a roster change is queued. It applies by

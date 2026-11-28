@@ -45,8 +45,8 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
 }
 
 interface Board { version: number; content: string }
-interface Cue { cue_id: string; from: { agent: string; session_id: string; seat: boolean }; at: number; message?: string; board: { owner: string; version: number } }
-interface MemberContext { station: Snapshot; agent: string; session_id: string; seat?: boolean; member_instructions?: string; master_board?: Board; board: Board; cues?: Cue[]; dropped_cues?: number }
+interface Cue { cue_id: string; from: { agent: string; session_id: string }; at: number; message?: string; board: { owner: string; version: number } }
+interface MemberContext { station: Snapshot; agent: string; session_id: string; member_instructions?: string; master_board?: Board; board: Board; cues?: Cue[]; dropped_cues?: number }
 
 function boardBlock(tag: 'master_board' | 'your_board', board: Board) {
   return `<${tag}>\n${board.content}\n</${tag}>`;
@@ -71,7 +71,7 @@ function cueBlock(cues: Cue[] = [], dropped = 0) {
   if (!cues.length && !dropped) return '';
   const rows = cues.map((cue) => {
     const message = cue.message ? ` message=${JSON.stringify(cue.message).replaceAll('<', '\\u003c')}` : '';
-    return `from=${cue.from.agent} session=${cue.from.session_id} seat=${cue.from.seat} at=${new Date(cue.at).toISOString()} board=${cue.board.owner} version=${cue.board.version}${message}`;
+    return `from=${cue.from.agent} session=${cue.from.session_id} at=${new Date(cue.at).toISOString()} board=${cue.board.owner} version=${cue.board.version}${message}`;
   });
   if (dropped) rows.push(`dropped=${dropped}`);
   return `<cues>\n${rows.join('\n')}\n</cues>`;
@@ -79,18 +79,17 @@ function cueBlock(cues: Cue[] = [], dropped = 0) {
 
 export default function stationMember(pi: ExtensionAPI) {
   pi.on('before_agent_start', async (event, ctx) => {
-    const { station, agent, session_id, seat = true, member_instructions, master_board, board, cues, dropped_cues } = await operation<MemberContext>('member_context', {}, ctx.signal);
+    const { station, agent, session_id, member_instructions, master_board, board, cues, dropped_cues } = await operation<MemberContext>('member_context', {}, ctx.signal);
     // An old daemon can load this extension before it has had a chance to restart.
     const master = master_board ?? (await operation<{ board: Board }>('board_read', { owner: 'master' }, ctx.signal)).board;
     const instructions = member_instructions ?? [
-      seat ? `你是该 Station 的成员 ${agent}。下方已在 system 中自动注入 master 看板与你自己看板的当前全文，无需再调用 board_read(owner="master")；`
-        : `你是该 Station 中 ${agent} 的独立会话。下方已在 system 中自动注入 master 看板与你们共用的角色看板，无需再调用 board_read(owner="master")；`,
+      `你是该 Station 的成员 ${agent}。下方已在 system 中自动注入 master 看板与你们共用的角色看板，无需再调用 board_read(owner="master")；`,
       '你只能修改自己角色的看板（board_write），需要其他同事的看板时用 board_read。',
       '同一角色可能还有其他会话，它们与你共用这块看板；写入前以最新内容为底，保留他人仍有效的结论。',
       '需要同事知道的结论与指针先写在你的看板上，再发 cue；cue 的文字只用来说明为什么提醒，例如“评审意见已更新”。',
     ].join('\n');
     // Fixed ordering and delimiters; preserve Markdown and the pending inbox order as-is.
-    const prompt = [stationBlock(station), `<station_member agent="${agent}" session="${session_id}" seat="${seat}">`,
+    const prompt = [stationBlock(station), `<station_member agent="${agent}" session="${session_id}">`,
       instructions, '</station_member>', boardBlock('master_board', master), boardBlock('your_board', board),
       metadataBlock(station, master, board), cueBlock(cues, dropped_cues)].filter(Boolean).join('\n');
     return { systemPrompt: event.systemPrompt + '\n\n' + prompt };

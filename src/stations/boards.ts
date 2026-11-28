@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fail } from '../ops/errors.ts';
 import { atomic, json, TEXT_LIMIT, type StationRef } from './station-store.ts';
-import { isSeatSession, type MemberSession, type StationActivity } from './activity.ts';
+import { type MemberSession, type StationActivity } from './activity.ts';
 
 export type Writer = { kind: 'master' | 'human' } | { kind: 'member'; session_id: string };
 interface Metadata { version: number; updated_at: number | null; updated_by: Writer | null; sha256: string }
@@ -96,10 +96,9 @@ export class BoardStore {
     return this.knownOwners(ref, roster).map((owner) => {
       const board = this.stored(ref, owner);
       const sessions = active.get(owner) ?? [];
-      const ownerSession = sessions.find(isSeatSession) ?? sessions[0];
       return { ...board, bytes: Buffer.byteLength(board.content), in_roster: roster.has(owner), owner_active: sessions.length > 0,
-        active_sessions: sessions.map((member) => ({ session_id: member.session_id, seat: isSeatSession(member) })),
-        ...(ownerSession ? { owner_session_id: ownerSession.session_id } : {}) };
+        active_sessions: sessions.map((member) => ({ session_id: member.session_id })),
+        ...(sessions[0] ? { owner_session_id: sessions[0].session_id } : {}) };
     });
   }
 

@@ -70,7 +70,7 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
     } as any);
 
   const session_switch = Type.Optional(Type.Union([...sessionSwitchValues.map(value => Type.Literal(value)), Type.Null()],
-    { description: "Advisory session reuse policy. Null clears it to Balanced. Not applicable to JaXon." }));
+    { description: "How much context redundancy this role tolerates. Null clears it to Balanced. Not applicable to JaXon." }));
   tool("agent_list", "List presets with connections and readiness.", Type.Object({}));
   tool("agent_get", "Get a preset's redacted files, revisions and readiness.", Type.Object({ name: Type.String() }));
   tool("agent_create", "Create a preset. A connection is optional but required before it can become ready.", Type.Object({

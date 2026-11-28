@@ -77,10 +77,10 @@ function sessionSwitchLabel(value: unknown) {
   return isSessionSwitch(value) ? sessionSwitchLabels[value] : "—";
 }
 const sessionSwitchAdvice = {
-  strictly_eager: "Generally start a new session for each task.",
-  eager: "Use one session per scenario or version. Reuse it for tasks within that scenario or version.",
-  balanced: "Keep using the same session. Consider switching only when too much redundant information from different versions has made the context confusing.",
-  conservative: "Keep using the same session unless a switch is explicitly requested.",
+  strictly_eager: "Lowest tolerance for redundant context: start a new session for each task.",
+  eager: "Low tolerance: reuse a session within one scenario or version.",
+  balanced: "Medium tolerance: keep the same session and switch once redundant context from different versions becomes confusing.",
+  conservative: "Highest tolerance: keep the same session unless a switch is explicitly requested.",
 } as const;
 export function sessionSwitchTag(value: unknown) {
   if (!isSessionSwitch(value)) return "—";
@@ -88,7 +88,7 @@ export function sessionSwitchTag(value: unknown) {
 }
 function sessionSwitchSelect(value: unknown) {
   const current = isSessionSwitch(value) ? value : "";
-  return `<label>Session switch policy<select name="session_switch" data-original="${current}">
+  return `<label>Context redundancy tolerance<select name="session_switch" data-original="${current}">
     <option value=""${current === "" ? " selected" : ""}>Use default (Balanced)</option>
     ${sessionSwitchValues.map(choice => `<option value="${choice}"${choice === current ? " selected" : ""}>${sessionSwitchLabels[choice]}</option>`).join("")}
   </select></label>`;
@@ -106,7 +106,7 @@ function agentCards(agents: any[], showActions = false) {
 
 function sessionRows(sessions: any[]) {
   if (!sessions.length) return empty("No matching sessions.");
-  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}${s.station ? `<small>${badge(s.station.seat ? "Seat" : "Independent")}</small>` : ""}</td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}</td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 export function dashboardContent(data: { service: any; agents: any[]; sessions: any[] }, pages: PageQuery) {
@@ -512,7 +512,7 @@ export function agentDetailPage(agent: any, connections: any[], pages: PageQuery
 <details class="drawer destructive"><summary>Delete preset</summary><section class="card danger-zone"><form method="post" action="/api/op" data-op="agent_delete" data-redirect="/agents" data-confirm="Permanently delete ${esc(agent.name)}? Existing sessions keep their frozen snapshots.">${hidden("name", agent.name)}${hidden("expected_rev", rev)}${submit("Delete agent", "danger")}</form></section></details>`;
       break;
     default:
-      content = `<section class="card"><h2>Agent details</h2><dl class="details"><dt>Provider</dt><dd>${esc(settings.defaultProvider ?? "—")}</dd><dt>Model</dt><dd>${esc(settings.defaultModel ?? "—")}</dd><dt>Preset ID</dt><dd><code>${esc(agent.preset_id)}</code></dd><dt>Revision</dt><dd><code>${esc(rev)}</code></dd>${isSessionSwitch(switchPolicy) ? `<dt>Session switch policy</dt><dd>${sessionSwitchLabel(switchPolicy)}<small class="muted"> · ${sessionSwitchAdvice[switchPolicy]}</small></dd>` : ""}<dt>Connection</dt><dd>${esc(connections.find((c) => c.connection_id === agent.connection)?.label ?? agent.connection ?? "None")} · <a href="?view=settings">Configure</a></dd><dt>Readiness</dt><dd>${badge(readinessOf(agent))} ${esc(readiness?.reason ?? agent.last_test?.error ?? "")}</dd><dt>Last test</dt><dd>${esc(formatTime(readiness?.tested_at ?? agent.last_test?.tested_at))}</dd></dl><form method="post" action="/api/op" data-op="agent_test" data-success="reload" class="inline-form">${hidden("name", agent.name)}<details class="compact"><summary>Test timeout</summary><label>Wait (ms)<input type="number" name="wait_ms" data-number value="30000" min="0"></label></details>${submit("Run readiness test")}</form></section>`;
+      content = `<section class="card"><h2>Agent details</h2><dl class="details"><dt>Provider</dt><dd>${esc(settings.defaultProvider ?? "—")}</dd><dt>Model</dt><dd>${esc(settings.defaultModel ?? "—")}</dd><dt>Preset ID</dt><dd><code>${esc(agent.preset_id)}</code></dd><dt>Revision</dt><dd><code>${esc(rev)}</code></dd>${isSessionSwitch(switchPolicy) ? `<dt>Context redundancy tolerance</dt><dd>${sessionSwitchLabel(switchPolicy)}<small class="muted"> · ${sessionSwitchAdvice[switchPolicy]}</small></dd>` : ""}<dt>Connection</dt><dd>${esc(connections.find((c) => c.connection_id === agent.connection)?.label ?? agent.connection ?? "None")} · <a href="?view=settings">Configure</a></dd><dt>Readiness</dt><dd>${badge(readinessOf(agent))} ${esc(readiness?.reason ?? agent.last_test?.error ?? "")}</dd><dt>Last test</dt><dd>${esc(formatTime(readiness?.tested_at ?? agent.last_test?.tested_at))}</dd></dl><form method="post" action="/api/op" data-op="agent_test" data-success="reload" class="inline-form">${hidden("name", agent.name)}<details class="compact"><summary>Test timeout</summary><label>Wait (ms)<input type="number" name="wait_ms" data-number value="30000" min="0"></label></details>${submit("Run readiness test")}</form></section>`;
   }
   const startUrl = `/sessions?view=new&amp;agent=${encodeURIComponent(agent.name)}`;
   const body = `<a class="back" href="/agents">← Agents</a>
@@ -631,11 +631,11 @@ function usageBlock(usage: any) {
   return `<div class="usage-grid">${["current_turn", "session_total", "task_total", ...(usage?.by_origin?.cue ? ["by_origin"] : [])].map((key) => `<div><h3>${esc(key.replaceAll("_", " "))}</h3><pre>${esc(JSON.stringify(usage?.[key] ?? {}, null, 2))}</pre></div>`).join("")}</div>`;
 }
 
-export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, membership: { seat: boolean } | undefined, language: SessionLanguage, cueTurn?: string) {
+export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, language: SessionLanguage, cueTurn?: string) {
   const labels = thinkingLabels;
   const body = `<a class="back" href="/sessions">← Sessions</a>
 ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href="/sessions/${encodeURIComponent(sessionId)}">Return to live session</a></p>` : ""}
-<header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${membership ? `<div class="status-group">${badge(membership.seat ? "Seat" : "Independent")}</div>` : ""}</div><span id="session-status">${badge(read.status)}</span></header>
+<header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p></div><span id="session-status">${badge(read.status)}</span></header>
 <section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}"${cueTurn ? ` data-cue-turn="${esc(cueTurn)}"` : ""}>
   <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><div class="actions"><button type="button" class="secondary" id="session-thinking-toggle" aria-controls="session-history" lang="en" data-expand="${labels.expand}" data-collapse="${labels.collapse}" hidden>${labels.expand}</button><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div></div>
   <div id="session-scroll" role="region" aria-labelledby="conversation-heading" tabindex="0">

@@ -4,7 +4,7 @@ import type { StationRef } from './station-store.ts';
 
 export interface Cue {
   cue_id: string;
-  from: { agent: string; session_id: string; seat: boolean };
+  from: { agent: string; session_id: string };
   at: number;
   message?: string;
   hop?: number; // Old journals and pending inboxes predate hops.

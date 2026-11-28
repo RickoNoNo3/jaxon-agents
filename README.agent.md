@@ -75,13 +75,13 @@
 
 | 工具名 | 读写 | 参数签名 | 返回结构 (`structuredContent`) 与核心语义 |
 |---|---|---|---|
-| `session_start` | 写 | `*agent: string`（非 `"JaXon"`）<br>`*workspace: string`（绝对路径）<br>`*prompt: string`<br>`attachments?: Attachment[]`<br>`task_id?: string`<br>`station?: string`（Station ID 或名称）<br>`seat?: "claim" \| "renew" \| "none"`<br>`client_request_id?: string` | `{ session_id, turn_id, task_id, workspace, preset_revision, status, leaf_id, station?, renewed_from?, station_context?, station_pending?, station_hint? }`<br>• 启动已就绪（`ready`）预设并冻结当前版本快照。<br>• **`seat` 语义**（传入 `station` 时生效）：省略或传 `"claim"` 占用该角色的延续主席位；传 `"none"` 启动不占主席位的干净并行会话；传 `"renew"` 关闭并替换处于非忙碌态（`idle \| dormant \| failed`）的陈旧席位会话，同时保留该角色看板并返回 `renewed_from`。 |
+| `session_start` | 写 | `*agent: string`（非 `"JaXon"`）<br>`*workspace: string`（绝对路径）<br>`*prompt: string`<br>`attachments?: Attachment[]`<br>`task_id?: string`<br>`station?: string`（Station ID 或名称）<br>`client_request_id?: string` | `{ session_id, turn_id, task_id, workspace, preset_revision, status, leaf_id, station?, same_role_sessions?, station_context?, station_pending?, station_hint? }`<br>• **只负责新建**：启动已就绪（`ready`）预设并冻结当前版本快照。对已有未关闭会话的角色再次 `session_start`，得到的是**另一个平等的新会话**（结果中的 `same_role_sessions` 列出该角色其他未关闭会话）；要续用某个会话改用 `session_send`。<br>• 每个 (Station, 角色) 的未关闭会话数 ≤ `MAX_SESSIONS_PER_ROLE`（默认 5），超限返回 `STATION_SESSION_LIMIT`。 |
 | `session_read` | 读 | `*session_id: string`<br>`after?: string`（上次返回的 `cursor`）<br>`wait_ms?: number`（`>= 0`，无上限）<br>`wait_until?: "turn_end" \| "change"`（默认 `"turn_end"`）<br>`at_leaf?: string`<br>`include_inline_images?: boolean`<br>`include_thinking?: boolean`（默认 `false`） | `{ status, turn_id, last_turn_outcome, error_code?, leaf_id, pending_request, history, history_reset, turn_progress, return_reason, waited_ms, usage, screen?, cursor }`<br>• **默认剔除 `thinking`**：`include_thinking` 默认为 `false`，`history` 自动剥离推理块并通过每条消息的 `thinking_omitted` 计数（`usage` 仍包含推理 token）；仅在确需排查子 Agent 推理过程时显式传 `true`，日常保持默认以精简主控上下文。<br>• `return_reason`: `"turn_end" \| "waiting_input" \| "not_busy" \| "timeout" \| "change"`。 |
-| `session_send` | 写 | `*session_id: string`（非 `JaXon` 会话）<br>`*prompt: string`<br>`attachments?: Attachment[]`<br>`delivery?: "queued" \| "steer"`（默认 `"queued"`）<br>`resolve_unknown_turn?: { turn_id: string, action: "retry" \| "abandon" }`<br>`client_request_id?: string` | `{ turn_id, status, leaf_id, delivery: "started" \| "queued" \| "steered", queued?, queue_position?, steered_turn_id?, steered_turn_outcome?, station_context?, station_pending? }`<br>• 会话处于 `idle \| dormant \| failed` 时立即开始新轮次（`delivery: "started"`；`dormant` 自动挂载原 `session.jsonl` 唤醒）。<br>• **忙碌会话投递语义**：会话忙碌时默认排队（`delivery: "queued"`），当前轮结束后按序自动执行；传 **`delivery: "steer"`** 则立即打断当前轮次、保留已有历史并优先启动本条新指令（`delivery: "steered"`）。 |
+| `session_send` | 写 | `*session_id: string`（非 `JaXon` 会话）<br>`*prompt: string`<br>`attachments?: Attachment[]`<br>`delivery?: "queued" \| "steer"`（默认 `"queued"`）<br>`resolve_unknown_turn?: { turn_id: string, action: "retry" \| "abandon" }`<br>`client_request_id?: string` | `{ turn_id, status, leaf_id, delivery: "started" \| "queued" \| "steered", recovered?, queued?, queue_position?, steered_turn_id?, steered_turn_outcome?, station_context?, station_pending? }`<br>• **状态自适应**，调用方只需要决定 `delivery`：`idle / dormant` 立即开始新轮次（`delivery: "started"`；`dormant` 先唤醒）；忙碌时默认排队（`delivery: "queued"`），或 `delivery: "steer"` 打断当前轮并优先本条（`delivery: "steered"`）。<br>• **`failed`**：先重过门禁并在原 `session.jsonl` 上恢复，成功后按 `idle` 开始新一轮，结果带 `recovered: true`；恢复失败则会话仍为 `failed`，本条 `not_delivered` 并附 `error_code`。`closed` 返回 `SESSION_CLOSED`（终态）。 |
 | `session_reply` | 写 | `*session_id: string`<br>`*request_id: string`<br>`*answer: { confirm?: boolean, select_index?: number, text?: string }`<br>`client_request_id?: string` | `{ accepted: boolean, status }`<br>• 当会话处于 `waiting_input` 时，按 `pending_request` 所需字段答复阻塞式 TUI 交互提示。 |
-| `session_interrupt` | 写 | `*session_id: string`<br>`*turn_id: string`<br>`client_request_id?: string` | `{ status, last_turn_outcome? }`<br>• 中止指定 `turn_id` 的当前轮次并**清空排队消息**，不启动新轮次（若需打断并改派新指令，使用 `session_send(delivery="steer")`）。 |
+| `session_interrupt` | 写 | `*session_id: string`<br>`client_request_id?: string` | `{ interrupted, turn_id?, outcome?, status?, abort_reason? }`<br>• **叫停现场轮次**并清空排队消息，不启动新轮次；会话是单线程的，所以不需要 `turn_id`（旧调用方传入的 `turn_id` 被接受并忽略）。忙碌时返回 `{ interrupted: true, turn_id, outcome }`；`idle / dormant / closed` 时返回 `{ interrupted: false, status }`（不是错误）。若需打断并改派新指令，使用 `session_send(delivery="steer")`。 |
 | `session_close` | 写 | `*session_id: string`<br>`client_request_id?: string` | `{ status: "closed", leaf_id, total_usage, station_context?, station_pending? }`<br>• 发送 `/quit` 优雅退出并终止进程；关闭后历史与 `total_usage` 仍可读。若关闭的是阻碍 Station 切换的最后一个待离职会话，当场完成切换并返回 `station_context(reason="revised")`。 |
-| `session_list` | 读 | `agent?: string`<br>`status?: string`<br>`task_id?: string`<br>`session_ids?: string[]`<br>`station?: string`<br>`seat?: boolean` | `{ sessions: [{ session_id, agent, status, turn_id, task_id, workspace, station?: { station_id, name, revision, seat, session_switch }, turn_progress?, context?, pending_cues?, ... }], station_context?, station_pending? }`<br>• **纯集体快照**：恒定立即返回，不等待任何会话；只按 `agent` / `status` / `task_id` / `session_ids` / `station` / `seat` 过滤并按最近活动排序。<br>• **等待归 `session_read`**：要等某个成员，用 `session_read(session_id, after=cursor, wait_ms)`。 |
+| `session_list` | 读 | `agent?: string`<br>`status?: string`<br>`task_id?: string`<br>`station?: string` | `{ sessions: [{ session_id, agent, status, turn_id, task_id, workspace, station?: { station_id, name, revision, session_switch }, turn_progress?, context?, pending_cues?, ... }], station_context?, station_pending? }`<br>• **纯集体快照**：恒定立即返回，不等待任何会话；只按 `agent` / `status` / `task_id` / `station` 过滤并按最近活动排序。<br>• **等待归 `session_read`**：要等某个成员，用 `session_read(session_id, after=cursor, wait_ms)`。 |
 
 **多模态输入附件 (`Attachment`) 格式**：
 - `{"type": "image_file", "path": "./rel/or/abs.png"}` 或 `{"type": "text_file", "path": "./rel/or/abs.txt"}`（相对 `workspace` 解析，真实路径位于 `workspace` 内；单文本 ≤1MB）
@@ -136,7 +136,7 @@
   - **忙碌激活态**：`starting`、`running`、`stopping`、`waiting_input`（若会话存在排队消息 `queued_turns > 0`，当前轮定稿后立即衔接启动下一条排队消息，直至队列排空才进入 `idle`）。
   - **静默激活态**：`idle`（Pi 进程存活；空闲满 5 分钟或守护进程静默热升级前自动发送 `/quit` 转为 `dormant`）。
   - **非激活保留态**：`dormant`（进程已退出，磁盘 `session.jsonl` 保留，调用 `session_send` 或被 `cue` 唤醒时自动挂载恢复）、`failed`（异常中断或投递未知，可通过 `session_send` 恢复）。
-  - **终态**：`closed`（由 `session_close` 或 `session_start(seat="renew")` 触发，释放进程与席位占用）。
+  - **终态**：`closed`（由 `session_close` 触发，释放进程；同角色其他会话不受影响）。
 - **轮次结局 (`last_turn_outcome`)**：`completed` | `aborted` | `model_error` | `max_tokens`。
   - 轮次以 `model_error` 结束时，守护进程在进入 `idle` 前自动对所绑连接执行核实性健康检查（≤15s）：若确认为凭据失效，将连接置为 `expired` 并写入 `error_code: "AUTH_EXPIRED"`。
 - **两道启动与续用门禁**：
@@ -177,9 +177,7 @@
 | `DAEMON_RESTARTED` | 请求在途时守护进程重启 | `{ retryable: true }` —— 按 `§1.3` 重试（写操作复用原 `client_request_id`）。 |
 | `DELIVERY_UNKNOWN` | 上一轮在 `dispatched` 与 `persisted` 之间遭遇崩溃 | `{ session_id, turn_id }` —— 先 `session_read` 核对末尾历史，再调用 `session_send(..., resolve_unknown_turn: { turn_id, action: "retry" \| "abandon" })`。 |
 | `SESSION_BUSY` | 会话排队队列已满，或对忙碌中的 `JaXon` 会话发起并发请求 | `{ queue_length?, limit? }` —— 用 `session_read(wait_ms)` 等待轮次推进，或用 `session_send(delivery="steer")` / `session_interrupt` 处置。 |
-| `STATION_AGENT_TAKEN` | `session_start` 使用默认 `seat="claim"` 时，该角色已有未关闭的主席位会话 | `{ station_id, agent, session_id, status, options, advice }`<br>**恢复动作**：三选一（见 `§2.1 session_start`）：用返回的 `session_id` 调 `session_send` 续用；传 `seat="renew"` 替换陈旧席位；传 `seat="none"` 开独立并行会话。 |
-| `STATION_SEAT_BUSY` | `session_start(..., seat="renew")` 时当前席位会话正处于忙碌态 | `{ session_id, status }` —— 先等待当前轮结束，或对该 `session_id` 调用 `session_send(delivery="steer")` / `session_interrupt`。 |
-| `STATION_SESSION_LIMIT` | 同一角色下 `seat="none"` 独立会话数量已达上限 | `{ limit, sessions }` —— 复用或关闭 `sessions` 中已完成的独立会话后再启动。 |
+| `STATION_SESSION_LIMIT` | 同一 (Station, 角色) 的未关闭会话数已达 `MAX_SESSIONS_PER_ROLE`（默认 5） | `{ limit, sessions }` —— 续用或关闭 `sessions` 中的会话后再新建。 |
 | `AGENT_NOT_IN_STATION` | `session_start(station)` 的角色不在当前生效名单中 | `{ station_id, agent, agents, station_pending? }` —— 若含 `station_pending`，按 `§5.4` 完成排队切换后再启动。 |
 | `STATION_NOT_FOUND` / `STATION_INVALID` / `STATION_AGENT_NOT_FOUND` / `STATION_IN_USE` | Station 不存在、配置不合 Schema、引用未知预设、或删除时仍有未关闭会话 | 按提示修正参数，或先对 `sessions` 逐一执行 `session_close`。 |
 | `BOARD_FORBIDDEN` / `BOARD_VERSION_CONFLICT` / `BOARD_TOO_LARGE` | 看板写入超出自身权限范围、`expected_version` 冲突或内容超 16KiB | `{ owner, current_version?, bytes?, limit? }` —— 重新 `board_read` 获取最新看板内容，合并有效结论并精简后重写。 |
@@ -189,10 +187,10 @@
 
 ## 5. Station 协作站、看板注入、成员侧工具与排队切换协议
 
-### 5.1 角色席位（Seat）、独立会话与共享角色看板
+### 5.1 平等会话与共享角色看板
 
-1. **席位会话与独立并行会话**：每个角色预设在 Station 中拥有一个主**席位会话**（`seat="claim"`）并支持开启多个**独立并行会话**（`seat="none"`），参数语义见 `§2.1 session_start`。需要同类角色并行处理独立工作时直接使用 `session_start(seat="none")`；`agent_duplicate` 克隆预设用于需要不同指令、不同工具集或不同模型连接的场景。
-2. **同角色共用一块看板**：同一角色下的所有会话（含主席位与 `seat="none"` 独立会话）共享同一块 `<your_board>`。当同角色存在并行会话时，服务端自动启用版本校验，成员在改写看板前以最新看板内容为底合并结论。
+1. **会话一律平等**：`session_start` 只负责新建。对已有未关闭会话的角色再次 `session_start`，得到的是另一个平等的新会话（结果带 `same_role_sessions`）；要续用某个会话用 `session_send`。每个 (Station, 角色) 的未关闭会话数 ≤ `MAX_SESSIONS_PER_ROLE`（默认 5）；每个会话有独立生命周期（创建 → `running ⇄ idle` → `dormant` → `closed`，`failed` 可经 `session_send` 恢复），关闭或失败只影响它自己。`agent_duplicate` 克隆预设用于需要不同指令、不同工具集或不同模型连接的场景。
+2. **同角色共用一块看板**：同一角色的全部会话共享同一块 `<your_board>`。当同角色存在其他未关闭会话时，服务端自动启用隐式版本校验，成员在改写看板前以最新看板内容为底合并结论。
 3. **看板承载结论 vs `cue` 主动提醒**：写入看板（`board_write`）仅被动记录状态、结论与文件路径指针，不自动触发步骤；成员写完看板后如需同伴知晓，显式调用 `cue` 发送主动提醒（会唤醒空闲同伴查阅看板，见 `§5.3`）；而任务派发、阶段推进、回环与换会话均由主控结合看板信息裁决发起。
 
 ### 5.2 冷启动与修订描述送达（`station_context`）
@@ -210,7 +208,7 @@
 <station id="stn_..." name="dev-loop">
 ...当前生效的共享 Station 描述与 STATION.md 规则...
 </station>
-<station_member agent="coder" session="ses_..." seat="true">
+<station_member agent="coder" session="ses_...">
 ...角色身份、共享看板合并提示与 cue 使用说明...
 </station_member>
 <master_board>
@@ -221,7 +219,7 @@
 </your_board>
 <station_metadata station_revision="rev_0001" master_board_version="4" your_board_version="2" />
 <cues>
-from=reviewer session=ses_... seat=true at=2026-... board=reviewer version=3 message="Review notes updated"
+from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Review notes updated"
 </cues>
 ```
 
@@ -258,26 +256,26 @@ from=reviewer session=ses_... seat=true at=2026-... board=reviewer version=3 mes
 
 ---
 
-## 7. 何时该让角色换新会话：四档会话换用策略 (`session_switch`) 与续用权衡
+## 7. 角色对上下文冗余度的容忍度 (`session_switch`) 与续用权衡
 
 ### 7.1 属性定位
 
-每个成员预设可配置 `session_switch: "strictly_eager" | "eager" | "balanced" | "conservative"`（缺省为 `"balanced"`，随预设版本化保存在 `settings.json` 的 `jaxonSessionSwitch` 键中；参数契约见 `§2.3`）。主控可在 `agent_list`、`agent_get`、`station_get.agents` 与 `session_list` 条目的 `station.session_switch` 中直接查看该角色的建议档位。该属性是供主控裁决参考的纯元数据，不注入成员 `system`，也不触发守护进程自动开/关会话。
+每个成员预设可配置 `session_switch: "strictly_eager" | "eager" | "balanced" | "conservative"`（缺省为 `"balanced"`，随预设版本化保存在 `settings.json` 的 `jaxonSessionSwitch` 键中；参数契约见 `§2.3`），表示**该角色对上下文中冗余历史的容忍度**：容忍度越低，越倾向为新任务换一个干净上下文；容忍度越高，越倾向持续复用同一会话。它属于角色、作用于该角色的全部会话，不隶属任何单个会话。主控可在 `agent_list`、`agent_get`、`station_get.agents` 与 `session_list` 条目的 `station.session_switch` 中直接查看。该属性是供主控裁决参考的纯元数据，不注入成员 `system`，也不触发守护进程自动开/关会话。
 
 ### 7.2 四档策略定义与主控判断准则 (`strictly_eager / eager / balanced / conservative`)
 
-| 档位 (`session_switch`) | 控制台标签 | 会话换用粒度（主控参考建议） | 主控判断准则（何时 `session_send` 续用 vs 何时新开会话） | 典型适用角色 |
+| 档位 (`session_switch`) | 控制台标签 | 上下文冗余度容忍（主控参考建议） | 主控判断准则（何时 `session_send` 续用 vs 何时新开会话） | 典型适用角色 |
 |---|---|---|---|---|
-| **`strictly_eager`** | `Strictly eager` | **一个任务一个会话** | 每次派发独立任务时开启新会话（`session_start(seat="renew")` 或新开会话），上一任务结论靠看板与文件交接。 | 独立代码评审（`reviewer`）、隔离测试验收（`sol-test`）、单次专项审计 |
-| **`eager`** | `Eager` | **一个场景 / 一个版本一个会话** | 在**同一场景或同一版本**内的子任务、追问与小修补直接复用同一会话（`session_send`）；切换到新场景或下一版本时换开新会话并由看板交接。 | 按版本迭代的验证、分场景调研、阶段性专项角色 |
-| **`balanced`**（默认） | `Balanced` | **持续复用，仅当混入过多不同版本的冗余数据致上下文混乱时才考虑换** | 常态下持续复用同一会话；**仅当会话历经多轮不同版本变更、历史中混入太多旧版本的冗余数据导致上下文混乱（如混淆新旧接口、受废弃方案干扰）时**，才考虑新开会话并通过看板交接。 | 架构规划（`planner`）、文档与示例主笔（`writer`）、通用研发与主力编码 |
-| **`conservative`** | `Conservative` | **除非明确指定，否则不考虑换** | 始终保持复用同一会话（`session_send`），**除非人类或主控显式指定换会话**（或会话底层损坏无法恢复），否则持续复用。 | 长周期核心生产编码、深水区跨模块重度实现与复杂排障 |
+| **`strictly_eager`** | `Strictly eager` | **最低容忍：一个任务一个会话** | 每次派发独立任务时开启新会话（`session_start`），上一任务结论靠看板与文件交接。 | 独立代码评审（`reviewer`）、隔离测试验收（`sol-test`）、单次专项审计 |
+| **`eager`** | `Eager` | **低容忍：一个场景 / 一个版本一个会话** | 在**同一场景或同一版本**内的子任务、追问与小修补直接复用同一会话（`session_send`）；切换到新场景或下一版本时换开新会话并由看板交接。 | 按版本迭代的验证、分场景调研、阶段性专项角色 |
+| **`balanced`**（默认） | `Balanced` | **中等容忍：持续复用，仅当混入过多不同版本的冗余数据致上下文混乱时才考虑换** | 常态下持续复用同一会话；**仅当会话历经多轮不同版本变更、历史中混入太多旧版本的冗余数据导致上下文混乱（如混淆新旧接口、受废弃方案干扰）时**，才考虑新开会话并通过看板交接。 | 架构规划（`planner`）、文档与示例主笔（`writer`）、通用研发与主力编码 |
+| **`conservative`** | `Conservative` | **最高容忍：除非明确指定，否则不考虑换** | 始终保持复用同一会话（`session_send`），**除非人类或主控显式指定换会话**（或会话底层损坏无法恢复），否则持续复用。 | 长周期核心生产编码、深水区跨模块重度实现与复杂排障 |
 
 ### 7.3 续用 vs 新开的权衡与执行步骤
 
-主控在决定对已有成员会话调用 `session_send`（续用）还是 `session_start(seat="renew")`（换新）时，核心是权衡**「上下文连续性与热缓存收益」**与**「跨版本历史噪音代价」**：
+主控在决定对已有成员会话调用 `session_send`（续用）还是 `session_start`（换新）时，核心是权衡**「上下文连续性与热缓存收益」**与**「跨版本历史噪音代价」**：
 - **续用（`session_send`）**：保留角色对代码库结构与改动脉络的完整记忆并命中提示缓存（$\text{续用成本} \approx \text{历史 Token} \times \text{缓存读价} \times \text{后续轮数}$）；适合同任务追问、同版本修补以及 `balanced / conservative` 角色的常态推进。
-- **新开（`seat="renew"` 或新开会话）**：剥离多版本更迭积累的过期历史噪音，让成员依据最新 `<master_board>`、`<your_board>` 与定稿文件干净起步（$\text{新开成本} \approx (\text{看板交接} + \text{重读文件 Token}) \times \text{缓存写价}$）；适合 `strictly_eager` 的每单独立审校/测试、`eager` 的跨版本切换，以及 `balanced` 出现跨版本上下文混乱时的重置。
+- **新开（`session_start`）**：剥离多版本更迭积累的过期历史噪音，让成员依据最新 `<master_board>`、`<your_board>` 与定稿文件干净起步（$\text{新开成本} \approx (\text{看板交接} + \text{重读文件 Token}) \times \text{缓存写价}$）；适合 `strictly_eager` 的每单独立审校/测试、`eager` 的跨版本切换，以及 `balanced` 出现跨版本上下文混乱时的重置。
 
 > **主控权衡口诀**：
 > - **`strictly_eager` 按单换，`eager` 按版本/场景换；**
@@ -286,7 +284,7 @@ from=reviewer session=ses_... seat=true at=2026-... board=reviewer version=3 mes
 
 **主控裁决步骤**：
 1. 从 `session_list`（`station.session_switch`）或 `station_get.agents` 查看目标角色档位；
-2. 对照 `§7.2` 表判断本次派单选择**续用**（直接调 `session_send`）还是**新开**（确认上一轮结论与文件路径已在看板就绪后，调 `session_start(..., seat="renew")` 替换陈旧席位或直接新开会话，以看板完成交接）；
+2. 对照 `§7.2` 表判断本次派单选择**续用**（直接调 `session_send`）还是**新开**（确认上一轮结论与文件路径已在看板就绪后，调 `session_start` 新开会话，以看板完成交接）；
 3. **裁决权归属主控**：是否换会话由主控结合角色档位与现场情况统一裁决；成员子 Agent 若察觉上下文受多版本旧数据干扰，可在看板记录情况供主控参考。
 
 ---
