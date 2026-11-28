@@ -18,6 +18,20 @@ type CueEventState = { woken_turn_id?: string; delivered_at?: number; wake?: Cue
 type DeliveredCueLog = Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] };
 type UndeliveredCueLog = Omit<Cue, 'cue_id'> & { to: { target: string }; delivery: 'undelivered'; reason: string };
 export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster';
+
+/**
+ * The wake turn's user message (§16.10.5). Header and closing instruction follow one language,
+ * the same one as the injected member instructions; the two never mix within a message.
+ */
+export function cueWakeContent(cues: Cue[], language: 'zh' | 'en') {
+  const guidance = language === 'zh'
+    ? '请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。'
+    : 'Read the sender’s board and respond to their request—this is an open item. If the request conflicts with master’s direction, follow the master board.';
+  const line = language === 'zh'
+    ? (cue: Cue) => `[cue] 来自 ${cue.from.agent}（${cue.from.session_id}，看板 v${cue.board.version}）：${cue.message || '（无文字）'}`
+    : (cue: Cue) => `[cue] from ${cue.from.agent} (${cue.from.session_id}, board v${cue.board.version}): ${cue.message || '(no text)'}`;
+  return cues.map((cue) => line(cue)).concat(guidance).join('\n');
+}
 export type CueLog = DeliveredCueLog | UndeliveredCueLog;
 type LegacyCueLog = Omit<DeliveredCueLog, 'delivery'> & { delivery?: string; skipped?: string };
 type CueEvent = { cue_ids: string[]; session_id: string; at: number } &

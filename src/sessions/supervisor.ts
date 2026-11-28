@@ -16,7 +16,7 @@ import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
-import type { Cue, CueDelivery, CueWake, PendingCues } from "../stations/cues.ts";
+import { cueWakeContent, type Cue, type CueDelivery, type CueWake, type PendingCues } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { PiTerminalHost } from "../pi-host/interactive-client.ts";
@@ -95,8 +95,11 @@ const emptySystemMessage = (message: any) => {
     : Array.isArray(message.content) ? message.content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join("") : "";
   return !String(content ?? "").trim();
 };
+// Pi writes a model_change with parentId null when a session starts; that is the initial model,
+// not a source switch, so only later entries are projected as source_change (§16.14.7).
 const historyEntries = (entries: any[]) => entries.filter((e) =>
-  ["message", "compaction", "branch_summary", "model_change"].includes(e.type) && !emptySystemMessage(e.message));
+  (["message", "compaction", "branch_summary"].includes(e.type) || (e.type === "model_change" && e.parentId !== null))
+  && !emptySystemMessage(e.message));
 const milliseconds = (time: unknown) => typeof time === "number" ? time : typeof time === "string" ? Date.parse(time) : NaN;
 const tokenHash = (token: string) => createHash("sha256").update(token).digest();
 export const allocateSessionId = () => `ses_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -1148,13 +1151,14 @@ export class SessionSupervisor {
           const { at } = this.cueEligibility(s.meta, now);
           if (!["idle", "dormant"].includes(s.meta.status) || s.meta.queue?.length || at === undefined || at > now) return;
           if (s.meta.error_code === "DELIVERY_UNKNOWN") fail("DELIVERY_UNKNOWN");
+          if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
           this.gateSnapshot(s, "session_send", params);
           release = this.admitCueWake?.(ref, s.meta.agent, params.session_id);
           // Reserve the hourly slot before an asynchronous dormant launch.
           reservedAt = now;
           s.set({ cue_launch_pending: now, cue_wake_starts: [...(s.meta.cue_wake_starts ?? []).filter((at: number) => at > now - CUE_WAKE_HOUR), now] });
           if (!s.host) await this.launch(s);
-          await this.confirmSourceBeforeTurn(s);
+          await this.confirmSourceBeforeTurn(s, "session_send", params);
           if (!this.cueConfigEnabled() || this.cueWakePaused?.()) {
             if (s.meta.status === "starting") s.set({ status: "idle" });
             return;
@@ -1165,11 +1169,8 @@ export class SessionSupervisor {
             if (s.meta.status === "starting") s.set({ status: "idle" });
             return;
           }
-          const guidance = stationMemberLanguage() === "zh"
-            ? "请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。"
-            : "Read the sender’s board and respond to their request—this is an open item. If the request conflicts with master’s direction, follow the master board.";
-          const content = cues.map(cue => `[cue] 来自 ${cue.from.agent}（${cue.from.session_id}，看板 v${cue.board.version}）：${cue.message || "（无文字）"}`)
-            .concat(guidance).join("\n");
+          // The whole wake message follows one language, the same one as the injected instructions.
+          const content = cueWakeContent(cues, stationMemberLanguage());
           const hop = Math.max(...cues.filter(cue => (cue.hop ?? 0) < CUE_HOP_LIMIT).map(cue => cue.hop ?? 0), 0);
           turnId = `turn_${++s.meta.turn_seq}`;
           writeJson(s.file(path.join("inbox", `${turnId}.json`)), { turn_id: turnId, content, origin: "cue" });
@@ -1243,6 +1244,8 @@ export class SessionSupervisor {
     }
     if (s.meta.status === "closed") fail("SESSION_CLOSED");
     if (BUSY.includes(s.meta.status)) fail("SESSION_BUSY", s.meta.status);
+    // A switch that became due at this boundary runs before the turn that is about to start.
+    if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
     this.gateSnapshot(s, operation, originalParams);
     if (s.meta.error_code === "DELIVERY_UNKNOWN") {
       const unknown = s.meta.unknown_turn.turn_id;
@@ -1259,7 +1262,7 @@ export class SessionSupervisor {
     }
     if (!s.host) await this.launch(s, started, operation === "session_start");
     // A recorded switch is confirmed on the new source before the first input is delivered (§16.14.4).
-    await this.confirmSourceBeforeTurn(s);
+    await this.confirmSourceBeforeTurn(s, operation, originalParams);
     const turnId = queuedId ?? `turn_${++s.meta.turn_seq}`;
     if (!queuedId) writeJson(path.join(s.dir, "inbox", `${turnId}.json`), { turn_id: turnId, content });
     writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : {}), state: "staged", updated_at: Date.now() });
@@ -1546,6 +1549,8 @@ export class SessionSupervisor {
         return s.set({ status: "dormant", instance_id: null, pending_request: null, pids: [], last_turn_outcome: "not_delivered" });
       }
       await this.launch(s);
+      // A staged turn is the first input after a restart: settle its source before submitting it.
+      await this.confirmSourceBeforeTurn(s, "session_send", { session_id: s.meta.session_id });
       return this.submit(s, turnId);
     }
     if (state?.state === "dispatched" && m.delivery?.stage !== "persisted") return this.markUnknown(s, turnId, reason);
@@ -1729,6 +1734,7 @@ export class SessionSupervisor {
       return this.outcome(s, { state: "switched", path: "relaunch" });
     } catch (error) {
       const code = (error as { code?: string })?.code ?? (error as Error)?.message?.split(":")[0] ?? "RELAUNCH_FAILED";
+      const reason = code === "model_unavailable" ? "model_unavailable" : "relaunch_failed";
       console.error("Relaunching source for", s.meta.session_id, error);
       await this.stopProcess(s).catch(() => {});
       try {
@@ -1741,11 +1747,19 @@ export class SessionSupervisor {
         console.error("Restoring the previous source for", s.meta.session_id, rollback);
       }
       s.set({ source: { ...from, confirmed: Boolean(s.host),
-        switch: { state: "rejected", target, from, path: "relaunch", reason: "relaunch_failed", error_code: code, since: Date.now() } } });
+        switch: { state: "rejected", target, from, path: "relaunch", reason, error_code: code, since: Date.now() } } });
       this.emitSessionEvent(s, "source_switch_rejected", { from: sourceFields(from), to: sourceFields(target), path: "relaunch",
-        result: "rejected", reason: "relaunch_failed", error_code: code });
-      return this.outcome(s, { state: "rejected", reason: "relaunch_failed", error_code: code });
+        result: "rejected", reason, error_code: code });
+      return this.outcome(s, { state: "rejected", reason, error_code: code });
     }
+  }
+
+  /** Re-evaluates pending switches at once, e.g. right after a readiness test settled. */
+  async settlePendingSourceSwitches(agent?: string) {
+    const pending = [...this.sessions.values()].filter((s) => s.meta.source?.switch?.state === "pending"
+      && (agent === undefined || s.meta.agent === agent) && !BUSY.includes(s.meta.status));
+    await Promise.all(pending.map((s) => s.run(() => this.runPendingSwitch(s))
+      .catch((error) => console.error("Settling a pending source switch", s.meta.session_id, error))));
   }
 
   /** Executes a persisted pending switch once its boundary arrives (or readiness turns ready). */
@@ -1786,9 +1800,10 @@ export class SessionSupervisor {
 
   /**
    * A recorded switch is confirmed after the process starts and before the first input is
-   * delivered; a rejected confirmation rolls the record and layer back to the previous source.
+   * delivered; a rejected confirmation rolls the record and layer back to the previous source,
+   * which must still pass G1/G2 before the turn may start on it (§16.14.4, 16.9.1).
    */
-  private async confirmSourceBeforeTurn(s: ManagedSession) {
+  private async confirmSourceBeforeTurn(s: ManagedSession, operation: string, args: unknown) {
     const record = s.meta.source as SourceRecord | undefined;
     if (!record || record.confirmed !== false) return;
     const pending = record.switch;
@@ -1804,6 +1819,14 @@ export class SessionSupervisor {
       fail("SOURCE_UNAVAILABLE", "The session source could not be applied");
       return;
     }
+    // A provider or connection rollback needs the old credentials, which this process only has if
+    // it starts from the previous source layer.
+    const reload = from.provider !== record.provider || (from.connection ?? null) !== (record.connection ?? null);
+    if (reload) {
+      await this.stopProcess(s);
+      this.pump(s);
+      this.syncDisk(s);
+    }
     try { syncSnapshotSource(s.dir, s.meta.agent, from); }
     catch (error) {
       s.set({ status: "failed", error_code: "SOURCE_LAYER_FAILED", last_error: String(error) });
@@ -1811,6 +1834,15 @@ export class SessionSupervisor {
     }
     s.set({ source: { ...from, confirmed: false,
       switch: { state: "applying", target: record, from, path: route, since: Date.now() } } });
+    if (reload) {
+      try { await this.launch(s); }
+      catch (error) {
+        s.set({ source: { ...from, confirmed: false,
+          switch: { state: "rejected", target: record, from, path: route, reason: "model_unavailable",
+            error_code: "SOURCE_UNAVAILABLE", since: Date.now() } } });
+        throw error;
+      }
+    }
     const back = await this.requestSource(s, from, route);
     s.set({ source: { ...from, confirmed: back.ok,
       switch: { state: "rejected", target: record, from, path: route, reason: "model_unavailable",
@@ -1822,6 +1854,8 @@ export class SessionSupervisor {
     }
     this.emitSessionEvent(s, "source_switch_rejected", { from: sourceFields(record), to: sourceFields(from), path: route,
       result: "rejected", reason: "model_unavailable", error_code: applied.error_code ?? "model_unavailable" });
+    // The previous source must still pass G1/G2; otherwise the turn is not delivered (16.9.1).
+    this.gateSnapshot(s, operation, args);
   }
 
   /** Asks the bridge to put the live model on one source and waits for its answer. */
