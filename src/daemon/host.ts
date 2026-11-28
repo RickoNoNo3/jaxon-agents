@@ -2,7 +2,6 @@ import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -169,8 +168,7 @@ export async function main() {
     const spawnReplacement = () => {
       const log = fs.openSync(daemonLog(), "a");
       try {
-        const child = spawn(process.execPath, [entry], {
-          detached: true,
+        const child = platform.spawnDetached(process.execPath, [entry], {
           stdio: ["ignore", log, log],
           env: { ...process.env, JAXON_AGENTS_REEXEC: "1" },
         });
@@ -199,12 +197,8 @@ export async function main() {
           started_at: startedAt, reexec_at: Date.now() });
         // Native exec retains the PID and log descriptors. Sockets and the host lock
         // are close-on-exec; the relay then reconnects and replays initialize.
-        if (process.execve) {
-          try {
-            process.execve(process.execPath, [process.execPath, entry],
-              { ...process.env, JAXON_AGENTS_REEXEC: "1" });
-          } catch (error) { console.warn("Native daemon exec failed; spawning a replacement:", error); }
-        }
+        try { platform.reexecSelf(entry, { ...process.env, JAXON_AGENTS_REEXEC: "1" }); }
+        catch (error) { console.warn("Native daemon exec failed; spawning a replacement:", error); }
         if (restartTimer) clearInterval(restartTimer);
         socketServer?.close();
         for (const server of activeMcp) void server.close().catch(() => {});

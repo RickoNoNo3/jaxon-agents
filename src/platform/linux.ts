@@ -105,6 +105,23 @@ export const linux: Platform = {
   },
   spawnDetached: (command, args, options) => spawn(command, args, { ...options, detached: true }),
   signalProcess: (pid, signal) => { process.kill(pid, signal); },
+  async runForeground(command, args, env) {
+    const child = spawn(command, args, { stdio: "inherit", env });
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+    const handlers = signals.map(signal => () => { child.kill(signal); });
+    signals.forEach((signal, i) => process.on(signal, handlers[i]));
+    try {
+      return await new Promise<number>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code, signal) => resolve(code ?? (signal ? 128 + os.constants.signals[signal] : 1)));
+      });
+    } finally {
+      signals.forEach((signal, i) => process.off(signal, handlers[i]));
+    }
+  },
+  reexecSelf(entry, env) {
+    if (process.execve) process.execve(process.execPath, [process.execPath, entry], env);
+  },
   signalProcessGroup: (pid, signal) => { process.kill(-pid, signal); },
   releaseId: (version, content, abi) => `${version}-${content.slice(0, 12)}-linux-${process.arch}-abi${abi}`,
   isReleaseId: (id: unknown): id is string => typeof id === "string" && id.length < 200 && /^[0-9][0-9A-Za-z.+-]*-linux-[a-z0-9]+-abi[0-9]+$/.test(id),

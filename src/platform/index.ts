@@ -26,7 +26,9 @@ export interface Platform {
   createPrivateDirectory(dir: string): void;
   assertPrivateDirectory(dir: string): void;
   spawnDetached(command: string, args: string[], options: Omit<SpawnOptions, "detached">): ChildProcess;
-  signalProcess(pid: number, signal: NodeJS.Signals): void;
+  signalProcess(pid: number, signal: NodeJS.Signals | 0): void;
+  runForeground(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number>;
+  reexecSelf(entry: string, env: NodeJS.ProcessEnv): void;
   signalProcessGroup(pid: number, signal: NodeJS.Signals): void;
   releaseId(version: string, content: string, abi: string): string;
   isReleaseId(id: unknown): id is string;

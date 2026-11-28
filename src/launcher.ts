@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -480,18 +479,9 @@ async function launch() {
   const env: NodeJS.ProcessEnv = { ...process.env, JAXON_RELEASE_ROOT: dataRoot, JAXON_OFFER_NODE: process.execPath };
   for (const key of ["JAXON_PREFLIGHT", "JAXON_DAEMON_PREFLIGHT", "JAXON_HANDOFF_ID", "JAXON_BOOT_ID", "JAXON_OFFER_PACKAGE", "NODE_OPTIONS", "NODE_PATH"]) delete env[key];
   if (compareVersions(context.pkg.version, selected.marker.version) > 0) env.JAXON_OFFER_PACKAGE = context.codeRoot;
-  const child = spawn(process.execPath, [path.join(selected.releaseRoot, "dist/index.js"), ...args], { stdio: "inherit", env });
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-  const handlers = signals.map((signal) => () => { child.kill(signal); });
-  signals.forEach((signal, i) => process.on(signal, handlers[i]));
   try {
-    const result = await new Promise<number>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code, signal) => resolve(code ?? (signal ? 128 + os.constants.signals[signal] : 1)));
-    });
-    process.exitCode = result;
+    process.exitCode = await platform.runForeground(process.execPath, [path.join(selected.releaseRoot, "dist/index.js"), ...args], env);
   } finally {
-    signals.forEach((signal, i) => process.off(signal, handlers[i]));
     cleanupLease();
     process.off("exit", cleanupLease);
   }

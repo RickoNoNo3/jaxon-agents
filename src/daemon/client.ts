@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
 import { checkStateSchema, DATA_ROOT, PACKAGE, RELEASE, STATE } from "../root.ts";
 import { pathExists } from "../launcher.ts";
 import { coldStart } from "../release/cold-start.ts";
@@ -23,8 +22,7 @@ function spawnDaemon() {
   fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
   const log = fs.openSync(daemonLog(), "a");
   try {
-    const child = spawn(process.execPath, [daemonEntry()], {
-      detached: true,
+    const child = platform.spawnDetached(process.execPath, [daemonEntry()], {
       stdio: ["ignore", log, log],
       env: Object.fromEntries(["PATH", "LANG", "LC_ALL", "LC_MESSAGES", "HOME", "XDG_RUNTIME_DIR"]
         .filter((name) => process.env[name] !== undefined)
@@ -58,7 +56,7 @@ function nativeUpgradeInProgress() {
   try {
     const { pid, reexec_at } = JSON.parse(fs.readFileSync(path.join(STATE, "daemon.json"), "utf8"));
     if (!Number.isSafeInteger(pid) || pid <= 1 || typeof reexec_at !== "number" || Date.now() - reexec_at >= 5_000) return false;
-    process.kill(pid, 0);
+    platform.signalProcess(pid, 0);
     return true;
   } catch { return false; }
 }
