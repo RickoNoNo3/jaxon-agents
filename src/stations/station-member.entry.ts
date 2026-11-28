@@ -24,7 +24,8 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
     };
     const failed = (e: unknown) => { close(); reject(e); };
     const abort = () => failed(signal?.reason);
-    const timer = setTimeout(() => failed(new Error('DAEMON_CONTROL_TIMEOUT')), 10_000);
+    // Cue delivery can wait for a peer's in-flight tool; retain cancellation and socket close handling.
+    const timer = op === 'cue' ? undefined : setTimeout(() => failed(new Error('DAEMON_CONTROL_TIMEOUT')), 10_000);
     signal?.addEventListener('abort', abort, { once: true });
     socket.setEncoding('utf8');
     socket.once('error', failed);

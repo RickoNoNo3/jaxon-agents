@@ -13,7 +13,15 @@ export function deadline(ms: number, done: () => void) {
   return () => clearTimeout(timer);
 }
 
+export type CheckpointEvent = { seq: number; sessionId?: string; agent?: string } & (
+  | { kind: 'board_update'; board: { owner: string; version: number; updated_by: unknown } }
+  | { kind: 'cue'; cue: { from: unknown; to: unknown; delivery: string; reason?: string; message?: string } }
+  | { kind: 'session_change'; sessionId: string; agent: string; status: string; last_turn_outcome?: string; turnEnd?: boolean }
+  | { kind: 'external_intervention'; sessionId: string; agent: string; human: boolean; preview?: string }
+);
+
 export interface WaitOptions {
+  checkpointFeed?: { cursor(): number; subscribe(notify: () => void): () => void; since(cursor: number): readonly CheckpointEvent[] };
   signal?: AbortSignal;
   progress?: (elapsed: number, summary: unknown) => void;
   counted?: <T>(read: () => T) => T;

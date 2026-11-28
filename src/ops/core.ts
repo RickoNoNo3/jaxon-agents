@@ -12,6 +12,7 @@ import { BoardStore } from "../stations/boards.ts";
 import { stationMemberInstructions } from "../stations/member-instructions.ts";
 import { StationCueStore, type Cue, type CueDelivery, type CueSkipReason } from "../stations/cues.ts";
 import type { WaitOptions } from "./wait.ts";
+import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing } from "./catalog.ts";
@@ -54,11 +55,40 @@ export class OperationsCore {
     return () => { this.stationListeners.delete(listener); };
   }
   private stationChanged(id: string) { for (const listener of this.stationListeners) listener(id); }
+
   serviceInfo: (() => any) | null = null;
   private opSequence = 0;
   private begin(name: string) { return this.admission.enter(`op:${name}:${++this.opSequence}`); }
   private idempotency = new IdempotencyStore((id) => this.supervisor.sessions.get(id)?.meta.status ?? "unknown");
   private memberBoardVersions = new Map<string, number>();
+  private checkpointFeeds = new Map<string, CheckpointFeed>();
+  private cueWaits = new Map<string, Map<string, number>>();
+
+  private cueWaitCycle(from: string, target: string) {
+    const seen = new Set<string>();
+    const todo = [target];
+    while (todo.length) {
+      const id = todo.pop()!;
+      if (id === from) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const next of this.cueWaits.get(id)?.keys() ?? []) todo.push(next);
+    }
+    return false;
+  }
+
+  private trackCueWait(from: string, target: string, result: Promise<CueDelivery>) {
+    let targets = this.cueWaits.get(from);
+    if (!targets) this.cueWaits.set(from, targets = new Map());
+    targets.set(target, (targets.get(target) ?? 0) + 1);
+    const edges = targets;
+    return result.finally(() => {
+      const count = edges.get(target)! - 1;
+      if (count) edges.set(target, count);
+      else edges.delete(target);
+      if (!edges.size) this.cueWaits.delete(from);
+    });
+  }
 
   constructor() {
     this.connections.onConnectionChanged = (id) => this.readiness.onConnectionChanged(id);
@@ -67,8 +97,8 @@ export class OperationsCore {
     this.supervisor.onCueChange = ref => this.stationChanged(ref.station_id);
     this.supervisor.onCueBlocked = (ref, session_id, cue_ids, error_code) =>
       this.cues.event(ref, { session_id, cue_ids, wake: "blocked", error_code, at: Date.now() });
-    this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id) =>
-      this.cues.event(ref, { session_id, cue_ids, woken_turn_id, at: Date.now() });
+    this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id, steered_turn_id) =>
+      this.cues.event(ref, { session_id, cue_ids, woken_turn_id, ...(steered_turn_id ? { steered_turn_id } : {}), at: Date.now() });
     this.supervisor.cueWakePaused = () => ["waiting_quiet", "handing_off", "maintenance"].includes(this.serviceInfo?.()?.runtime?.update?.state);
     this.supervisor.admitCueWake = (ref, agent, sessionId) => {
       this.activity.validateAdmittedStart(ref, agent);
@@ -77,6 +107,58 @@ export class OperationsCore {
     this.supervisor.beforeMemberLaunch = (ref) => this.activity.launching(ref);
     this.supervisor.onStationStatus = (ref, before, after) => this.activity.statusChanged(ref, before, after);
     this.supervisor.recoverOnStartup();
+    // Every finished turn and every blocking/failed transition is reported by the supervisor itself.
+    this.supervisor.onCheckpointTurnEnd = (ref, sessionId, agent, status, outcome) =>
+      this.publishSessionChange(ref, sessionId, agent, status, outcome, true);
+    this.supervisor.onCheckpointStatus = (ref, sessionId, agent, status, outcome) =>
+      this.publishSessionChange(ref, sessionId, agent, status, outcome);
+  }
+
+  // ---------- checkpoint feed (§16.13.2): station activity and external interventions ----------
+
+  private stationFeed(stationId: string) {
+    const key = `station:${stationId}`;
+    let feed = this.checkpointFeeds.get(key);
+    if (!feed) { feed = new CheckpointFeed(key); this.checkpointFeeds.set(key, feed); }
+    return feed;
+  }
+
+  private sessionFeed(sessionId: string) {
+    const key = `session:${sessionId}`;
+    let feed = this.checkpointFeeds.get(key);
+    if (!feed) { feed = new CheckpointFeed(key); this.checkpointFeeds.set(key, feed); }
+    return feed;
+  }
+
+  /** Peer status transitions arrive from the supervisor, which already owns the status machine. */
+  private publishSessionChange(ref: StationRef, sessionId: string, agent: string, status: string, outcome?: string, turnEnd = false) {
+    this.stationFeed(ref.station_id).publish({ kind: "session_change", sessionId, agent, status,
+      ...(outcome ? { last_turn_outcome: outcome } : {}), ...(turnEnd ? { turnEnd: true } : {}) });
+  }
+
+  /** The feed a wait observes: the session's Station, or the session itself when it belongs to none. */
+  private checkpointFeedFor(sessionId: unknown) {
+    if (typeof sessionId !== "string") return undefined;
+    const meta = this.supervisor.sessions.get(sessionId)?.meta;
+    if (!meta) return undefined;
+    return meta.station ? this.stationFeed(meta.station.station_id) : this.sessionFeed(sessionId);
+  }
+
+  private publishBoardUpdate(stationId: string, owner: string, version: number, updatedBy: unknown,
+    session?: { session_id: string; agent: string }) {
+    this.stationFeed(stationId).publish({ kind: "board_update",
+      ...(session ? { sessionId: session.session_id, agent: session.agent } : {}),
+      board: { owner, version, updated_by: updatedBy } });
+  }
+
+  /** A delivered message or control action; `human` marks the console path, which outranks peer activity. */
+  private publishIntervention(meta: any, human: boolean, preview?: string) {
+    if (!meta) return;
+    const feed = meta.station ? this.stationFeed(meta.station.station_id) : this.sessionFeed(meta.session_id);
+    // Sanitised here so no caller can leak control characters or long text into a checkpoint payload.
+    const line = preview ? previewLine(preview) : "";
+    feed.publish({ kind: "external_intervention", sessionId: meta.session_id, agent: meta.agent, human,
+      ...(line ? { preview: line } : {}) });
   }
 
   publicOperationMetadata() {
@@ -164,7 +246,8 @@ export class OperationsCore {
 
   private async poll(name: "session_read" | "session_list", params: any, front: Front, options: WaitOptions) {
     const start = performance.now();
-    const wait = { ...options, counted: this.counted };
+    const wait = { ...options, counted: this.counted,
+      ...(name === "session_read" ? { checkpointFeed: this.checkpointFeedFor(params.session_id) } : {}) };
     try {
       const ref = this.counted(() => name === "session_list" && params.station !== undefined
         ? this.stations.resolve(params.station) : this.stationFor(name, params));
@@ -204,6 +287,14 @@ export class OperationsCore {
     const humanOnly = new Set(["connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
       "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "login_flow_respond"]);
     if (actor !== "human" && humanOnly.has(name)) fail("HUMAN_ONLY", name);
+    // `session_list` is a snapshot; waiting belongs to session_read (PLAN §16.13.1). Checked before the
+    // schema strips unknown keys, and thrown as an OpError so the message is not prefixed.
+    if (name === "session_list" && params && typeof params === "object")
+      for (const retired of ["wait_ms", "wait_any"] as const)
+        if (Object.hasOwn(params, retired))
+          throw new OpError("INVALID_ARGUMENT",
+            "`session_list` returns a snapshot and never waits; wait with `session_read(session_id, after, wait_ms)`",
+            { parameter: retired });
     params = this.parse(name, params);
     if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
     if (front === "master" && name === "board_write" && params.owner !== undefined && params.owner !== "master")
@@ -269,8 +360,11 @@ export class OperationsCore {
       const run = async (rec?: Rec) => {
         const hasPeers = this.activity.members(ref.station_id).some((m) => m.agent === member.agent && m.session_id !== member.session_id);
         const expected = parsed.expected_version ?? (hasPeers ? this.memberBoardVersions.get(member.session_id) ?? -1 : undefined);
-        const result = this.boards.write(ref, member.agent, parsed.content, { kind: "member", session_id: member.session_id }, expected, rec);
+        const writer = { kind: "member" as const, session_id: member.session_id };
+        const result = this.boards.write(ref, member.agent, parsed.content, writer, expected, rec);
         this.stationChanged(ref.station_id);
+        this.supervisor.checkpointBoardWritten(member.session_id);
+        this.publishBoardUpdate(ref.station_id, member.agent, result.version, writer, { session_id: member.session_id, agent: member.agent });
         return result;
       };
       const result: any = parsed.client_request_id
@@ -320,6 +414,12 @@ export class OperationsCore {
     }
 
     const board = this.boards.own(ref, member.agent);
+    // A role nobody could reach is the signal peers need most; publish it before any delivery work
+    // that may fail, including the zero-recipient path.
+    const from = { agent: member.agent, session_id: member.session_id };
+    for (const item of skipped)
+      this.stationFeed(ref.station_id).publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
+        cue: { from, to: { agent: item.target }, delivery: "undelivered", reason: item.reason, ...(message ? { message } : {}) } });
     const base = { hop: this.supervisor.cueHop(member.session_id),
       from: { agent: member.agent, session_id: member.session_id }, at: Date.now(),
       ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
@@ -335,13 +435,15 @@ export class OperationsCore {
 
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
-    const recipientIds = [...new Set(plans.flatMap((plan) => plan.sessions))];
+    const recipients = new Set(plans.flatMap(plan => plan.sessions));
+    const recipientIds = metadata.map(m => m.session_id).filter(id => recipients.has(id));
     for (const session_id of recipientIds) this.supervisor.enqueueCue(session_id, cue);
     const deliveries = new Map<string, Promise<CueDelivery>>();
     let reserved = 0;
     for (const session_id of recipientIds) {
-      const delivery = this.supervisor.triggerCueWake(session_id, reserved < 4);
-      deliveries.set(session_id, delivery.result);
+      const sender = member.session_id;
+      const delivery = this.supervisor.triggerCueWake(session_id, reserved < 4, this.cueWaitCycle(sender, session_id), base.hop);
+      deliveries.set(session_id, delivery.reserved ? this.trackCueWait(sender, session_id, delivery.result) : delivery.result);
       const { wake, error_code } = this.supervisor.pendingCueSummary(this.supervisor.sessions.get(session_id)!.meta);
       for (const plan of plans) {
         if (!plan.sessions.includes(session_id)) continue;
@@ -361,6 +463,13 @@ export class OperationsCore {
       target,
       sessions: await Promise.all(sessions.map(async session_id => ({ session_id, ...await deliveries.get(session_id)! }))),
     })));
+    // Peers watching this Station see the cue with its real delivery state; undelivered cues are the
+    // high-priority signal (a role nobody could reach), so they carry the reason.
+    const cueFeed = this.stationFeed(ref.station_id);
+    for (const item of delivered_to) for (const session of item.sessions)
+      cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
+        cue: { from, to: { agent: item.target, session_id: session.session_id }, delivery: session.delivery,
+          ...("wake" in session && session.wake ? { reason: session.wake } : {}), ...(message ? { message } : {}) } });
     return { cue_ids: [cueId], delivered_to, skipped, ...(hint ? { hint } : {}) };
   }
 
@@ -435,15 +544,25 @@ export class OperationsCore {
         const meta = this.supervisor.sessions.get(p.session_id)?.meta;
         const ref = meta?.station;
         const release = ref && meta.status !== "closed" ? this.activity.admit(ref, meta.agent, p.session_id) : undefined;
-        try { return await this.supervisor.sendToSession(p, rec, release); }
+        // Publish on acceptance: a settle/status callback must not be able to publish first.
+        const accepted = () => this.publishIntervention(meta, front === "human", previewLine(p.prompt));
+        try { return await this.supervisor.sendToSession(p, rec, release, accepted); }
         finally { release?.(); }
       }
-      case "session_reply": return this.supervisor.replyToSession(p);
-      case "session_interrupt": return this.supervisor.interruptSession(p);
+      case "session_reply": {
+        const accepted = () => this.publishIntervention(this.supervisor.sessions.get(p.session_id)?.meta, front === "human", "session_reply");
+        return this.supervisor.replyToSession(p, accepted);
+      }
+      case "session_interrupt": {
+        const accepted = () => this.publishIntervention(this.supervisor.sessions.get(p.session_id)?.meta, front === "human", "session_interrupt");
+        return this.supervisor.interruptSession(p, accepted);
+      }
       case "session_close": {
-        const ref = this.supervisor.sessions.get(p.session_id)?.meta.station;
+        const closed = this.supervisor.sessions.get(p.session_id)?.meta;
+        const ref = closed?.station;
         const result = await this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined);
         this.memberBoardVersions.delete(p.session_id);
+        this.checkpointFeeds.delete(`session:${p.session_id}`);
         return result;
       }
       case "station_search": {
@@ -526,6 +645,7 @@ export class OperationsCore {
         if (sessions.length) fail("STATION_IN_USE", ref.name, { sessions });
         const result = { deleted: true, station_id: ref.station_id };
         rec(result);
+        this.checkpointFeeds.delete(`station:${ref.station_id}`);
         this.stations.delete(ref);
         this.activity.remove(ref);
         this.stationChanged(ref.station_id);
@@ -535,11 +655,19 @@ export class OperationsCore {
         if (front === "jaxon") fail("BOARD_FORBIDDEN", "JaXon cannot access boards");
         const ref = this.stations.resolve(p.station);
         const writer = { kind: front === "human" ? "human" as const : "master" as const };
-        const result = name === "board_read" ? this.boards.read(ref, p.owner)
-          : name === "board_clear" ? this.boards.clear(ref, p.owners, writer, rec)
-          : this.boards.write(ref, p.owner ?? "master", p.content, writer, p.expected_version, rec);
-        if (name !== "board_read") this.stationChanged(ref.station_id);
-        return result;
+        const owner = p.owner ?? "master";
+        if (name === "board_read") return this.boards.read(ref, p.owner);
+        if (name === "board_clear") {
+          const cleared = this.boards.clear(ref, p.owners, writer, rec);
+          this.stationChanged(ref.station_id);
+          // A clear allocates a new version per board; publish each one so a waiter sees the reset.
+          for (const target of cleared.cleared) this.publishBoardUpdate(ref.station_id, target, this.boards.own(ref, target).version, writer);
+          return cleared;
+        }
+        const written = this.boards.write(ref, owner, p.content, writer, p.expected_version, rec);
+        this.stationChanged(ref.station_id);
+        this.publishBoardUpdate(ref.station_id, owner, written.version, writer);
+        return written;
       }
       case "ask_jaxon": return this.supervisor.askJaXon(p, rec);
       case "agent_list": return { agents: store.listPresets().map(agent => {
