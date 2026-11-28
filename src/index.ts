@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { platform } from "./platform/index.ts";
 import * as net from "node:net";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -208,7 +209,7 @@ async function maybeOpenConsole(info: ConsoleInfo, args: string[]) {
   if (preference === "first_run") {
     const marker = path.join(STATE, "console-opened");
     if (fs.existsSync(marker)) return;
-    try { fs.mkdirSync(STATE, { recursive: true }); fs.writeFileSync(marker, new Date().toISOString() + "\n", { mode: 0o600 }); } catch {}
+    try { fs.mkdirSync(STATE, { recursive: true }); fs.writeFileSync(marker, new Date().toISOString() + "\n", { mode: platform.privateFileMode }); } catch {}
   }
   try {
     const child = spawn("xdg-open", [info.console_url], { detached: true, stdio: "ignore" });

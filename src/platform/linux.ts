@@ -9,6 +9,16 @@ import type { Platform } from "./index.ts";
 const afterComm = (stat: string) => stat.slice(stat.lastIndexOf(")") + 2);
 const pidDirectory = (pid: number) => `/proc/${pid}`;
 const systemRoot = "/";
+const privateDirectoryMode = 0o700;
+const privateFileMode = 0o600;
+
+function setWritable(dir: string, writable: boolean) {
+  const stat = fs.lstatSync(dir);
+  if (stat.isSymbolicLink()) return; // dependency bins link to files within node_modules
+  if (writable) fs.chmodSync(dir, stat.mode | 0o200);
+  if (stat.isDirectory()) for (const name of fs.readdirSync(dir)) setWritable(path.join(dir, name), writable);
+  if (!writable) fs.chmodSync(dir, stat.mode & ~0o222);
+}
 
 export const linux: Platform = {
   tag: "linux",
@@ -79,7 +89,7 @@ export const linux: Platform = {
   prepareIpc(endpoint, secureParent) {
     if (secureParent) {
       linux.createPrivateDirectory(path.dirname(endpoint));
-      fs.chmodSync(path.dirname(endpoint), 0o700);
+      fs.chmodSync(path.dirname(endpoint), privateDirectoryMode);
     }
     fs.rmSync(endpoint, { force: true });
   },
@@ -95,8 +105,15 @@ export const linux: Platform = {
       });
     });
   },
+  privateDirectoryMode,
+  privateFileMode,
+  isOwnedNonWritableFile: stat => stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o022),
+  copyPermissions: (dest, stat) => fs.chmodSync(dest, stat.mode & 0o777),
+  makePrivateFile: file => fs.chmodSync(file, privateFileMode),
+  sealReadOnly: dir => setWritable(dir, false),
+  unsealReadOnly: dir => setWritable(dir, true),
   createPrivateDirectory(dir) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(dir, { recursive: true, mode: privateDirectoryMode });
   },
   assertPrivateDirectory(dir) {
     const stat = fs.lstatSync(dir);

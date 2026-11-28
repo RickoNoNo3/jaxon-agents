@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { STATE } from '../agents/directory-store.ts';
@@ -145,7 +146,7 @@ export class StationActivity {
       activated_at: previous?.meta.activated_at ?? now, ...(previous ? { switched_at: now } : {}), sha256: hash(snapshot.description) };
     const dir = this.activeDir(version.station_id);
     const body = path.join(dir, 'description.md');
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    platform.createPrivateDirectory(dir);
     if (previous) atomic(`${body}.prev`, previous.snapshot.description);
     atomic(body, snapshot.description);
     atomic(path.join(dir, 'meta.json'), json(meta));

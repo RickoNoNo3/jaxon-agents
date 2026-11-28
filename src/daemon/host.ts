@@ -133,8 +133,8 @@ export async function main() {
     if (!fingerprint) throw new Error("No complete build is available; run npm run build.");
     const entry = daemonEntry();
     const initialize = async () => {
-      fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
+      platform.createPrivateDirectory(STATE);
+      platform.createPrivateDirectory(path.join(STATE, "logs"));
       ensureStateSchema();
       if (!RELEASE) await migrateLegacyCredentials();
       await ensureJaXonPreset();

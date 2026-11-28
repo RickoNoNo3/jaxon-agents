@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { platform } from "../platform/index.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -61,8 +62,8 @@ export class ReadinessService {
   constructor(connections: ConnectionManager, admission: ActivityRegistry) {
     this.admission = admission;
     this.connections = connections;
-    fs.mkdirSync(READINESS, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(TEMP, { recursive: true, mode: 0o700 });
+    platform.createPrivateDirectory(READINESS);
+    platform.createPrivateDirectory(TEMP);
   }
 
   private detectionKey(dir: string, connectionOverride?: string | null): string {
@@ -179,8 +180,8 @@ export class ReadinessService {
     const workspace = path.join(runDir, "workspace");
     let generation = 0;
     try {
-      fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
+      platform.createPrivateDirectory(home);
+      platform.createPrivateDirectory(workspace);
       const frozen = await snapshotRevision(name, snapshot);
       generation = frozen.connection ? this.connections.get(frozen.connection).generation : 0;
       // A concurrent revision switch gets its own key and its own test; never attribute

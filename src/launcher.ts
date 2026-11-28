@@ -155,7 +155,7 @@ export function writeCurrent(root: string, current: Current) {
   const runtime = path.join(root, "runtime");
   const temp = path.join(runtime, `.current-${randomUUID()}`);
   try {
-    fs.writeFileSync(temp, JSON.stringify(current) + "\n", { mode: 0o600, flag: "wx" });
+    fs.writeFileSync(temp, JSON.stringify(current) + "\n", { mode: platform.privateFileMode, flag: "wx" });
     fs.renameSync(temp, path.join(runtime, "current.json"));
   } finally { fs.rmSync(temp, { force: true }); }
 }
@@ -218,7 +218,7 @@ export async function copyAndVerify(source: string, dest: string, packageName: s
     const file = path.join(source, name);
     const target = path.join(dest, name);
     if (fs.realpathSync(file) !== file) throw new Error("RELEASE_VERIFY_FAILED: package changed during copy");
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    platform.createPrivateDirectory(path.dirname(target));
     fs.copyFileSync(file, target, fs.constants.COPYFILE_EXCL);
   }
   const manifest = readJson(path.join(dest, manifestPath));
@@ -281,14 +281,6 @@ function runChild(command: string, args: string[], cwd: string, env: NodeJS.Proc
   });
 }
 
-export function setWritable(dir: string, writable: boolean) {
-  const stat = fs.lstatSync(dir);
-  if (stat.isSymbolicLink()) return; // dependency bins link to files within node_modules
-  if (writable) fs.chmodSync(dir, stat.mode | 0o200);
-  if (stat.isDirectory()) for (const name of fs.readdirSync(dir)) setWritable(path.join(dir, name), writable);
-  if (!writable) fs.chmodSync(dir, stat.mode & ~0o222);
-}
-
 export const unpublishedReleasePrefix = ".publishing-";
 
 // Caller holds the store lock through installation and publication.
@@ -306,7 +298,7 @@ export async function installSelf(root: string, source: string, packageName: str
   let log: number | undefined;
   let unpublished: string | undefined;
   try {
-    fs.mkdirSync(pkg, { mode: 0o700 });
+    fs.mkdirSync(pkg, { mode: platform.privateDirectoryMode });
     let meta: Awaited<ReturnType<typeof copyAndVerify>>;
     try { meta = await copyAndVerify(source, pkg, packageName); }
     catch (error) {
@@ -329,8 +321,8 @@ export async function installSelf(root: string, source: string, packageName: str
     }
     const marker: ReleaseMarker = { version: meta.version, runtime: meta.runtime, content_hash: meta.content_hash, id, data_root: root, source: options.origin ?? "self", verified_at: new Date().toISOString(),
       node: { exec_path: executable, abi, stat } };
-    log = fs.openSync(logPath, "wx", 0o600);
-    fs.mkdirSync(deps, { mode: 0o700 });
+    log = fs.openSync(logPath, "wx", platform.privateFileMode);
+    fs.mkdirSync(deps, { mode: platform.privateDirectoryMode });
     fs.copyFileSync(path.join(pkg, "runtime/runtime-package.json"), path.join(deps, "package.json"));
     fs.copyFileSync(path.join(pkg, "runtime/runtime-lock.json"), path.join(deps, "package-lock.json"));
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(JAXON_|NODE_OPTIONS$|NODE_PATH$)/.test(key)));
@@ -382,23 +374,23 @@ export async function installSelf(root: string, source: string, packageName: str
         { PATH: `${path.dirname(executable)}:/usr/bin:/bin`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);
     } catch { throw new Error(`RELEASE_VERIFY_FAILED: preflight_failed (see ${logPath})`); }
     if (!sameStat(stat, nodeStat(executable))) throw new Error("NODE_RUNTIME_CHANGED: Node changed during installation");
-    fs.writeFileSync(path.join(pkg, ".jaxon-release.json"), JSON.stringify(marker) + "\n", { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(path.join(pkg, ".jaxon-release.json"), JSON.stringify(marker) + "\n", { flag: "wx", mode: platform.privateFileMode });
     // Linux requires a moved directory to be writable when its parent changes.
     // Move into a non-release sibling first; seal it before publishing the ID.
     const incoming = path.join(path.dirname(final), `${unpublishedReleasePrefix}${randomUUID()}`);
     fs.renameSync(pkg, incoming);
     unpublished = incoming;
-    setWritable(incoming, false);
+    platform.sealReadOnly(incoming);
     fs.renameSync(incoming, final);
     unpublished = undefined;
     return marker;
   } finally {
     if (log !== undefined) fs.closeSync(log);
     if (unpublished) {
-      setWritable(unpublished, true);
+      platform.unsealReadOnly(unpublished);
       fs.rmSync(unpublished, { force: true, recursive: true });
     }
-    if (pathExists(pkg)) setWritable(pkg, true);
+    if (pathExists(pkg)) platform.unsealReadOnly(pkg);
     fs.rmSync(stage, { force: true, recursive: true });
   }
 }
@@ -471,7 +463,7 @@ async function launch() {
     const starttime = platform.launcherStarttime();
     privateDirectory(leaseDir, true);
     const name = path.join(leaseDir, `${process.pid}-${starttime}.json`);
-    fs.writeFileSync(name, JSON.stringify({ release: selected.marker.id, pid: process.pid, starttime }), { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(name, JSON.stringify({ release: selected.marker.id, pid: process.pid, starttime }), { flag: "wx", mode: platform.privateFileMode });
     lease = name;
   } finally { await unlock(); }
   const cleanupLease = () => { if (lease) fs.rmSync(lease, { force: true }); };

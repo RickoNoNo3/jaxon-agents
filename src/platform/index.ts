@@ -1,4 +1,5 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
+import type { Stats } from "node:fs";
 import type { Server, Socket } from "node:net";
 import { linux } from "./linux.ts";
 
@@ -25,6 +26,13 @@ export interface Platform {
   listenIpc(server: Server, endpoint: string): Promise<void>;
   createPrivateDirectory(dir: string): void;
   assertPrivateDirectory(dir: string): void;
+  readonly privateDirectoryMode: number;
+  readonly privateFileMode: number;
+  isOwnedNonWritableFile(stat: Stats): boolean;
+  copyPermissions(dest: string, stat: Stats): void;
+  makePrivateFile(file: string): void;
+  sealReadOnly(dir: string): void;
+  unsealReadOnly(dir: string): void;
   spawnDetached(command: string, args: string[], options: Omit<SpawnOptions, "detached">): ChildProcess;
   signalProcess(pid: number, signal: NodeJS.Signals | 0): void;
   runForeground(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number>;

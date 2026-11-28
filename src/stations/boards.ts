@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fail } from '../ops/errors.ts';
@@ -73,7 +74,7 @@ export class BoardStore {
     for (const owner of this.roster(ref)) {
       const file = this.file(ref, owner);
       if (fs.existsSync(`${file}.meta.json`)) continue;
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      platform.createPrivateDirectory(path.dirname(file));
       atomic(`${file}.md`, '');
       atomic(`${file}.meta.json`, json({ version: 0, updated_at: null, updated_by: null, sha256: hash('') }));
     }
@@ -119,7 +120,7 @@ export class BoardStore {
     const result = { owner, version, ...(warning ? { warning } : {}) };
     record?.(result);
     const file = this.file(ref, owner);
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    platform.createPrivateDirectory(path.dirname(file));
     atomic(`${file}.prev`, current.content);
     atomic(`${file}.md`, content);
     atomic(`${file}.meta.json`, json({ version, updated_at: Date.now(), updated_by: writer, sha256: hash(content) }));

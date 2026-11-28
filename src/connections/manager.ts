@@ -1,4 +1,5 @@
 import { CallbackLanding } from "./callback-landing.ts";
+import { platform } from "../platform/index.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -130,7 +131,7 @@ export class ConnectionManager {
   constructor(admission: ActivityRegistry) {
     this.admission = admission;
     for (const dir of [CONNECTIONS, LOGIN_FLOWS, path.join(STATE, "health-checks")])
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      platform.createPrivateDirectory(dir);
     this.healthTimer = setInterval(() => {
       try {
         for (const meta of this.list()) {
@@ -261,8 +262,8 @@ export class ConnectionManager {
       tempDir,
       home: path.join(tempDir, "home"),
     };
-    fs.mkdirSync(path.join(tempDir, "agent"), { recursive: true, mode: 0o700 });
-    fs.mkdirSync(flow.home, { recursive: true, mode: 0o700 });
+    platform.createPrivateDirectory(path.join(tempDir, "agent"));
+    platform.createPrivateDirectory(flow.home);
     this.flows.set(flowId, flow);
     this.resetFlowTimer(flow);
     return flow;
@@ -470,7 +471,7 @@ export class ConnectionManager {
       if (existing) return existing;
     } catch {}
     const value = randomUUID();
-    try { fs.writeFileSync(file, value + "\n", { mode: 0o600, flag: "wx" }); }
+    try { fs.writeFileSync(file, value + "\n", { mode: platform.privateFileMode, flag: "wx" }); }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
     return fs.readFileSync(file, "utf8").trim();
   }
@@ -502,8 +503,8 @@ export class ConnectionManager {
     const dir = path.join(CONNECTIONS, connectionId);
     const authFile = path.join(dir, "auth.json");
     const isNew = flow.kind === "create";
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (!fs.existsSync(authFile)) fs.writeFileSync(authFile, "{}\n", { mode: 0o600, flag: "wx" });
+    platform.createPrivateDirectory(dir);
+    if (!fs.existsSync(authFile)) fs.writeFileSync(authFile, "{}\n", { mode: platform.privateFileMode, flag: "wx" });
     const realPath = fs.realpathSync(authFile);
     let release: (() => Promise<void>) | undefined;
     let previousAuth: Buffer | null = null;
@@ -516,9 +517,9 @@ export class ConnectionManager {
       });
       this.assertRunning(flow);
       if (!isNew) previousAuth = fs.readFileSync(realPath);
-      fs.writeFileSync(realPath, JSON.stringify({ [flow.provider]: credential }, null, 2) + "\n", { mode: 0o600 });
+      fs.writeFileSync(realPath, JSON.stringify({ [flow.provider]: credential }, null, 2) + "\n", { mode: platform.privateFileMode });
       authWritten = true;
-      fs.chmodSync(realPath, 0o600);
+      platform.makePrivateFile(realPath);
       const previous = isNew ? null : this.requireConnection(connectionId);
       const now = Date.now();
       const meta: ConnectionMeta = {
@@ -539,7 +540,7 @@ export class ConnectionManager {
     } catch (e) {
       failed = true;
       if (!isNew && authWritten && previousAuth) {
-        try { fs.writeFileSync(realPath, previousAuth, { mode: 0o600 }); } catch {}
+        try { fs.writeFileSync(realPath, previousAuth, { mode: platform.privateFileMode }); } catch {}
       }
       throw e;
     } finally {
@@ -559,8 +560,8 @@ export class ConnectionManager {
       flow.events.push({ at: Date.now(), type: "checking_credentials" });
       const agentDir = path.join(flow.tempDir, "agent");
       const authFile = path.join(agentDir, "auth.json");
-      fs.writeFileSync(authFile, JSON.stringify({ [flow.provider]: credential }, null, 2) + "\n", { mode: 0o600 });
-      fs.chmodSync(authFile, 0o600);
+      fs.writeFileSync(authFile, JSON.stringify({ [flow.provider]: credential }, null, 2) + "\n", { mode: platform.privateFileMode });
+      platform.makePrivateFile(authFile);
       const health = await healthCheckProvider(flow.provider, authFile, flow.home);
       this.assertRunning(flow);
       if (health.result !== "ready")

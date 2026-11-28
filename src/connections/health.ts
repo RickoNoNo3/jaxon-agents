@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { platform } from "../platform/index.ts";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import * as fs from "node:fs";
@@ -39,8 +40,8 @@ export function runPi(
   onStdoutLine?: (line: string) => void,
 ): Promise<PiRunResult> {
   if (!args.length) throw new Error("runPi requires an executable");
-  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  platform.createPrivateDirectory(home);
+  platform.createPrivateDirectory(cwd);
 
   return new Promise((resolve) => {
     let child;
@@ -132,9 +133,9 @@ export async function healthCheckProvider(
   const home = workDir ?? path.join(root, "home");
   const cwd = path.join(root, "workspace");
   try {
-    fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    platform.createPrivateDirectory(agentDir);
+    platform.createPrivateDirectory(home);
+    platform.createPrivateDirectory(cwd);
     fs.symlinkSync(path.resolve(authFile), path.join(agentDir, "auth.json"));
     const run = await runPi(
       [...piExec(), "auth", "check", "--provider", provider, "--json"],

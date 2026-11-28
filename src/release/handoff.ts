@@ -17,8 +17,8 @@ const deadlineDuration = () => {
 const transitionDeadline = (p: Pending) => p.deadline ?? p.started_at + 20_000;
 
 function launch(command: string, args: string[], env: NodeJS.ProcessEnv, log: string) {
-  fs.mkdirSync(path.dirname(log), { recursive: true, mode: 0o700 });
-  const fd = fs.openSync(log, "a", 0o600);
+  platform.createPrivateDirectory(path.dirname(log));
+  const fd = fs.openSync(log, "a", platform.privateFileMode);
   try {
     const child = platform.spawnDetached(command, args, { env, cwd: platform.systemRoot, stdio: ["ignore", fd, fd] });
     child.on("error", error => console.error(error.message));
