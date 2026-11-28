@@ -167,7 +167,20 @@ function continuityStats(file: string): ContinuityStats {
   const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   const cached = continuityStatsCache.get(file);
   if (cached?.identity === identity) return cached.stats;
-  const entries = readEntries(file);
+  const stats = continuityStatsOf(readEntries(file));
+  continuityStatsCache.set(file, { identity, stats });
+  return stats;
+}
+
+function parseForkEntries(bytes: Buffer): any[] {
+  return bytes.toString("utf8").split("\n").flatMap((line) => {
+    if (!line.trim()) return [];
+    try { const entry = JSON.parse(line); return entry?.id ? [entry] : []; } catch { return []; }
+  });
+}
+
+/** Same accounting as `continuityStats`, over an arbitrary entry list (a fork prefix). */
+function continuityStatsOf(entries: any[]): ContinuityStats {
   const stats: ContinuityStats = { compactions: 0 };
   let chars = 0;
   let lastCompactionAt = -1;
@@ -191,7 +204,6 @@ function continuityStats(file: string): ContinuityStats {
   }
   if (stats.lastTokens === undefined && chars > 0) stats.estimatedTokens = Math.ceil(chars / 3.2);
   stats.postCompactionTokens = post;
-  continuityStatsCache.set(file, { identity, stats });
   return stats;
 }
 
@@ -594,6 +606,8 @@ export class SessionSupervisor {
       s = new ManagedSession(dir, meta, this.onSave);
       this.sessions.set(id, s);
       s.save();
+      // The copy needs its own window before any advice is computed for it.
+      await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s!.meta.session_id, error));
       let turnId: string | undefined;
       if (p.prompt !== undefined) {
         const content = this.buildContent(options.renderedPrompt ?? p.prompt, [], workspace);
@@ -1900,6 +1914,37 @@ export class SessionSupervisor {
     };
     const last_dispatch_completed = Boolean(!meta.active_turn_id && !queue.length && lastOutcome?.outcome === "completed");
     return { load, last_dispatch_completed };
+  }
+
+  /**
+   * Facts at a fork point (§22.11.7): the verdict for a copy must come from the bytes that are
+   * actually copied, so an earlier `at_leaf` can pass while the source tail would be exhausted.
+   */
+  forkFacts(s: ManagedSession, atLeaf: string | undefined): ContinuityFacts {
+    const base = this.factsOf(s);
+    if (!atLeaf) return base;
+    let fork: { bytes: Buffer };
+    try {
+      fork = readHistoryFork(s.file("session.jsonl"), atLeaf, s.meta.active_turn_id,
+        Boolean(s.meta.active_turn_id && s.meta.turn_outcomes?.[s.meta.active_turn_id]));
+    } catch {
+      // A vanished history is reported by the duplication path itself (SESSION_NOT_FOUND).
+      return base;
+    }
+    const stats = continuityStatsOf(parseForkEntries(fork.bytes));
+    const continuity = this.continuityMeta(s);
+    const window = typeof continuity.window === "number" && continuity.window > 0 ? continuity.window : undefined;
+    const tokens = stats.lastTokens ?? stats.estimatedTokens;
+    const load: ContinuityLoad = {
+      ...(tokens !== undefined ? { tokens, ...(stats.lastTokens === undefined ? { estimated: true } : {}) } : {}),
+      ...(tokens !== undefined && window ? { window_pct: (tokens / window) * 100 } : {}),
+      dispatches: base.load.dispatches, queued_dispatches: base.load.queued_dispatches,
+      compactions: stats.compactions,
+      ...(stats.postCompactionTokens !== undefined && window ? { post_compaction_pct: (stats.postCompactionTokens / window) * 100 } : {}),
+      ...(base.load.idle_ms !== undefined ? { idle_ms: base.load.idle_ms, cache_warm: base.load.cache_warm } : {}),
+      recover_failures: base.load.recover_failures, follow_chain: base.load.follow_chain, versions: base.load.versions,
+    };
+    return { load, last_dispatch_completed: base.last_dispatch_completed };
   }
 
   /** State advice of one session (§22.9.3 without a dispatch), for lists and limits. */
