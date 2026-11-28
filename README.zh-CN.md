@@ -203,9 +203,9 @@ tool_timeout_sec = 1800
   - **协作站模板（[`examples/stations/`](./examples/stations/)）**：[`dev-loop`](./examples/stations/dev-loop/)（规划 ⇄ 编码 ⇄ 评审闭环）、[`parallel-coders`](./examples/stations/parallel-coders/)（双编码并行 + 汇合评审）、[`research-writer`](./examples/stations/research-writer/)（调研 → 主笔 → 事实审校）。
   - **角色预设（[`examples/agents/`](./examples/agents/)）**：[`planner`](./examples/agents/planner/), [`coder`](./examples/agents/coder/), [`reviewer`](./examples/agents/reviewer/), [`local-qwen`](./examples/agents/local-qwen/)（本地免凭据 Ollama/vLLM）、[`custom-gateway`](./examples/agents/custom-gateway/)（企业自定义协议网关）。
   - **端到端轨迹（[`examples/workflows/`](./examples/workflows/)）**：[`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md)（看板交接与评审返工实录）与 [`02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md)（`NEEDS_HUMAN_AUTH` 原参续做与激活期 `station_pending` 排队一波切入）。
-- **[Manual for Master Agents](./README.agent.md)（`README.agent.md`）**：作为唯一权威源承载前门 **27 个 MCP 工具**契约与 `jaxon://console` 资源（`§2`）、全局不变量 `I1–I9`（`§1.4`）、存活会话的模型与连接切换（`§3.4`）、角色会话换用策略与「续用 / 分叉 / 新开 / 换源」权衡（`session_switch`，`§7`）、守护进程/薄中继拓扑、三大状态机、激活期排队切换与 `src/ -> dist/` 原子热升级规范。
+- **[Manual for Master Agents](./README.agent.md)（`README.agent.md`）**：作为唯一权威源承载主控侧 **27 个对外 MCP 工具**契约与 `jaxon://console` 资源（`§2`）、全局不变量 `I1–I9`（`§1.4`）、存活会话的模型与连接切换（`§3.4`）、角色会话换用策略与「续用 / 分叉 / 新开 / 换源」权衡（`session_switch`，`§7`）、守护进程/薄中继拓扑、三大状态机、激活期排队切换与 `src/ -> dist/` 原子热升级规范。
 
-| 类别 | 数量 | MCP 前门工具速查（完整参数与返回契约见 [`README.agent.md` `§2`](./README.agent.md)） |
+| 类别 | 数量 | 主控侧 MCP 工具速查（完整参数与返回契约见 [`README.agent.md` `§2`](./README.agent.md)） |
 |---|---|---|
 | **会话生命周期** | 8 | `session_start` · `session_duplicate`（已定稿历史分叉）· `session_read`（单会话长轮询等待，含 `source`）· `session_send` · `session_reply` · `session_interrupt` · `session_close` · `session_list`（立即返回的集体快照，含 `source`） |
 | **内置管家** | 1 | `ask_jaxon`（自然语言创建/调整角色预设与 Station） |

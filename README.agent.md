@@ -4,7 +4,7 @@
 >
 > **单一权威源索引**：本手册与设计基线（`PLAN.md` §0.1 / §0.3 / §23.6）遵循“同一事实只在一处权威声明、其余位置按章节引用”原则：
 > - **全局安全与隔离不变量（`I1–I9`）**：见 `§1.4`
-> - **MCP 前门工具集（27 个）与控制台资源**：见 `§2`
+> - **主控侧 MCP 工具集（27 个）与控制台资源**：见 `§2`
 > - **三大状态机（Session / Connection / Readiness）与会话来源切换（`source`）**：见 `§3`
 > - **结构化错误码与恢复动作**：见 `§4`
 > - **Station 看板注入、成员侧工具（`board_read / board_write / cue`）与排队切换**：见 `§5`
@@ -30,7 +30,7 @@
 
 - **IPC 端点**：Linux 下优先使用 `$XDG_RUNTIME_DIR/jaxon-agents/<sha256(ROOT)前16位>.sock`（目录权限 `0700`；无 `XDG_RUNTIME_DIR` 时回退至 `<ROOT>/state/daemon.sock`）。`ROOT` 由运行文件向上定位首个含 `package.json` 的目录。
 - **首行握手 JSON**：
-  1. **MCP 前门连接**：`{"type":"mcp","fingerprint":"..."}`，后续字节流交由 `StdioServerTransport` 处理标准 MCP JSON-RPC（暴露前门工具集与 `jaxon://console` 资源，权威清单见 `§2`）。
+  1. **主控侧 MCP 连接**：`{"type":"mcp","fingerprint":"..."}`，后续字节流交由 `StdioServerTransport` 处理标准 MCP JSON-RPC（暴露对外 MCP 工具集与 `jaxon://console` 资源，权威清单见 `§2`）。
   2. **JaXon 控制连接**：`{"type":"control","identity":"jaxon","fingerprint":"..."}`，供 `JaXon` 会话内的管理工具调用预设与 Station 管理操作。
   3. **Station 成员控制连接**：`{"type":"control","identity":"member","session_id":"...","instance_id":"...","member_token":"..."}`，校验会话三元组通过后开放白名单操作：`member_context`、`board_read`、`board_write` 与 `cue`（见 `§5.3`）。
 
@@ -46,7 +46,7 @@
 
 | 通道 / 主体 | 凭据管理 (`connection_*` 写操作) | 可用工具集合 | Station 看板写入范围 |
 |---|---|---|---|
-| **主控 Agent (`front="master"`)** | 由人类在控制台执行（见 `I1`、`I9`） | 前门全部公共 MCP 工具 + `jaxon://console` 资源（见 `§2`） | `owner="master"`（省略 `owner` 时默认 `"master"`） |
+| **主控 Agent (`front="master"`)** | 由人类在控制台执行（见 `I1`、`I9`） | 主控侧全部公共 MCP 工具 + `jaxon://console` 资源（见 `§2`） | `owner="master"`（省略 `owner` 时默认 `"master"`） |
 | **成员子 Agent (`front="member"`)** | — | 会话内扩展注册的 3 个成员侧工具：`board_read`、`board_write`、`cue`（见 `§5.3`） | 自身所属角色的看板（由会话身份绑定） |
 | **内置管家 `JaXon` (`front="jaxon"`)** | 只读查询 `connection_list` | `agent_*`、`connection_list`、`station_*` | 管理预设与 Station 配置 |
 | **人类 (`front="human"`，Web 控制台)** | 完整权限（创建、重登、测试、删除连接与 MCP 凭据） | 全部公共操作与控制台内部管理操作 | 可读写、清空任意看板（记录 `updated_by.kind = "human"`） |
@@ -67,10 +67,10 @@
 
 ---
 
-## 2. MCP 工具完整契约（前门 27 个工具）与控制台资源
+## 2. MCP 工具完整契约（主控侧 27 个对外 MCP 工具）与控制台资源
 
-> **工具总数唯一权威声明**：当前发布的 MCP 前门工具集（`tools/list`，对应 `src/ops/catalog.ts` 的 `operationDefs`）共 **27 个工具**（会话 8 + 内置管家 1 + 预设 7 + 连接与状态 2 + Station 与看板 9）；成员侧工具（`board_read / board_write / cue`）由成员扩展注册，位于前门之外（见 `§5.3`）。
-> - **三个 `*_duplicate` 工具的共同规则**：均在主控前门与控制台提供（`agent_duplicate` 与 `station_duplicate` 同时开放给 `JaXon`，`session_duplicate` 为主控专属，见 `I4`）；参数均以 `*source` 指定源对象，返回结果与详情均记录 `duplicated_from`（副本与源随后各自独立演进）；**复制的是配置或已定稿会话上下文，运行状态（进程、队列、交互、成本账本、激活态）由新对象自行产生**；创建过程原子化，源对象字节与运行态保持原样（`I7`）。
+> **工具总数唯一权威声明**：当前发布的主控侧对外 MCP 工具集（`tools/list`，对应 `src/ops/catalog.ts` 的 `operationDefs`）共 **27 个工具**（会话 8 + 内置管家 1 + 预设 7 + 连接与状态 2 + Station 与看板 9）；成员侧工具（`board_read / board_write / cue`）由成员扩展注册，位于对外 MCP 工具集之外（见 `§5.3`）。
+> - **三个 `*_duplicate` 工具的共同规则**：均在主控侧 MCP 工具与控制台提供（`agent_duplicate` 与 `station_duplicate` 同时开放给 `JaXon`，`session_duplicate` 为主控专属，见 `I4`）；参数均以 `*source` 指定源对象，返回结果与详情均记录 `duplicated_from`（副本与源随后各自独立演进）；**复制的是配置或已定稿会话上下文，运行状态（进程、队列、交互、成本账本、激活态）由新对象自行产生**；创建过程原子化，源对象字节与运行态保持原样（`I7`）。
 > - 所有 `write: true` 的工具均支持可选幂等键 `client_request_id?: string`；参数带 `*` 表示必填。
 
 ### 2.1 会话生命周期工具（8 个）
@@ -127,7 +127,7 @@
 | `station_update` | 写 | `*station: string`<br>`description?: string`<br>`station_md?: string`<br>`agents?: string[]`<br>`from_revision?: string`<br>`expected_rev?: string`<br>`client_request_id?: string` | `{ station_id, revision, takes_effect: "now" \| "switched" \| "queued" \| "no_change", lint, station_context?, station_pending? }`<br>• 激活期切换规则见 `§5.4`。 |
 | `station_delete` | 写 | `*station: string`<br>`expected_rev?: string`<br>`client_request_id?: string` | `{ deleted: true, station_id }`（需该 Station 下所有成员会话均已 `closed`）。 |
 | `board_read` | 读 | `*station: string`<br>`owner?: string`（预设名或 `"master"`） | • 省略 `owner`：`{ boards: [{ owner, version, bytes, updated_at, updated_by, owner_active, owner_session_id?, in_roster }], station_context?, station_pending? }`<br>• 指定 `owner`：`{ board: { owner, content, version, updated_at, updated_by }, station_context?, station_pending? }` |
-| `board_write` | 写 | `*station: string`<br>`owner?: string`（MCP 前门固定为 `"master"`）<br>`*content: string`（≤16KiB Markdown）<br>`expected_version?: number`（非负整数乐观锁）<br>`client_request_id?: string` | `{ owner, version, station_context?, station_pending? }`<br>• 原子替换 `master` 看板内容并递增 `version`（写空字符串即清空）。看板仅存储状态与结论，不自动触发任何会话动作。 |
+| `board_write` | 写 | `*station: string`<br>`owner?: string`（主控侧 MCP 工具固定为 `"master"`）<br>`*content: string`（≤16KiB Markdown）<br>`expected_version?: number`（非负整数乐观锁）<br>`client_request_id?: string` | `{ owner, version, station_context?, station_pending? }`<br>• 原子替换 `master` 看板内容并递增 `version`（写空字符串即清空）。看板仅存储状态与结论，不自动触发任何会话动作。 |
 | `board_clear` | 写 | `*station: string`<br>`owners?: string[]`（默认全部）<br>`client_request_id?: string` | `{ cleared: string[], skipped: [{ owner, reason: "owner_active" }], station_context?, station_pending? }`<br>• 清空无活跃会话的看板；当前有活跃会话的成员看板列入 `skipped`。 |
 
 ---
@@ -226,7 +226,7 @@
 - **修订送达（`reason: "revised"`）**：激活期内排队变更完成原子切换时，当次调用（或紧随其后的第一次归属调用）自动附带更新后的 `station_context(reason="revised")`。
 - **复位**：当 Station 内所有激活成员均转为 `dormant / failed / closed` 退出激活期，或守护进程重启时，状态复位为 `cold`。
 
-### 5.3 成员会话每轮 `system` 自动注入与成员侧专属工具（不占前门）
+### 5.3 成员会话每轮 `system` 自动注入与成员侧专属工具（不暴露在主控侧 MCP 工具集中）
 
 成员会话在每轮启动前（`before_agent_start`），由 `dist/stations/station-member.entry.js` 拉取 `member_context` 并消费当前收件箱中的待处理 `cue`，按以下固定结构追加到 `system` 末尾：
 
@@ -249,7 +249,7 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 </cues>
 ```
 
-**成员侧注册的 3 个专属工具**（仅在成员会话内部可见，位于 `§2` 前门工具集之外）：
+**成员侧注册的 3 个专属工具**（仅在成员会话内部可见，位于 `§2` 主控侧 MCP 工具集之外）：
 
 | 成员工具名 | 参数签名 | 核心语义与联动机制 |
 |---|---|---|
