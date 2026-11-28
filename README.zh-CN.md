@@ -22,24 +22,22 @@
   <img src="docs/assets/jaxon-demo.gif" width="100%" alt="示意动画：以角色为主导的 JaXon 协作站流转——规划、编码（含中途灵活加入协助、完成后退场的临时编码成员）与评审在各自看板交接，由主控实时裁决每一步。" />
 </p>
 <p align="center">
-  <sub><em><strong>示意动画（Illustrative Demo，抽象角色叙事而非界面录屏）</strong>：围绕 <strong>JaXon</strong> 枢纽的角色协同——<code>planner</code>、<code>coder</code>、中途灵活加入协助并在收尾后移出名单的临时编码帮手，以及 <code>reviewer</code> 通过看板交接，由主控实时裁决每一步。动画呈现的是一轮执行事后浮现的轨迹，而非用户预定义的工作流图。</em></sub>
+  <sub><em><strong>概念演示动画（Concept Animation）</strong>：围绕 <strong>JaXon</strong> 枢纽的角色协同——<code>planner</code>、<code>coder</code>、中途灵活加入协助并在收尾后退场的临时编码帮手，以及 <code>reviewer</code> 通过看板交接，由主控实时裁决每一步，自然浮现出整轮执行的协同轨迹。</em></sub>
 </p>
 
-### 已经在用 `pi-subagents`？
+### 为什么需要这一层——无论你是第一次尝试多 Agent，还是已经在用 `pi-subagents`
 
-如果你的子任务需要跨终端、跨重启一直跑，并且要在网页里实时围观和干预，`pi-subagents` 做不到，这时才值得换到 **JaXon Agents**。
-`tintinweb/pi-subagents` 作为 Pi 扩展非常轻便，在单个 Pi 内就能完成独立子会话、并行派发（默认 10 路）、中途 `steer`、结束后 `resume` 以及确定性 JS 工作流（`agent / parallel / pipeline`），而 JaXon 需要额外常驻一个后台守护进程；只在你需要以下三件事时再用 JaXon：
-- **跨终端与跨重启常驻的成员**：后台守护进程独立于当前终端，关掉窗口或在 **Claude Code**、**Codex**、**OpenCode** 之间切换主控 CLI 后，成员的 `session.jsonl` 与工作区照常持续运行。
-- **每个角色独立的连接凭据与账单路径**：同一座协作站里不同角色可分别绑定各自的月付订阅 OAuth、云端 API、自定义网关或本地免凭据端点（凭据 `0600` 隔离在守护进程内，支持存活会话原地换源）。
-- **共享看板交接 + 网页控制台实时围观与干预**：成员通过每轮自动注入的 Markdown 看板与平级 `cue` 提醒直接协同（不靠预写 `pipeline` 脚本），你可在本地 `127.0.0.1` Web 控制台实时查看活动图、所有会话与看板并直接对话或干预。
+把复杂工程塞进单个对话，上下文很快就会在“写方案、改代码、自己审自己”之间失焦；可一旦想把活拆出去，临时派出的子任务用完即散，关掉终端或换个 CLI 现场就断了，所有消耗还混在同一本账单里，既没法按职责分流订阅与 API，也看不见后台交接、没法半路插手。
+
+**JaXon Agents** 补上的正是这层常驻团队底座：每位成员都常驻后台，关掉终端、在 **Claude Code**、**Codex** 与 **OpenCode** 之间切换主控照样接着跑；每个角色各自拥有独立的模型、凭据与账单路径，甚至能在会话跑着的时候原地换源；成员之间靠共享看板与 `cue` 交接推进，而你在本地控制台里全程看得见、随时能插手。如果你已经在用 `pi-subagents`，完全不必二选一——可以留着它继续跑随手即焚的轻量拆解、在上面加一层 JaXon 坐镇常驻协作，也可以直接切过来。下一步（Roadmap）：原生 Windows 支持。
 
 ---
 
 <h2 id="quick-start">⚡ 立即试用（Quick Start）</h2>
 
 > **环境要求**：
-> - **系统与版本下限**：Linux（含 Windows WSL2）或 macOS（Apple Silicon/arm64、Intel/x64），系统须为 **2022 年及之后发布的版本**（不支持 2021 年及更早的系统版本）。
-> - **运行时与工具**：**Node.js `>= 22.19.0`**（macOS 的进程身份助手另需 **Xcode Command Line Tools**：`xcode-select --install`）。*暂不支持 Windows 原生环境，请使用 WSL2。*
+> - **支持系统**：Linux（含 Windows WSL2）或 macOS（Apple Silicon/arm64、Intel/x64），系统为 **2022 年及之后发布的版本**。
+> - **运行时与工具**：**Node.js `>= 22.19.0`**（macOS 进程身份助手配合 **Xcode Command Line Tools**：`xcode-select --install` 使用）。*Windows 环境当前通过 WSL2 运行（**Roadmap**：原生 Windows 支持正在推进中）。*
 
 ### 1. 构建并启动后台常驻守护进程
 

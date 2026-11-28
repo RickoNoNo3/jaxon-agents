@@ -22,24 +22,22 @@ You watch the team move forward live in a local browser console while your lead 
   <img src="docs/assets/jaxon-demo.gif" width="100%" alt="Illustrative demo: role-driven collaboration through the JaXon station hub — planner, coders (with a temporary helper joining mid-run and stepping out when done), and reviewer coordinate on boards while the lead agent decides each next step live." />
 </p>
 <p align="center">
-  <sub><em><strong>Illustrative Demo</strong> (abstract animation, not a screen recording): Role-driven teamwork across the <strong>JaXon</strong> X-hub—<code>planner</code>, <code>coder</code>, a temporary coding helper joining mid-run and leaving cleanly when done, and <code>reviewer</code> hand off work on boards while your lead agent decides every move live. Shows one run's trajectory after the fact, not a user-definable workflow graph.</em></sub>
+  <sub><em><strong>Concept Animation</strong>: Role-driven teamwork across the <strong>JaXon</strong> X-hub—<code>planner</code>, <code>coder</code>, a temporary coding helper joining mid-run and stepping out cleanly when done, and <code>reviewer</code> hand off work on boards while your lead agent decides every move live, surfacing the run's collaboration trajectory as it unfolds.</em></sub>
 </p>
 
-### Already Using `pi-subagents`?
+### The Missing Team Layer—Whether You Already Use `pi-subagents` or Are Starting Fresh
 
-If your subtasks need to keep running across terminal restarts or lead-CLI switches—and you want to watch and steer them live in a browser console—`pi-subagents` does not cover that, and that is when moving to **JaXon Agents** is worth it.
-As a Pi extension, `tintinweb/pi-subagents` is much lighter—handling isolated sub-sessions, parallel runs (10 by default), mid-run `steer`, `resume`, and deterministic JavaScript workflows (`agent / parallel / pipeline`) all inside Pi, whereas JaXon runs an extra background daemon; reach for JaXon only when you need:
-- **Persistent members across terminals & restarts**: The background daemon lives outside your terminal, so member `session.jsonl` histories and workspaces keep running even if you close the window or switch your lead CLI between **Claude Code**, **Codex**, and **OpenCode**.
-- **Independent credentials & billing paths per role**: Bind different roles in the same Station to separate subscription OAuth accounts, cloud APIs, custom gateways, or zero-auth local endpoints (`0600`-isolated in the daemon, with live session source switching).
-- **Shared board handoffs + live Web Console observation & intervention**: Teammates coordinate through auto-injected Markdown boards and peer `cue` wakeups rather than pre-scripted `pipeline` code, while you watch the activity graph, boards, and transcripts—and intervene directly—in the `127.0.0.1` Web Console.
+Cramming architecture, multi-file edits, and self-review into a single chat quickly derails the context—yet the moment you try splitting work across throwaway subtasks or extra terminals, state evaporates as soon as a task returns, a window closes, or you switch CLIs, leaving every role lumped onto one billing path with no visibility to step in mid-flight.
+
+**JaXon Agents** gives you that persistent team layer: members stay resident in the background across terminal restarts and lead-CLI switches between **Claude Code**, **Codex**, and **OpenCode**; every role runs on its own model, credentials, and billing path (even switching sources live mid-session); and teammates coordinate through shared boards and `cue` nudges while you watch the whole station and step in whenever you want from the local Web Console. If you already run `pi-subagents`, you do not have to choose—keep it for quick one-off delegations and layer JaXon on top, or switch straight over when you need an actual crew. Next up on the roadmap: native Windows support.
 
 ---
 
 <h2 id="quick-start">⚡ Quick Start</h2>
 
 > **Requirements:**
-> - **OS:** Linux (including Windows WSL2) or macOS (Apple Silicon/arm64 or Intel/x64), on an OS release from **2022 or later** (2021 and older system releases are unsupported).
-> - **Runtime:** **Node.js `>= 22.19.0`** (macOS also needs **Xcode Command Line Tools** via `xcode-select --install` for its process-identity helper). *Native Windows is not supported yet; use WSL2.*
+> - **OS:** Linux (including Windows WSL2) or macOS (Apple Silicon/arm64 or Intel/x64), on an OS release from **2022 or later**.
+> - **Runtime:** **Node.js `>= 22.19.0`** (macOS uses **Xcode Command Line Tools** via `xcode-select --install` for its process-identity helper). *On Windows, run via WSL2 (**Roadmap**: native Windows support is in progress).*
 
 ### 1. Build & Start the Background Daemon
 
