@@ -119,6 +119,16 @@ internal static class WindowsNative {
             FileOptions.None, PrivateAcl<FileSecurity>(false, true))) {}
         File.WriteAllText(path, value, new System.Text.UTF8Encoding(false));
     }
+    static void CheckUnlocked(string path) {
+        var flags = File.GetAttributes(path);
+        if ((flags & FileAttributes.ReparsePoint) != 0) return;
+        if ((flags & FileAttributes.Directory) != 0) {
+            foreach (var child in Directory.GetFileSystemEntries(path)) CheckUnlocked(child);
+        } else {
+            using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {}
+        }
+    }
+
     static void SealTree(string root, bool seal) {
         var flags = File.GetAttributes(root);
         if ((flags & FileAttributes.ReparsePoint) != 0) return;
@@ -141,6 +151,8 @@ internal static class WindowsNative {
     }
 
     static int Main(string[] args) {
+        AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+        AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
         Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         try {
             switch (args[0]) {
@@ -162,6 +174,7 @@ internal static class WindowsNative {
                 case "mkdir": PrivateDirectory(args[1]); break;
                 case "protect-file": SetAcl(args[1], false, PrivateAcl<FileSecurity>(false)); break;
                 case "secret": CreateSecret(args[1], Console.In.ReadToEnd()); break;
+                case "check-unlocked": CheckUnlocked(args[1]); break;
                 case "seal": SealTree(args[1], true); break;
                 case "unseal": SealTree(args[1], false); break;
                 default: return 2;
@@ -170,7 +183,8 @@ internal static class WindowsNative {
         } catch (Exception error) {
             if (args[0] == "inspect" && (error is FileNotFoundException || error is DirectoryNotFoundException)) return 1;
             Console.Error.WriteLine(error.GetType().Name + ": " + error.Message);
-            return 2;
+            var win32 = error.HResult & 0xffff;
+            return win32 == 32 || win32 == 33 ? 3 : 2;
         }
     }
 }

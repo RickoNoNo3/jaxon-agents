@@ -49,7 +49,7 @@ if (![IO.Directory]::Exists($dir)) {
 }
 function Check-Private($path) {
   if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Reparse point in native helper cache' }
-  $acl = Get-Acl -LiteralPath $path
+  $acl = if ([IO.Directory]::Exists($path)) { [IO.Directory]::GetAccessControl($path) } else { [IO.File]::GetAccessControl($path) }
   if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) { throw 'Unexpected native helper owner' }
   foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
     if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin @($sid.Value, 'S-1-5-18', 'S-1-5-32-544')) {
@@ -64,6 +64,9 @@ if (![IO.File]::Exists($file)) {
     $cc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     & $cc /nologo /optimize+ /r:System.Management.dll ('/out:' + $out) ${psQuote(source)}
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile Windows native helper' }
+    $binaryAcl = [IO.File]::GetAccessControl($out)
+    $binaryAcl.SetOwner($sid)
+    [IO.File]::SetAccessControl($out, $binaryAcl)
     try { [IO.File]::Move($out, $file) } catch { if (![IO.File]::Exists($file)) { throw } }
   } finally { if ([IO.File]::Exists($out)) { [IO.File]::Delete($out) } }
 }
@@ -80,10 +83,11 @@ function native(operation: string, ...args: string[]) {
 }
 function invokeNative(args: string[], input?: string) {
   const operation = args[0];
-  const result = spawnSync(nativeHelper(), args, { input, windowsHide: true, encoding: "utf8", timeout: 15_000 });
+  const timeout = ["seal", "unseal", "check-unlocked"].includes(operation) ? 120_000 : 15_000;
+  const result = spawnSync(nativeHelper(), args, { input, windowsHide: true, encoding: "utf8", timeout });
   if (result.status === 0) return result.stdout;
   if (result.status === 1) return null;
-  throw Object.assign(new Error(`Windows ${operation} failed: ${result.stderr?.trim() || result.error?.message || result.status}`), { code: errorCode(result.error) });
+  throw Object.assign(new Error(`Windows ${operation} failed: ${result.stderr?.trim() || result.error?.message || result.status}`), { code: result.status === 3 ? "EBUSY" : errorCode(result.error) });
 }
 
 const privateError = (message: string, cause?: unknown) => new Error(`DATA_ROOT_INVALID: ${message}`, { cause });
@@ -206,6 +210,8 @@ export const windows: Platform = {
   },
   removeCollectedDirectory(dir) {
     try {
+      if (!fs.existsSync(dir)) return;
+      native("check-unlocked", dir);
       windows.unsealReadOnly(dir);
       fs.rmSync(dir, { recursive: true, force: true });
     } catch (error) {
