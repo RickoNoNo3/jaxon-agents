@@ -1177,7 +1177,7 @@ export class SessionSupervisor {
     // The source record is authoritative: the derived layer is rewritten before Pi reads it.
     const record = sourceOfMeta(s.meta);
     if (record) {
-      try { syncSnapshotSource(s.dir, record, record.preset_revision); }
+      try { syncSnapshotSource(s.dir, s.meta.agent, record); }
       catch (error) {
         s.set({ status: "failed", error_code: "SOURCE_LAYER_FAILED", last_error: String(error) });
         throw error;
@@ -1531,7 +1531,7 @@ export class SessionSupervisor {
 
   /** Dormant or failed: no process is started; the record and layer move together. */
   private recordSourceSwitch(s: ManagedSession, target: SessionSource, from: SessionSource): SwitchOutcome {
-    try { syncSnapshotSource(s.dir, target, target.preset_revision); }
+    try { syncSnapshotSource(s.dir, s.meta.agent, target); }
     catch (error) {
       console.error("Writing source layer", s.meta.session_id, error);
       return this.rejectSwitch(s, target, from, "relaunch_failed", "SOURCE_LAYER_FAILED");
@@ -1546,10 +1546,10 @@ export class SessionSupervisor {
   private async switchInPlace(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
     const applied = await this.requestSource(s, target, "in_place");
     if (!applied.ok) {
-      const reason = applied.error_code === "model_unavailable" ? "model_unavailable" : "provider_unavailable";
+      const reason = applied.error_code === "model_unavailable" ? "model_unavailable" : "relaunch_failed";
       return this.rejectSwitch(s, target, from, reason, applied.error_code ?? "model_unavailable");
     }
-    try { syncSnapshotSource(s.dir, target, target.preset_revision); }
+    try { syncSnapshotSource(s.dir, s.meta.agent, target); }
     catch (error) {
       console.error("Writing source layer", s.meta.session_id, error);
       await this.requestSource(s, from, "in_place");
@@ -1569,7 +1569,7 @@ export class SessionSupervisor {
       await this.stopProcess(s);
       this.pump(s);
       this.syncDisk(s);
-      syncSnapshotSource(s.dir, target, target.preset_revision);
+      syncSnapshotSource(s.dir, s.meta.agent, target);
       await this.launch(s);
       if (s.meta.status === "starting") s.set({ status: "idle" });
       const applied = await this.requestSource(s, target, "relaunch");
@@ -1581,7 +1581,7 @@ export class SessionSupervisor {
       console.error("Relaunching source for", s.meta.session_id, error);
       await this.stopProcess(s).catch(() => {});
       try {
-        syncSnapshotSource(s.dir, from, from.preset_revision);
+        syncSnapshotSource(s.dir, s.meta.agent, from);
         s.set(switchOf("applying", from, {}));
         await this.launch(s);
         if (s.meta.status === "starting") s.set({ status: "idle" });
@@ -1649,7 +1649,7 @@ export class SessionSupervisor {
       fail("SOURCE_UNAVAILABLE", "The session source could not be applied");
       return;
     }
-    try { syncSnapshotSource(s.dir, from, from.preset_revision); }
+    try { syncSnapshotSource(s.dir, s.meta.agent, from); }
     catch (error) {
       s.set({ status: "failed", error_code: "SOURCE_LAYER_FAILED", last_error: String(error) });
       throw error;

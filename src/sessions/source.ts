@@ -88,12 +88,17 @@ export function sourceOfMeta(meta: any): SessionSource | null {
   return null;
 }
 
+/** The models.json a revision ships (local endpoints and fixed proxies declare their own). */
+function revisionModels(name: string, revision: string): string | null {
+  try { return readText(path.join(store.current(name, revision).dir, "models.json")); } catch { return null; }
+}
+
 /**
  * Rewrites the source layer of a snapshot directory from the record. Instruction-layer
  * files (system prompt, tools, skills, extension files) are left byte-identical.
  * Returns true when at least one file changed.
  */
-export function writeSourceLayer(dir: string, source: SessionSource): boolean {
+export function writeSourceLayer(dir: string, source: SessionSource, modelsFallback?: string | null): boolean {
   if (!source.provider || !source.model) throw new Error("SOURCE_INCOMPLETE: provider and model are required");
   if (!fs.existsSync(dir)) throw new Error("SOURCE_SNAPSHOT_MISSING: " + dir);
   let changed = false;
@@ -113,9 +118,10 @@ export function writeSourceLayer(dir: string, source: SessionSource): boolean {
   }
 
   const modelsFile = path.join(dir, "models.json");
-  if (custom.modelsJson) {
-    if (readText(modelsFile) !== custom.modelsJson) {
-      writeAtomic(modelsFile, custom.modelsJson);
+  const modelsText = custom.modelsJson ?? modelsFallback ?? null;
+  if (modelsText !== null) {
+    if (readText(modelsFile) !== modelsText) {
+      writeAtomic(modelsFile, modelsText);
       changed = true;
     }
   } else if (fs.existsSync(modelsFile)) {
@@ -155,8 +161,9 @@ export function writeSourceLayer(dir: string, source: SessionSource): boolean {
 }
 
 /** Rewrites `<session>/preset-snapshot` from the record; returns true when files changed. */
-export function syncSnapshotSource(sessionDir: string, source: SessionSource, presetRevision: string): boolean {
-  return writeSourceLayer(path.join(sessionDir, "preset-snapshot"), { ...source, preset_revision: presetRevision });
+export function syncSnapshotSource(sessionDir: string, agent: string, source: SessionSource): boolean {
+  const models = revisionModels(agent, source.preset_revision);
+  return writeSourceLayer(path.join(sessionDir, "preset-snapshot"), source, models);
 }
 
 /** The `source` object exposed by session_list / session_read (§16.14.7). */
