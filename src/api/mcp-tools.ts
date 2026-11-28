@@ -66,7 +66,8 @@ Stations
   Stop dispatching new turns, let busy turns finish, answer or close the blocked_by
   sessions, then read station_context(reason=revised). Remove temporary members once the
   task is done.
-- You alone decide every next step; boards inform that decision.`;
+- You alone decide every next step; boards inform that decision.
+- *_duplicate copies configuration or session context; runtime state belongs to the new object.`;
 
 const ok = (data: any, images: any[] = []) => ({
   content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }, ...images],
@@ -111,7 +112,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
   });
 
   // jaxon://console: the master's reference entry to the local console (PLAN §20.2.2).
-  // It carries no credentials; tools/list stays at 25 because a resource is not a tool.
+  // It carries no credentials; resources are not part of the 27-tool front door.
   const subscriptions = new Set<string>();
   const consoleInfo = () => consoleInfoFrom(ops.serviceInfo?.() ?? { console_url: ops.connections.consoleUrl });
   server.registerResource("JaXon console", "jaxon://console", {

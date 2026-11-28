@@ -28,11 +28,11 @@ const MIME: Record<string, string> = {
 };
 
 const ALLOWED_OPERATIONS = new Set([
-  "session_start", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
+  "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
   "connection_list", "service_status", "connection_create", "connection_relogin", "connection_test", "connection_delete",
   "connection_rename", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
-  "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_update", "station_delete",
+  "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
 ]);
 

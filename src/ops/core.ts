@@ -33,8 +33,8 @@ type Front = "master" | "human" | "jaxon";
 const jaxonOps = new Set([...operationDefs.filter(({ name }) => name.startsWith("agent_") || name.startsWith("station_")).map(({ name }) => name), "connection_list"]);
 const memberOps = new Set(["member_context", "board_read", "board_write", "cue"]);
 const stationParamOps = new Set(["session_start", "station_get", "station_update", "board_read", "board_write", "board_clear", "session_list"]);
-const stationSessionOps = new Set(["session_read", "session_send", "session_reply", "session_interrupt", "session_close"]);
-const stationColdOps = new Set(["session_start", "session_send", "station_update", "board_read", "board_write", "board_clear"]);
+const stationSessionOps = new Set(["session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_duplicate"]);
+const stationColdOps = new Set(["session_start", "session_duplicate", "session_send", "station_update", "board_read", "board_write", "board_clear"]);
 
 /** Single implementation behind MCP, console and JaXon. */
 export class OperationsCore {
@@ -138,7 +138,7 @@ export class OperationsCore {
   private stationFor(name: string, params: any): StationRef | undefined {
     if (stationParamOps.has(name) && params.station !== undefined) return this.findStation(params.station);
     if (stationSessionOps.has(name)) {
-      const id = this.supervisor.sessions.get(params.session_id)?.meta.station?.station_id;
+      const id = this.supervisor.sessions.get(params.session_id ?? params.source)?.meta.station?.station_id;
       if (id) return this.findStation(id);
     }
   }
@@ -379,6 +379,22 @@ export class OperationsCore {
             try { await this.supervisor.closeSession(session_id, claimRevised ? () => claimRevised(ref) : undefined); }
             catch (cleanupError) { console.error("Closing failed session start", session_id, cleanupError); }
           }
+          this.memberBoardVersions.delete(session_id);
+          throw error;
+        } finally { admission.release(); }
+      }
+      case "session_duplicate": {
+        const source = this.supervisor.sessions.get(p.source)?.meta;
+        if (!source?.station) return this.supervisor.duplicateSession(p.source, p, rec);
+        const ref = this.stations.resolve(source.station.station_id);
+        const session_id = allocateSessionId();
+        const admission = this.activity.admitStart(ref, source.agent, session_id, { reportPending: front === "master" });
+        try {
+          return await this.supervisor.duplicateSession(p.source, p, rec, {
+            ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
+            validate: () => this.activity.validateAdmittedStart(ref, source.agent), started: admission.release,
+          });
+        } catch (error) {
           this.memberBoardVersions.delete(session_id);
           throw error;
         } finally { admission.release(); }

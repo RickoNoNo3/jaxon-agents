@@ -22,6 +22,7 @@ import { readFromByteOffset, truncatePartialTail } from "../pi-host/event-tailer
 import { branch, cueOriginEntries, findPersistedUser, readEntries, type Content } from "../pi-host/history-reader.ts";
 import { sumUsage } from "./usage-ledger.ts";
 import { AssistantUsageLog, type UsageBounds, type UsageRecord, type UsageSession } from "./dashboard-usage.ts";
+import { readHistoryFork } from "./history-fork.ts";
 
 const SESSIONS = path.join(STATE, "sessions");
 const IDLE_MS = 5 * 60_000;
@@ -173,7 +174,7 @@ class ManagedSession {
   turnState = (turnId: string) => path.join(this.dir, "inbox", `${turnId}.state.json`);
   entries = () => readEntries(this.file("session.jsonl"), this.meta.session_id);
   private assistantUsageLog = new AssistantUsageLog();
-  assistantUsage = () => this.assistantUsageLog.read(this.file("session.jsonl"));
+  assistantUsage = (start = 0) => this.assistantUsageLog.read(this.file("session.jsonl"), start);
   save() {
     this.meta.updated_at = Date.now();
     writeJson(this.file("meta.json"), this.meta);
@@ -275,8 +276,13 @@ export class SessionSupervisor {
     return [...this.sessions.values()].map((s) => s.meta);
   }
 
+  private ownEntries(s: ManagedSession, entries = s.entries()) {
+    return entries.slice(s.meta.ledger_start_index ?? 0);
+  }
+
   usageFor(sessionId: string) {
-    const entries = this.get(sessionId).entries();
+    const s = this.get(sessionId);
+    const entries = this.ownEntries(s);
     const cue = cueOriginEntries(entries);
     return { usage: sumUsage(entries), ...(cue.length ? { usage_by_origin: { cue: { origin: "cue" as const, ...sumUsage(cue) } } } : {}) };
   }
@@ -287,7 +293,7 @@ export class SessionSupervisor {
       const { session_id, agent, task_id, status, station } = s.meta;
       const session: UsageSession = { session_id, agent, task_id, status,
         station: station ? { station_id: station.station_id, name: station.name } : undefined };
-      for (const entry of s.assistantUsage()) {
+      for (const entry of s.assistantUsage(s.meta.ledger_start_index ?? 0)) {
         if (bounds && (entry.ts === null || entry.ts < bounds.start || entry.ts >= bounds.end)) continue;
         records.push({ ...entry, session });
       }
@@ -353,6 +359,93 @@ export class SessionSupervisor {
     return { session_id: s.meta.session_id, turn_id: turnId, task_id: s.meta.task_id, workspace: s.meta.workspace,
       preset_revision: s.meta.preset_revision, status: s.meta.status, leaf_id: s.meta.leaf_id,
       ...(s.meta.station ? { station: stationRef(s.meta.station), same_role_sessions: this.sameRoleSessions(s) } : {}) };
+  }
+
+  /** Fork a byte-exact settled history prefix into an equal, independent session (§23.4). */
+  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart) {
+    const source = this.get(sourceId);
+    if (source.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
+    const sourceFile = source.file("session.jsonl");
+    if (!fs.existsSync(sourceFile)) fail("SESSION_NOT_FOUND", sourceId);
+    const workspace = p.workspace ?? source.meta.workspace;
+    if (!path.isAbsolute(workspace)) fail("WORKSPACE_MUST_BE_ABSOLUTE");
+    if (!fs.statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) fail("INVALID_WORKSPACE");
+    if (p.preset_revision !== undefined && !["same", "latest"].includes(p.preset_revision)) fail("INVALID_PARAMS", "Invalid preset_revision");
+    this.gatePreset(source.meta.agent, "session_duplicate", p);
+    if ((p.preset_revision ?? "same") === "same") this.gateSnapshot(source, "session_duplicate", p);
+    let fork;
+    try {
+      fork = readHistoryFork(sourceFile, p.at_leaf, source.meta.active_turn_id,
+        Boolean(source.meta.active_turn_id && source.meta.turn_outcomes?.[source.meta.active_turn_id]));
+    } catch (error) {
+      if (missingFile(error)) fail("SESSION_NOT_FOUND", sourceId);
+      throw error;
+    }
+
+    const id = membership?.session_id ?? allocateSessionId();
+    const dir = path.join(SESSIONS, id);
+    const temp = path.join(SESSIONS, `.tmp-duplicate-${id}`);
+    fs.rmSync(temp, { recursive: true, force: true });
+    let s: ManagedSession | undefined;
+    try {
+      for (const child of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(temp, child), { recursive: true });
+      fs.writeFileSync(path.join(temp, "session.jsonl"), fork.bytes, { flag: "wx" });
+      if (fs.existsSync(source.file("artifacts")))
+        fs.cpSync(source.file("artifacts"), path.join(temp, "artifacts"), { recursive: true, verbatimSymlinks: true });
+      const latest = p.preset_revision === "latest";
+      const snapshot = latest
+        ? await store.snapshotRevision(source.meta.agent, path.join(temp, "preset-snapshot"))
+        : (() => {
+            fs.cpSync(source.file("preset-snapshot"), path.join(temp, "preset-snapshot"), { recursive: true, verbatimSymlinks: true });
+            return { presetId: source.meta.preset_id, rev: source.meta.preset_revision,
+              connection: store.snapshotConnection(source.file("preset-snapshot")) };
+          })();
+      membership?.validate();
+      const snapshotDir = path.join(temp, "preset-snapshot");
+      const settings = store.settingsOf(snapshotDir);
+      const connection = store.snapshotConnection(snapshotDir);
+      const sourceRecord = !latest && source.meta.source ? structuredClone(source.meta.source) : {
+        provider: settings.defaultProvider ?? null, model: settings.defaultModel ?? null,
+        thinking: settings.defaultThinkingLevel ?? null, connection, preset_revision: snapshot.rev,
+      };
+      const now = Date.now();
+      const meta = {
+        session_id: id, agent: source.meta.agent, workspace, task_id: p.task_id ?? source.meta.task_id ?? null,
+        preset_id: snapshot.presetId, preset_revision: snapshot.rev, source: sourceRecord,
+        duplicated_from: { session_id: sourceId, leaf: fork.leaf }, ledger_start_index: fork.entries,
+        refreeze: { reason: "duplicate", at: now, ...(membership ? { station_revision: membership.ref.revision } : {}) },
+        refreeze_counts: { duplicate: 1 },
+        status: "idle", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: fork.leaf,
+        event_offset: 0, event_seq: 0, delivery: null, pending_request: null, pids: [], turn_seq: fork.turnSeq,
+        created_at: now, queue: [], turn_outcomes: {}, abort_reason: null, pending_cues: [], dropped_cues: 0,
+        ...(membership ? { station: { ...membership.ref } } : {}),
+      };
+      writeJson(path.join(temp, "meta.json"), meta);
+      fs.renameSync(temp, dir);
+      s = new ManagedSession(dir, meta, this.onSave);
+      this.sessions.set(id, s);
+      s.save();
+      let turnId: string | undefined;
+      if (p.prompt !== undefined) {
+        const content = this.buildContent(p.prompt, [], workspace);
+        turnId = await s.run(() => this.deliver(s!, content, undefined, () => {}, "session_duplicate", p,
+          membership?.started, membership?.validate));
+      }
+      const history = { entries: fork.entries, ...(fork.tokensEst !== undefined ? { tokens_est: fork.tokensEst } : {}) };
+      const result = { session_id: id, duplicated_from: { session_id: sourceId, leaf: fork.leaf },
+        state: s.meta.status, preset_revision: s.meta.preset_revision, task_id: s.meta.task_id, workspace,
+        ...(s.meta.station ? { station: stationRef(s.meta.station) } : {}), history, ...(turnId ? { turn_id: turnId } : {}) };
+      rec(result);
+      return result;
+    } catch (error) {
+      if (s) {
+        try { await this.stopProcess(s); } catch { /* Best-effort process cleanup before removing the fork. */ }
+        this.sessions.delete(id);
+      }
+      fs.rmSync(temp, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   /** The role's other unclosed sessions, oldest first; siblings are peers, not successors (§16.3). */
@@ -457,7 +550,7 @@ export class SessionSupervisor {
         s.set({ status: "closed", pending_request: null, pending_cues: [], dropped_cues: 0 });
         store.releaseOrphanCredentials(s.meta.preset_id);
       }
-      const result = { status: "closed", leaf_id: s.meta.leaf_id, total_usage: sumUsage(s.entries()) };
+      const result = { status: "closed", leaf_id: s.meta.leaf_id, total_usage: sumUsage(this.ownEntries(s)) };
       // Claim a Station revision from this close before notified readers resume.
       onClosed?.();
       return result;
@@ -481,6 +574,8 @@ export class SessionSupervisor {
   private sessionSummary(s: ManagedSession) {
     const m = s.meta;
     return { session_id: m.session_id, agent: m.agent, workspace: m.workspace, task_id: m.task_id, status: this.effectiveStatus(m),
+      ...(m.duplicated_from ? { duplicated_from: m.duplicated_from } : {}),
+      ...(m.source ? { source: m.source } : {}), preset_revision: m.preset_revision,
       leaf_id: m.leaf_id, has_pending_request: Boolean(m.pending_request), updated_at: m.updated_at,
       queue: (m.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
       queued_turns: m.queue?.length ?? 0, pending_cues: this.pendingCueSummary(m),
@@ -617,9 +712,10 @@ export class SessionSupervisor {
         return e.message?.role === "user" && cueIntents.has(e.parentId) ? { ...entry, origin: "cue" } : entry;
       });
       if (thinking === "include") limitThinking(history);
+      const owned = this.ownEntries(s, v.entries);
       const intent = v.entries.findIndex((e) => e.customType === "mcp_turn_intent" && e.data?.turn_id === s.meta.active_turn_id);
-      const task = s.meta.task_id ? [...this.sessions.values()].filter((o) => o.meta.task_id === s.meta.task_id).flatMap((o) => o.entries()) : v.entries;
-      const cueUsage = cueOriginEntries(v.entries);
+      const task = s.meta.task_id ? [...this.sessions.values()].filter((o) => o.meta.task_id === s.meta.task_id).flatMap((o) => this.ownEntries(o)) : owned;
+      const cueUsage = cueOriginEntries(owned);
       const result = {
         status: this.effectiveStatus(s.meta), turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
         last_turn_outcome: s.meta.last_turn_outcome, abort_reason: s.meta.abort_reason ?? null,
@@ -627,10 +723,12 @@ export class SessionSupervisor {
         queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
         queued_turns: s.meta.queue?.length ?? 0, turn_outcomes: this.visibleTurnOutcomes(s), pending_cues: s.meta.pending_cues?.length ?? 0,
         unknown_turn: s.meta.unknown_turn ?? null, leaf_id: v.leaf, view_leaf_id: v.viewLeaf, pending_request: s.meta.pending_request ?? null,
+        ...(s.meta.duplicated_from ? { duplicated_from: s.meta.duplicated_from } : {}),
+        ...(s.meta.source ? { source: s.meta.source } : {}), preset_revision: s.meta.preset_revision,
         history, ...(consoleHistory ? { history_before: bounded && entries.length > window.length ? window[0].id : null } : {}),
         history_reset: historyReset,
         return_reason, waited_ms, turn_progress: this.turnProgress(s, v.entries),
-        usage: { current_turn: sumUsage(intent >= 0 ? v.entries.slice(intent) : []), session_total: sumUsage(v.entries), task_total: sumUsage(task),
+        usage: { current_turn: sumUsage(intent >= 0 ? v.entries.slice(intent) : []), session_total: sumUsage(owned), task_total: sumUsage(task),
           ...(cueUsage.length ? { by_origin: { cue: { origin: "cue", ...sumUsage(cueUsage) } } } : {}) },
         // Do not delay an event-driven result with a round-trip to the PTY.
         screen: ["waiting_input", "failed"].includes(s.meta.status) ? s.lastScreen : undefined,

@@ -29,6 +29,10 @@ const defs: OperationDef[] = [
   { name: "session_start", description: "Start a ready preset as a new member session. Starting a role that already has sessions creates another equal session and returns the others in same_role_sessions; to continue an existing session use session_send.", write: true, schema: {
     agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
   } },
+  { name: "session_duplicate", description: "Fork a session's byte-exact history through a settled leaf into an equal independent session. Without prompt it stays idle with a fresh usage ledger; preset_revision selects the source snapshot or CURRENT.", write: true, schema: {
+    source: z.string(), at_leaf: z.string().optional(), prompt: z.string().optional(), workspace: z.string().optional(), task_id: z.string().optional(),
+    preset_revision: z.enum(["same", "latest"]).optional(), client_request_id: requestId,
+  } },
   { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage. With wait_ms it waits for the turn to end, the session to block on input, or the session to fail or close.", write: false, schema: {
     session_id: z.string(), after: z.string().optional(), wait_ms: wait,
     wait_until: z.enum(["turn_end", "change"]).optional().describe("turn_end returns when the turn ends or the session blocks on input; change also returns when new history arrives."),
@@ -101,7 +105,7 @@ const defs: OperationDef[] = [
 
 export const operationDefs = defs;
 export const stationPublishing = (name: string) => name === "station_create" || name === "station_update";
-const strictOperation = (name: string) => stationPublishing(name) || name === "station_duplicate";
+const strictOperation = (name: string) => stationPublishing(name) || ["station_duplicate", "session_duplicate"].includes(name);
 export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "schema">) =>
   strictOperation(name) ? z.strictObject(schema) : z.object(schema);
 export const operationNames = new Set([
