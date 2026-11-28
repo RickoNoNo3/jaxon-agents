@@ -137,6 +137,7 @@ function mountStationActivity() {
   }
 
   function setChatTarget(trigger, agent, session) {
+    trigger.href = '/sessions/' + encodeURIComponent(session.session_id);
     trigger.dataset.jaxonChat = session.session_id;
     trigger.dataset.jaxonChatAgent = agent;
     trigger.dataset.jaxonChatSeat = session.seat ? '1' : '0';
@@ -147,7 +148,7 @@ function mountStationActivity() {
     const viewport = el('span', {className:'activity-topic-viewport'}, [track]);
     const cueBadge = el('span', {className:'cue-badge activity-cue-count'}); cueBadge.hidden = true;
     const cueIcon = el('span', {className:'activity-cue-origin'}, [icon('cue')]); cueIcon.hidden = true;
-    const trigger = el('button', {className:'secondary activity-session', attrs:{type:'button',
+    const trigger = el('a', {className:'activity-session', attrs:{
       'data-session-id':session.session_id, 'aria-haspopup':'dialog'}}, [badge, cueBadge, cueIcon, viewport]);
     const row = {trigger, badge, cueBadge, cueIcon, track, viewport};
     trigger.addEventListener('pointerenter', () => toggleTopic(row, true));
@@ -216,8 +217,8 @@ function mountStationActivity() {
     card.style.setProperty('--role-hue', String(master ? 42 : hueFor(node.id)));
     const rows = new Map();
     if (master) { hub.append(card); return {card, name, count, rows}; }
-    const openSession = el('button', {className:'secondary activity-name-chat', text:node.id,
-      attrs:{type:'button', 'aria-haspopup':'dialog'}});
+    const openSession = el('a', {className:'activity-name-chat', text:node.id,
+      attrs:{'aria-haspopup':'dialog'}});
     openSession.hidden = true;
     heading.append(openSession);
     const gear = el('a', {className:'activity-gear', attrs:{href:node.url}}, [icon('settings')]);
@@ -264,6 +265,7 @@ function mountStationActivity() {
       view.openSession.setAttribute('aria-label', label('Open chat with ', '打开对话：') + node.id);
     } else {
       delete view.openSession.dataset.jaxonChat;
+      view.openSession.removeAttribute('href');
     }
     view.gear.title = label('Open agent settings', '打开角色设置');
     view.gear.setAttribute('aria-label', view.gear.title + ': ' + node.id);

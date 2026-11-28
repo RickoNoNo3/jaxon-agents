@@ -3,7 +3,7 @@
   <h1>JaXon Agents</h1>
   <p><strong>让你的编码 Agent 当主控，JaXon 为它坐镇整座协作站。</strong></p>
   <p>
-    🌐 <a href="./README.md">English</a> · <strong>简体中文</strong> · ⚡ <a href="#quick-start"><strong>立即试用</strong></a> · 📦 <a href="./examples/"><strong>实战示例</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
+    🌐 <a href="./README.md">English Version (<code>README.md</code>)</a> · <strong>简体中文（当前）</strong> · ⚡ <a href="#quick-start"><strong>立即试用</strong></a> · 📦 <a href="./examples/"><strong>实战示例</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
   </p>
 </div>
 
@@ -20,6 +20,15 @@
   <sub><em><strong>示意动画（Illustrative Demo，抽象角色叙事而非界面录屏）</strong>：围绕 <strong>JaXon</strong> 枢纽的角色协同——<code>planner</code>、<code>coder</code>、中途灵活加入协助并在收尾后移出名单的临时编码帮手，以及 <code>reviewer</code> 通过看板交接，由主控实时裁决每一步。动画呈现的是一轮执行事后浮现的轨迹，而非用户预定义的工作流图。</em></sub>
 </p>
 
+### 核心概念速览（Key Concepts）
+
+- **主控 Agent（Lead Agent / Master Agent / `master`）**：你日常使用的编码 CLI（**Claude Code**、**Codex** 或 **OpenCode**）。文档中的 *Lead Agent* 与 *Master Agent* 指同一角色——负责在 `master` 看板立项、向成员派单并裁决每一步走向。
+- **常驻守护进程（Daemon）与 `Pi` 会话**：本机唯一的后台服务（含 `127.0.0.1` Web 控制台），使用 **`Pi`** 编码智能体运行时托管每个子智能体的隔离持久会话（`session.jsonl`），主控终端关闭或重连不会中断成员工作。
+- **MCP（Model Context Protocol，模型上下文协议）**：将你的主控 CLI 接入 JaXon 守护进程（以及为子智能体挂载外部工具服务）的标准协议。
+- **协作站（Station）与席位（Seat）**：一座 **Station** 由自然语言协作规则（`STATION.md`）与成员名单（`station.json`）组成；每个角色拥有延续上下文的主**席位会话**（`seat="claim"`），也可开启干净的独立并行会话（`seat="none"`）。
+- **看板（Board）与同伴提醒（`cue`）**：`master` 与每个角色各有一块每轮自动注入 `system` 的 Markdown **看板**——写看板本身只被动保存结论与状态，绝不自动触发流程步骤；**`cue`** 则是成员更新看板后显式发出的平级提醒，用于唤醒空闲同伴查阅看板对齐进展。
+- **内置管家 `JaXon`（`ask_jaxon`）**：系统内置的管理角色预设，可根据主控的自然语言请求自动创建或调整角色预设与 Station。
+
 ---
 
 ## 核心理念与架构展开
@@ -35,7 +44,7 @@
 3. **中途浮现并行模块或重度攻坚** → 主控实时更新协作站名单，引入一名**临时 `coder` 帮手**协同实现，待在途轮次收尾后再将其干净移出编制；
 4. **可当场澄清的约定或首次暴露的需求歧义** → 主控要么在看板直接拍板放行，要么立即停手交回**人类**裁决。
 
-因此，**JaXon** 拒绝预设箭头指向，拥抱灵活变化——看板只承载结论而绝不自动触发步骤；运行前用 `STATION.md` 立好职责与准则，运行中专注于**目标的理解、研判与调整，是谓智能**。
+因此，**JaXon** 拒绝预设箭头指向，拥抱灵活变化——**写入看板（Board）本身只沉淀结论与状态、绝不自动触发流程步骤**；成员之间需要对齐看板时可显式发送平级 **`cue`** 提醒（唤醒空闲同伴查阅看板），而全局任务推进始终专注于**目标的理解、研判与调整，是谓智能**。
 
 ![Web 控制台中的真实 Station 活动图：展示各角色节点的明暗活跃状态、会话单行主题（进行中与已完成）以及派单、汇报与互 cue 连线](docs/assets/station-activity.png)
 
@@ -146,7 +155,7 @@ tool_timeout_sec = 1800
 
 【协作与执行要求】
 1. 找 JaXon 装配团队与协作站：先调用 `ask_jaxon`，把上述需求告诉内置管家 `JaXon`，让它结合当前已配置的模型连接，按需创建或复用合适的角色预设（分别配置好系统提示、工具集与契合的模型并通过就绪检测），并装配一座专属 Station（在 `STATION.md` 中写明各角色职责边界、交接与验收准则，不预设死板流程图）。
-2. 主控立项与派单：在 Station 的 `master` 看板（`board_write`）写清本次任务的最终目标、工作区路径、硬边界与当前计划；彻底放权给各专业角色（派单只传目标、边界与看板引用，不替下级手写实现细节），能并行的工作优先并行派出（`session_start` / `session_send`），并用 `session_list(wait_ms)` 或 `session_read(wait_ms)` 等待成员轮次收尾。
+2. 主控立项与派单：在 Station 的 `master` 看板（`board_write`）写清本次任务的最终目标、工作区路径、硬边界与当前计划；彻底放权给各专业角色（派单只传目标、边界与看板引用，不替下级手写实现细节），能并行的工作优先并行派出（`session_start` / `session_send`），查看全体状态快照用 `session_list`，等待某个成员轮次收尾用 `session_read(after=cursor, wait_ms)`。
 3. 看板协同与动态演进：每轮通过角色看板（`board_read`）和会话输出（`session_read`）跟进实际进展，根据工作推进中浮现的新情况实时决定下一步（如派回修复、调整方案，或在需要增援时再次调用 `ask_jaxon` 动态调整 Station 成员名单），直至完成独立验收后向我汇报最终交付结果。
 ```
 

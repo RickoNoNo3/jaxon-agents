@@ -30,8 +30,9 @@ const defs: OperationDef[] = [
     agent: z.string(), workspace: z.string(), prompt: z.string(), attachments, task_id: z.string().optional(), station: station.optional(),
     seat: z.enum(["claim", "renew", "none"]).optional(), client_request_id: requestId,
   } },
-  { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage.", write: false, schema: {
-    session_id: z.string(), after: z.string().optional(), wait_ms: wait, wait_until: z.enum(["turn_end", "change"]).optional(),
+  { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage. With wait_ms it waits for the turn to end, the session to block on input, or the session to fail or close.", write: false, schema: {
+    session_id: z.string(), after: z.string().optional(), wait_ms: wait,
+    wait_until: z.enum(["turn_end", "change"]).optional().describe("turn_end returns when the turn ends or the session blocks on input; change also returns when new history arrives."),
     at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
@@ -49,9 +50,9 @@ const defs: OperationDef[] = [
   { name: "session_close", description: "Close a session and terminate its processes; history and usage remain readable.", write: true, schema: {
     session_id: z.string(), client_request_id: requestId,
   } },
-  { name: "session_list", description: "List matching sessions. wait_ms waits only when narrowed by agent, task_id or session_ids; otherwise it returns immediately (pass wait_any:true to wait for any busy match). Loop on wait.pending to wait for all.", write: false, schema: {
+  { name: "session_list", description: "List matching sessions as an immediate snapshot. Filter by agent, status, task_id, session_ids, station or seat; to wait for one session use session_read.", write: false, schema: {
     agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(), session_ids: z.array(z.string()).optional(),
-    station: station.optional(), seat: z.boolean().optional(), wait_ms: wait, wait_any: z.boolean().optional(),
+    station: station.optional(), seat: z.boolean().optional(),
   } },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
     text: z.string(), attachments, session_id: z.string().optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,

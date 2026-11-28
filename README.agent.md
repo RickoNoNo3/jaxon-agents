@@ -62,7 +62,7 @@
 | **`I4` 会话开闭归主控** | 会话的创建与关闭由主控操作发起（`session_start` / `session_close`）；成员侧工具与 `cue` 对会话数量无写权限（`cue` 不新开会话）。 |
 | **`I5` 元数据隔离** | `session_switch`（存储键 `jaxonSessionSwitch`）仅由 JaXon 读写供主控参考；`Pi` 会话请求字节、就绪检测键与成员 `system` 与其取值无关。 |
 | **`I6` 前缀稳定** | 会话内 `system` 前缀在常态轮次间保持字节稳定，仅在显式重冻事件（如硬边界变更、上下文压缩、实例重启或 Station 规则切换）时更新。 |
-| **`I7` 源对象守恒** | 只读视图（活动图、`session_list` 等待、`session_read`）与克隆操作（`agent_duplicate`）仅读取源对象，源对象自身状态与字节保持原样。 |
+| **`I7` 源对象守恒** | 只读视图（活动图、`session_list`、`session_read`）与克隆操作（`agent_duplicate`）仅读取源对象，源对象自身状态与字节保持原样。 |
 | **`I8` 验收隔离** | 隔离测试与验收在独立台架中进行，主工作区与常驻生产实例保持只读。 |
 | **`I9` 发布与凭据归人类** | 外部账号登录、API Key 录入与真实 npm 发布操作由人类执行。 |
 
@@ -83,7 +83,7 @@
 | `session_reply` | 写 | `*session_id: string`<br>`*request_id: string`<br>`*answer: { confirm?: boolean, select_index?: number, text?: string }`<br>`client_request_id?: string` | `{ accepted: boolean, status }`<br>• 当会话处于 `waiting_input` 时，按 `pending_request` 所需字段答复阻塞式 TUI 交互提示。 |
 | `session_interrupt` | 写 | `*session_id: string`<br>`*turn_id: string`<br>`client_request_id?: string` | `{ status, last_turn_outcome? }`<br>• 中止指定 `turn_id` 的当前轮次并**清空排队消息**，不启动新轮次（若需打断并改派新指令，使用 `session_send(delivery="steer")`）。 |
 | `session_close` | 写 | `*session_id: string`<br>`client_request_id?: string` | `{ status: "closed", leaf_id, total_usage, station_context?, station_pending? }`<br>• 发送 `/quit` 优雅退出并终止进程；关闭后历史与 `total_usage` 仍可读。若关闭的是阻碍 Station 切换的最后一个待离职会话，当场完成切换并返回 `station_context(reason="revised")`。 |
-| `session_list` | 读 | `agent?: string`<br>`status?: string`<br>`task_id?: string`<br>`session_ids?: string[]`<br>`station?: string`<br>`seat?: boolean`<br>`wait_ms?: number`（`>= 0`，无上限）<br>`wait_any?: boolean`（默认 `false`） | `{ sessions: [{ session_id, agent, status, turn_id, task_id, workspace, station?: { station_id, name, revision, seat, session_switch }, turn_progress?, context?, pending_cues?, ... }], wait: { result: "snapshot" \| "woken" \| "timeout", requested_ms, waited_ms, mode: "none" \| "narrowed" \| "any", reason?, woken_by?, pending?, not_found?, hint? }, snapshot_at, station_context?, station_pending? }`<br>• **快照与等待分离**：仅当传入收窄条件（`agent`、`task_id` 或 `session_ids`；`station` 与 `seat` 仅过滤列表范围、不构成收窄）时，`wait_ms > 0` 才会按收窄集合等待（`mode: "narrowed"`）；未收窄时默认立即返回快照（`result: "snapshot", reason: "no_narrowing"`），显式传 `wait_any: true` 才会等待过滤范围内的任意忙碌会话（`mode: "any"`）。<br>• 目标集合中任一忙碌会话队列排空回到 `idle / dormant`、进入 `waiting_input`（`reason: "needs_input"`）、进入 `failed` 或被关闭时立即唤醒返回；需等待集合全部完成时，循环调用直至 `wait.pending` 为空。 |
+| `session_list` | 读 | `agent?: string`<br>`status?: string`<br>`task_id?: string`<br>`session_ids?: string[]`<br>`station?: string`<br>`seat?: boolean` | `{ sessions: [{ session_id, agent, status, turn_id, task_id, workspace, station?: { station_id, name, revision, seat, session_switch }, turn_progress?, context?, pending_cues?, ... }], station_context?, station_pending? }`<br>• **纯集体快照**：恒定立即返回，不等待任何会话；只按 `agent` / `status` / `task_id` / `session_ids` / `station` / `seat` 过滤并按最近活动排序。<br>• **等待归 `session_read`**：要等某个成员，用 `session_read(session_id, after=cursor, wait_ms)`。 |
 
 **多模态输入附件 (`Attachment`) 格式**：
 - `{"type": "image_file", "path": "./rel/or/abs.png"}` 或 `{"type": "text_file", "path": "./rel/or/abs.txt"}`（相对 `workspace` 解析，真实路径位于 `workspace` 内；单文本 ≤1MB）
@@ -251,7 +251,7 @@ from=reviewer session=ses_... seat=true at=2026-... board=reviewer version=3 mes
    - `session_start` / `session_send` 的 `prompt` 传递目标、边界与看板引用，将如何规划、如何写代码、如何审校或测试交给各专业角色自主完成。
 2. **并行优先，最后阻塞（Non-blocking First）**：
    - 发出 `session_start` 或 `session_send` 后，先启动其他可并行的独立子 Agent 或处理主控侧工作；
-   - 无其他并行工作可推进时再进入等待：单会话使用 `session_read(session_id, after=cursor, wait_ms)`；多会话并发时使用 `session_list` 配合收窄条件（`agent` / `task_id` / `session_ids`）或 `wait_any: true` 加 `wait_ms`（详见 `§2.1 session_list`）。
+   - 无其他并行工作可推进时再进入等待：用 `session_read(session_id, after=cursor, wait_ms)` 等待某个成员；多会话并发时先用 `session_list` 立即拿到全体快照，再对最可能先完成的那个成员 `session_read` 等待（详见 `§2.1`）。
 3. **自适应 `wait_ms`（Natural Waiting Instinct）**：
    - `wait_ms` 无上限，轮次一旦结束、进入 `waiting_input` 或失败即刻提前返回。
    - **起步估值**：调研、架构规划、模块编码设 `60000–120000`（60–120s）；简短追问、小修补、复评设 `20000–40000`（20–40s）。

@@ -8,7 +8,7 @@ import { activityPanel } from "./activity-page.ts";
 import { isSessionSwitch, sessionSwitchKey, sessionSwitchValues } from "../agents/session-switch.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const CONSOLE_UI_VERSION = "station-ui-3";
+const CONSOLE_UI_VERSION = "station-ui-4";
 const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {

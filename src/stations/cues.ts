@@ -13,18 +13,14 @@ export interface Cue {
 export type CueWake = 'scheduled' | 'cooldown' | 'rate_limited' | 'deferred_cap' | 'hop_limit' | 'blocked' | 'not_runnable';
 export type CueDelivery = { delivery: 'pending'; wake?: CueWake; error_code?: string } | { delivery: 'woken'; turn_id: string };
 export interface PendingCues { count: number; senders: string[]; wake?: CueWake; error_code?: string }
-export interface CueLog extends Cue {
-  to: { target: string; session_id?: string };
-  skipped?: string;
-  delivery?: CueDelivery['delivery'] | 'spawned';
-  wake?: CueWake;
-  error_code?: string;
-  woken_turn_id?: string;
-  delivered_at?: number;
-}
+type CueEventState = { woken_turn_id?: string; delivered_at?: number; wake?: CueWake; error_code?: string };
+type DeliveredCueLog = Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] };
+type UndeliveredCueLog = Omit<Cue, 'cue_id'> & { to: { target: string }; delivery: 'undelivered'; reason: string };
+export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster';
+export type CueLog = DeliveredCueLog | UndeliveredCueLog;
+type LegacyCueLog = Omit<DeliveredCueLog, 'delivery'> & { delivery?: string; skipped?: string };
 type CueEvent = { cue_ids: string[]; session_id: string; at: number } &
   ({ woken_turn_id: string } | { delivered_at: number } | { wake: CueWake; error_code?: string });
-type CueEventState = Pick<CueLog, 'woken_turn_id' | 'delivered_at' | 'wake' | 'error_code'>;
 
 /** The journal is a read-only history for humans; the live inbox is session metadata. */
 export class StationCueStore {
@@ -42,7 +38,7 @@ export class StationCueStore {
     } catch (error) { console.error('Writing cue journal', ref.station_id, error); }
   }
 
-  append(ref: StationRef, row: CueLog) { this.write(ref, row); }
+  append(ref: StationRef, row: DeliveredCueLog | (UndeliveredCueLog & { reason: CueSkipReason })) { this.write(ref, row); }
   event(ref: StationRef, row: CueEvent) { this.write(ref, row); }
 
   list(ref: StationRef, limit = 100): CueLog[] {
@@ -53,11 +49,18 @@ export class StationCueStore {
     const events = new Map<string, CueEventState>();
     for (const line of content.split('\n')) {
       if (!line) continue;
-      let row: CueLog | CueEvent;
+      let row: LegacyCueLog | UndeliveredCueLog | CueEvent;
       try { row = JSON.parse(line); } catch { continue; }
       if (!row || typeof row !== 'object') continue;
-      if ('from' in row && row.to) rows.push(row);
-      else if ('cue_ids' in row && Array.isArray(row.cue_ids)) {
+      if ('from' in row && row.to) {
+        if ('reason' in row && row.delivery === 'undelivered') rows.push(row);
+        else if ('cue_id' in row) {
+          // Older journals recorded skips alongside cue IDs and used other delivery labels.
+          const { skipped, cue_id, to, delivery, ...base } = row;
+          if (skipped) rows.push({ ...base, to: { target: to.target }, delivery: 'undelivered', reason: skipped });
+          else if (to.session_id) rows.push({ ...base, cue_id, to, delivery: delivery === 'woken' ? 'woken' : 'pending' });
+        }
+      } else if ('cue_ids' in row && Array.isArray(row.cue_ids)) {
         for (const id of row.cue_ids) {
           const key = `${row.session_id}:${id}`;
           const details = events.get(key) ?? {};
@@ -69,6 +72,7 @@ export class StationCueStore {
       }
     }
     return rows.slice(-limit).map(row => {
+      if (row.delivery === 'undelivered') return row;
       const event = events.get(`${row.to.session_id}:${row.cue_id}`);
       if (!event) return row;
       if (!event.woken_turn_id) return { ...row, ...event };

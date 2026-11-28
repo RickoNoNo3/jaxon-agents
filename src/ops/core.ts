@@ -3,13 +3,13 @@ import { isDeepStrictEqual } from "node:util";
 import { sessionSwitchKey } from "../agents/session-switch.ts";
 import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
-import { allocateSessionId, CUE_HOP_LIMIT, SessionSupervisor } from "../sessions/supervisor.ts";
+import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
 import type { UsageBounds } from "../sessions/dashboard-usage.ts";
 import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
 import { stationMemberInstructions } from "../stations/member-instructions.ts";
-import { StationCueStore, type Cue, type CueDelivery } from "../stations/cues.ts";
+import { StationCueStore, type Cue, type CueDelivery, type CueSkipReason } from "../stations/cues.ts";
 import type { WaitOptions } from "./wait.ts";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
@@ -171,12 +171,8 @@ export class OperationsCore {
         : { result: await this.supervisor.listSessions(ref ? { ...params, station: ref.station_id } : params, wait), images: [] };
       if (ref && name === "session_read" && front === "master") this.activityGraph.recordReports(ref, params.session_id, reply.result);
       const outcome: any = reply.result;
-      if (params.wait_ms !== undefined) {
-        if (name === "session_list" && outcome.wait) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
-          waited_ms: outcome.wait.waited_ms, return_reason: outcome.wait.result }));
-        else if ("waited_ms" in outcome) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
-          waited_ms: outcome.waited_ms, return_reason: outcome.return_reason }));
-      }
+      if (name === "session_read" && params.wait_ms !== undefined && "waited_ms" in outcome) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
+        waited_ms: outcome.waited_ms, return_reason: outcome.return_reason }));
       if (!ref) return reply;
       return this.counted(() => {
         const current = this.findStation(ref.station_id);
@@ -283,30 +279,6 @@ export class OperationsCore {
     } finally { done(); }
   }
 
-  // Per-role 2/h and per-Station 6/h caps for cue-spawned sessions (16.10.5 item 4).
-  private cueSpawnLedger = new Map<string, { roles: Map<string, number[]>; station: number[] }>();
-  private cueSpawnAllowed(ref: StationRef, role: string) {
-    const now = Date.now();
-    const entry = this.cueSpawnLedger.get(ref.station_id) ?? { roles: new Map<string, number[]>(), station: [] };
-    for (const [key, times] of entry.roles) entry.roles.set(key, times.filter((at) => at > now - 3_600_000));
-    entry.station = entry.station.filter((at) => at > now - 3_600_000);
-    this.cueSpawnLedger.set(ref.station_id, entry);
-    return (entry.roles.get(role)?.length ?? 0) < 2 && entry.station.length < 6;
-  }
-  private cueSpawnRecord(ref: StationRef, role: string) {
-    const now = Date.now();
-    const entry = this.cueSpawnLedger.get(ref.station_id) ?? { roles: new Map<string, number[]>(), station: [] };
-    entry.roles.set(role, [...(entry.roles.get(role) ?? []), now]);
-    entry.station.push(now);
-    this.cueSpawnLedger.set(ref.station_id, entry);
-  }
-  private cueSpawnBlock(ref: StationRef, role: string, hop: number): { reason: string; error_code?: string } | null {
-    if (!this.supervisor.cueConfigEnabled() || !this.supervisor.cueSpawnEnabled()) return { reason: "no_session" };
-    if (hop >= CUE_HOP_LIMIT) return { reason: "hop_limit" };
-    if (!this.cueSpawnAllowed(ref, role)) return { reason: "spawn_rate_limited" };
-    return null;
-  }
-
   private async sendCue(member: { station: StationRef; session_id: string; agent: string; seat: boolean }, params: any) {
     const ref = member.station;
     if (!Array.isArray(params?.to)) fail("CUE_INVALID_TARGET", "to must contain 1-8 targets");
@@ -322,72 +294,43 @@ export class OperationsCore {
 
     const roster = new Set(this.activity.roster(ref));
     const pending = this.activity.pending(ref);
-    // Roles that are known but not effective (e.g. queued to leave) must not spawn.
     const knownRoles = new Set([...roster, ...(pending?.join ?? []), ...(pending?.leave ?? [])]);
     const metadata = this.supervisor.allMetadata().filter(m => m.station?.station_id === ref.station_id && m.status !== "closed")
       .sort((a, b) => Number(b.station.seat ?? true) - Number(a.station.seat ?? true) || b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
-    const hop = this.supervisor.cueHop(member.session_id);
-    const plans: { target: string; sessions: string[]; spawn: boolean }[] = [];
-    const skipped: { target: string; reason: string; error_code?: string }[] = [];
+    const plans: { target: string; sessions: string[] }[] = [];
+    const skipped: { target: string; reason: CueSkipReason }[] = [];
     if (targets.every((target) => target === member.session_id)) fail("CUE_SELF", "A cue must reach another member session");
     for (const target of targets) {
       if (roster.has(target)) {
         const sessions = metadata.filter((m) => m.agent === target && m.session_id !== member.session_id).map((m) => m.session_id);
-        if (sessions.length) { plans.push({ target, sessions, spawn: false }); continue; }
-        // The sender's own role has no vacancy: it is itself a session of that role.
-        if (target === member.agent) { skipped.push({ target, reason: "no_session" }); continue; }
-        const blocked = this.cueSpawnBlock(ref, target, hop);
-        if (blocked) { skipped.push({ target, ...blocked }); continue; }
-        plans.push({ target, sessions: [], spawn: true });
+        if (sessions.length) plans.push({ target, sessions });
+        else skipped.push({ target, reason: "no_session" });
         continue;
       }
       if (knownRoles.has(target)) { skipped.push({ target, reason: "not_in_roster" }); continue; }
-      const session = metadata.find((m) => m.session_id === target);
-      if (session) {
-        if (target === member.session_id) continue;
-        plans.push({ target, sessions: [target], spawn: false });
+      if (metadata.some((m) => m.session_id === target)) {
+        if (target !== member.session_id) plans.push({ target, sessions: [target] });
         continue;
       }
       const existing = this.supervisor.sessions.get(target);
-      if (existing?.meta.station?.station_id === ref.station_id) { skipped.push({ target, reason: "session_closed" }); continue; }
-      if (existing || !/^ses_/.test(target)) fail("CUE_INVALID_TARGET", target, { target });
+      if (existing ? existing.meta.station?.station_id !== ref.station_id : !target.startsWith("ses_"))
+        fail("CUE_INVALID_TARGET", target, { target });
       skipped.push({ target, reason: "not_found" });
     }
 
     const board = this.boards.own(ref, member.agent);
-    const base = { hop, from: { agent: member.agent, session_id: member.session_id, seat: member.seat }, at: Date.now(),
+    const base = { hop: this.supervisor.cueHop(member.session_id),
+      from: { agent: member.agent, session_id: member.session_id, seat: member.seat }, at: Date.now(),
       ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
+    for (const { target, reason } of skipped) this.cues.append(ref, { ...base, to: { target }, delivery: "undelivered", reason });
+    const hint = skipped.some(({ reason }) => reason === "no_session")
+      ? "Write the conclusion on your board so the master can open a session." : undefined;
+    if (!plans.length) fail("CUE_NOT_DELIVERED", hint ?? "No target received the cue", { skipped });
+
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
-
-    // 16.10.5: a role with no open session gets a fresh seat session whose first turn is the cue wake.
-    const spawnedIds = new Set<string>();
-    const workspace = this.supervisor.sessions.get(member.session_id)?.meta.workspace;
-    for (const plan of plans.filter((p) => p.spawn)) {
-      const session_id = allocateSessionId();
-      try {
-        if (!workspace) throw new OpError("INVALID_WORKSPACE", "The cue sender has no workspace to spawn into");
-        this.supervisor.gatePreset(plan.target, "session_start", { agent: plan.target, station: ref.station_id });
-        const admission = this.activity.admitStart(ref, plan.target, session_id, { reportPending: false, seat: "claim" });
-        try {
-          await this.supervisor.createCueSession(plan.target, workspace, { ref, session_id, seat: true,
-            validate: () => this.activity.validateAdmittedStart(ref, plan.target), started: () => {} });
-        } finally { admission.release(); }
-        this.cueSpawnRecord(ref, plan.target);
-        plan.sessions = [session_id];
-        spawnedIds.add(session_id);
-        this.supervisor.enqueueCue(session_id, cue);
-      } catch (error) {
-        plan.sessions = [];
-        skipped.push({ target: plan.target, reason: "spawn_blocked", error_code: (error as { code?: string })?.code ?? "START_FAILED" });
-      }
-    }
-
     const recipientIds = [...new Set(plans.flatMap((plan) => plan.sessions))];
-    const recipients = metadata.filter((meta) => recipientIds.includes(meta.session_id));
-    for (const { session_id } of recipients) this.supervisor.enqueueCue(session_id, cue);
-    for (const item of skipped) this.cues.append(ref, { ...cue, to: { target: item.target }, skipped: item.reason,
-      ...(item.error_code ? { error_code: item.error_code } : {}) });
+    for (const session_id of recipientIds) this.supervisor.enqueueCue(session_id, cue);
     const deliveries = new Map<string, Promise<CueDelivery>>();
     let reserved = 0;
     for (const session_id of recipientIds) {
@@ -397,7 +340,7 @@ export class OperationsCore {
       for (const plan of plans) {
         if (!plan.sessions.includes(session_id)) continue;
         this.cues.append(ref, { ...cue, to: { target: plan.target, session_id },
-          delivery: spawnedIds.has(session_id) ? "spawned" : "pending",
+          delivery: "pending",
           ...(wake ? { wake } : {}), ...(error_code ? { error_code } : {}) });
       }
       void delivery.result.then(status => {
@@ -408,14 +351,11 @@ export class OperationsCore {
       }).catch(error => console.error("Recording cue delivery", session_id, error));
       if (delivery.reserved) reserved++;
     }
-    const delivered_to = await Promise.all(plans.filter((plan) => plan.sessions.length).map(async ({ target, sessions }) => ({
+    const delivered_to = await Promise.all(plans.map(async ({ target, sessions }) => ({
       target,
-      sessions: await Promise.all(sessions.map(async session_id => {
-        const status = await deliveries.get(session_id)!;
-        return { session_id, ...status, ...(spawnedIds.has(session_id) ? { delivery: "spawned" } : {}) };
-      })),
+      sessions: await Promise.all(sessions.map(async session_id => ({ session_id, ...await deliveries.get(session_id)! }))),
     })));
-    return { cue_ids: recipientIds.length ? [cueId] : [], delivered_to, skipped };
+    return { cue_ids: [cueId], delivered_to, skipped, ...(hint ? { hint } : {}) };
   }
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void): Promise<any> {

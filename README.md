@@ -3,7 +3,7 @@
   <h1>JaXon Agents</h1>
   <p><strong>Your coding agent is the lead. JaXon runs the station.</strong></p>
   <p>
-    🌐 <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · ⚡ <a href="#quick-start"><strong>Quick Start</strong></a> · 📦 <a href="./examples/"><strong>Examples</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
+    🌐 <strong>English (current)</strong> · <a href="./README.zh-CN.md">简体中文版 (<code>README.zh-CN.md</code>)</a> · ⚡ <a href="#quick-start"><strong>Quick Start</strong></a> · 📦 <a href="./examples/"><strong>Examples</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
   </p>
 </div>
 
@@ -20,6 +20,15 @@ Single-agent coding sessions degrade quickly when one context window has to plan
   <sub><em><strong>Illustrative Demo</strong> (abstract animation, not a screen recording): Role-driven teamwork across the <strong>JaXon</strong> X-hub—<code>planner</code>, <code>coder</code>, a temporary coding helper joining mid-run and leaving cleanly when done, and <code>reviewer</code> hand off work on boards while your lead agent decides every move live. Shows one run's trajectory after the fact, not a user-definable workflow graph.</em></sub>
 </p>
 
+### Key Concepts in 30 Seconds
+
+- **Lead Agent / Master Agent (`master`)**: The coding CLI you already use (**Claude Code**, **Codex**, or **OpenCode**). *Lead Agent* and *Master Agent* refer to the same role: it posts goals on the `master` board, dispatches work to members, and decides every next step.
+- **Daemon & `Pi` Sessions**: A singleton local background service (`127.0.0.1` Web Console) that runs each sub-agent inside an isolated **`Pi`** coding-agent session (`session.jsonl`), keeping member workspaces and history alive even if your CLI terminal restarts.
+- **MCP (Model Context Protocol)**: The open protocol that connects your coding CLI to the JaXon daemon (and connects sub-agents to external tool servers).
+- **Station & Seat**: A **Station** pairs plain-language team rules (`STATION.md`) with a role roster (`station.json`). Each role holds a continuing **Seat** session (`seat="claim"`) and can also run clean independent sessions in parallel (`seat="none"`).
+- **Board vs. `cue`**: Each role (plus `master`) maintains a Markdown **Board** injected into `system` every turn—writing to a board passively records conclusions and never auto-triggers workflow steps. A **`cue`** is an explicit peer reminder a member sends after updating its board, waking an idle colleague to read and align on the new notes.
+- **`JaXon` (`ask_jaxon`)**: The built-in quartermaster preset that creates and updates role presets and Stations from plain-language requests.
+
 ---
 
 ## Core Principles: Why JaXon Is Built This Way
@@ -35,7 +44,7 @@ Consider what happens when a **`reviewer`** raises an objection or a task uncove
 3. **A sudden parallel module or heavy lift** → update the station roster to bring in a **temporary `coder` helper** mid-run, then remove the helper cleanly once active turns finish.
 4. **An explainable convention or a newly exposed product ambiguity** → either clarify directly on the board and proceed, or pause and hand the decision to the **human**.
 
-**JaXon** refuses predetermined pipeline topologies and hardwired arrows. Boards carry conclusions without ever auto-triggering steps; you set role boundaries and acceptance criteria up front (`STATION.md`), and the runtime stays focused on **understanding the goal, judging new developments, and adjusting course—which is what real intelligence is for**.
+**JaXon** refuses predetermined pipeline topologies and hardwired arrows: **writing to a Board only records conclusions and status without auto-triggering workflow steps**, while members can explicitly send a peer **`cue`** to wake an idle colleague to check updated board notes, and the lead agent stays focused on **understanding the goal, judging new developments, and adjusting course—which is what real intelligence is for**.
 
 ![Live Station activity graph in the Web Console showing member nodes shaded by activity, one-line session topics, and time-decaying dispatch, report, and cue links](docs/assets/station-activity.png)
 
@@ -146,7 +155,7 @@ Act as the lead agent (master) and use the jaxon-agents MCP server to complete t
 
 [Collaboration & Execution Guidelines]
 1. Ask JaXon to assemble the roles and Station: Call `ask_jaxon` first with the requirement above so the built-in `JaXon` quartermaster can inspect available model connections, create or reuse fitting role presets (configuring each role's instructions, tools, and best-fit model and running readiness checks), and assemble a dedicated Station (defining clear role boundaries and acceptance criteria in `STATION.md` without hardcoding a rigid workflow graph).
-2. Set the master board and delegate: Write the task goal, workspace path, hard boundaries, and current plan onto the Station's `master` board (`board_write`). Delegate with full autonomy—pass goals, boundaries, and board references rather than micromanaging implementation details, dispatch independent tracks in parallel (`session_start` / `session_send`), and wait for active member turns to finish via `session_list(wait_ms)` or `session_read(wait_ms)`.
+2. Set the master board and delegate: Write the task goal, workspace path, hard boundaries, and current plan onto the Station's `master` board (`board_write`). Delegate with full autonomy—pass goals, boundaries, and board references rather than micromanaging implementation details, dispatch independent tracks in parallel (`session_start` / `session_send`), inspect overall status with `session_list`, and wait on a specific member turn via `session_read(after=cursor, wait_ms)`.
 3. Coordinate via boards and adapt live: Track progress through member boards (`board_read`) and session outputs (`session_read`), decide every next move from the new findings that emerge during execution (routing back for fixes, revising plans, or calling `ask_jaxon` mid-run to adjust the Station roster when extra hands are needed), and report back once acceptance criteria are verified.
 ```
 

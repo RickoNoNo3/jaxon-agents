@@ -458,9 +458,9 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:4.9rem; }
 .activity-node.active .activity-emblem::before { animation:activity-glow 3.4s ease-in-out infinite; }
 .activity-identity { flex:1; min-width:0; }
 .activity-name { margin:0; min-width:0; color:var(--role); font-size:.88rem; line-height:1.2; }
-.activity-name > :is(button,span) { display:block; max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:inherit; }
-button.activity-name-chat { min-height:0; padding:0; border:0; border-radius:2px; background:none; color:inherit; font:inherit; }
-.activity-name-chat:is(:hover,:focus-visible) { text-decoration:underline; text-underline-offset:3px; }
+.activity-name > :is(a,span) { display:block; max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:inherit; }
+.activity-name-chat { width:fit-content; text-decoration:underline; text-decoration-color:color-mix(in srgb,currentColor 55%,transparent); text-underline-offset:3px; }
+.activity-name-chat:is(:hover,:focus-visible) { text-decoration-color:currentColor; }
 .activity-count { display:block; margin-top:1px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:#c0cfda; font-size:.65rem; line-height:1.12; font-variant-numeric:tabular-nums; }
 .master .activity-count { white-space:normal; }
 .activity-gear { display:grid; place-items:center; flex:0 0 1.55rem; height:1.55rem; border-radius:6px; color:#aebfcd; }
@@ -469,15 +469,15 @@ button.activity-name-chat { min-height:0; padding:0; border:0; border-radius:2px
 .activity-sessions { max-height:5.6rem; overflow:auto; scrollbar-width:thin; scrollbar-color:#4a6070 transparent; scrollbar-gutter:stable; }
 .activity-session-stack { display:flex; flex-direction:column; gap:.2rem; }
 .activity-session-stack:has(.activity-session,.activity-more:not([hidden])) { padding-top:.35rem; }
-button.activity-session {
+.activity-session {
   display:flex; align-items:center; gap:.3rem; flex:none;
   min-width:0; min-height:1.55rem; padding:.1rem .4rem; overflow:hidden;
-  border:1px solid #304250; border-inline-start:2px solid color-mix(in srgb,var(--role) 55%,#304250); border-radius:6px;
-  background:#172531; color:#e2edf4; font-size:.76rem; font-weight:500; line-height:1.3; text-align:start;
+  border-block-start:1px solid #304250;
+  color:#e2edf4; font-size:.76rem; font-weight:500; line-height:1.3; text-align:start;
 }
-.activity-session.closed { color:#acbcc9; background:#151e27; border-inline-start-color:#465664; }
+.activity-session.closed { color:#acbcc9; }
 .activity-session.activity-fallback:not(:hover,:focus-visible) { color:#bdcbd5; }
-.activity-session:is(:hover,:focus-visible) { color:#fff; border-color:var(--role); background:#203341; filter:none; outline-offset:-2px; }
+.activity-session:is(:hover,:focus-visible) { color:#fff; background:#203341; text-decoration:none; outline-offset:-2px; }
 .activity-more { padding:.14rem .35rem; color:#bdd0de; font-size:.7rem; }
 .cue-badge { display:inline-block; min-width:1.2em; padding:0 .28em; border:1px solid #8565b4; border-radius:5px; color:#ecd7ff; background:#34294c; font-size:.72rem; font-variant-numeric:tabular-nums; text-align:center; }
 .activity-cue-count { flex:none; font-size:.62rem; }
@@ -536,7 +536,7 @@ button.activity-session {
 .jaxon-chat-window [hidden] { display:none !important; }
 .jaxon-chat-window:focus-within { border-color:#56746f; }
 .jaxon-chat-head { display:flex; flex:none; align-items:center; gap:.6rem; padding:.65rem .75rem;
-  background:linear-gradient(110deg,#1b2d37,var(--chat-shell) 65%); border-bottom:1px solid var(--chat-line); cursor:grab; }
+  background:linear-gradient(110deg,#1b2d37,var(--chat-shell) 65%); border-bottom:1px solid var(--chat-line); cursor:grab; user-select:none; }
 .jaxon-chat-head:active { cursor:grabbing; }
 .jaxon-chat-emblem { display:grid; place-items:center; flex:none; width:2rem; height:2rem; border-radius:9px;
   color:#b3e4d6; background:#213d3c; border:1px solid #426864; }

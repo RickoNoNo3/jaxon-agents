@@ -13,13 +13,13 @@ sessions you no longer need. Delegate authority: pass the goal, hard boundaries 
 board references, and leave how to plan, code, test or review to the sub-agent.
 
 Waiting policy
+- session_list returns an immediate snapshot of all sessions; read it whenever you
+  need the collective state.
+- session_read(after=<latest cursor>, wait_ms) waits for one member: it returns on
+  turn end, input, failure or close, so a generous wait costs nothing when work
+  finishes early.
 - After starting or sending, first start other independent sub-agents or do your own
-  parallel work; block with session_read and session_list only when nothing else can
-  proceed.
-- session_read waits on its cursor. session_list waits when narrowed by agent, task_id
-  or session_ids and returns immediately otherwise; wait_any:true waits for any busy
-  match. Both return on turn end, input or failure, so a generous wait costs nothing
-  when work finishes early.
+  parallel work; block only when nothing else can proceed.
 - wait_ms is unlimited: try 60-120 s for research/coding and 20-40 s for a short
   follow-up. After a timeout, roughly double during early/mid-stage work and shorten
   to 20-30 s for final checks, a report or a closing summary.
@@ -59,8 +59,8 @@ Stations
   to replace stale seat context (seat=renew). Members use cue to remind peers to read
   boards; it wakes an idle peer, and a cue chain stops waking after 5 hops. Write
   conclusions on boards first.
-- While several members are busy, wait with session_list(agent=..., wait_ms), or
-  wait_any:true for any busy member, sized by the member expected to finish first.
+- While several members are busy, wait on the member expected to finish first with
+  session_read(after=<its cursor>, wait_ms).
 - A result carrying station_pending means a roster change is queued. It applies by
   itself once no member turn is in flight and every leaving member's session is closed.
   Stop dispatching new turns, let busy turns finish, answer or close the blocked_by

@@ -196,7 +196,7 @@ export class StationActivityGraph {
     const latestSignals = new Map<string, number>();
     for (const row of interactions) latestSignals.set(row.session_id, Math.max(latestSignals.get(row.session_id) ?? 0, time(row.at)));
     for (const row of cues) {
-      if (row.skipped || row.to.target === 'master' || row.from.agent === 'master') continue;
+      if (row.delivery === 'undelivered' || row.to.target === 'master' || row.from.agent === 'master') continue;
       latestSignals.set(row.from.session_id, Math.max(latestSignals.get(row.from.session_id) ?? 0, time(row.at)));
       if (row.to.session_id) latestSignals.set(row.to.session_id, Math.max(latestSignals.get(row.to.session_id) ?? 0, time(row.at)));
     }
@@ -264,7 +264,7 @@ export class StationActivityGraph {
         { op: row.op, session_id: row.session_id, turn_id: row.turn_id ?? null });
     }
     for (const row of cues) {
-      if (row.skipped || row.to.target === 'master' || row.from.agent === 'master') continue;
+      if (row.delivery === 'undelivered' || row.to.target === 'master' || row.from.agent === 'master') continue;
       const to = (row.to.session_id && sessionAgents.get(row.to.session_id)) || row.to.target;
       addEdge(row.from.agent, to, 'cue', time(row.at), { cue_id: row.cue_id, from_session: row.from.session_id,
         to_session: row.to.session_id, delivery: row.delivery ?? 'pending', wake: row.wake ?? null,

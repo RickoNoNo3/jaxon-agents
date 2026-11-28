@@ -253,7 +253,11 @@ export async function main() {
           const result = header.identity === "agent" && request.op === "upgrade" ? await updater!.command(request.params, header.offer?.node)
             : header.identity === "member" ? await ops.executeMember(header, request.op, request.params ?? {})
             : await ops.execute("agent", request.op, request.params ?? {}, header.identity === "jaxon" ? "jaxon" : "master");
-          if (!socket.destroyed) socket.write(JSON.stringify({ id, result }) + "\n");
+          // The human CLI guide needs one bit, not the connection list or a new public tool.
+          const guide = (request.params as { include_connections_configured?: boolean } | null | undefined)?.include_connections_configured === true;
+          const payload = header.identity === "agent" && request.op === "service_status" && guide
+            ? { ...result, connections_configured: ops.connections.list().length > 0 } : result;
+          if (!socket.destroyed) socket.write(JSON.stringify({ id, result: payload }) + "\n");
           if (header.identity === "agent" && request.op !== "upgrade") updater?.offer(header.offer);
         } catch (error) {
           if (!socket.destroyed) socket.write(JSON.stringify({ id, error: errorData(error) }) + "\n");

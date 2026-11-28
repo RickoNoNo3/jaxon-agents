@@ -218,13 +218,12 @@ async function maybeOpenConsole(info: ConsoleInfo, args: string[]) {
 }
 
 async function runConsole(args: string[]) {
-  const result = await callDaemon("agent", "service_status", {});
+  const json = args.includes("--json");
+  const result = await callDaemon("agent", "service_status", json ? {} : { include_connections_configured: true });
   if (typeof result?.console_url !== "string") throw new Error("service_status did not return a console URL");
   const info = consoleInfoFrom(result);
-  if (args.includes("--json")) { process.stdout.write(JSON.stringify(info, null, 2) + "\n"); return; }
-  let connectionsConfigured = true;
-  try { connectionsConfigured = Boolean((await callDaemon("agent", "connection_list", {}))?.connections?.length); } catch {}
-  printConsoleGuide(info, connectionsConfigured);
+  if (json) { process.stdout.write(JSON.stringify(info, null, 2) + "\n"); return; }
+  printConsoleGuide(info, result.connections_configured !== false);
   await maybeOpenConsole(info, args);
 }
 

@@ -32,7 +32,11 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
       try {
         const result = JSON.parse(buffer.slice(0, index));
         if (result.id !== id) throw new Error('INVALID_CONTROL_RESPONSE');
-        if (result.error) throw new Error(`${result.error.code}: ${result.error.message}`);
+        if (result.error) {
+          const { code, message, skipped } = result.error;
+          if (code === 'CUE_NOT_DELIVERED' && Array.isArray(skipped)) throw new Error(`${message}\nSkipped targets: ${JSON.stringify(skipped)}`);
+          throw new Error(`${code}: ${message}`);
+        }
         close();
         resolve(result.result as T);
       } catch (e) { failed(e); }
@@ -100,7 +104,7 @@ export default function stationMember(pi: ExtensionAPI) {
     parameters: Type.Object({ content: Type.String(), expected_version: Type.Optional(Type.Integer({ minimum: 0 })) }, { additionalProperties: false }),
     async execute(_id, params, signal) { return toolResult(await operation('board_write', params, signal)); },
   });
-  pi.registerTool({ name: 'cue', label: 'Cue Station colleagues', description: 'Remind 1-8 roles or member sessions to check boards. No text is preferred. Write conclusions and pointers on your board first, then cue; message is only an optional one-line reason (at most 100 Unicode characters). Cue wakes an idle colleague to align on the board and opens a fresh session when the role has none; it does not dispatch work or interrupt a busy turn. The master is not a cue target; write on the board instead.',
+  pi.registerTool({ name: 'cue', label: 'Cue Station colleagues', description: 'Remind 1-8 roles or member sessions to check boards. No text is preferred. Write conclusions and pointers on your board first, then cue; message is only an optional one-line reason (at most 100 Unicode characters). A role cue is sent to its existing member sessions. It can wake idle recipients; busy recipients read it on a later turn. If the role has no session, write on your board so the master can open one. The master is not a cue target; write on the board instead.',
     parameters: Type.Object({ to: Type.Array(Type.String(), { minItems: 1, maxItems: 8, uniqueItems: true }), message: Type.Optional(Type.String()) }, { additionalProperties: false }),
     async execute(_id, params, signal) { return toolResult(await operation('cue', params, signal)); },
   });

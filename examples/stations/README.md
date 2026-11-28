@@ -53,7 +53,7 @@
 - 最后由 **`reviewer`** 在两路均收尾后做汇合交叉评审，专门核验跨模块接口对接与边界条件。
 
 ### ② 为什么用 JaXon 能良好实现？
-- **非阻塞连派 + 站级等待（`session_list(station, wait_ms)`）**：在 JaXon 中，`session_start` 与 `session_send` 都是非阻塞立即返回的。主控可以在同一轮内连续派出 `coder` 和 `coder-alt`，随后调用一次 `session_list(station="parallel-coders", wait_ms=120000)` 阻塞等待最先完成的一方返回，实现真正的双路并发调度。
+- **非阻塞连派 + 快照与定向等待分离**：在 JaXon 中，`session_start` 与 `session_send` 都是非阻塞立即返回的。主控可以在同一轮内连续派出 `coder` 和 `coder-alt`，随后通过 `session_list(station="parallel-coders")` 立即获取全体成员状态快照，并对预计先完成的一方调用 `session_read(session_id, after=cursor, wait_ms=120000)` 等待，实现真正的双路并发调度。
 - **同伴看板互读与契约对齐**：`coder` 与 `coder-alt` 在各自看板上实时公布已实现的导出符号与类型检查状态，双方可随时通过 `board_read` 查看对方看板；`reviewer` 开工前读取两块编码看板即可精准定位两侧改动范围。
 - **跨模块签名冲突的受控回环**：若其中一路在编码中途发现公共接口缺少必要字段，只需在自己看板写明阻塞并停手；主控等另一路当前轮次自然收尾后，派 `planner` 统一修订公共契约，再通过 `session_send` 通知两路会话同步适配，全程秩序井然。
 
@@ -65,7 +65,7 @@
 ### ④ 具体怎么设计、有什么值得注意？
 - **`master` 看板必须写清文件级边界**：主控定稿时，必须在 `master` 看板明确列出模块 A（交 `coder`）与模块 B（交 `coder-alt`）各自允许创建和修改的具体目录或文件清单，杜绝模糊地带。
 - **公共类型文件先行落盘**：跨模块共用的 `types.ts` 或接口定义文件，应由 `planner`（或主控指定的唯一一方）在并发编码开始前先行落盘固定，避免两路同时写入同一文件。若两路都需要独立跑完整构建测试，可结合 `git worktree` 为两路会话分配各自独立的 `workspace` 目录。
-- **严禁派出第一路后立刻单会话阻塞等待**：主控切忌在 `session_start(agent="coder")` 后立刻调 `session_read(session_id=coder)` 死等——那会把并行退化成串行；务必先连派两路，再用 `session_list(station="parallel-coders", wait_ms=...)` 统一回收。
+- **连派两路后再进入等待**：主控在 `session_start(agent="coder")` 后紧接着派出 `coder-alt`，两路并发启动后再用 `session_list` 查看全体快照并用 `session_read(after=cursor, wait_ms)` 依次回收成果。
 
 ---
 

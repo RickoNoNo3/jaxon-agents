@@ -33,6 +33,7 @@ export const CHAT_JS = String.raw`
   };
   var wins = Object.create(null);
   var mru = [];
+  var lastUsed = 0;
   var root = null;
   var channel = null;
   try { channel = new BroadcastChannel("jaxon-chat"); } catch (e) { channel = null; }
@@ -103,11 +104,15 @@ export const CHAT_JS = String.raw`
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name, params: params }) })
       .then(function (response) { return response.json().catch(function () { return {}; }); });
   }
-  function touch(id) {
+  function touch(id, restoring) {
     if (mru[mru.length - 1] === id) return;
     mru = mru.filter(function (x) { return x !== id; });
     mru.push(id);
     mru.forEach(function (key, index) { wins[key].el.style.zIndex = String(index + 1); });
+    if (!restoring) {
+      lastUsed = Math.max(Date.now(), lastUsed + 1);
+      saveState(id, { usedAt: lastUsed });
+    }
   }
   function errorLine(code) { return MESSAGES[code] || "The request failed."; }
   function openIds() { return Object.keys(wins); }
@@ -274,23 +279,38 @@ export const CHAT_JS = String.raw`
     el.style.top = Math.max(0, Math.min(viewport.clientHeight - el.offsetHeight, y)) + "px";
   }
 
+  function saveFrame(rec, includeSize) {
+    if (rec.el.classList.contains("drawer")) return;
+    var patch = { x: parseFloat(rec.el.style.left), y: parseFloat(rec.el.style.top) };
+    if (!Number.isFinite(patch.x) || !Number.isFinite(patch.y)) return;
+    if (includeSize && !rec.minimized) { patch.w = rec.el.offsetWidth; patch.h = rec.el.offsetHeight; }
+    saveState(rec.id, patch);
+  }
+
   function enableDrag(rec, head) {
+    var drag;
     head.addEventListener("pointerdown", function (event) {
-      if (event.button !== 0 || isMobile() || event.target.closest("button,a")) return;
+      if (drag || event.button !== 0 || isMobile() || event.target.closest("button,a")) return;
       var rect = rec.el.getBoundingClientRect();
-      var startX = event.clientX, startY = event.clientY, originX = rect.left, originY = rect.top;
       try { head.setPointerCapture(event.pointerId); } catch (e) { return; }
-      var move = function (ev) {
-        moveWindow(rec.el, originX + ev.clientX - startX, originY + ev.clientY - startY);
-      };
-      var up = function () {
-        head.removeEventListener("pointermove", move);
-        head.removeEventListener("lostpointercapture", up);
-        saveState(rec.id, { x: parseFloat(rec.el.style.left) || 0, y: parseFloat(rec.el.style.top) || 0 });
-      };
-      head.addEventListener("pointermove", move);
-      head.addEventListener("lostpointercapture", up);
+      drag = { id: event.pointerId, dx: event.clientX - rect.left, dy: event.clientY - rect.top };
     });
+    head.addEventListener("pointermove", function (event) {
+      if (drag && drag.id === event.pointerId) moveWindow(rec.el, event.clientX - drag.dx, event.clientY - drag.dy);
+    });
+    var stopDrag = function (event) {
+      if (!drag || drag.id !== event.pointerId) return;
+      drag = undefined;
+      saveFrame(rec, false);
+    };
+    head.addEventListener("pointerup", stopDrag);
+    head.addEventListener("pointercancel", stopDrag);
+    head.addEventListener("lostpointercapture", stopDrag);
+  }
+
+  function sizeDraft(input) {
+    input.style.height = "auto";
+    if (input.value && input.offsetHeight) input.style.height = Math.min(input.scrollHeight, 132) + "px";
   }
 
   function create(id, opts) {
@@ -332,14 +352,13 @@ export const CHAT_JS = String.raw`
 
     el.style.width = geom.w + "px";
     el.style.height = geom.h + "px";
-    var rec = { id: id, el: el, minimize: minimize, history: history, empty: empty, older: older, scroll: scroll, queueEl: queueEl, error: error,
+    var rec = { id: id, el: el, agent: agentName, seat: seat, minimize: minimize, history: history, empty: empty, older: older, scroll: scroll, queueEl: queueEl, error: error,
       input: input, send: sendBtn, stop: stop, badge: badge, note: note, cursor: null, before: null, status: "unknown",
       turnId: null, busy: false, closed: false, queued: 0, queuePosition: 0, minimized: false, open: true, loading: false,
       loadingOlder: false, sending: false, lastPoll: 0 };
 
     input.addEventListener("input", function () {
-      input.style.height = "auto";
-      input.style.height = Math.min(input.scrollHeight, 132) + "px";
+      sizeDraft(input);
       saveState(id, { draft: input.value });
     });
     input.addEventListener("keydown", function (event) {
@@ -355,20 +374,25 @@ export const CHAT_JS = String.raw`
     el.addEventListener("wheel", containWheel, { passive: false });
     enableDrag(rec, head);
 
-    if (state.draft) { input.value = state.draft; input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 132) + "px"; }
+    if (typeof state.draft === "string") input.value = state.draft;
     paintMinimized(rec, opts.restore && state.minimized === true);
     ensureRoot().appendChild(el);
+    sizeDraft(input);
     if (!isMobile()) {
-      moveWindow(el, typeof state.x === "number" ? state.x : document.documentElement.clientWidth - el.offsetWidth - 28 - (index % 4) * 26,
-        typeof state.y === "number" ? state.y : 68 + (index % 4) * 24);
-    }
-    if (window.ResizeObserver && !isMobile()) {
-      rec.resizeObserver = new ResizeObserver(function () {
-        if (rec.minimized) return;
-        saveGeom(el.offsetWidth, el.offsetHeight);
-        saveState(id, { w: el.offsetWidth, h: el.offsetHeight });
-      });
-      rec.resizeObserver.observe(el);
+      moveWindow(el, Number.isFinite(state.x) ? state.x : document.documentElement.clientWidth - el.offsetWidth - 28 - (index % 4) * 26,
+        Number.isFinite(state.y) ? state.y : 68 + (index % 4) * 24);
+      saveFrame(rec, true);
+      if (window.ResizeObserver) {
+        var lastWidth = el.offsetWidth, lastHeight = rec.minimized ? geom.h : el.offsetHeight;
+        rec.resizeObserver = new ResizeObserver(function () {
+          if (rec.minimized || (el.offsetWidth === lastWidth && el.offsetHeight === lastHeight)) return;
+          lastWidth = el.offsetWidth; lastHeight = el.offsetHeight;
+          moveWindow(el, parseFloat(el.style.left), parseFloat(el.style.top));
+          saveGeom(lastWidth, lastHeight);
+          saveFrame(rec, true);
+        });
+        rec.resizeObserver.observe(el);
+      }
     }
     updateControls(rec);
     return rec;
@@ -384,10 +408,16 @@ export const CHAT_JS = String.raw`
   }
 
   function setMinimized(rec, value) {
+    if (!value && rec.minimized && !rec.el.classList.contains("drawer") && openCount() >= MAX_WINDOWS) minimizeOldestExcept(rec.id);
+    if (value) saveFrame(rec, true);
     paintMinimized(rec, value);
     saveState(rec.id, { minimized: value });
     if (!value) {
-      if (!isMobile()) moveWindow(rec.el, rec.el.offsetLeft, rec.el.offsetTop);
+      if (!rec.el.classList.contains("drawer")) {
+        moveWindow(rec.el, parseFloat(rec.el.style.left), parseFloat(rec.el.style.top));
+        saveFrame(rec, true);
+      }
+      sizeDraft(rec.input);
       touch(rec.id); rec.lastPoll = Date.now(); refresh(rec, false);
     }
   }
@@ -403,17 +433,21 @@ export const CHAT_JS = String.raw`
     return false;
   }
 
+  function removeWindow(rec) {
+    rec.open = false;
+    if (rec.resizeObserver) rec.resizeObserver.disconnect();
+    rec.el.remove();
+    delete wins[rec.id];
+    mru = mru.filter(function (x) { return x !== rec.id; });
+  }
+
   function closeWindow(id) {
     var rec = wins[id];
     if (!rec) return;
-    rec.open = false;
-    if (rec.resizeObserver) rec.resizeObserver.disconnect();
     var restoreFocus = rec.trigger && rec.trigger.isConnected && rec.trigger.getAttribute("data-jaxon-chat") === id &&
       rec.el.contains(document.activeElement);
-    rec.el.remove();
+    removeWindow(rec);
     if (restoreFocus) rec.trigger.focus({ preventScroll: true });
-    delete wins[id];
-    mru = mru.filter(function (x) { return x !== id; });
     saveState(id, { open: false });
   }
 
@@ -433,12 +467,14 @@ export const CHAT_JS = String.raw`
     }
     if (!id) return null;
     if (isMobile()) { openIds().forEach(function (other) { closeWindow(other); }); }
-    else while (openCount() >= MAX_WINDOWS && minimizeOldestExcept(id)) {}
+    else if (!(opts.restore && readState(id).minimized)) {
+      while (openCount() >= MAX_WINDOWS && minimizeOldestExcept(id)) {}
+    }
     var rec = create(id, opts);
     rec.trigger = opts.trigger;
     wins[id] = rec;
-    touch(id);
-    saveState(id, { open: true, agent: opts.agent || opts.title || readState(id).agent || "", seat: opts.seat, minimized: rec.minimized });
+    touch(id, opts.restore);
+    saveState(id, { open: true, agent: rec.agent, seat: rec.seat, minimized: rec.minimized });
     refresh(rec, true);
     if (!opts.restore) focusWindow(rec);
     return rec;
@@ -448,7 +484,8 @@ export const CHAT_JS = String.raw`
 
   document.addEventListener("click", function (event) {
     var target = event.target && event.target.closest ? event.target.closest("[data-jaxon-chat]") : null;
-    if (!target) return;
+    if (!target || event.defaultPrevented) return;
+    if (target.matches("a[href]") && (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return;
     event.preventDefault();
     open(target.getAttribute("data-jaxon-chat"), {
       agent: target.getAttribute("data-jaxon-chat-agent") || target.getAttribute("data-jaxon-chat-title") || "",
@@ -464,19 +501,31 @@ export const CHAT_JS = String.raw`
 
   window.setInterval(function () { for (var id in wins) poll(wins[id]); }, 1000);
   document.addEventListener("visibilitychange", function () { if (!document.hidden) for (var id in wins) poll(wins[id]); });
+  // Capture the live frame even if navigation beats the last resize or drag callback.
+  window.addEventListener("pagehide", function () { openIds().forEach(function (id) { saveFrame(wins[id], true); }); });
 
   window.JaxonChat = { open: open, closeAll: closeAll, close: closeWindow };
 
-  try {
-    var openStates = [];
-    for (var i = 0; i < sessionStorage.length; i++) {
-      var key = sessionStorage.key(i);
-      if (key && key.indexOf(PREFIX) === 0) {
-        var stored = readState(key.slice(PREFIX.length));
-        if (stored.open) openStates.push(key.slice(PREFIX.length));
+  function restoreWindows() {
+    try {
+      var openStates = [];
+      for (var i = 0; i < sessionStorage.length; i++) {
+        var key = sessionStorage.key(i);
+        if (key && key.indexOf(PREFIX) === 0) {
+          var id = key.slice(PREFIX.length), state = readState(id);
+          if (state.open) openStates.push({ id: id, state: state });
+        }
       }
-    }
-    openStates.forEach(function (id) { var stored = readState(id); open(id, { agent: stored.agent, seat: stored.seat, restore: true }); });
-  } catch (e) {}
+      openIds().forEach(function (id) { removeWindow(wins[id]); });
+      openStates.sort(function (a, b) { return (a.state.usedAt || 0) - (b.state.usedAt || 0); });
+      openStates.forEach(function (entry) {
+        lastUsed = Math.max(lastUsed, entry.state.usedAt || 0);
+        open(entry.id, { agent: entry.state.agent, seat: entry.state.seat, restore: true });
+      });
+    } catch (e) {}
+  }
+
+  window.addEventListener("pageshow", function (event) { if (event.persisted) restoreWindows(); });
+  restoreWindows();
 })();
 `;

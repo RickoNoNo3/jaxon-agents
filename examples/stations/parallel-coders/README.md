@@ -16,7 +16,7 @@
 
 ## ② 为什么用 JaXon 能良好实现？
 
-- **非阻塞并发派单 + 站级等待（`session_list(station, wait_ms)`）**：JaXon 的 `session_start` 与 `session_send` 均为非阻塞调用。主控发出 `coder`（模块 A）后无需等待，可立即发出 `coder-alt`（模块 B），随后调用 `session_list(station="parallel-coders", wait_ms=120000)` 阻塞监听整座 Station 中最先完成的一方，真正跑满双路并发。
+- **非阻塞并发派单 + 快照与定向等待分离**：JaXon 的 `session_start` 与 `session_send` 均为非阻塞调用。主控发出 `coder`（模块 A）后无需等待，可立即发出 `coder-alt`（模块 B），随后通过 `session_list(station="parallel-coders")` 立即读取全体成员状态快照，并对预计先完成的会话调用 `session_read(session_id, after=cursor, wait_ms=120000)` 等待，真正跑满双路并发。
 - **跨成员看板互读与状态同步**：`coder` 与 `coder-alt` 在各自看板记录已实现的导出符号、改动文件列表与 `tsc --noEmit` 结果，必要时可通过 `board_read` 查看对方看板核对对接状态；`reviewer` 在汇合阶段读取两块看板即可完整掌握双路实现全貌。
 - **公共契约变更时的受控回环**：若任一路编码发现公共接口不足以支撑实现，按规则立即写看板停手；主控等另一路当前轮次自然收尾后，派 `planner` 统一修订公共类型并在 `master` 看板更新定稿，再通过 `session_send` 让两路原会话同步适配。
 
@@ -36,5 +36,5 @@
 ## ④ 具体怎么设计、有什么值得注意？
 
 1. **正交边界必须精确到文件路径或目录**：`master` 在 `master` 看板定稿时，必须明确写出模块 A 与模块 B 各自允许修改的目录或文件集合（例如模块 A 仅限 `src/store/**`，模块 B 仅限 `src/transport/**`），绝不能只写含糊的功能描述。
-2. **连派两路后再统一等待**：主控在调用 `session_start(agent="coder")` 后**严禁立即调用 `session_read` 阻塞等待**（否则第二路根本没有启动，并行会退化为串行）；必须紧接着启动 `coder-alt`，再用 `session_list(station="parallel-coders", wait_ms=...)` 等待。
+2. **连派两路后再进入等待**：主控在调用 `session_start(agent="coder")` 后先紧接着启动 `coder-alt`，待两路均已在后台并行运行后，再用 `session_list` 查看全体状态快照并对目标会话调用 `session_read(after=cursor, wait_ms)` 依次回收结果。
 3. **共享类型先行落盘或使用独立 `git worktree`**：跨模块共享的 `types.ts` 应在并发编码前由 `planner` 先行固定；若两路编码在推进过程中都需要独立执行全量构建验证，主控可为两路会话分别指定不同的 `git worktree` 路径作为 `workspace`，待两路完成后再合并交 `reviewer` 汇合审查。

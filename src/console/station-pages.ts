@@ -221,12 +221,23 @@ function revisionsContent(station: StationDetails, pages: PageQuery) {
     <td class="row-action-cell"><div class="row-actions">${r === station.revision ? "—" : `${form("station_update", 'data-confirm="Publish a rollback as a new revision?"')}${target}${field("from_revision", r)}<button class="secondary" type="submit">Roll back</button></form>`}</div></td></tr>`).join("")}</tbody></table></div>` : empty("No revision history."), "station-revisions")}</section>`;
 }
 
+function cueSkipLabel(reason: string) {
+  switch (reason) {
+    case "no_session": return "role has no session";
+    case "not_found":
+    case "session_closed": return "session not found";
+    case "not_in_roster": return "role outside roster";
+    default: return reason;
+  }
+}
+
 function cueLogRow(cue: CueLog) {
-  const to = cue.to.session_id ? `<a href="${sessionUrl(cue.to.session_id)}">${esc(cue.to.target)}</a> <small><code>${esc(cue.to.session_id)}</code></small>` : esc(cue.to.target);
-  const outcome = cue.woken_turn_id && cue.to.session_id
-    ? `<a href="${sessionUrl(cue.to.session_id)}?turn=${encodeURIComponent(cue.woken_turn_id)}">${cue.delivery === "spawned" ? "Spawned" : "Woken"} · ${esc(cue.woken_turn_id)}</a>`
-    : cue.delivery === "spawned" ? `Spawned${cue.to.session_id ? ` · ${esc(cue.to.session_id)}` : ""}`
-    : cue.skipped ? `Skipped · ${esc(cue.skipped)}` : cue.delivered_at ? "Delivered on a turn" : cue.wake ? `Pending · ${esc(cueWakeLabels[cue.wake])}` : "Pending";
+  const undelivered = cue.delivery === "undelivered";
+  const to = undelivered ? esc(cue.to.target) : `<a href="${sessionUrl(cue.to.session_id)}">${esc(cue.to.target)}</a> <small><code>${esc(cue.to.session_id)}</code></small>`;
+  const outcome = undelivered
+    ? `Undelivered (${esc(cueSkipLabel(cue.reason))})`
+    : cue.woken_turn_id ? `<a href="${sessionUrl(cue.to.session_id)}?turn=${encodeURIComponent(cue.woken_turn_id)}">Woken · ${esc(cue.woken_turn_id)}</a>`
+    : cue.delivered_at ? "Delivered on a turn" : cue.wake ? `Pending · ${esc(cueWakeLabels[cue.wake])}` : "Pending";
   return `<tr><td>${esc(formatTime(cue.at))}</td><td>${esc(cue.from.agent)} <small><code>${esc(cue.from.session_id)}</code></small> → ${to}</td>
     <td><a href="?view=boards#${esc(encodeURIComponent(`board-${cue.board.owner}`))}">${esc(cue.board.owner)} · v${esc(cue.board.version)}</a></td>
     <td>${esc(cue.message ?? "—")}</td><td>${outcome}<small>Hop ${esc(cue.hop ?? 0)}</small></td></tr>`;
