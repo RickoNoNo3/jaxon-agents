@@ -60,6 +60,8 @@ export class StationActivity {
   private delivery = new Map<string, Delivery>();
   private snapshots = new Map<string, Active>();
   private admissions = new Set<MemberSession>();
+  /** Optional advisory hook: a session's continuity advice, used in STATION_SESSION_LIMIT. */
+  advise?: (sessionId: string) => string | undefined;
   private store: StationStore;
   private metadata: () => MemberSession[];
   readonly root: string;
@@ -91,16 +93,23 @@ export class StationActivity {
     return members;
   }
 
-  admitStart(ref: StationRef, agent: string, session_id: string, options: { reportPending: boolean }) {
+  admitStart(ref: StationRef, agent: string, session_id: string, options: { reportPending: boolean; exclude?: readonly string[] }) {
     const pending = this.pending(ref);
     const agents = this.roster(ref).filter((a) => !pending?.leave.includes(a));
     if (!agents.includes(agent)) fail('AGENT_NOT_IN_STATION', agent, { station_id: ref.station_id, agent, agents,
       ...(options.reportPending && pending && (pending.join.includes(agent) || pending.leave.includes(agent)) ? { station_pending: pending } : {}) });
-    const existing = this.inUse(ref.station_id).filter((m) => m.agent === agent);
+    const excluded = new Set(options.exclude ?? []);
+    const existing = this.inUse(ref.station_id).filter((m) => m.agent === agent && !excluded.has(m.session_id));
     const limit = maxSessionsPerRole();
-    if (existing.length >= limit) fail('STATION_SESSION_LIMIT', `${agent} already has ${existing.length} open sessions`, {
-      limit, sessions: existing.map((m) => ({ session_id: m.session_id, status: m.status })),
-    });
+    if (existing.length >= limit) {
+      const advice = existing.map((m) => ({ session_id: m.session_id, status: m.status, ...(this.advise ? { advice: this.advise(m.session_id) } : {}) }));
+      const close_candidates = existing
+        .filter((m) => ['idle', 'dormant', 'failed'].includes(m.status) && this.advise?.(m.session_id) === 'replace')
+        .map((m) => m.session_id);
+      fail('STATION_SESSION_LIMIT', `${agent} already has ${existing.length} open sessions`, {
+        limit, sessions: advice, close_candidates,
+      });
+    }
     const admission: MemberSession = { session_id, agent, status: 'pending', station: ref };
     this.admissions.add(admission);
     this.onChange?.(ref.station_id);

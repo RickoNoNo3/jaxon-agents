@@ -23,6 +23,12 @@ import { PiTerminalHost } from "../pi-host/interactive-client.ts";
 import { readFromByteOffset, truncatePartialTail } from "../pi-host/event-tailer.ts";
 import { branch, cueOriginEntries, findPersistedUser, readEntries, type Content } from "../pi-host/history-reader.ts";
 import { sumUsage } from "./usage-ledger.ts";
+import {
+  CONTINUITY_DEFAULTS, continuityLedger, evaluateContinuity, readContinuityConfig,
+  recordVersion, versionCounts, boardObject, fileObject, sessionObject, urlObject,
+  type ContinuityFacts, type ContinuityLoad, type ContinuitySignal,
+} from "./continuity.ts";
+import { defaultSessionSwitch, isSessionSwitch, type SessionSwitch } from "../agents/session-switch.ts";
 import { AssistantUsageLog, type UsageBounds, type UsageRecord, type UsageSession } from "./dashboard-usage.ts";
 import {
   readSourceLayer,
@@ -143,6 +149,89 @@ function limitThinking(history: { id: unknown; content?: unknown }[]) {
     total -= bytes;
   }
 }
+/**
+ * Continuity statistics that need the session file: the last request's input tokens, the compaction
+ * count and the tokens after the last compaction. Cached by file identity so a session_list over
+ * many sessions does not re-read every history.
+ */
+interface ContinuityStats {
+  lastTokens?: number;
+  compactions: number;
+  postCompactionTokens?: number;
+  estimatedTokens?: number;
+}
+const continuityStatsCache = new Map<string, { identity: string; stats: ContinuityStats }>();
+
+function continuityStats(file: string): ContinuityStats {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat) return { compactions: 0 };
+  const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  const cached = continuityStatsCache.get(file);
+  if (cached?.identity === identity) return cached.stats;
+  const entries = readEntries(file);
+  const stats: ContinuityStats = { compactions: 0 };
+  let chars = 0;
+  let lastCompactionAt = -1;
+  let post: number | undefined;
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]!;
+    if (entry.type === "compaction") { stats.compactions++; lastCompactionAt = index; post = undefined; continue; }
+    const message = entry.message;
+    if (!message) continue;
+    if (typeof message.content === "string") chars += message.content.length;
+    else if (Array.isArray(message.content))
+      for (const part of message.content) if (typeof part?.text === "string") chars += part.text.length;
+    if (message.role === "assistant" && message.usage && typeof message.usage === "object") {
+      const usage = message.usage;
+      const input = Number(usage.input ?? 0) + Number(usage.cacheRead ?? usage.cache_read ?? 0) + Number(usage.cacheWrite ?? usage.cache_write ?? 0);
+      if (Number.isFinite(input) && input > 0) {
+        stats.lastTokens = input;
+        if (index > lastCompactionAt) post = input;
+      }
+    }
+  }
+  if (stats.lastTokens === undefined && chars > 0) stats.estimatedTokens = Math.ceil(chars / 3.2);
+  stats.postCompactionTokens = post;
+  continuityStatsCache.set(file, { identity, stats });
+  return stats;
+}
+
+/** The model's context window: the snapshot's own models.json first, then the builtin catalogue. */
+const windowCache = new Map<string, number | null>();
+async function modelContextWindow(provider: string, model: string, snapshotDir: string): Promise<number | null> {
+  const modelsFile = path.join(snapshotDir, "models.json");
+  let identity = "";
+  try { const stat = fs.statSync(modelsFile); identity = `${stat.size}:${stat.mtimeMs}`; } catch { /* no models.json */ }
+  const key = `${provider}/${model}|${identity}`;
+  if (windowCache.has(key)) return windowCache.get(key)!;
+  let window: number | null = null;
+  try {
+    const models = readJson(modelsFile);
+    const entry = models?.providers?.[provider];
+    const declared = Array.isArray(entry?.models) ? entry.models.find((item: any) => item?.id === model) : undefined;
+    const override = entry?.modelOverrides?.[model];
+    for (const value of [declared?.contextWindow, override?.contextWindow, entry?.contextWindow])
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) { window = value; break; }
+  } catch { /* fall through to the builtin catalogue */ }
+  if (window === null) {
+    try {
+      const { builtinProviders } = await import("@earendil-works/pi-ai/providers/all");
+      const builtin = builtinProviders().find((item: any) => item.id === provider);
+      const models = await builtin?.getModels?.();
+      const found = Array.isArray(models) ? models.find((item: any) => item?.id === model) : undefined;
+      if (typeof found?.contextWindow === "number" && found.contextWindow > 0) window = found.contextWindow;
+    } catch { /* unknown window */ }
+  }
+  windowCache.set(key, window);
+  return window;
+}
+
+/** The work set without `master` and the session's own role board (§22.9.4). */
+function filterWork(work: Record<string, string[]>, agent: string): Record<string, string[]> {
+  const excluded = new Set([boardObject("master"), boardObject(agent)]);
+  return Object.fromEntries(Object.entries(work).filter(([object]) => !excluded.has(object)));
+}
+
 const missingFile = (error: unknown) =>
   ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException)?.code ?? "");
 const within = (root: string, file: string) => {
@@ -413,17 +502,18 @@ export class SessionSupervisor {
     return this.buildContent(p.prompt, p.attachments, p.workspace);
   }
 
-  async startSession(p: any, rec: Rec, membership?: MemberStart) {
+  async startSession(p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean } = {}) {
     const content = this.prepareStart(p);
     const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership);
-    const turnId = await s.run(() => this.deliver(s, content, undefined, rec, "session_start", p, membership?.started, membership?.validate));
+    const turnId = await s.run(() => this.deliver(s, content, undefined, rec, "session_start", p, membership?.started, membership?.validate,
+      undefined, { master: options.master, follows: false }));
     return { session_id: s.meta.session_id, turn_id: turnId, task_id: s.meta.task_id, workspace: s.meta.workspace,
       preset_revision: s.meta.preset_revision, status: s.meta.status, leaf_id: s.meta.leaf_id,
       ...(s.meta.station ? { station: stationRef(s.meta.station), same_role_sessions: this.sameRoleSessions(s) } : {}) };
   }
 
   /** Fork a byte-exact settled history prefix into an equal, independent session (§23.4). */
-  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart) {
+  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean } = {}) {
     const source = this.get(sourceId);
     if (source.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const sourceFile = source.file("session.jsonl");
@@ -494,7 +584,7 @@ export class SessionSupervisor {
       if (p.prompt !== undefined) {
         const content = this.buildContent(p.prompt, [], workspace);
         turnId = await s.run(() => this.deliver(s!, content, undefined, () => {}, "session_duplicate", p,
-          membership?.started, membership?.validate));
+          membership?.started, membership?.validate, undefined, { master: options?.master, follows: false }));
       }
       const history = { entries: fork.entries, ...(fork.tokensEst !== undefined ? { tokens_est: fork.tokensEst } : {}) };
       const result = { session_id: id, duplicated_from: { session_id: sourceId, leaf: fork.leaf },
@@ -527,7 +617,8 @@ export class SessionSupervisor {
     return [...this.sessions.values()]
       .filter((other) => other !== s && other.meta.status !== "closed" && other.meta.agent === s.meta.agent && other.meta.station?.station_id === ref.station_id)
       .sort((a, b) => (a.meta.created_at ?? 0) - (b.meta.created_at ?? 0))
-      .map((other) => ({ session_id: other.meta.session_id, status: this.effectiveStatus(other.meta), last_activity_at: other.meta.updated_at ?? null }));
+      .map((other) => ({ session_id: other.meta.session_id, status: this.effectiveStatus(other.meta), last_activity_at: other.meta.updated_at ?? null,
+        advice: this.adviceOf(other).advice }));
   }
 
   async askJaXon(p: any, rec: Rec) {
@@ -544,7 +635,7 @@ export class SessionSupervisor {
     return { session_id: s.meta.session_id, turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id };
   }
 
-  async sendToSession(p: any, rec: Rec, started?: () => void) {
+  async sendToSession(p: any, rec: Rec, started?: () => void, options: { master?: boolean } = {}) {
     const s = this.get(p.session_id);
     if (s.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const content = this.buildContent(p.prompt, p.attachments, s.meta.workspace);
@@ -553,8 +644,8 @@ export class SessionSupervisor {
       if (s.meta.status === "closed") fail("SESSION_CLOSED");
       const mode = p.delivery ?? "queued";
       if (BUSY.includes(s.meta.status)) {
-        if (mode === "steer") return this.steer(s, p, content, rec);
-        const queued = this.enqueueTurn(s, p, content, false);
+        if (mode === "steer") return this.steer(s, p, content, rec, options);
+        const queued = this.enqueueTurn(s, p, content, false, options);
         rec({ turn_id: queued.turn_id });
         return { turn_id: queued.turn_id, status: s.meta.status, leaf_id: s.meta.leaf_id,
           delivery: "queued", queued: true, queue_position: queued.position };
@@ -566,11 +657,14 @@ export class SessionSupervisor {
         s.set({ status: "dormant", error_code: null, last_error: null, last_turn_outcome: null, abort_reason: null });
       }
       try {
-        const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "session_send", p, started);
+        const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "session_send", p, started, undefined, undefined,
+          { master: options.master, follows: Boolean(p.follows) });
+        if (recovered) this.noteRecoverSuccess(s.meta.session_id);
         return { turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id, delivery: "started", ...(recovered ? { recovered: true } : {}) };
       } catch (error) {
         if (!recovered) throw error;
         const code = (error as { code?: string })?.code ?? "START_FAILED";
+        this.noteRecoverFailure(s.meta.session_id);
         s.set({ status: "failed", error_code: code, last_turn_outcome: "not_delivered" });
         return { turn_id: null, status: "failed", leaf_id: s.meta.leaf_id, delivery: "not_delivered", recovered: false, error_code: code };
       }
@@ -657,6 +751,7 @@ export class SessionSupervisor {
       queued_turns: m.queue?.length ?? 0, pending_cues: this.pendingCueSummary(m),
       last_turn_outcome: m.last_turn_outcome ?? null, abort_reason: m.abort_reason ?? null,
       ...(m.station ? { station: { ...stationRef(m.station), ...store.sessionSwitchFields(m.agent) } } : {}),
+      ...this.continuitySummary(s),
       turn_progress: this.turnProgress(s) };
   }
 
@@ -794,6 +889,7 @@ export class SessionSupervisor {
       const cueUsage = cueOriginEntries(owned);
       const result = {
         status: this.effectiveStatus(s.meta), turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
+        ...this.continuityRead(s),
         ...(this.sourceViewOf(s.meta) ? { source: this.sourceViewOf(s.meta) } : {}),
         last_turn_outcome: s.meta.last_turn_outcome, abort_reason: s.meta.abort_reason ?? null,
         last_error: s.meta.last_error ?? null, error_code: s.meta.error_code ?? null,
@@ -877,14 +973,17 @@ export class SessionSupervisor {
     return s;
   }
 
-  private enqueueTurn(s: ManagedSession, params: any, content: Content, front: boolean) {
+  private enqueueTurn(s: ManagedSession, params: any, content: Content, front: boolean, options: { master?: boolean } = {}) {
     const queue = s.meta.queue ?? [];
     if (queue.length >= MAX_QUEUED_TURNS) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     const turnId = `turn_${++s.meta.turn_seq}`;
     writeJson(path.join(s.dir, "inbox", `${turnId}.json`), { turn_id: turnId, content });
     writeJson(s.turnState(turnId), { state: "queued", queued: true, updated_at: Date.now() });
-    const item = { turn_id: turnId, params };
+    const master = options.master !== false;
+    const follows = Boolean(params?.follows);
+    const item = { turn_id: turnId, params, master, follows };
     s.set({ queue: front ? [item, ...queue] : [...queue, item] });
+    if (master) this.noteDispatch(s, { queued: true, follows });
     return { turn_id: turnId, position: front ? 1 : queue.length + 1 };
   }
 
@@ -972,7 +1071,8 @@ export class SessionSupervisor {
     if (!envelope?.content) { this.rejectQueued(s, next, queue.slice(1), new Error("Queued message envelope is missing")); return; }
     s.set({ queue: queue.slice(1) });
     try {
-      await this.deliver(s, envelope.content, next.params.resolve_unknown_turn, () => {}, "session_send", next.params, undefined, undefined, next.turn_id);
+      await this.deliver(s, envelope.content, next.params.resolve_unknown_turn, () => {}, "session_send", next.params, undefined, undefined,
+        next.turn_id, { master: next.master !== false, follows: next.follows });
       if (!s.meta.turn_outcomes?.[next.turn_id] && s.meta.status === "failed") {
         this.recordOutcome(s, next.turn_id, "not_delivered", s.meta.error_code ?? "START_FAILED", null);
         s.set({ last_turn_outcome: "not_delivered" });
@@ -995,9 +1095,9 @@ export class SessionSupervisor {
     s.set({ status: "stopping", pending_request: null, stop_deadline: Date.now() + STOP_TIMEOUT_MS });
   }
 
-  private async steer(s: ManagedSession, params: any, content: Content, rec: Rec) {
+  private async steer(s: ManagedSession, params: any, content: Content, rec: Rec, options: { master?: boolean } = {}) {
     const steeredTurnId = s.meta.active_turn_id;
-    const queued = this.enqueueTurn(s, params, content, true);
+    const queued = this.enqueueTurn(s, params, content, true, options);
     rec({ turn_id: queued.turn_id });
     await this.requestInterrupt(s, steeredTurnId, "steer");
     const settled = await this.waitFor(s, () => s.meta.active_turn_id !== steeredTurnId || !BUSY.includes(s.meta.status), STEER_TIMEOUT_MS);
@@ -1239,7 +1339,8 @@ export class SessionSupervisor {
 
   /** Starts a new turn; handles busy rejection, wake-up and explicit DELIVERY_UNKNOWN resolution. */
   private async deliver(s: ManagedSession, content: Content, resolve: { turn_id: string; action: "retry" | "abandon" } | undefined,
-    rec: Rec, operation: string, originalParams: unknown, started?: () => void, validateMembership?: () => void, queuedId?: string) {
+    rec: Rec, operation: string, originalParams: unknown, started?: () => void, validateMembership?: () => void, queuedId?: string,
+    dispatch?: { master?: boolean; follows?: boolean }) {
     await this.refresh(s);
     if (validateMembership) {
       try { validateMembership(); }
@@ -1282,6 +1383,8 @@ export class SessionSupervisor {
     writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : {}), state: "staged", updated_at: Date.now() });
     rec({ turn_id: turnId });
     await this.submit(s, turnId, started);
+    if (dispatch?.master && s.meta.turn_outcomes?.[turnId]?.outcome !== "not_delivered")
+      this.noteDispatch(s, { queued: false, chain: !queuedId, follows: dispatch.follows });
     return turnId;
   }
 
@@ -1366,6 +1469,7 @@ export class SessionSupervisor {
         throw error;
       }
     }
+    await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s.meta.session_id, error));
     const spec = buildLaunchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     truncatePartialTail(spec.eventFile);
     s.ready = false;
@@ -1614,6 +1718,207 @@ export class SessionSupervisor {
     const text = typeof env?.content === "string" ? env.content : env?.content?.find((c: any) => c.type === "text")?.text ?? "";
     s.set({ status: "failed", error_code: "DELIVERY_UNKNOWN", last_error: why, pending_request: null,
       unknown_turn: { turn_id: turnId, prompt_preview: text.slice(0, 200), state: "dispatched_unverified" } });
+  }
+
+  // ---------- session continuity (§22.8–22.14) ----------
+
+  /** Lazily created continuity counters on one session's metadata. */
+  private continuityMeta(s: ManagedSession) {
+    const meta = s.meta;
+    if (!meta.continuity || typeof meta.continuity !== "object") meta.continuity = {};
+    const continuity = meta.continuity;
+    if (typeof continuity.dispatches !== "number") continuity.dispatches = 0;
+    if (typeof continuity.follow_chain !== "number") continuity.follow_chain = 0;
+    if (typeof continuity.recover_failures !== "number") continuity.recover_failures = 0;
+    if (typeof continuity.board_writes !== "number") continuity.board_writes = 0;
+    if (!continuity.proceed || typeof continuity.proceed !== "object") continuity.proceed = {};
+    if (!continuity.work || typeof continuity.work !== "object") continuity.work = {};
+    return continuity;
+  }
+
+  sessionTier(agent: string): SessionSwitch {
+    const value = store.sessionSwitchFields(agent).session_switch;
+    return isSessionSwitch(value) ? value : defaultSessionSwitch;
+  }
+
+  /** `load` and the completion fact of one session (§22.9.1), without reading board or file bodies. */
+  factsOf(s: ManagedSession): ContinuityFacts {
+    const meta = s.meta;
+    const continuity = this.continuityMeta(s);
+    const stats = continuityStats(s.file("session.jsonl"));
+    const window = typeof continuity.window === "number" && continuity.window > 0 ? continuity.window : undefined;
+    const tokens = stats.lastTokens ?? stats.estimatedTokens;
+    const now = Date.now();
+    const config = readContinuityConfig();
+    const queue = (meta.queue ?? []) as any[];
+    const queued = queue.filter((item) => item?.master !== false).length;
+    const lastOutcome = Object.values(meta.turn_outcomes ?? {})
+      .filter((outcome: any) => outcome?.origin !== "cue").sort((a: any, b: any) => b.at - a.at)[0] as any;
+    const load: ContinuityLoad = {
+      ...(tokens !== undefined ? { tokens, ...(stats.lastTokens === undefined ? { estimated: true } : {}) } : {}),
+      ...(tokens !== undefined && window ? { window_pct: (tokens / window) * 100 } : {}),
+      dispatches: continuity.dispatches,
+      queued_dispatches: queued,
+      compactions: stats.compactions,
+      ...(stats.postCompactionTokens !== undefined && window ? { post_compaction_pct: (stats.postCompactionTokens / window) * 100 } : {}),
+      ...(typeof meta.last_activity === "number"
+        ? { idle_ms: Math.max(0, now - meta.last_activity), cache_warm: now - meta.last_activity < config.cache_ttl_ms }
+        : {}),
+      recover_failures: continuity.recover_failures,
+      follow_chain: continuity.follow_chain,
+      // §22.9.4: `master` and the session's own role board are not part of the work set.
+      versions: versionCounts(filterWork(continuity.work ?? {}, meta.agent)),
+    };
+    const last_dispatch_completed = Boolean(!meta.active_turn_id && !queue.length && lastOutcome?.outcome === "completed");
+    return { load, last_dispatch_completed };
+  }
+
+  /** State advice of one session (§22.9.3 without a dispatch), for lists and limits. */
+  adviceOf(s: ManagedSession) {
+    return evaluateContinuity({ tier: this.sessionTier(s.meta.agent), facts: this.factsOf(s) });
+  }
+
+  /** The `session_read` continuity block: full load plus advice and signals. */
+  continuityRead(s: ManagedSession) {
+    const evaluation = this.adviceOf(s);
+    return { load: this.factsOf(s).load, advice: evaluation.advice,
+      signals: evaluation.signals.map(({ code, fact }) => ({ code, fact })) };
+  }
+
+  /** The compact `session_list` shape: advice always, signals and window only when not `continue`. */
+  private continuitySummary(s: ManagedSession) {
+    const facts = this.factsOf(s);
+    const evaluation = evaluateContinuity({ tier: this.sessionTier(s.meta.agent), facts });
+    const config = readContinuityConfig();
+    const idle = facts.load.idle_ms;
+    const lingering = evaluation.advice === "replace" && ["idle", "dormant"].includes(this.effectiveStatus(s.meta)) &&
+      idle !== undefined && idle > config.linger_ms;
+    return {
+      advice: evaluation.advice,
+      ...(evaluation.advice !== "continue" ? {
+        signals: evaluation.signals.map(({ code, fact }) => ({ code, fact })),
+        ...(facts.load.window_pct !== undefined ? { window_pct: Math.round(facts.load.window_pct) } : {}),
+      } : {}),
+      ...(lingering ? { lingering: true } : {}),
+    };
+  }
+
+  /** A master dispatch was accepted: count it, keep the follows chain and its work set. */
+  noteDispatch(s: ManagedSession, input: { queued: boolean; follows?: boolean; chain?: boolean; work?: readonly { object: string; version?: string }[] }) {
+    const continuity = this.continuityMeta(s);
+    if (input.chain !== false) continuity.follow_chain = input.follows ? continuity.follow_chain + 1 : 0;
+    if (!input.queued) continuity.dispatches += 1;
+    for (const { object, version } of input.work ?? []) recordVersion(continuity.work, object, version);
+    s.save();
+  }
+
+  /** Work-set observations from a dispatch's refs (versions resolved by the caller). */
+  noteDispatchWork(sessionId: string, work: readonly { object: string; version?: string }[]) {
+    const s = this.sessions.get(sessionId);
+    if (!s || !work.length) return;
+    const continuity = this.continuityMeta(s);
+    for (const { object, version } of work) {
+      if (object === boardObject("master") || object === boardObject(s.meta.agent)) continue;
+      recordVersion(continuity.work, object, version);
+    }
+    s.save();
+  }
+
+  /** A member read another role's board: that board joins its work set with the version it saw. */
+  noteBoardRead(sessionId: string, owner: string, version: number) {
+    const s = this.sessions.get(sessionId);
+    if (!s?.meta.station || !owner || owner === "master" || owner === s.meta.agent) return;
+    this.noteDispatchWork(sessionId, [{ object: boardObject(owner), version: String(version) }]);
+  }
+
+  /** The work-set object ids of one session (for dispatch/refs intersection). */
+  workObjects(sessionId: string) {
+    const s = this.sessions.get(sessionId);
+    return s ? Object.keys(filterWork(this.continuityMeta(s).work ?? {}, s.meta.agent)) : [];
+  }
+
+  /** Proceed uses already spent per signal. */
+  proceedQuotas(sessionId: string): Record<string, number> {
+    const s = this.sessions.get(sessionId);
+    return s ? { ...(this.continuityMeta(s).proceed ?? {}) } : {};
+  }
+
+  noteBoardWrite(sessionId: string) {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    const continuity = this.continuityMeta(s);
+    continuity.board_writes += 1;
+    s.save();
+  }
+
+  noteRecoverSuccess(sessionId: string) {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    const continuity = this.continuityMeta(s);
+    if (continuity.recover_failures === 0) return;
+    continuity.recover_failures = 0;
+    s.save();
+  }
+
+  noteRecoverFailure(sessionId: string) {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    const continuity = this.continuityMeta(s);
+    continuity.recover_failures += 1;
+    s.save();
+  }
+
+  /** `follows` must name an allocated turn of this session that was not cancelled or undelivered. */
+  validateFollows(sessionId: string, turnId: unknown) {
+    const s = this.get(sessionId);
+    const unknown = () => fail("INVALID_ARGUMENT", "follows names no turn of this session",
+      { field: "follows", reason: "follows_unknown_turn" });
+    if (typeof turnId !== "string" || !turnId) unknown();
+    const id = turnId as string;
+    if ((s.meta.queue ?? []).some((item: any) => item?.turn_id === id)) return;
+    if (s.meta.active_turn_id === id && BUSY.includes(s.meta.status)) return;
+    const outcome = s.meta.turn_outcomes?.[id];
+    if (outcome && !["cancelled", "not_delivered"].includes(outcome.outcome)) return;
+    unknown();
+  }
+
+  /** How many proceed uses this session already spent on one signal. */
+  proceedUsed(sessionId: string, code: string) {
+    return this.continuityMeta(this.get(sessionId)).proceed?.[code] ?? 0;
+  }
+
+  /** Charge the healed signals after the dispatch actually started or queued (§22.11.3). */
+  chargeProceed(sessionId: string, codes: readonly string[]) {
+    const s = this.sessions.get(sessionId);
+    if (!s || !codes.length) return;
+    const continuity = this.continuityMeta(s);
+    for (const code of codes) continuity.proceed[code] = (continuity.proceed?.[code] ?? 0) + 1;
+    s.save();
+  }
+
+  /** The handoff facts of `session_close` (§22.10); board metadata is added by the caller. */
+  handoffOf(sessionId: string) {
+    const s = this.sessions.get(sessionId);
+    const continuity = s ? this.continuityMeta(s) : { board_writes: 0, dispatches: 0 };
+    return { board_written_by_session: continuity.board_writes > 0, dispatches: continuity.dispatches };
+  }
+
+  dispatchesOf(sessionId: string) {
+    const s = this.sessions.get(sessionId);
+    return s ? this.continuityMeta(s).dispatches : 0;
+  }
+
+  /** Resolve and persist the running model's context window for `window_pct`. */
+  private async resolveWindow(s: ManagedSession) {
+    const source = sourceOfMeta(s.meta);
+    if (!source?.provider || !source.model) return;
+    const key = `${source.provider}/${source.model}`;
+    const continuity = this.continuityMeta(s);
+    if (continuity.window_key === key) return;
+    const window = await modelContextWindow(source.provider, source.model, path.join(s.dir, "preset-snapshot"));
+    continuity.window = window;
+    continuity.window_key = key;
+    s.save();
   }
 
   // ---------- source switching: model and connection (§16.14) ----------

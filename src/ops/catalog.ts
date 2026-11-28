@@ -42,6 +42,12 @@ const defs: OperationDef[] = [
   { name: "session_send", description: "Continue a session; it adapts to the session state. idle/dormant start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed session recovers first (recovered: true).", write: true, schema: {
     session_id: z.string(), prompt: z.string(), attachments, delivery: z.enum(["queued", "steer"]).optional(),
     resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
+    follows: z.string().optional()
+      .describe("The turn of this session that this dispatch continues (a follow-up, rework or ruling on it). Leave it out when the goal is new."),
+    proceed: z.array(z.string()).optional()
+      .describe("Signal codes from SESSION_REPLACE_REQUIRED that you accept; the dispatch then goes into this session anyway. Two uses per signal per session."),
+    on_replace: z.enum(["start_new", "start_new_close_old"]).optional()
+      .describe("Takes effect only when the daemon advises replacing this session: deliver to a new session of the same role instead of rejecting. \"start_new_close_old\" also closes the old session if it is idle. Pass it only when you mean to move this goal to a new session, with the handoff refs; do not combine it with follows or proceed."),
   } },
   { name: "session_reply", description: "Answer a blocking TUI prompt using the field required by its kind.", write: true, schema: {
     session_id: z.string(), request_id: z.string(),
