@@ -28,11 +28,11 @@ const MIME: Record<string, string> = {
 };
 
 const ALLOWED_OPERATIONS = new Set([
-  "session_start", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
+  "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
   "connection_list", "service_status", "connection_create", "connection_relogin", "connection_test", "connection_delete",
   "connection_rename", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
-  "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_update", "station_delete",
+  "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
 ]);
 
@@ -307,7 +307,7 @@ export class WebConsole {
         const [agent, connectionResult] = await Promise.all([
           this.execute("agent_get", { name }), this.execute("connection_list", {}),
         ]);
-        sendHtml(response, 200, agentDetailPage(agent, connectionResult?.connections ?? [], pages, view));
+        sendHtml(response, 200, agentDetailPage(agent, connectionResult?.connections ?? [], pages, view, url.searchParams.get("duplicate") === "1"));
         return;
       }
       if (pathname === "/stations") {
@@ -330,7 +330,7 @@ export class WebConsole {
         else {
           const selected = stationView(view);
           const { members, boards, presetNames } = await this.stationCollections(station.station_id, selected);
-          sendHtml(response, 200, stationDetailPage(station, members, boards, pages, selected, presetNames));
+          sendHtml(response, 200, stationDetailPage(station, members, boards, pages, selected, presetNames, url.searchParams.get("duplicate") === "1"));
         }
         return;
       }
@@ -368,7 +368,9 @@ export class WebConsole {
           sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history, language) });
         } else {
           const meta = this.ops.supervisor.sessions.get(id)?.meta;
-          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", language, atLeaf ? turn! : undefined));
+          const duplicate = meta?.agent === "JaXon" ? undefined : { open: url.searchParams.get("duplicate") === "1",
+            history: this.ops.supervisor.duplicationEstimate(id) };
+          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", language, atLeaf ? turn! : undefined, duplicate));
         }
         return;
       }

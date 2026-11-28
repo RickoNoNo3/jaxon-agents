@@ -30,7 +30,9 @@ export function atomic(file: string, value: string) {
 }
 const read = (file: string) => fs.readFileSync(file, 'utf8');
 export interface StationRef { station_id: string; name: string; revision: string }
-export interface StationVersion extends StationRef { description: string; station_md: string; agents: string[] }
+export interface DuplicatedFromStation { station_id: string; revision: string }
+export interface StationVersion extends StationRef { description: string; station_md: string; agents: string[]; duplicated_from?: DuplicatedFromStation }
+export interface StationCreate { name: string; description: string; station_md: string; agents: string[]; duplicated_from?: DuplicatedFromStation }
 export interface Snapshot extends StationRef { agents: string[]; description: string }
 
 function parseRoster(value: unknown, publishing = false) {
@@ -91,8 +93,10 @@ export class StationStore {
     const station_md = read(path.join(rev, 'STATION.md'));
     if (Buffer.byteLength(station_md) > TEXT_LIMIT) invalid('STATION.md exceeds 16 KiB');
     const description = path.join(rev, 'DESCRIPTION');
+    const originFile = path.join(dir, 'DUPLICATED_FROM');
+    const duplicated_from = fs.existsSync(originFile) ? JSON.parse(read(originFile)) as DuplicatedFromStation : undefined;
     return { ...ref, revision, station_md, description: read(fs.existsSync(description) ? description : path.join(dir, 'DESCRIPTION')).trim(),
-      agents: parseRoster(parseConfig(read(path.join(rev, 'station.json')))) };
+      agents: parseRoster(parseConfig(read(path.join(rev, 'station.json')))), ...(duplicated_from ? { duplicated_from } : {}) };
   }
 
   all() { return this.names().map((name) => this.version(this.resolve(name))); }
@@ -125,7 +129,8 @@ export class StationStore {
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   }
 
-  private createVersion(name: string, description: string, md: string, agents: string[], record?: (value: StationRef) => void) {
+  private createVersion(name: string, description: string, md: string, agents: string[], record?: (value: StationRef) => void,
+    duplicated_from?: DuplicatedFromStation) {
     const station_id = `stn_${randomUUID().replaceAll('-', '')}`;
     const revision = 'rev_0001';
     record?.({ station_id, name, revision });
@@ -134,16 +139,18 @@ export class StationStore {
       this.publish(temp, revision, description, md, agents);
       atomic(path.join(temp, 'STATION_ID'), station_id + '\n');
       atomic(path.join(temp, 'DESCRIPTION'), description + '\n');
+      if (duplicated_from) atomic(path.join(temp, 'DUPLICATED_FROM'), json(duplicated_from));
       atomic(path.join(temp, 'CURRENT'), revision + '\n');
       fs.renameSync(temp, this.dir(name));
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
     return { station_id, name, revision, lint: lint(md) };
   }
 
-  create(p: { name: string; description: string; station_md: string; agents: string[] }, record?: (value: StationRef) => void) {
+  create(p: StationCreate, record?: (value: StationRef) => void) {
     if (!namePattern.test(p.name) || idPattern.test(p.name)) invalid('Invalid Station name');
     if (fs.existsSync(this.dir(p.name))) fail('STATION_EXISTS', p.name);
-    return this.createVersion(p.name, p.description, p.station_md, validate(p.description, p.station_md, { agents: p.agents }), record);
+    return this.createVersion(p.name, p.description, p.station_md, validate(p.description, p.station_md, { agents: p.agents }), record,
+      p.duplicated_from);
   }
 
   checkRevision(ref: StationRef, expected?: string) {

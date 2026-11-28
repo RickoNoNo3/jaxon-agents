@@ -6,6 +6,7 @@ import { esc, formatTime } from "./util.ts";
 import { activityPanel } from "./activity-page.ts";
 import { consoleIcon } from "./icons.ts";
 import type { CueLog, CueWake, PendingCues } from "../stations/cues.ts";
+import { duplicateDialog, duplicatedFromTag } from "./duplicate-forms.ts";
 
 export interface StationSummary extends StationStatus {
   station_id: string;
@@ -14,6 +15,7 @@ export interface StationSummary extends StationStatus {
   revision: string;
   active_revision?: string;
   agents: string[];
+  duplicated_from?: { station_id: string; revision: string };
 }
 
 interface MemberPreset { name: string; readiness?: string; session_switch?: string }
@@ -26,6 +28,8 @@ interface MemberSession {
   turn_progress: { elapsed_ms: number; tool_calls: number; last_tool: string | null; origin?: "cue" } | null;
   pending_cues?: PendingCues;
   station: { session_switch?: string };
+  source?: { provider: string; model: string; connection: string | null; preset_revision: string; current_revision: string | null;
+    source_differs: boolean; confirmed: boolean; switch?: { state: string; reason?: string } };
 }
 
 export interface StationDetails extends Omit<StationSummary, "agents"> {
@@ -94,11 +98,12 @@ export function stationsPage(stations: StationSummary[], agentNames: string[], f
     <div class="filter-actions"><button class="secondary" type="submit">Filter</button><a href="/stations">Clear</a></div></form></details>`;
   const rows = (slice: StationSummary[]) => !slice.length ? empty("No matching stations.") : `<div class="table-wrap"><table class="resource-list">
     <thead><tr><th scope="col">Station</th><th scope="col">Status</th><th scope="col">Members</th><th scope="col">Revision</th><th scope="col" class="agent-action-cell">Actions</th></tr></thead>
-    <tbody>${slice.map(s => `<tr><td><a href="${stationUrl(s.station_id)}">${esc(s.name)}</a><small>${esc(s.description)}</small></td>
+    <tbody>${slice.map(s => `<tr><td><a href="${stationUrl(s.station_id)}">${esc(s.name)}</a><small>${esc(s.description)}</small>${duplicatedFromTag(s.duplicated_from, stationUrl(s.duplicated_from?.station_id ?? ""))}</td>
     <td><div class="status-group">${stateBadges(s)}</div></td>
     <td>${esc(s.agents.join(", ") || "—")}</td>
     <td><code>${esc(s.revision)}</code>${s.active_revision && s.active_revision !== s.revision ? `<small>Effective: <code>${esc(s.active_revision)}</code></small>` : ""}</td>
     <td class="agent-action-cell"><div class="agent-row-actions"><a class="quiet-link" href="${stationUrl(s.station_id)}?view=settings" aria-label="Edit ${esc(s.name)}">Edit</a>
+    <a class="quiet-link" href="${stationUrl(s.station_id)}?view=settings&amp;duplicate=1#duplicate-station" aria-label="Duplicate ${esc(s.name)}">Duplicate</a>
     ${form("station_delete", `data-success="reload" data-confirm="Permanently delete ${esc(s.name)} and its boards?"`)}${field("station", s.station_id)}${field("expected_rev", s.revision)}
     <button type="submit" class="secondary row-delete" aria-label="Delete ${esc(s.name)}">Delete</button></form></div></td></tr>`).join("")}</tbody></table></div>`;
   return layout("Stations", `<header class="page-heading"><div><h1>Stations</h1><p>${stations.length} configured stations</p></div><div class="actions"><a class="primary-link" href="?view=new">New station</a></div></header>
@@ -193,7 +198,7 @@ function memberSessionsContent(station: StationDetails, members: MemberSession[]
   return `<section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2><a href="/sessions?station=${encodeURIComponent(station.station_id)}">All sessions →</a></div>
     ${pages.list("members_page", "Member sessions", orderedMembers, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
     <th scope="col">Member session</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col">Turn progress</th></tr></thead>
-    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small></td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}</div></td>
+    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small>${m.source ? `<small>${esc(`${m.source.provider}/${m.source.model}`)} · ${esc(m.source.connection ?? "No bound connection")} · ${esc(m.source.preset_revision)}${m.source.source_differs ? " · differs from CURRENT" : ""}${m.source.confirmed === false ? " · unconfirmed" : ""}${m.source.switch ? ` · switch ${esc(m.source.switch.state)}` : ""}</small>` : ""}</td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}</div></td>
     <td>${esc(formatTime(m.updated_at))}</td><td>${m.turn_progress ? `${esc(m.turn_progress.elapsed_ms)} ms · ${esc(m.turn_progress.tool_calls)} tool calls${m.turn_progress.last_tool ? `<small>Last tool: ${esc(m.turn_progress.last_tool)}</small>` : ""}` : "—"}</td></tr>`).join("")}</tbody></table></div>` : empty("No open member sessions."), "member-sessions")}</section>`;
 }
 
@@ -211,6 +216,15 @@ function boardsContent(station: StationDetails, boards: Boards, pages: PageQuery
       <div class="actions"><button type="submit">Save board</button><button type="button" class="secondary" data-board-load>Load latest into editor</button></div></form>
       ${form("board_clear", 'data-success="none" data-confirm="Clear this board?"')}${id}<input type="hidden" name="owners" value="${esc(JSON.stringify([b.owner]))}" data-json><button type="submit" class="secondary">Clear board</button></form></details></div></details>`;
   }).join("") : empty("No boards available.")}</div>`, "station-boards");
+}
+
+function duplicateStationForm(station: StationDetails, pages: PageQuery, presetNames: string[], open: boolean) {
+  const sourceAgents = station.agents.map(agent => agent.name);
+  const targets = [...new Set(presetNames.filter(name => name !== "JaXon" && name !== "master"))].sort();
+  const mapping = pages.list("duplicate_agents_page", "Role mappings", sourceAgents, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr><th scope="col">Source role</th><th scope="col">Target preset</th></tr></thead><tbody>${rows.map(role => `<tr><td><code>${esc(role)}</code></td><td><label><span class="skip-link">Target preset for ${esc(role)}</span><select data-agent-map-source="${esc(role)}"><option value="">Keep ${esc(role)}</option>${targets.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("")}</select></label></td></tr>`).join("")}</tbody></table></div>` : empty("No roles to map."), "duplicate-station");
+  return duplicateDialog({ kind: "station", operation: "station_duplicate", source: station.station_id, redirect: "/stations/{station_id}", open,
+    primaryFields: '<label>New Station name<input name="name" required pattern="(?:[A-Za-z0-9_]|-)+"></label>',
+    moreOptions: `<label>Description<input name="description" value="${esc(station.description)}"></label><label>Source revision<select name="from_revision"><option value="">CURRENT (${esc(station.revision)})</option>${station.revisions.map(revision => `<option value="${esc(revision)}">${esc(revision)}</option>`).join("")}</select></label><label>Rules (STATION.md)<textarea name="station_md" rows="10" data-keep-empty>${esc(station.station_md)}</textarea></label><label>Boards<select name="include_boards"><option value="none">None</option><option value="master">Master only</option><option value="all">All role boards</option></select></label><fieldset><legend>Agent mapping</legend><input type="hidden" name="agent_map" value="{}" data-json data-agent-map>${mapping}</fieldset>` });
 }
 
 function revisionsContent(station: StationDetails, pages: PageQuery) {
@@ -255,7 +269,7 @@ function cueActivityContent(station: StationDetails, pages: PageQuery) {
 function overviewContent(station: StationDetails) {
   return `<section class="card"><h2>Station details</h2><dl class="details"><dt>Station ID</dt><dd><code>${esc(station.station_id)}</code></dd>
     <dt>Station state</dt><dd>${stateBadge(station.state)}</dd><dt>Delivery state</dt><dd>${esc(deliveryLabels[station.delivery_state])}</dd>
-    <dt>Current revision</dt><dd><code>${esc(station.revision)}</code></dd><dt>Effective revision</dt><dd><code>${esc(effectiveRevision(station))}</code></dd></dl></section>
+    <dt>Current revision</dt><dd><code>${esc(station.revision)}</code></dd>${station.duplicated_from ? `<dt>Duplicated from</dt><dd><a href="${stationUrl(station.duplicated_from.station_id)}"><code>${esc(station.duplicated_from.station_id)}</code></a> · <code>${esc(station.duplicated_from.revision)}</code></dd>` : ""}<dt>Effective revision</dt><dd><code>${esc(effectiveRevision(station))}</code></dd></dl></section>
     <section class="card"><h2>Effective shared description</h2><pre>\n${esc(station.station_context.description)}</pre></section>`;
 }
 
@@ -283,7 +297,7 @@ export function stationLiveRegions(station: StationDetails, members: MemberSessi
   return regions;
 }
 
-export function stationDetailPage(station: StationDetails, members: MemberSession[], boards: Boards, pages: PageQuery, view: string, presetNames: string[]) {
+export function stationDetailPage(station: StationDetails, members: MemberSession[], boards: Boards, pages: PageQuery, view: string, presetNames: string[], openDuplicate = false) {
   const { station_id, revision, name, agents, lint } = station;
   const id = field("station", station_id);
   const target = revisionTarget(station);
@@ -298,6 +312,7 @@ export function stationDetailPage(station: StationDetails, members: MemberSessio
     case "settings": content = `<section class="card editor"><h2>Edit Station</h2><p class="muted">Based on revision <code>${esc(revision)}</code>.</p>
       ${lint.missing_sections.length ? `<p class="warning">Missing recommended sections: ${esc(lint.missing_sections.join(", "))}</p>` : ""}
       ${form("station_update", 'class="grid-form"')}${target}${stationFields(station.description, agents.map(a => a.name), station.station_md, presetNames)}<button type="submit">Publish revision</button></form></section>
+      ${duplicateStationForm(station, pages, presetNames, openDuplicate)}
       <details class="drawer destructive"><summary>Delete Station</summary><section class="card danger-zone"><p>Permanently delete this Station and its boards.</p>
       ${form("station_delete", 'data-redirect="/stations" data-confirm="Delete this Station and its boards?"')}${target}<button class="danger" type="submit">Delete Station</button></form></section></details>`; break;
     default: content = `<div id="station-member-sessions">${regions["station-member-sessions"]}</div>

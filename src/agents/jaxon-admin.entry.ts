@@ -101,6 +101,11 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
   tool("station_create", "Create a Station with natural-language rules and a member roster.", Type.Object({
     name: Type.String(), description: Type.String(), station_md: Type.String(), agents,
   }));
+  tool("station_duplicate", "Duplicate Station configuration without activating it or copying sessions. Optionally map roles and copy boards.", Type.Object({
+    source: Type.String(), name: Type.String(), description: optText, from_revision: optText, station_md: optText,
+    agent_map: Type.Optional(Type.Record(Type.String(), Type.String())),
+    include_boards: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("master"), Type.Literal("all")])),
+  }));
   tool("station_update", "Publish a new Station revision or restore a previous revision. Send only changed fields.", Type.Object({
     station, station_md: optText, description: optText, agents: Type.Optional(agents), from_revision: optText, expected_rev: optText,
   }));

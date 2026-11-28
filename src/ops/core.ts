@@ -34,8 +34,8 @@ type Front = "master" | "human" | "jaxon";
 const jaxonOps = new Set([...operationDefs.filter(({ name }) => name.startsWith("agent_") || name.startsWith("station_")).map(({ name }) => name), "connection_list"]);
 const memberOps = new Set(["member_context", "board_read", "board_write", "cue"]);
 const stationParamOps = new Set(["session_start", "station_get", "station_update", "board_read", "board_write", "board_clear", "session_list"]);
-const stationSessionOps = new Set(["session_read", "session_send", "session_reply", "session_interrupt", "session_close"]);
-const stationColdOps = new Set(["session_start", "session_send", "station_update", "board_read", "board_write", "board_clear"]);
+const stationSessionOps = new Set(["session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_duplicate"]);
+const stationColdOps = new Set(["session_start", "session_duplicate", "session_send", "station_update", "board_read", "board_write", "board_clear"]);
 
 /** Single implementation behind MCP, console and JaXon. */
 export class OperationsCore {
@@ -139,7 +139,7 @@ export class OperationsCore {
   private stationFor(name: string, params: any): StationRef | undefined {
     if (stationParamOps.has(name) && params.station !== undefined) return this.findStation(params.station);
     if (stationSessionOps.has(name)) {
-      const id = this.supervisor.sessions.get(params.session_id)?.meta.station?.station_id;
+      const id = this.supervisor.sessions.get(params.session_id ?? params.source)?.meta.station?.station_id;
       if (id) return this.findStation(id);
     }
   }
@@ -410,6 +410,22 @@ export class OperationsCore {
           throw error;
         } finally { admission.release(); }
       }
+      case "session_duplicate": {
+        const source = this.supervisor.sessions.get(p.source)?.meta;
+        if (!source?.station) return this.supervisor.duplicateSession(p.source, p, rec);
+        const ref = this.stations.resolve(source.station.station_id);
+        const session_id = allocateSessionId();
+        const admission = this.activity.admitStart(ref, source.agent, session_id, { reportPending: front === "master" });
+        try {
+          return await this.supervisor.duplicateSession(p.source, p, rec, {
+            ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
+            validate: () => this.activity.validateAdmittedStart(ref, source.agent), started: admission.release,
+          });
+        } catch (error) {
+          this.memberBoardVersions.delete(session_id);
+          throw error;
+        } finally { admission.release(); }
+      }
       case "session_send": {
         const meta = this.supervisor.sessions.get(p.session_id)?.meta;
         const ref = meta?.station;
@@ -429,11 +445,12 @@ export class OperationsCore {
         const query = (p.query ?? "").trim().toLowerCase();
         return { stations: this.stations.all().filter((s) => [s.station_id, s.name, s.description, s.station_md].some((text) => text.toLowerCase().includes(query)))
           .map((version) => {
-            const { station_id, name, description, agents, revision } = version;
+            const { station_id, name, description, agents, revision, duplicated_from } = version;
             const active_members = this.activity.activeMembers(station_id).map(({ agent, session_id, status }) => ({ agent, session_id, status }));
             const { station_pending, ...activation } = this.activity.projection(version, version);
             const status = this.activity.status(version, { ...activation, station_pending });
-            return { station_id, name, description, agents, revision, ...activation, ...status, active_members, has_pending: Boolean(station_pending) };
+            return { station_id, name, description, agents, revision, ...(duplicated_from ? { duplicated_from } : {}),
+              ...activation, ...status, active_members, has_pending: Boolean(station_pending) };
           }) };
       }
       case "station_get": {
@@ -454,6 +471,36 @@ export class OperationsCore {
         const result = this.stations.create(p, (allocated) => rec({ ...allocated }));
         this.boards.ensure(result);
         this.stationChanged(result.station_id);
+        return result;
+      }
+      case "station_duplicate": {
+        const sourceRef = this.stations.resolve(p.source);
+        const source = this.stations.version(sourceRef, p.from_revision);
+        const mapping: Record<string, string> = p.agent_map ?? {};
+        for (const role of Object.keys(mapping))
+          if (!source.agents.includes(role)) fail("INVALID_ARGUMENT", `Unknown source role: ${role}`, { role });
+        const agents = source.agents.map(agent => mapping[agent] ?? agent);
+        const include = p.include_boards ?? "none";
+        const copies = (include === "none" ? [] : include === "master" ? ["master"] : ["master", ...source.agents])
+          .map(owner => ({ owner, target: owner === "master" ? owner : mapping[owner] ?? owner,
+            content: this.boards.contentForDuplicate(sourceRef, owner) }));
+        const created = this.stations.create({ name: p.name, description: p.description ?? source.description,
+          station_md: p.station_md ?? source.station_md, agents,
+          duplicated_from: { station_id: source.station_id, revision: source.revision } });
+        try {
+          this.boards.ensure(created);
+          for (const copy of copies) this.boards.write(created, copy.target, copy.content, { kind: "duplicate" });
+        } catch (error) {
+          this.stations.delete(created);
+          this.activity.remove(created);
+          this.stationChanged(created.station_id);
+          throw error;
+        }
+        this.stationChanged(created.station_id);
+        const result = { ...created, agents, copied_boards: copies.map(copy => copy.target),
+          left_in_source: ["sessions", "cues", "activity", "topics", "active_state", "revision_history"],
+          duplicated_from: { station_id: source.station_id, revision: source.revision } };
+        rec(result);
         return result;
       }
       case "station_update": {

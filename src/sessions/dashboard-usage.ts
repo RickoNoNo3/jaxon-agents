@@ -32,16 +32,16 @@ export interface UsageBounds { start: number; end: number }
 export class AssistantUsageLog {
   private cached?: { identity: string; entries: UsageEntry[] };
 
-  read(file: string): readonly UsageEntry[] {
+  read(file: string, start = 0): readonly UsageEntry[] {
     const stat = statSync(file, { throwIfNoEntry: false });
     if (!stat) {
       this.cached = undefined;
       return [];
     }
-    const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${start}`;
     if (this.cached?.identity === identity) return this.cached.entries;
     const entries: UsageEntry[] = [];
-    const history = readEntries(file);
+    const history = readEntries(file).slice(start);
     const cue = new Set(cueOriginEntries(history));
     for (const entry of history) {
       const usage = entry.type === "message" && entry.message?.role === "assistant" ? entry.message.usage : null;
