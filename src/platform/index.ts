@@ -10,6 +10,7 @@ export interface ProcessIdentity { pid: number; starttime: string }
 
 export interface Platform {
   readonly daemonStartupTimeoutMs?: number;
+  readonly runtimePreflightTimeoutMs?: number;
   readonly tag: NodeJS.Platform;
   readonly systemRoot: string;
   processIdentity(pid: number): ProcessIdentity | null;

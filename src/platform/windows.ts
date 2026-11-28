@@ -103,7 +103,8 @@ function npmInvocation(executable: string, args: string[], env: NodeJS.ProcessEn
 
 export const windows: Platform = {
   tag: "win32",
-  daemonStartupTimeoutMs: 30_000,
+  daemonStartupTimeoutMs: 60_000,
+  runtimePreflightTimeoutMs: 30_000,
   systemRoot: path.parse(systemRoot).root,
   systemPath,
   npmCommand: "npm.cmd",
