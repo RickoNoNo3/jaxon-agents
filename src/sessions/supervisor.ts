@@ -22,6 +22,18 @@ import { readFromByteOffset, truncatePartialTail } from "../pi-host/event-tailer
 import { branch, cueOriginEntries, findPersistedUser, readEntries, type Content } from "../pi-host/history-reader.ts";
 import { sumUsage } from "./usage-ledger.ts";
 import { AssistantUsageLog, type UsageBounds, type UsageRecord, type UsageSession } from "./dashboard-usage.ts";
+import {
+  readSourceLayer,
+  sameSourceFields,
+  sourceFields,
+  sourceOfCurrent,
+  sourceOfMeta,
+  syncSnapshotSource,
+  sourceView,
+  type SessionSource,
+  type SourceRecord,
+  type SwitchPath,
+} from "./source.ts";
 
 const SESSIONS = path.join(STATE, "sessions");
 const IDLE_MS = 5 * 60_000;
@@ -33,6 +45,7 @@ const REPLY_TIMEOUT_MS = 3_000;
 const STOP_TIMEOUT_MS = 20_000;
 const CONSOLE_HISTORY_SIZE = 30;
 const STEER_TIMEOUT_MS = 15_000;
+const SOURCE_TIMEOUT_MS = 20_000;
 const MAX_QUEUED_TURNS = 8;
 const MAX_PENDING_CUES = 20;
 const CUE_WAKE_COOLDOWN = 60_000;
@@ -55,7 +68,7 @@ const emptySystemMessage = (message: any) => {
   return !String(content ?? "").trim();
 };
 const historyEntries = (entries: any[]) => entries.filter((e) =>
-  ["message", "compaction", "branch_summary"].includes(e.type) && !emptySystemMessage(e.message));
+  ["message", "compaction", "branch_summary", "model_change"].includes(e.type) && !emptySystemMessage(e.message));
 const milliseconds = (time: unknown) => typeof time === "number" ? time : typeof time === "string" ? Date.parse(time) : NaN;
 const tokenHash = (token: string) => createHash("sha256").update(token).digest();
 export const allocateSessionId = () => `ses_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -108,6 +121,16 @@ const within = (root: string, file: string) => {
 
 type Rec = (patch: Record<string, unknown>) => void;
 type MemberStart = { ref: StationRef; session_id: string; validate: () => void; started: () => void };
+/** One session's outcome inside `agent_update.switch.results` (§16.14.3). */
+export interface SwitchOutcome {
+  session_id: string;
+  station?: { station_id: string; name: string; revision: string };
+  state: "switched" | "recorded" | "pending" | "rejected" | "unchanged";
+  path?: SwitchPath;
+  reason?: string;
+  error_code?: string;
+  console_url?: string;
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const writeJson = (file: string, data: unknown) => {
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2));
@@ -147,6 +170,7 @@ class ManagedSession {
   ready = false;
   ticking = false;
   drainScheduled = false;
+  sourceSwitchScheduled = false;
   cueWaking = false;
   lastStop: string | null = null;
   lastScreen?: string;
@@ -207,6 +231,7 @@ export class SessionSupervisor {
     if (before !== after) this.syncSessionLease(s);
     if (s.meta.station && before !== after) this.onStationStatus?.(s.meta.station, before, after);
     this.scheduleDrain(s);
+    if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
     if (before !== after || (s.meta.pending_cues?.length && ["idle", "dormant"].includes(after))) this.scheduleCueWake(s);
   };
 
@@ -450,6 +475,8 @@ export class SessionSupervisor {
     return s.run(async () => {
       if (s.meta.status !== "closed") {
         this.cancelQueued(s);
+        if (["pending", "applying"].includes(s.meta.source?.switch?.state))
+          s.meta.source.switch = { ...s.meta.source.switch, state: "rejected", reason: "session_closed", error_code: "SESSION_CLOSED", since: Date.now() };
         this.pump(s);
         await this.stopProcess(s);
         this.pump(s); // events written while the process was shutting down
@@ -480,8 +507,10 @@ export class SessionSupervisor {
 
   private sessionSummary(s: ManagedSession) {
     const m = s.meta;
+    const source = this.sourceViewOf(m);
     return { session_id: m.session_id, agent: m.agent, workspace: m.workspace, task_id: m.task_id, status: this.effectiveStatus(m),
       leaf_id: m.leaf_id, has_pending_request: Boolean(m.pending_request), updated_at: m.updated_at,
+      ...(source ? { source } : {}),
       queue: (m.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
       queued_turns: m.queue?.length ?? 0, pending_cues: this.pendingCueSummary(m),
       last_turn_outcome: m.last_turn_outcome ?? null, abort_reason: m.abort_reason ?? null,
@@ -622,6 +651,7 @@ export class SessionSupervisor {
       const cueUsage = cueOriginEntries(v.entries);
       const result = {
         status: this.effectiveStatus(s.meta), turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
+        ...(this.sourceViewOf(s.meta) ? { source: this.sourceViewOf(s.meta) } : {}),
         last_turn_outcome: s.meta.last_turn_outcome, abort_reason: s.meta.abort_reason ?? null,
         last_error: s.meta.last_error ?? null, error_code: s.meta.error_code ?? null,
         queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
@@ -653,6 +683,7 @@ export class SessionSupervisor {
 
   /** Background: consume events without waiting for callers, then put long-idle sessions to sleep. */
   private tick() {
+    for (const s of this.sessions.values()) if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
     for (const s of this.sessions.values()) {
       if (!s.host || s.ticking) continue;
       const done = this.admission.tryEnter(`session_tick:${s.meta.session_id}`);
@@ -690,6 +721,7 @@ export class SessionSupervisor {
     })();
     const s = new ManagedSession(dir, {
       session_id: id, agent, workspace, task_id: taskId, preset_id: presetId, preset_revision: rev,
+      source: { ...readSourceLayer(path.join(dir, "preset-snapshot"), rev), confirmed: true },
       status: "dormant", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: null,
       event_offset: 0, event_seq: 0, delivery: null, pending_request: null, pids: [], turn_seq: 0, created_at: Date.now(),
       queue: [], turn_outcomes: {}, abort_reason: null, pending_cues: [], dropped_cues: 0,
@@ -785,6 +817,8 @@ export class SessionSupervisor {
     const queue = s.meta.queue ?? [];
     const next = queue[0];
     if (!next || !["idle", "dormant"].includes(s.meta.status)) return;
+    // A source switch completes before the queue head starts (§16.14.4).
+    if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
     try { this.gateSnapshot(s, "session_send", next.params); }
     catch (error) { this.rejectQueued(s, next, queue.slice(1), error); return; }
     const envelope = readJson(path.join(s.dir, "inbox", `${next.turn_id}.json`));
@@ -979,6 +1013,7 @@ export class SessionSupervisor {
           reservedAt = now;
           s.set({ cue_launch_pending: now, cue_wake_starts: [...(s.meta.cue_wake_starts ?? []).filter((at: number) => at > now - CUE_WAKE_HOUR), now] });
           if (!s.host) await this.launch(s);
+          await this.confirmSourceBeforeTurn(s);
           if (!this.cueConfigEnabled() || this.cueWakePaused?.()) {
             if (s.meta.status === "starting") s.set({ status: "idle" });
             return;
@@ -1079,6 +1114,8 @@ export class SessionSupervisor {
       writeJson(s.turnState(unknown), { state: "abandoned", updated_at: Date.now() });
     }
     if (!s.host) await this.launch(s, started, operation === "session_start");
+    // A recorded switch is confirmed on the new source before the first input is delivered (§16.14.4).
+    await this.confirmSourceBeforeTurn(s);
     const turnId = queuedId ?? `turn_${++s.meta.turn_seq}`;
     if (!queuedId) writeJson(path.join(s.dir, "inbox", `${turnId}.json`), { turn_id: turnId, content });
     writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : {}), state: "staged", updated_at: Date.now() });
@@ -1132,6 +1169,15 @@ export class SessionSupervisor {
   private async launch(s: ManagedSession, started?: () => void, firstLaunch = false) {
     const instanceId = `inst_${randomUUID().slice(0, 8)}`;
     const member = s.meta.station ? { session_id: s.meta.session_id, token: randomBytes(32).toString("base64url") } : undefined;
+    // The source record is authoritative: the derived layer is rewritten before Pi reads it.
+    const record = sourceOfMeta(s.meta);
+    if (record) {
+      try { syncSnapshotSource(s.dir, record, record.preset_revision); }
+      catch (error) {
+        s.set({ status: "failed", error_code: "SOURCE_LAYER_FAILED", last_error: String(error) });
+        throw error;
+      }
+    }
     const spec = buildLaunchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     truncatePartialTail(spec.eventFile);
     s.ready = false;
@@ -1260,6 +1306,14 @@ export class SessionSupervisor {
       if (ev.type === "ready") {
         s.ready = true;
         m.pids = [...new Set([...(m.pids ?? []), ev.pid])];
+      } else if (ev.type === "source_switched" || ev.type === "source_reconciled") {
+        // The bridge confirms the live model; the record already holds the target source.
+        if (m.source) {
+          m.source.confirmed = true;
+          const path = typeof ev.path === "string" ? ev.path as SwitchPath : undefined;
+          if (m.source.switch && ["pending", "applying", "recorded"].includes(m.source.switch.state))
+            m.source.switch = { ...m.source.switch, state: "switched", ...(path ? { path } : {}) };
+        }
       } else if (["dispatched", "duplicate_in_flight", "user_message_appended"].includes(ev.type)) {
         if (m.delivery?.stage === "sent_to_terminal") m.delivery.stage = "accepted";
       } else if (ev.type === "ui_prompt_start") {
@@ -1363,7 +1417,303 @@ export class SessionSupervisor {
       unknown_turn: { turn_id: turnId, prompt_preview: text.slice(0, 200), state: "dispatched_unverified" } });
   }
 
+  // ---------- source switching: model and connection (§16.14) ----------
+
+  /** The exposed `source` object of one session, with the preset CURRENT for comparison. */
+  private sourceViewOf(meta: any) {
+    let current: SessionSource | null = null;
+    try { current = sourceOfCurrent(meta.agent); } catch { /* a deleted preset has no CURRENT */ }
+    const record: SourceRecord | undefined = meta.source
+      ?? (() => { const source = sourceOfMeta(meta); return source ? { ...source, confirmed: true } : undefined; })();
+    return sourceView(record, current);
+  }
+
+  /** `agent_get.sessions` (§16.14.7), counted over the preset's unclosed sessions. */
+  sourceOverview(agent: string) {
+    let current: SessionSource | null = null;
+    try { current = sourceOfCurrent(agent); } catch { /* a deleted preset has no CURRENT */ }
+    const live = [...this.sessions.values()].filter((s) => s.meta.agent === agent && s.meta.status !== "closed");
+    const by_source_revision: Record<string, number> = {};
+    let source_differs = 0, switch_pending = 0;
+    for (const s of live) {
+      const record = s.meta.source ?? sourceOfMeta(s.meta);
+      const revision = record?.preset_revision ?? s.meta.preset_revision ?? "unknown";
+      by_source_revision[revision] = (by_source_revision[revision] ?? 0) + 1;
+      if (current && record && !sameSourceFields(record, current)) source_differs++;
+      if (s.meta.source?.switch?.state === "pending") switch_pending++;
+    }
+    return { total: live.length, by_source_revision, source_differs, switch_pending };
+  }
+
+  /** Applies one target source to several sessions, in order, one recorded outcome each. */
+  async applySources(sessionIds: string[], target: SessionSource): Promise<SwitchOutcome[]> {
+    const outcomes: SwitchOutcome[] = [];
+    for (const sessionId of sessionIds) {
+      try { outcomes.push(await this.applySource(sessionId, target)); }
+      catch (error) {
+        const s = this.sessions.get(sessionId);
+        const code = (error as { code?: string })?.code ?? "START_FAILED";
+        outcomes.push({ session_id: sessionId, ...(s?.meta.station ? { station: stationRef(s.meta.station) } : {}),
+          state: "rejected", reason: code === "SESSION_NOT_FOUND" ? "session_closed" : "relaunch_failed", error_code: code });
+      }
+    }
+    return outcomes;
+  }
+
+  /** Runs inside the session's serial queue, so every switch happens at a turn boundary. */
+  async applySource(sessionId: string, target: SessionSource): Promise<SwitchOutcome> {
+    const s = this.get(sessionId);
+    return s.run(async () => {
+      await this.refresh(s);
+      return this.switchSource(s, target);
+    });
+  }
+
+  private outcome(s: ManagedSession, fields: Omit<SwitchOutcome, "session_id" | "station">): SwitchOutcome {
+    return { session_id: s.meta.session_id, ...(s.meta.station ? { station: stationRef(s.meta.station) } : {}), ...fields };
+  }
+
+  private async switchSource(s: ManagedSession, target: SessionSource): Promise<SwitchOutcome> {
+    const from = sourceOfMeta(s.meta);
+    if (s.meta.status === "closed") return this.rejectSwitch(s, target, from, "session_closed", "SESSION_CLOSED");
+    if (!from) return this.rejectSwitch(s, target, null, "not_ready", "AGENT_NOT_READY");
+    if (sameSourceFields(from, target)) {
+      s.set({ source: { ...from, confirmed: s.meta.source?.confirmed ?? true,
+        switch: { state: "unchanged", target, from, since: Date.now() } } });
+      return this.outcome(s, { state: "unchanged" });
+    }
+    const credential = this.sourceCredentialProblem(s, target);
+    if (credential) return this.rejectSwitch(s, target, from, credential.reason, credential.error_code, credential.console_url);
+    const readiness = this.sourceReadiness(s.meta.agent, target);
+    if (readiness?.pending) return this.markSwitchPending(s, target, from, "awaiting_ready");
+    if (readiness?.rejected) return this.rejectSwitch(s, target, from, readiness.rejected.reason, readiness.rejected.error_code);
+    if (BUSY.includes(s.meta.status)) return this.markSwitchPending(s, target, from, "busy");
+    return this.executeSwitch(s, target, from);
+  }
+
+  /** The path table of §16.14.4: no process records, idle switches in place or restarts. */
+  private async executeSwitch(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
+    if (!s.host) return this.recordSourceSwitch(s, target, from);
+    if (target.provider === from.provider && (target.connection ?? null) === (from.connection ?? null))
+      return this.switchInPlace(s, target, from);
+    return this.relaunchSource(s, target, from);
+  }
+
+  private markSwitchPending(s: ManagedSession, target: SessionSource, from: SessionSource, reason: string) {
+    s.set({ source: { ...from, confirmed: s.meta.source?.confirmed ?? true,
+      switch: { state: "pending", target, from, reason, since: Date.now() } } });
+    this.emitSessionEvent(s, "source_switch_requested", { from: sourceFields(from), to: sourceFields(target), path: null,
+      result: "pending", reason });
+    return this.outcome(s, { state: "pending", reason });
+  }
+
+  private rejectSwitch(s: ManagedSession, target: SessionSource, from: SessionSource | null, reason: string,
+    errorCode?: string, consoleUrl?: string): SwitchOutcome {
+    const record = from ?? sourceOfMeta(s.meta);
+    if (record) s.set({ source: { ...record, confirmed: s.meta.source?.confirmed ?? true,
+      switch: { state: "rejected", target, from: record, reason, ...(errorCode ? { error_code: errorCode } : {}), since: Date.now() } } });
+    this.emitSessionEvent(s, "source_switch_rejected", { from: record ? sourceFields(record) : null, to: sourceFields(target),
+      path: null, result: "rejected", reason, ...(errorCode ? { error_code: errorCode } : {}) });
+    return this.outcome(s, { state: "rejected", reason, ...(errorCode ? { error_code: errorCode } : {}), ...(consoleUrl ? { console_url: consoleUrl } : {}) });
+  }
+
+  /** Dormant or failed: no process is started; the record and layer move together. */
+  private recordSourceSwitch(s: ManagedSession, target: SessionSource, from: SessionSource): SwitchOutcome {
+    try { syncSnapshotSource(s.dir, target, target.preset_revision); }
+    catch (error) {
+      console.error("Writing source layer", s.meta.session_id, error);
+      return this.rejectSwitch(s, target, from, "relaunch_failed", "SOURCE_LAYER_FAILED");
+    }
+    s.set({ source: { ...target, confirmed: false,
+      switch: { state: "recorded", target, from, path: "recorded", since: Date.now() } } });
+    this.emitSessionEvent(s, "source_switched", { from: sourceFields(from), to: sourceFields(target), path: "recorded", result: "recorded" });
+    return this.outcome(s, { state: "recorded", path: "recorded" });
+  }
+
+  /** Same provider and connection: the bridge switches the running model in place. */
+  private async switchInPlace(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
+    const applied = await this.requestSource(s, target, "in_place");
+    if (!applied.ok) {
+      const reason = applied.error_code === "model_unavailable" ? "model_unavailable" : "provider_unavailable";
+      return this.rejectSwitch(s, target, from, reason, applied.error_code ?? "model_unavailable");
+    }
+    try { syncSnapshotSource(s.dir, target, target.preset_revision); }
+    catch (error) {
+      console.error("Writing source layer", s.meta.session_id, error);
+      await this.requestSource(s, from, "in_place");
+      return this.rejectSwitch(s, target, from, "relaunch_failed", "SOURCE_LAYER_FAILED");
+    }
+    s.set({ source: { ...target, confirmed: true,
+      switch: { state: "switched", target, from, path: "in_place", since: Date.now() } } });
+    return this.outcome(s, { state: "switched", path: "in_place" });
+  }
+
+  /** Credential or provider change: stop, swap the whole source layer, restart on the same history. */
+  private async relaunchSource(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
+    const switchOf = (state: "applying" | "switched" | "rejected", source: SessionSource, extra: Record<string, unknown>) =>
+      ({ source: { ...source, confirmed: state === "switched", switch: { state, target, from, path: "relaunch" as SwitchPath, ...extra, since: Date.now() } } });
+    try {
+      s.set(switchOf("applying", target, {}));
+      await this.stopProcess(s);
+      this.pump(s);
+      this.syncDisk(s);
+      syncSnapshotSource(s.dir, target, target.preset_revision);
+      await this.launch(s);
+      if (s.meta.status === "starting") s.set({ status: "idle" });
+      const applied = await this.requestSource(s, target, "relaunch");
+      if (!applied.ok) throw new Error(applied.error_code ?? "SOURCE_UNAVAILABLE");
+      s.set(switchOf("switched", target, {}));
+      return this.outcome(s, { state: "switched", path: "relaunch" });
+    } catch (error) {
+      const code = (error as { code?: string })?.code ?? (error as Error)?.message?.split(":")[0] ?? "RELAUNCH_FAILED";
+      console.error("Relaunching source for", s.meta.session_id, error);
+      await this.stopProcess(s).catch(() => {});
+      try {
+        syncSnapshotSource(s.dir, from, from.preset_revision);
+        s.set(switchOf("applying", from, {}));
+        await this.launch(s);
+        if (s.meta.status === "starting") s.set({ status: "idle" });
+        await this.requestSource(s, from, "relaunch");
+      } catch (rollback) {
+        console.error("Restoring the previous source for", s.meta.session_id, rollback);
+      }
+      s.set({ source: { ...from, confirmed: Boolean(s.host),
+        switch: { state: "rejected", target, from, path: "relaunch", reason: "relaunch_failed", error_code: code, since: Date.now() } } });
+      this.emitSessionEvent(s, "source_switch_rejected", { from: sourceFields(from), to: sourceFields(target), path: "relaunch",
+        result: "rejected", reason: "relaunch_failed", error_code: code });
+      return this.outcome(s, { state: "rejected", reason: "relaunch_failed", error_code: code });
+    }
+  }
+
+  /** Executes a persisted pending switch once its boundary arrives (or readiness turns ready). */
+  private async runPendingSwitch(s: ManagedSession): Promise<void> {
+    const pending = s.meta.source?.switch;
+    if (!pending || pending.state !== "pending") return;
+    const from = sourceOfMeta(s.meta);
+    if (!from) return;
+    if (BUSY.includes(s.meta.status)) return;
+    const credential = this.sourceCredentialProblem(s, pending.target);
+    if (credential) { this.rejectSwitch(s, pending.target, from, credential.reason, credential.error_code, credential.console_url); return; }
+    const readiness = this.sourceReadiness(s.meta.agent, pending.target);
+    if (readiness?.pending) return;
+    if (readiness?.rejected) { this.rejectSwitch(s, pending.target, from, readiness.rejected.reason, readiness.rejected.error_code); return; }
+    await this.executeSwitch(s, pending.target, from);
+  }
+
+  private scheduleSourceSwitch(s: ManagedSession) {
+    if (s.sourceSwitchScheduled || s.meta.source?.switch?.state !== "pending") return;
+    if (BUSY.includes(s.meta.status)) return;
+    const done = this.admission.tryEnter(`session_source:${s.meta.session_id}`);
+    if (!done) return;
+    s.sourceSwitchScheduled = true;
+    queueMicrotask(() => {
+      void s.run(() => this.runPendingSwitch(s))
+        .catch((error) => console.error("Applying a session source", s.meta.session_id, error))
+        .finally(() => {
+          // Retries come from tick() every 500 ms; rescheduling here would spin while waiting.
+          s.sourceSwitchScheduled = false;
+          done();
+        });
+    });
+  }
+
+  /**
+   * A recorded switch is confirmed after the process starts and before the first input is
+   * delivered; a rejected confirmation rolls the record and layer back to the previous source.
+   */
+  private async confirmSourceBeforeTurn(s: ManagedSession) {
+    const record = s.meta.source as SourceRecord | undefined;
+    if (!record || record.confirmed !== false) return;
+    const pending = record.switch;
+    const route = pending?.path ?? "recorded";
+    const applied = await this.requestSource(s, record, route);
+    if (applied.ok) {
+      s.set({ source: { ...record, confirmed: true, ...(pending ? { switch: { ...pending, state: "switched", path: route } } : {}) } });
+      return;
+    }
+    const from = pending?.from;
+    if (!from) {
+      s.set({ status: "failed", error_code: "SOURCE_UNAVAILABLE", last_error: "The session source could not be applied" });
+      fail("SOURCE_UNAVAILABLE", "The session source could not be applied");
+      return;
+    }
+    try { syncSnapshotSource(s.dir, from, from.preset_revision); }
+    catch (error) {
+      s.set({ status: "failed", error_code: "SOURCE_LAYER_FAILED", last_error: String(error) });
+      throw error;
+    }
+    s.set({ source: { ...from, confirmed: false,
+      switch: { state: "applying", target: record, from, path: route, since: Date.now() } } });
+    const back = await this.requestSource(s, from, route);
+    s.set({ source: { ...from, confirmed: back.ok,
+      switch: { state: "rejected", target: record, from, path: route, reason: "model_unavailable",
+        error_code: applied.error_code ?? "model_unavailable", since: Date.now() } } });
+    if (!back.ok) {
+      s.set({ status: "failed", error_code: "SOURCE_UNAVAILABLE", last_error: "Neither the new nor the previous source could be applied" });
+      fail("SOURCE_UNAVAILABLE", "Neither the new nor the previous source could be applied");
+      return;
+    }
+    this.emitSessionEvent(s, "source_switch_rejected", { from: sourceFields(record), to: sourceFields(from), path: route,
+      result: "rejected", reason: "model_unavailable", error_code: applied.error_code ?? "model_unavailable" });
+  }
+
+  /** Asks the bridge to put the live model on one source and waits for its answer. */
+  private async requestSource(s: ManagedSession, source: SessionSource, route: SwitchPath) {
+    const requestId = `src_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const resultFile = path.join(s.dir, "inbox", "source-result.json");
+    fs.rmSync(resultFile, { force: true });
+    writeJson(path.join(s.dir, "inbox", "source-request.json"), { request_id: requestId, path: route, source: { ...sourceFields(source), preset_revision: source.preset_revision } });
+    const arrived = await this.waitFor(s, () => readJson(resultFile)?.request_id === requestId, SOURCE_TIMEOUT_MS);
+    const result = arrived ? readJson(resultFile) : null;
+    if (!result) return { ok: false as const, error_code: "SOURCE_TIMEOUT" };
+    return { ok: Boolean(result.ok), error_code: (result.error_code as string | undefined) ?? null,
+      model_change_id: (result.model_change_id as string | null | undefined) ?? null };
+  }
+
+  private sourceCredentialProblem(s: ManagedSession, target: SessionSource):
+    { reason: string; error_code: string; console_url?: string } | null {
+    const base = this.connections.consoleUrl;
+    if (target.connection) {
+      let meta: { provider?: string; status?: string };
+      try { meta = this.connections.get(target.connection); }
+      catch { return { reason: "provider_unavailable", error_code: "CONNECTION_NOT_FOUND" }; }
+      if (meta.provider !== target.provider) return { reason: "model_unavailable", error_code: "MODEL_NOT_IN_PROVIDER" };
+      if (meta.status !== "active")
+        return { reason: "auth_required", error_code: "NEEDS_HUMAN_AUTH", console_url: `${base}/connections` };
+      return null;
+    }
+    let dir = path.join(s.dir, "preset-snapshot");
+    try { dir = store.current(s.meta.agent, target.preset_revision).dir; } catch { /* keep the snapshot */ }
+    if (!hasLocalModelEndpoint(dir, target.provider, target.model))
+      return { reason: "auth_required", error_code: "NEEDS_HUMAN_AUTH", console_url: `${base}/connections` };
+    return null;
+  }
+
+  /** Readiness applies to the preset CURRENT; an older source revision keeps working as recorded. */
+  private sourceReadiness(agent: string, target: SessionSource):
+    { pending?: boolean; rejected?: { reason: string; error_code: string } } | null {
+    let currentRevision: string;
+    try { currentRevision = store.current(agent).rev; } catch { return null; }
+    if (target.preset_revision !== currentRevision) return null;
+    let status: { readiness: string };
+    try { status = this.readiness.status(agent); } catch { return null; }
+    if (status.readiness === "ready") return null;
+    if (status.readiness === "testing") return { pending: true };
+    return { rejected: { reason: "not_ready", error_code: "AGENT_NOT_READY" } };
+  }
+
+  /** Source events share events.jsonl with the bridge; one line per event keeps appends atomic. */
+  private emitSessionEvent(s: ManagedSession, type: string, data: Record<string, unknown>) {
+    try {
+      fs.appendFileSync(s.file("events.jsonl"), JSON.stringify({ ts: Date.now(), instance_id: s.meta.instance_id ?? null, type, ...data }) + "\n");
+    } catch (error) { console.error("Recording a source event", s.meta.session_id, error); }
+  }
+
   private toHistory(s: ManagedSession, e: any, inline: boolean, images: any[], thinking: "omit" | "include") {
+    // Pi appends a model_change entry on setModel; readers see it as the moment the source changed.
+    if (e.type === "model_change")
+      return { id: e.id, type: "source_change", kind: "source_change", provider: e.provider ?? null, model: e.modelId ?? null,
+        at: e.timestamp ?? null, summary: `${e.provider ?? ""}/${e.modelId ?? ""}` };
     const m = e.message;
     if (!m) return { id: e.id, type: e.type, summary: e.summary ?? null, timestamp: e.timestamp };
     let omitted = 0;
