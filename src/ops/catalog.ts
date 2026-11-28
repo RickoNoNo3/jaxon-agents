@@ -81,6 +81,10 @@ const defs: OperationDef[] = [
   { name: "station_create", description: "Publish a Station with shared Markdown rules and a member roster, not a workflow graph.", write: true, schema: {
     name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), client_request_id: requestId,
   } },
+  { name: "station_duplicate", description: "Duplicate Station configuration from CURRENT or a selected revision, optionally mapping roles and copying boards. The new Station is inactive and has no sessions.", write: true, schema: {
+    source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), station_md: z.string().optional(),
+    agent_map: z.record(z.string(), z.string()).optional(), include_boards: z.enum(["none", "master", "all"]).optional(), client_request_id: requestId,
+  } },
   { name: "station_update", description: "Publish a new Station revision or roll back from a previous revision. An active Station switches when all in-flight turns finish and leaving members' sessions are closed.", write: true, schema: {
     station, description: z.string().optional(), station_md: z.string().optional(), agents: z.array(z.string()).optional(),
     from_revision: z.string().optional(), expected_rev, client_request_id: requestId,
@@ -97,8 +101,9 @@ const defs: OperationDef[] = [
 
 export const operationDefs = defs;
 export const stationPublishing = (name: string) => name === "station_create" || name === "station_update";
+const strictOperation = (name: string) => stationPublishing(name) || name === "station_duplicate";
 export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "schema">) =>
-  stationPublishing(name) ? z.strictObject(schema) : z.object(schema);
+  strictOperation(name) ? z.strictObject(schema) : z.object(schema);
 export const operationNames = new Set([
   ...defs.map((d) => d.name),
   "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",

@@ -56,6 +56,11 @@ const descriptionFile = (name: string) => path.join(presetDir(name), "DESCRIPTIO
 const description = (name: string) => {
   try { return read(descriptionFile(name)); } catch { return ""; }
 };
+const duplicatedFrom = (name: string) => {
+  const value = readJson(path.join(presetDir(name), "DUPLICATED_FROM"));
+  return value && typeof value.name === "string" && typeof value.revision === "string"
+    ? { name: value.name as string, revision: value.revision as string } : undefined;
+};
 
 export function current(name: string, revision?: string): RevisionInfo {
   const dir = presetDir(name);
@@ -118,7 +123,9 @@ export function listPresets() {
   return fs.readdirSync(AGENTS).filter((n) => !n.startsWith(".") && fs.existsSync(path.join(AGENTS, n, "CURRENT")))
     .map((name) => {
       const cur = current(name);
-      return { name, description: description(name), revision: cur.rev, connection: harnessOf(cur.dir).connection };
+      const duplicated_from = duplicatedFrom(name);
+      return { name, description: description(name), revision: cur.rev, connection: harnessOf(cur.dir).connection,
+        ...(duplicated_from ? { duplicated_from } : {}) };
     });
 }
 
@@ -174,9 +181,11 @@ export function getPresetRedacted(name: string, includeFiles = true) {
   }
   let mcp: string[] = [];
   try { mcp = Object.keys(JSON.parse(fs.readFileSync(path.join(mcpCredentialSource(name, presetId), "mcp-auth.json"), "utf8"))); } catch {}
+  const duplicated_from = duplicatedFrom(name);
   return {
     name, description: description(name), preset_id: presetId, revision: rev,
     connection: harnessOf(dir).connection, files, mcp_credentials_configured: mcp, ...sessionSwitchFields(name, dir),
+    ...(duplicated_from ? { duplicated_from } : {}),
     revisions: fs.readdirSync(path.join(presetDir(name), "revisions")).filter((r) => /^rev_/.test(r)).sort(),
   };
 }
@@ -271,7 +280,8 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
   return rev;
 }
 
-function createFrom(name: string, fromDir: string | null, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null) {
+function createFrom(name: string, fromDir: string | null, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null,
+  duplicated_from?: { name: string; revision: string }) {
   return withPresetLock(name, () => {
     const dir = presetDir(name);
     if (fs.existsSync(path.join(dir, "CURRENT"))) fail("PRESET_EXISTS", name);
@@ -280,11 +290,13 @@ function createFrom(name: string, fromDir: string | null, patch: Patch, desc: st
     try {
       const rev = publish(name, fromDir, patch, 1, undefined, sessionSwitch);
       fs.writeFileSync(path.join(dir, "PRESET_ID"), presetId + "\n");
+      if (duplicated_from) writeAtomic(path.join(dir, "DUPLICATED_FROM"), JSON.stringify(duplicated_from, null, 2) + "\n");
       fs.writeFileSync(descriptionFile(name), desc.trim() + "\n");
       const cred = path.join(dir, "credentials");
       platform.createPrivateDirectory(cred);
       if (!fs.existsSync(path.join(cred, "mcp-auth.json"))) fs.writeFileSync(path.join(cred, "mcp-auth.json"), "{}", { mode: platform.privateFileMode });
-      return { name, preset_id: presetId, revision: rev, ...sessionSwitchFields(name, path.join(dir, "revisions", rev)) };
+      return { name, preset_id: presetId, revision: rev, ...sessionSwitchFields(name, path.join(dir, "revisions", rev)),
+        ...(duplicated_from ? { duplicated_from } : {}) };
     } catch (e) {
       fs.rmSync(dir, { recursive: true, force: true });
       throw e;
@@ -323,7 +335,8 @@ export async function duplicatePreset(source: string, name: string, o: Duplicate
     patch["settings.json"] = JSON.stringify(custom.settings, null, 2) + "\n";
     if (custom.modelsJson && !patch["models.json"]) patch["models.json"] = custom.modelsJson;
   }
-  const result = await createFrom(name, src.dir, patch, o.description ?? description(source), o.session_switch);
+  const result = await createFrom(name, src.dir, patch, o.description ?? description(source), o.session_switch,
+    { name: source, revision: src.rev });
   let mcpAuth: string[] = [];
   try { mcpAuth = Object.keys(readJson(path.join(mcpCredentialSource(source, src.presetId), "mcp-auth.json"), {})); } catch {}
   return { ...result, not_copied: { mcp_auth: mcpAuth } };

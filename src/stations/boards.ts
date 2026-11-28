@@ -6,7 +6,7 @@ import { fail } from '../ops/errors.ts';
 import { atomic, json, TEXT_LIMIT, type StationRef } from './station-store.ts';
 import { type MemberSession, type StationActivity } from './activity.ts';
 
-export type Writer = { kind: 'master' | 'human' } | { kind: 'member'; session_id: string };
+export type Writer = { kind: 'master' | 'human' | 'duplicate' } | { kind: 'member'; session_id: string };
 interface Metadata { version: number; updated_at: number | null; updated_by: Writer | null; sha256: string }
 const BOARD_SOFT_LIMIT = 8 * 1024;
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -81,6 +81,12 @@ export class BoardStore {
   }
 
   own(ref: StationRef, owner: string) { return this.stored(ref, owner); }
+
+  /** Pure source read for duplication: no repair, cleanup, metadata update, or .prev removal. */
+  contentForDuplicate(ref: StationRef, owner: string) {
+    const file = `${this.file(ref, owner)}.md`;
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  }
 
   read(ref: StationRef, owner?: string) {
     const roster = this.roster(ref);

@@ -402,11 +402,12 @@ export class OperationsCore {
         const query = (p.query ?? "").trim().toLowerCase();
         return { stations: this.stations.all().filter((s) => [s.station_id, s.name, s.description, s.station_md].some((text) => text.toLowerCase().includes(query)))
           .map((version) => {
-            const { station_id, name, description, agents, revision } = version;
+            const { station_id, name, description, agents, revision, duplicated_from } = version;
             const active_members = this.activity.activeMembers(station_id).map(({ agent, session_id, status }) => ({ agent, session_id, status }));
             const { station_pending, ...activation } = this.activity.projection(version, version);
             const status = this.activity.status(version, { ...activation, station_pending });
-            return { station_id, name, description, agents, revision, ...activation, ...status, active_members, has_pending: Boolean(station_pending) };
+            return { station_id, name, description, agents, revision, ...(duplicated_from ? { duplicated_from } : {}),
+              ...activation, ...status, active_members, has_pending: Boolean(station_pending) };
           }) };
       }
       case "station_get": {
@@ -427,6 +428,36 @@ export class OperationsCore {
         const result = this.stations.create(p, (allocated) => rec({ ...allocated }));
         this.boards.ensure(result);
         this.stationChanged(result.station_id);
+        return result;
+      }
+      case "station_duplicate": {
+        const sourceRef = this.stations.resolve(p.source);
+        const source = this.stations.version(sourceRef, p.from_revision);
+        const mapping: Record<string, string> = p.agent_map ?? {};
+        for (const role of Object.keys(mapping))
+          if (!source.agents.includes(role)) fail("INVALID_ARGUMENT", `Unknown source role: ${role}`, { role });
+        const agents = source.agents.map(agent => mapping[agent] ?? agent);
+        const include = p.include_boards ?? "none";
+        const copies = (include === "none" ? [] : include === "master" ? ["master"] : ["master", ...source.agents])
+          .map(owner => ({ owner, target: owner === "master" ? owner : mapping[owner] ?? owner,
+            content: this.boards.contentForDuplicate(sourceRef, owner) }));
+        const created = this.stations.create({ name: p.name, description: p.description ?? source.description,
+          station_md: p.station_md ?? source.station_md, agents,
+          duplicated_from: { station_id: source.station_id, revision: source.revision } });
+        try {
+          this.boards.ensure(created);
+          for (const copy of copies) this.boards.write(created, copy.target, copy.content, { kind: "duplicate" });
+        } catch (error) {
+          this.stations.delete(created);
+          this.activity.remove(created);
+          this.stationChanged(created.station_id);
+          throw error;
+        }
+        this.stationChanged(created.station_id);
+        const result = { ...created, agents, copied_boards: copies.map(copy => copy.target),
+          left_in_source: ["sessions", "cues", "activity", "topics", "active_state", "revision_history"],
+          duplicated_from: { station_id: source.station_id, revision: source.revision } };
+        rec(result);
         return result;
       }
       case "station_update": {
