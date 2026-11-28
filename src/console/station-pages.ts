@@ -1,9 +1,10 @@
 import type { StationPending, StationStatus } from "../stations/activity.ts";
 import type { BoardStore } from "../stations/boards.ts";
-import { badge, layout, viewNav } from "./pages.ts";
+import { badge, layout, sessionSwitchTag, viewNav } from "./pages.ts";
 import { PageQuery } from "./pagination.ts";
 import { esc, formatTime } from "./util.ts";
 import { activityPanel } from "./activity-page.ts";
+import { consoleIcon } from "./icons.ts";
 import type { CueLog, CueWake, PendingCues } from "../stations/cues.ts";
 
 export interface StationSummary extends StationStatus {
@@ -15,7 +16,7 @@ export interface StationSummary extends StationStatus {
   agents: string[];
 }
 
-interface MemberPreset { name: string; readiness: string }
+interface MemberPreset { name: string; readiness?: string; session_switch?: string }
 interface MemberSession {
   session_id: string;
   agent: string;
@@ -24,7 +25,7 @@ interface MemberSession {
   updated_at: number;
   turn_progress: { elapsed_ms: number; tool_calls: number; last_tool: string | null; origin?: "cue" } | null;
   pending_cues?: PendingCues;
-  station: { seat: boolean };
+  station: { seat: boolean; session_switch?: string };
 }
 
 export interface StationDetails extends Omit<StationSummary, "agents"> {
@@ -62,9 +63,16 @@ export const matchesStationStatus = (station: StationStatus, filter: string) => 
 const stateBadge = (state: StationStatus["state"]) => `<span class="badge ${state}">${stateLabels[state]}</span>`;
 const stateBadges = ({ state, delivery_state }: StationStatus) => `${stateBadge(state)}${badge(deliveryLabels[delivery_state])}`;
 
-function stationFields(description = "", agents: string[] = [], md = "") {
+function stationFields(description = "", agents: string[] = [], md = "", presetNames: string[] = []) {
+  const names = [...new Set([...presetNames, ...agents])].sort((a, b) => a.localeCompare(b));
+  const chosen = agents.filter((name) => names.includes(name));
+  const summary = chosen.length ? `${chosen.length} selected: ${chosen.join(", ")}` : "No presets selected";
+  const picker = names.length ? `<fieldset class="preset-picker" data-preset-picker><legend>Member presets</legend>
+    <p class="muted" data-preset-summary>${esc(summary)}</p><div class="preset-options">${names.map((name) =>
+      `<label class="preset-option"><input type="checkbox" name="agents" value="${esc(name)}"${agents.includes(name) ? " checked" : ""}> <span>${esc(name)}</span></label>`).join("")}</div></fieldset>`
+    : `<label>Member presets <small>(comma separated)</small><input name="agents" required data-comma value="${esc(agents.join(", "))}" placeholder="coder, reviewer"></label>`;
   return `<label>One-line description<input name="description" required value="${esc(description)}" placeholder="Coordinate implementation and review"></label>
-    <label>Member presets <small>(comma separated)</small><input name="agents" required data-comma value="${esc(agents.join(", "))}" placeholder="coder, reviewer"></label>
+    ${picker}
     <label>Rules (STATION.md)<textarea name="station_md" rows="12" data-keep-empty>\n${esc(md)}</textarea></label>`;
 }
 
@@ -73,7 +81,7 @@ export function stationsPage(stations: StationSummary[], agentNames: string[], f
     return layout("New station", `<a class="back" href="/stations">← Stations</a><header class="page-heading"><h1>New station</h1></header>
       <section class="card editor">${form("station_create", 'data-redirect="/stations/{station_id}" class="grid-form"')}
       <label>Station name<input name="name" required pattern="(?:[A-Za-z0-9_]|-)+" placeholder="project-team"></label>
-      ${stationFields()}<button type="submit">Create station</button></form></section>`, "stations");
+      ${stationFields("", [], "", agentNames)}<button type="submit">Create station</button></form></section>`, "stations");
   }
   const options = (values: readonly (readonly [string, string])[], selected: string) => values.map(([value, label]) =>
     `<option value="${esc(value)}"${value === selected ? " selected" : ""}>${esc(label)}</option>`).join("");
@@ -156,14 +164,14 @@ function pendingCueBadge(pending: PendingCues | undefined) {
   return `<span class="cue-badge" title="${esc(title)}" aria-label="${esc(title)}">${pending.count}</span>${wake ? `<small>${esc(wake)}</small>` : ""}`;
 }
 
-function membersContent(station: StationDetails, members: MemberSession[], pages: PageQuery) {
+function memberPresetsContent(station: StationDetails, members: MemberSession[], pages: PageQuery) {
   const roster = station.agents.map(a => a.name);
   const joining = new Set(station.station_pending?.join);
   const leaving = new Set(station.station_pending?.leave);
-  const presets = [...station.agents, ...[...leaving].map(name => ({ name, readiness: undefined }))];
+  const presets: MemberPreset[] = [...station.agents, ...[...leaving].map(name => ({
+    name, session_switch: members.find(member => member.agent === name)?.station.session_switch,
+  }))];
   const lastMember = roster.length <= 1;
-  const orderedMembers = members.slice().sort((a, b) => a.agent.localeCompare(b.agent) ||
-    Number(b.station.seat) - Number(a.station.seat) || b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
   return `<section id="member-presets"><div class="section-heading"><h2>Member presets</h2></div>
     ${lastMember ? `<p class="muted" id="minimum-roster">Keep at least one member preset in the latest roster.</p>` : ""}
     ${pages.list("presets_page", "Member presets", presets, rows => rows.length ? `<div class="table-wrap"><table class="resource-list">
@@ -174,10 +182,15 @@ function membersContent(station: StationDetails, members: MemberSession[], pages
         : `${form("station_update", 'data-confirm="Remove this preset from the Station roster?"')}${revisionTarget(station)}${agentsField(roster.filter(name => name !== a.name))}
            <button class="secondary" type="submit" aria-label="Remove ${esc(a.name)}"${lastMember ? ' disabled aria-describedby="minimum-roster" title="Keep at least one member preset"' : ""}>Remove</button></form>`;
       return `<tr><td>${a.readiness && a.readiness !== "missing" ? `<a href="${agentUrl(a.name)}">${esc(a.name)}</a>` : esc(a.name)}
-        ${isLeaving ? badge("Leaving") : joining.has(a.name) ? badge("Joining") : ""}</td><td>${a.readiness ? badge(a.readiness) : "—"}</td>
+        ${isLeaving ? badge("Leaving") : joining.has(a.name) ? badge("Joining") : ""}${a.session_switch ? ` ${sessionSwitchTag(a.session_switch)}` : ""}</td><td>${a.readiness ? badge(a.readiness) : "—"}</td>
         <td class="row-action-cell"><div class="row-actions">${action}</div></td></tr>`;
-    }).join("")}</tbody></table></div>` : empty("No member presets."), "member-presets")}</section>
-    <section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2></div>
+    }).join("")}</tbody></table></div>` : empty("No member presets."), "member-presets")}</section>`;
+}
+
+function memberSessionsContent(station: StationDetails, members: MemberSession[], pages: PageQuery) {
+  const orderedMembers = members.slice().sort((a, b) => a.agent.localeCompare(b.agent) ||
+    Number(b.station.seat) - Number(a.station.seat) || b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
+  return `<section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2><a href="/sessions?station=${encodeURIComponent(station.station_id)}">All sessions →</a></div>
     ${pages.list("members_page", "Member sessions", orderedMembers, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
     <th scope="col">Member session</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col">Turn progress</th></tr></thead>
     <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${m.station.seat ? "" : "↳ "}${esc(m.agent)}</a>${badge(m.station.seat ? "Seat" : "Independent")}<small><code>${esc(m.session_id)}</code></small></td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}</div></td>
@@ -188,15 +201,15 @@ function boardsContent(station: StationDetails, boards: Boards, pages: PageQuery
   const id = field("station", station.station_id);
   return pages.list("boards_page", "Boards", boards, rows => `<div data-board-list>${rows.length ? rows.map(b => {
     const by = b.updated_by ? ` · ${b.updated_by.kind}${b.updated_by.kind === "member" ? ` (${b.updated_by.session_id})` : ""}` : "";
-    return `<article class="card station-board" id="board-${esc(b.owner)}" data-board="${esc(b.owner)}" data-version="${b.version}">
-      <div class="section-heading" data-board-title><h3>${esc(b.owner)}</h3><div class="status-group">${b.active_sessions.length ? badge(`${b.active_sessions.length} active session${b.active_sessions.length === 1 ? "" : "s"}`) : ""}${b.in_roster ? "" : badge("Former member")}${badge(b.owner_active ? "Active owner" : "No active owner")}</div></div>
-      <p class="muted" data-board-meta>Version ${b.version}${esc(by)}${b.updated_at ? ` · ${esc(formatTime(b.updated_at))}` : ""}</p>
-      <p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><pre data-board-content>\n${esc(b.content || "(empty)")}</pre>
+    return `<details class="card station-board" id="board-${esc(b.owner)}" data-board="${esc(b.owner)}" data-version="${b.version}">
+      <summary class="board-summary"><span class="section-heading" data-board-title><strong>${esc(b.owner)}</strong><span class="status-group">${b.active_sessions.length ? badge(`${b.active_sessions.length} active session${b.active_sessions.length === 1 ? "" : "s"}`) : ""}${b.in_roster ? "" : badge("Former member")}${badge(b.owner_active ? "Active owner" : "No active owner")}</span></span>
+      <span class="muted board-version" data-board-meta>Version ${b.version}${esc(by)}${b.updated_at ? ` · ${esc(formatTime(b.updated_at))}` : ""}</span></summary>
+      <div class="board-detail"><p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><pre data-board-content>\n${esc(b.content || "(empty)")}</pre>
       <details class="form-advanced"><summary>Edit board</summary>
       ${form("board_write", 'data-success="none"')}${id}${field("owner", b.owner)}<input type="hidden" name="expected_version" value="${b.version}" data-number>
       <label>Content<textarea name="content" rows="5" data-keep-empty>\n${esc(b.content)}</textarea></label>
       <div class="actions"><button type="submit">Save board</button><button type="button" class="secondary" data-board-load>Load latest into editor</button></div></form>
-      ${form("board_clear", 'data-success="none" data-confirm="Clear this board?"')}${id}<input type="hidden" name="owners" value="${esc(JSON.stringify([b.owner]))}" data-json><button type="submit" class="secondary">Clear board</button></form></details></article>`;
+      ${form("board_clear", 'data-success="none" data-confirm="Clear this board?"')}${id}<input type="hidden" name="owners" value="${esc(JSON.stringify([b.owner]))}" data-json><button type="submit" class="secondary">Clear board</button></form></details></div></details>`;
   }).join("") : empty("No boards available.")}</div>`, "station-boards");
 }
 
@@ -211,8 +224,9 @@ function revisionsContent(station: StationDetails, pages: PageQuery) {
 function cueLogRow(cue: CueLog) {
   const to = cue.to.session_id ? `<a href="${sessionUrl(cue.to.session_id)}">${esc(cue.to.target)}</a> <small><code>${esc(cue.to.session_id)}</code></small>` : esc(cue.to.target);
   const outcome = cue.woken_turn_id && cue.to.session_id
-    ? `<a href="${sessionUrl(cue.to.session_id)}?turn=${encodeURIComponent(cue.woken_turn_id)}">Woken · ${esc(cue.woken_turn_id)}</a>`
-    : cue.skipped ? "Skipped · no session" : cue.delivered_at ? "Delivered on a turn" : cue.wake ? `Pending · ${esc(cueWakeLabels[cue.wake])}` : "Pending";
+    ? `<a href="${sessionUrl(cue.to.session_id)}?turn=${encodeURIComponent(cue.woken_turn_id)}">${cue.delivery === "spawned" ? "Spawned" : "Woken"} · ${esc(cue.woken_turn_id)}</a>`
+    : cue.delivery === "spawned" ? `Spawned${cue.to.session_id ? ` · ${esc(cue.to.session_id)}` : ""}`
+    : cue.skipped ? `Skipped · ${esc(cue.skipped)}` : cue.delivered_at ? "Delivered on a turn" : cue.wake ? `Pending · ${esc(cueWakeLabels[cue.wake])}` : "Pending";
   return `<tr><td>${esc(formatTime(cue.at))}</td><td>${esc(cue.from.agent)} <small><code>${esc(cue.from.session_id)}</code></small> → ${to}</td>
     <td><a href="?view=boards#${esc(encodeURIComponent(`board-${cue.board.owner}`))}">${esc(cue.board.owner)} · v${esc(cue.board.version)}</a></td>
     <td>${esc(cue.message ?? "—")}</td><td>${outcome}<small>Hop ${esc(cue.hop ?? 0)}</small></td></tr>`;
@@ -248,9 +262,10 @@ export function stationLiveRegions(station: StationDetails, members: MemberSessi
   switch (view) {
     case "overview":
       regions["station-overview"] = overviewContent(station);
+      regions["station-member-sessions"] = memberSessionsContent(station, members, pages);
       regions["cue-activity-content"] = cueActivityContent(station, pages);
       break;
-    case "members": regions["station-members"] = membersContent(station, members, pages); break;
+    case "members": regions["station-members"] = memberPresetsContent(station, members, pages); break;
     case "boards": regions["station-board-content"] = boardsContent(station, boards, pages); break;
     case "revisions": regions["station-revisions-content"] = revisionsContent(station, pages); break;
   }
@@ -271,20 +286,21 @@ export function stationDetailPage(station: StationDetails, members: MemberSessio
     case "revisions": content = `<div id="station-revisions-content">${regions["station-revisions-content"]}</div>`; break;
     case "settings": content = `<section class="card editor"><h2>Edit Station</h2><p class="muted">Based on revision <code>${esc(revision)}</code>.</p>
       ${lint.missing_sections.length ? `<p class="warning">Missing recommended sections: ${esc(lint.missing_sections.join(", "))}</p>` : ""}
-      ${form("station_update", 'class="grid-form"')}${target}${stationFields(station.description, agents.map(a => a.name), station.station_md)}<button type="submit">Publish revision</button></form></section>
+      ${form("station_update", 'class="grid-form"')}${target}${stationFields(station.description, agents.map(a => a.name), station.station_md, presetNames)}<button type="submit">Publish revision</button></form></section>
       <details class="drawer destructive"><summary>Delete Station</summary><section class="card danger-zone"><p>Permanently delete this Station and its boards.</p>
       ${form("station_delete", 'data-redirect="/stations" data-confirm="Delete this Station and its boards?"')}${target}<button class="danger" type="submit">Delete Station</button></form></section></details>`; break;
-    default: content = `<div id="station-overview">${regions["station-overview"]}</div>
-      <section class="card" id="cue-activity" aria-labelledby="cue-activity-heading">
-        <h2 id="cue-activity-heading">Cue activity</h2>
+    default: content = `<div id="station-member-sessions">${regions["station-member-sessions"]}</div>
+      <div id="station-overview">${regions["station-overview"]}</div>
+      <details class="drawer" id="cue-activity">
+        <summary>Cue activity</summary>
         <p class="muted">Recent reminders, including ones that couldn’t be delivered or woke a member.</p>
         <div id="cue-activity-content">${regions["cue-activity-content"]}</div>
-      </section>`;
+      </details>`;
   }
   return layout(name, `<a class="back" href="/stations">← Stations</a>
-    <div data-station-live="${esc(station_id)}"><header class="page-heading"><div><div class="title-row"><h1>${esc(name)}</h1><div class="status-group" id="station-state">${regions["station-state"]}</div></div>
+    <div data-station-live="${esc(station_id)}"><header class="page-heading station-heading"><div class="station-heading-copy"><div class="title-row"><h1>${esc(name)}</h1><div class="status-group" id="station-state">${regions["station-state"]}</div></div>
     <p id="station-summary">${regions["station-summary"]}</p><small data-station-connection role="status">Connecting to live updates…</small></div>
-    <a class="primary-link" href="/sessions?view=new&amp;station=${encodeURIComponent(station_id)}">Start member session</a></header>
+    <a class="primary-link station-start" href="/sessions?view=new&amp;station=${encodeURIComponent(station_id)}">${consoleIcon("plus")} Start member session</a></header>
     ${activityPanel(station_id)}${viewNav("Station sections", stationViews, view)}<div class="resource-content">${hasRosterControls(view) ? `<details class="drawer activity-secondary"><summary>Station operations &amp; queued changes</summary>${queueCard(station, regions)}</details>` : ""}${content}</div></div>`, "station");
 }
 

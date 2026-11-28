@@ -1,11 +1,15 @@
 import { adminScope } from "../agents/admin-scope.ts";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { JAXON_LOGO_URL } from "./assets.ts";
+import { consoleIcon } from "./icons.ts";
 import { attrJson, esc, formatTime, readinessOf } from "./util.ts";
 import { PAGE_SIZE, PageQuery } from "./pagination.ts";
 import { activityPanel } from "./activity-page.ts";
+import { isSessionSwitch, sessionSwitchKey, sessionSwitchValues } from "../agents/session-switch.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
+const CONSOLE_UI_VERSION = "station-ui-3";
+const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {
   return `<nav class="view-nav" aria-label="${esc(label)}">${items.map(([id, name]) =>
@@ -29,16 +33,16 @@ export function layout(title: string, body: string, page = "") {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)} · JaXon Agents</title>
-<link rel="icon" type="image/svg+xml" href="${JAXON_LOGO_URL}">
-<link rel="stylesheet" href="/assets/style.css?v=console-ui-1"><script src="/assets/app.js?v=console-ui-1" defer></script></head>
+<link rel="icon" type="image/svg+xml" href="${LOGO_SRC}">
+<link rel="stylesheet" href="/assets/style.css?v=${CONSOLE_UI_VERSION}"><script src="/assets/app.js?v=${CONSOLE_UI_VERSION}" defer></script><script src="/assets/jaxon-chat.js?v=${CONSOLE_UI_VERSION}" defer></script></head>
 <body data-page="${esc(page)}"><a class="skip-link" href="#main">Skip to content</a>
-<header class="rail"><a class="brand" href="/"><img class="brand-mark" src="${JAXON_LOGO_URL}" width="32" height="32" alt="">JaXon Agents</a>
+<header class="rail"><a class="brand" href="/"><img class="brand-mark" src="${LOGO_SRC}" width="32" height="32" alt="">JaXon Agents</a>
 <nav aria-label="Console">${links}</nav></header>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <main id="main" tabindex="-1">${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
-<button id="jaxon-launch" type="button" aria-expanded="false" aria-controls="jaxon-panel"><span aria-hidden="true">✦</span> Ask JaXon</button>
+<button id="jaxon-launch" type="button" aria-expanded="false" aria-controls="jaxon-panel">${consoleIcon("spark")} Ask JaXon</button>
 <section id="jaxon-panel" role="dialog" aria-labelledby="jaxon-title" hidden>
-<header class="jaxon-head"><div><h2 id="jaxon-title">Ask JaXon</h2><small id="jaxon-status" role="status">Console assistant</small></div><div class="jaxon-tools"><button class="secondary" id="jaxon-new" type="button">New chat</button><button class="secondary" id="jaxon-hide" type="button" aria-label="Minimize chat">−</button></div></header>
+<header class="jaxon-head"><div><h2 id="jaxon-title">Ask JaXon</h2><small id="jaxon-status" role="status">Console assistant</small></div><div class="jaxon-tools"><button class="secondary" id="jaxon-new" type="button">New chat</button><button class="secondary" id="jaxon-hide" type="button" aria-label="Minimize chat">${consoleIcon("minimize")}</button></div></header>
 <div class="jaxon-scroll"><div id="jaxon-messages"></div><section id="jaxon-question" hidden><div></div></section></div>
 <p id="jaxon-error" role="alert" hidden></p>
 <form id="jaxon-chat"><textarea name="text" rows="2" aria-label="Message JaXon" placeholder="Ask about agents, connections or skills…" required></textarea><div class="jaxon-actions"><small class="key-hint">Enter to send · Shift/Ctrl + Enter for a new line</small><button type="button" class="secondary" id="jaxon-stop" hidden>Stop turn</button><button type="submit">Send</button></div></form>
@@ -72,13 +76,35 @@ function agentActions(agent: any) {
     <a class="quiet-link" href="/agents/${encodeURIComponent(agent.name)}?view=settings" aria-label="Edit ${name}">Edit</a>${removal}</div></td>`;
 }
 
+const sessionSwitchLabels = { strictly_eager: "Strictly eager", eager: "Eager", balanced: "Balanced", conservative: "Conservative" } as const;
+function sessionSwitchLabel(value: unknown) {
+  return isSessionSwitch(value) ? sessionSwitchLabels[value] : "—";
+}
+const sessionSwitchAdvice = {
+  strictly_eager: "Generally start a new session for each task.",
+  eager: "Use one session per scenario or version. Reuse it for tasks within that scenario or version.",
+  balanced: "Keep using the same session. Consider switching only when too much redundant information from different versions has made the context confusing.",
+  conservative: "Keep using the same session unless a switch is explicitly requested.",
+} as const;
+export function sessionSwitchTag(value: unknown) {
+  if (!isSessionSwitch(value)) return "—";
+  return `<span class="resource-tag" title="${esc(sessionSwitchAdvice[value])}">${sessionSwitchLabel(value)}</span>`;
+}
+function sessionSwitchSelect(value: unknown) {
+  const current = isSessionSwitch(value) ? value : "";
+  return `<label>Session switch policy<select name="session_switch" data-original="${current}">
+    <option value=""${current === "" ? " selected" : ""}>Use default (Balanced)</option>
+    ${sessionSwitchValues.map(choice => `<option value="${choice}"${choice === current ? " selected" : ""}>${sessionSwitchLabels[choice]}</option>`).join("")}
+  </select></label>`;
+}
+
 function agentCards(agents: any[], showActions = false) {
   if (!agents.length) return empty("No agents have been created.");
-  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Agent</th><th>Readiness</th><th>Revision</th>${showActions ? '<th class="agent-action-cell" scope="col">Actions</th>' : ""}</tr></thead>
+  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Agent</th><th>Readiness</th><th>Revision</th><th scope="col">Session switch</th>${showActions ? '<th class="agent-action-cell" scope="col">Actions</th>' : ""}</tr></thead>
   <tbody>${agents.map((agent) => `<tr>
     <td><a href="/agents/${encodeURIComponent(agent.name)}">${esc(agent.name)}</a><small>${esc(agent.description)}</small></td>
     <td>${badge(readinessOf(agent))}${agent.readiness?.reason ? `<small>${esc(agent.readiness.reason)}</small>` : ""}</td>
-    <td><code>${esc(agent.revision ?? "—")}</code></td>${showActions ? agentActions(agent) : ""}
+    <td><code>${esc(agent.revision ?? "—")}</code></td><td>${sessionSwitchTag(agent.session_switch)}</td>${showActions ? agentActions(agent) : ""}
   </tr>`).join("")}</tbody></table></div>`;
 }
 
@@ -424,8 +450,26 @@ function clonePanel(agent: any, pages: PageQuery) {
     <section id="source-skills"><h3>Skills</h3><div id="source-skills-list">${regions["source-skills-list"]}</div></section>` : ""}</section>`;
 }
 
+function compactionFields(value: any) {
+  const enabled = value?.enabled;
+  return `<fieldset><legend>Context compaction</legend>
+    <label>Automatic compaction<select name="compaction_enabled">
+      <option value="">Pi default (on)</option>
+      <option value="true"${enabled === true ? " selected" : ""}>On</option>
+      <option value="false"${enabled === false ? " selected" : ""}>Off</option>
+    </select></label>
+    <div class="grid-form">
+      <label>Context reserve (tokens)<input type="number" name="compaction_reserve" min="0" max="${Number.MAX_SAFE_INTEGER}" step="1" placeholder="16384" value="${esc(value?.reserveTokens)}"></label>
+      <label>Recent history to keep (tokens)<input type="number" name="compaction_keep_recent" min="0" max="${Number.MAX_SAFE_INTEGER}" step="1" placeholder="20000" value="${esc(value?.keepRecentTokens)}"></label>
+    </div>
+    <p class="muted">Leave a token field blank to use Pi’s default. Pi starts automatic compaction when estimated context use exceeds the model’s context window minus the reserve. A configured per-model override takes precedence over these token fields.</p>
+    <p class="muted">Saving applies to new sessions. Existing sessions keep their preset snapshot.</p>
+  </fieldset>`;
+}
+
 export function agentDetailPage(agent: any, connections: any[], pages: PageQuery, view = "") {
   const settings = typeof agent.files?.["settings.json"] === "string" ? (() => { try { return JSON.parse(agent.files["settings.json"]); } catch { return {}; } })() : (agent.files?.["settings.json"] ?? {});
+  const switchPolicy: unknown = agent.session_switch;
   const instructions = agent.files?.["APPEND_SYSTEM.md"] ?? "";
   const rev = agent.revision ?? "";
   const readiness = agent.readiness ?? {};
@@ -440,9 +484,14 @@ export function agentDetailPage(agent: any, connections: any[], pages: PageQuery
     case "settings":
       content = `<form class="card editor preset-editor" method="post" action="/api/op" data-op="agent_update" data-kind="agent-settings" data-settings="${attrJson(settings)}" data-success="reload">
         ${hidden("name", agent.name)}${hidden("expected_rev", rev)}
-        <label>What does this agent do?<input name="description" required value="${esc(agent.description)}"></label>
+        <div class="grid-form">
+          <label>What does this agent do?<input name="description" required value="${esc(agent.description)}"></label>
+          ${agent.name === "JaXon" ? "" : sessionSwitchSelect(settings[sessionSwitchKey])}
+        </div>
+        ${agent.name === "JaXon" ? "" : '<p class="muted">Advisory only. This policy never closes, rejects, or starts sessions automatically.</p>'}
         <fieldset><legend>Model access</legend>${modelFields(connections, agent.connection, settings, agent.files?.["models.json"])}</fieldset>
         ${reasoningSelect(settings.defaultThinkingLevel)}${toolChoices(settings.defaultTools ?? TOOLS)}
+        ${compactionFields(settings.compaction)}
         <button type="submit">Save settings</button></form>`;
       break;
     case "instructions":
@@ -467,7 +516,7 @@ export function agentDetailPage(agent: any, connections: any[], pages: PageQuery
 <details class="drawer destructive"><summary>Delete preset</summary><section class="card danger-zone"><form method="post" action="/api/op" data-op="agent_delete" data-redirect="/agents" data-confirm="Permanently delete ${esc(agent.name)}? Existing sessions keep their frozen snapshots.">${hidden("name", agent.name)}${hidden("expected_rev", rev)}${submit("Delete agent", "danger")}</form></section></details>`;
       break;
     default:
-      content = `<section class="card"><h2>Agent details</h2><dl class="details"><dt>Provider</dt><dd>${esc(settings.defaultProvider ?? "—")}</dd><dt>Model</dt><dd>${esc(settings.defaultModel ?? "—")}</dd><dt>Preset ID</dt><dd><code>${esc(agent.preset_id)}</code></dd><dt>Revision</dt><dd><code>${esc(rev)}</code></dd><dt>Connection</dt><dd>${esc(connections.find((c) => c.connection_id === agent.connection)?.label ?? agent.connection ?? "None")} · <a href="?view=settings">Configure</a></dd><dt>Readiness</dt><dd>${badge(readinessOf(agent))} ${esc(readiness?.reason ?? agent.last_test?.error ?? "")}</dd><dt>Last test</dt><dd>${esc(formatTime(readiness?.tested_at ?? agent.last_test?.tested_at))}</dd></dl><form method="post" action="/api/op" data-op="agent_test" data-success="reload" class="inline-form">${hidden("name", agent.name)}<details class="compact"><summary>Test timeout</summary><label>Wait (ms)<input type="number" name="wait_ms" data-number value="30000" min="0"></label></details>${submit("Run readiness test")}</form></section>`;
+      content = `<section class="card"><h2>Agent details</h2><dl class="details"><dt>Provider</dt><dd>${esc(settings.defaultProvider ?? "—")}</dd><dt>Model</dt><dd>${esc(settings.defaultModel ?? "—")}</dd><dt>Preset ID</dt><dd><code>${esc(agent.preset_id)}</code></dd><dt>Revision</dt><dd><code>${esc(rev)}</code></dd>${isSessionSwitch(switchPolicy) ? `<dt>Session switch policy</dt><dd>${sessionSwitchLabel(switchPolicy)}<small class="muted"> · ${sessionSwitchAdvice[switchPolicy]}</small></dd>` : ""}<dt>Connection</dt><dd>${esc(connections.find((c) => c.connection_id === agent.connection)?.label ?? agent.connection ?? "None")} · <a href="?view=settings">Configure</a></dd><dt>Readiness</dt><dd>${badge(readinessOf(agent))} ${esc(readiness?.reason ?? agent.last_test?.error ?? "")}</dd><dt>Last test</dt><dd>${esc(formatTime(readiness?.tested_at ?? agent.last_test?.tested_at))}</dd></dl><form method="post" action="/api/op" data-op="agent_test" data-success="reload" class="inline-form">${hidden("name", agent.name)}<details class="compact"><summary>Test timeout</summary><label>Wait (ms)<input type="number" name="wait_ms" data-number value="30000" min="0"></label></details>${submit("Run readiness test")}</form></section>`;
   }
   const startUrl = `/sessions?view=new&amp;agent=${encodeURIComponent(agent.name)}`;
   const body = `<a class="back" href="/agents">← Agents</a>
@@ -518,21 +567,19 @@ function toolArgumentsSummary(args: any) {
 }
 
 type SessionLanguage = "en" | "zh-CN";
-const thinkingLabels = {
-  en: { title: "Thinking", redacted: "The provider encrypted this thinking; it cannot be displayed.", omitted: "Omitted", truncated: "Truncated", expand: "Expand all thinking", collapse: "Collapse all thinking" },
-  "zh-CN": { title: "思考过程", redacted: "思考内容已由提供方加密，无法显示。", omitted: "已省略", truncated: "已截断", expand: "展开全部思考", collapse: "折叠全部思考" },
-};
+// Console chrome is fixed English (no i18n): it never follows LC_ALL/LANG, topic_language or the browser.
+const thinkingLabels = { title: "Thinking", expand: "Expand all", collapse: "Collapse all" };
+function thinkingChars(chars: number) { return `${chars.toLocaleString("en-US")} ${chars === 1 ? "char" : "chars"}`; }
 function thinkingHtml(part: any, index: number, language: SessionLanguage) {
-  const labels = thinkingLabels[language];
-  const heading = `<span class="tool-heading"><strong>${labels.title}</strong></span>`;
+  const heading = `<span class="tool-heading"><strong>${thinkingLabels.title}</strong></span>`;
   const text = typeof part.text === "string" ? part.text : "";
-  const chars = part.chars ?? part.original_chars ?? [...text].length;
-  const count = language === "zh-CN" ? `${chars} 字` : `${chars} characters`;
+  const chars = Number(part.chars ?? part.original_chars ?? [...text].length);
+  const count = thinkingChars(Number.isFinite(chars) ? chars : 0);
   if (part.redacted === true || part.omitted === true) {
-    const status = part.redacted === true ? labels.redacted : `${count} · ${labels.omitted}`;
-    return `<div class="tool-result session-thinking-placeholder" lang="${language}">${heading}<span class="tool-summary">${esc(status)}</span></div>`;
+    const status = part.redacted === true ? "· redacted by provider" : `· omitted (${count})`;
+    return `<div class="tool-result session-thinking-placeholder" lang="${language}">${heading} <span class="tool-summary">${esc(status)}</span></div>`;
   }
-  return `<details class="tool-result session-thinking" data-thinking-index="${index}" lang="${language}"><summary>${heading}<span class="tool-summary">${esc(count)}${part.truncated ? ` · ${labels.truncated}` : ""}</span></summary><div class="tool-detail"><pre class="tool-output">${esc(text)}</pre></div></details>`;
+  return `<details class="tool-result session-thinking" data-thinking-index="${index}" lang="${language}"><summary>${heading} <span class="tool-summary">${esc(`· ${count}`)}${part.truncated ? " · truncated" : ""}</span></summary><div class="tool-detail"><pre class="tool-output">${esc(text)}</pre></div></details>`;
 }
 
 function historyPartHtml(sessionId: string, part: any, toolOutput: boolean, index: number, language: SessionLanguage) {
@@ -589,12 +636,12 @@ function usageBlock(usage: any) {
 }
 
 export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, membership: { seat: boolean } | undefined, language: SessionLanguage, cueTurn?: string) {
-  const labels = thinkingLabels[language];
+  const labels = thinkingLabels;
   const body = `<a class="back" href="/sessions">← Sessions</a>
 ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href="/sessions/${encodeURIComponent(sessionId)}">Return to live session</a></p>` : ""}
 <header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${membership ? `<div class="status-group">${badge(membership.seat ? "Seat" : "Independent")}</div>` : ""}</div><span id="session-status">${badge(read.status)}</span></header>
 <section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}"${cueTurn ? ` data-cue-turn="${esc(cueTurn)}"` : ""}>
-  <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><div class="actions"><button type="button" class="secondary" id="session-thinking-toggle" aria-controls="session-history" lang="${language}" data-expand="${labels.expand}" data-collapse="${labels.collapse}" hidden>${labels.expand}</button><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div></div>
+  <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><div class="actions"><button type="button" class="secondary" id="session-thinking-toggle" aria-controls="session-history" lang="en" data-expand="${labels.expand}" data-collapse="${labels.collapse}" hidden>${labels.expand}</button><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div></div>
   <div id="session-scroll" role="region" aria-labelledby="conversation-heading" tabindex="0">
     <button type="button" class="secondary" id="session-older"${read.history_before ? "" : " hidden"}>Load earlier messages</button>
     <p class="empty" id="session-history-empty"${read.history.length ? " hidden" : ""}>No messages yet.</p>

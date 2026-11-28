@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { OperationsCore } from "../ops/core.ts";
 import { errorData } from "../ops/errors.ts";
 import { APP_JS, JAXON_LOGO_URL, STYLE_CSS } from "./assets.ts";
+import { CHAT_JS } from "./chat-library.ts";
 import {
   agentDetailPage, agentResourceRegions, agentsPage, connectionsPage, dashboardContent, dashboardPage, flowLiveRegions, flowPage, layout,
   sessionDetailPage, sessionHistoryContent, sessionsPage, simplePage,
@@ -179,6 +180,10 @@ export class WebConsole {
     }
     if (method === "GET" && pathname === "/assets/app.js") {
       send(response, 200, APP_JS, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "private, max-age=60" });
+      return;
+    }
+    if (method === "GET" && pathname === "/assets/jaxon-chat.js") {
+      send(response, 200, CHAT_JS, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "private, max-age=60" });
       return;
     }
     if (method === "GET" && pathname === JAXON_LOGO_URL) {
@@ -484,9 +489,9 @@ export class WebConsole {
   }
 
   private async stationCollections(station: string, view: string) {
-    const members = view === "members" ? (await this.execute("session_list", { station })).sessions.filter((m: any) => m.status !== "closed") : [];
+    const members = view === "members" || view === "overview" ? (await this.execute("session_list", { station })).sessions.filter((m: any) => m.status !== "closed") : [];
     const boards = view === "boards" ? sanitize(this.ops.stationBoardSnapshot(station)) : [];
-    const presetNames = hasRosterControls(view) ? listPresets().map(({ name }) => name)
+    const presetNames = hasRosterControls(view) || view === "settings" ? listPresets().map(({ name }) => name)
       .filter(name => name !== JAXON && name !== "master").sort((a, b) => a.localeCompare(b)) : [];
     return { members, boards, presetNames };
   }
