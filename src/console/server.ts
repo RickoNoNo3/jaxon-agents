@@ -187,6 +187,39 @@ export class WebConsole {
     }
     if (method === "GET" && pathname === "/favicon.ico") { send(response, 204); return; }
 
+    if (pathname === "/api/overview/activity") {
+      if (method !== "GET") { sendJson(response, 405, { error: { code: "METHOD_NOT_ALLOWED" } }); return; }
+      const abort = new AbortController();
+      const closed = () => abort.abort();
+      response.once("close", closed);
+      try {
+        const result = await this.ops.activityGraph.overview(url.searchParams.get("window") ?? "10m",
+          url.searchParams.get("since") ?? undefined, Number(url.searchParams.get("wait_ms") ?? 0), abort.signal);
+        sendJson(response, 200, sanitize(result));
+      } catch (error) {
+        const data = errorData(error);
+        sendJson(response, data.code === "INVALID_WINDOW" ? 400 : 500, { error: data });
+      } finally { response.off("close", closed); }
+      return;
+    }
+
+    const activityMatch = pathname.match(/^\/api\/stations\/([^/]+)\/activity$/);
+    if (activityMatch) {
+      if (method !== "GET") { sendJson(response, 405, { error: { code: "METHOD_NOT_ALLOWED" } }); return; }
+      const abort = new AbortController();
+      const closed = () => abort.abort();
+      response.once("close", closed);
+      try {
+        const snapshot = await this.ops.activityGraph.snapshot(decodeSegment(activityMatch[1]!), url.searchParams.get("window") ?? "10m",
+          url.searchParams.get("since") ?? undefined, Number(url.searchParams.get("wait_ms") ?? 0), abort.signal);
+        sendJson(response, 200, sanitize(snapshot));
+      } catch (error) {
+        const data = errorData(error);
+        sendJson(response, data.code === "STATION_NOT_FOUND" ? 404 : data.code === "INVALID_WINDOW" ? 400 : 500, { error: data });
+      } finally { response.off("close", closed); }
+      return;
+    }
+
     if (pathname === "/api/op") {
       await this.handleOperation(request, response);
       return;
@@ -307,28 +340,31 @@ export class WebConsole {
       if (sessionMatch) {
         const id = decodeSegment(sessionMatch[1]!);
         const view = sessionMatch[2];
+        const language = /^zh(?:[-,;]|$)/i.test(request.headers["accept-language"]?.trim() ?? "") ? "zh-CN" : "en";
+        const turn = view !== "live" ? url.searchParams.get("turn") : null;
+        const atLeaf = turn ? this.ops.consoleCueTurnLeaf(id, turn) ?? undefined : undefined;
         if (view === "history") {
           const before = url.searchParams.get("before");
           if (!before) {
             sendJson(response, 400, { error: { code: "INVALID_PARAMS", message: "A history anchor is required." } });
             return;
           }
-          const { history, history_before, history_reset } = sanitize(this.ops.consoleSessionHistoryBefore(id, before));
-          sendJson(response, 200, { conversation: sessionHistoryContent(id, history), before: history_before, reset: history_reset });
+          const { history, history_before, history_reset } = sanitize(this.ops.consoleSessionHistoryBefore(id, before, atLeaf));
+          sendJson(response, 200, { conversation: sessionHistoryContent(id, history, language), before: history_before, reset: history_reset });
           return;
         }
         const after = view === "live" ? url.searchParams.get("after") ?? undefined : undefined;
         const screenPromise = this.execute("session_screen", { session_id: id }).catch(() => ({ screen: "", alive: false }));
         const [read, screen] = await Promise.all([
-          this.ops.consoleSessionRead(id, after).then(data => sanitize(data)), screenPromise,
+          this.ops.consoleSessionRead(id, after, atLeaf).then(data => sanitize(data)), screenPromise,
         ]);
         if (view === "live") {
           const { history, ...state } = read;
-          sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history) });
+          sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history, language) });
         } else {
           const meta = this.ops.supervisor.sessions.get(id)?.meta;
           const membership = meta?.station ? { seat: meta.station.seat ?? true } : undefined;
-          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", membership));
+          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", membership, language, atLeaf ? turn! : undefined));
         }
         return;
       }

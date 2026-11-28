@@ -3,6 +3,7 @@ import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { JAXON_LOGO_URL } from "./assets.ts";
 import { attrJson, esc, formatTime, readinessOf } from "./util.ts";
 import { PAGE_SIZE, PageQuery } from "./pagination.ts";
+import { activityPanel } from "./activity-page.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
 
@@ -29,7 +30,7 @@ export function layout(title: string, body: string, page = "") {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)} · JaXon Agents</title>
 <link rel="icon" type="image/svg+xml" href="${JAXON_LOGO_URL}">
-<link rel="stylesheet" href="/assets/style.css?v=chat-interactions-4"><script src="/assets/app.js?v=chat-interactions-4" defer></script></head>
+<link rel="stylesheet" href="/assets/style.css?v=console-ui-1"><script src="/assets/app.js?v=console-ui-1" defer></script></head>
 <body data-page="${esc(page)}"><a class="skip-link" href="#main">Skip to content</a>
 <header class="rail"><a class="brand" href="/"><img class="brand-mark" src="${JAXON_LOGO_URL}" width="32" height="32" alt="">JaXon Agents</a>
 <nav aria-label="Console">${links}</nav></header>
@@ -104,7 +105,7 @@ export function dashboardContent(data: { service: any; agents: any[]; sessions: 
 
 export function dashboardPage(data: Parameters<typeof dashboardContent>[0], pages: PageQuery) {
   return layout("Dashboard", `<header class="page-heading"><h1>Overview</h1><span id="sse-state" class="muted">Connecting live updates…</span></header>
-    <div id="dashboard-content">${dashboardContent(data, pages)}</div>`, "dashboard");
+    ${activityPanel("", true)}<div id="dashboard-content">${dashboardContent(data, pages)}</div>`, "dashboard");
 }
 
 const option = (value: string, label: string) => `<option value="${esc(value)}">${esc(label)}</option>`;
@@ -448,7 +449,7 @@ export function agentDetailPage(agent: any, connections: any[], pages: PageQuery
       content = `<section class="card"><h2>Instructions</h2>${agent.name === "JaXon" ? `<details class="form-advanced"><summary>System administration scope</summary><p>${esc(adminScope).replaceAll("\n\n", "</p><p>")}</p></details>` : ""}<form method="post" action="/api/op" data-op="agent_update" data-kind="agent-instructions" data-success="reload">${hidden("name", agent.name)}${hidden("expected_rev", rev)}<label>How should this agent work?<textarea name="instructions" rows="14">${esc(instructions)}</textarea></label>${submit("Publish instructions")}</form></section>`;
       break;
     case "revisions":
-      content = `<section class="card"><h2>Revision history & rollback</h2>${pages.list("revisions_page", "Revision history", revisions.slice().reverse(), rows => rows.length ? `<div class="table-wrap"><table><thead><tr><th>Revision</th><th>Action</th></tr></thead><tbody>${rows.map((r) => `<tr><td><code>${esc(r)}</code>${r === rev ? " · current" : ""}</td><td>${r === rev ? "—" : `<form method="post" action="/api/op" data-op="agent_update" data-success="reload" data-confirm="Publish a new revision copied from ${esc(r)}?">${hidden("name", agent.name)}${hidden("from_revision", r)}${hidden("expected_rev", rev)}${submit("Roll back to this revision", "secondary")}</form>`}</td></tr>`).join("")}</tbody></table></div>` : empty("No revision history returned."))}</section>
+      content = `<section class="card" id="agent-revisions"><h2>Revision history &amp; rollback</h2>${pages.list("revisions_page", "Revision history", revisions.slice().reverse(), rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr><th scope="col">Revision</th><th scope="col">Status</th><th scope="col" class="row-action-cell">Actions</th></tr></thead><tbody>${rows.map((r) => `<tr><td><code>${esc(r)}</code></td><td>${r === rev ? badge("Current") : "—"}</td><td class="row-action-cell"><div class="row-actions">${r === rev ? "—" : `<form method="post" action="/api/op" data-op="agent_update" data-success="reload" data-confirm="Publish a new revision copied from ${esc(r)}?">${hidden("name", agent.name)}${hidden("from_revision", r)}${hidden("expected_rev", rev)}${submit("Roll back", "secondary")}</form>`}</div></td></tr>`).join("")}</tbody></table></div>` : empty("No revision history returned."), "agent-revisions")}</section>
 <details class="drawer" id="revision-files"${pages.request("files_page").number > 1 ? " open" : ""}><summary>Revision files · ${esc(rev)}</summary>${redactedFiles(agent.files ?? {}, pages)}</details>`;
       break;
     case "access":
@@ -493,7 +494,7 @@ export function sessionsPage(sessions: any[], agents: any[], pages: PageQuery, f
   if (filters.agent) names.add(filters.agent);
   const choices = [...names].map(name => ({ name, detail: installed.has(name) ? undefined : "Not installed" }));
   const body = `<header class="page-heading"><h1>Sessions</h1><div class="actions"><a class="primary-link" href="?view=new">New session</a></div></header>
-  <details class="drawer filter-drawer"${Object.keys(filters).length ? " open" : ""}><summary>Filter sessions</summary><form class="filters" method="get">${agentSelect(choices, "filter", filters.agent)}<label>Status<select name="status"><option value="">All</option>${["starting", "running", "waiting_input", "stopping", "idle", "dormant", "failed", "closed"].map((s) => `<option ${filters.status === s ? "selected" : ""}>${s}</option>`).join("")}</select></label><label>Task ID<input name="task_id" value="${esc(filters.task_id)}"></label><label>Station<input name="station" value="${esc(filters.station)}"></label><div class="filter-actions">${submit("Filter", "secondary")}<a href="/sessions">Clear</a></div></form></details>
+  <details class="drawer filter-drawer"${Object.keys(filters).length ? " open" : ""}><summary>Filter sessions</summary><form class="filters filters-four" method="get">${agentSelect(choices, "filter", filters.agent)}<label>Status<select name="status"><option value="">All</option>${["starting", "running", "waiting_input", "stopping", "idle", "dormant", "failed", "closed"].map((s) => `<option ${filters.status === s ? "selected" : ""}>${s}</option>`).join("")}</select></label><label>Task ID<input name="task_id" value="${esc(filters.task_id)}"></label><label>Station<input name="station" value="${esc(filters.station)}"></label><div class="filter-actions">${submit("Filter", "secondary")}<a href="/sessions">Clear</a></div></form></details>
   <div id="session-list">${pages.list("page", "Sessions", sessions, sessionRows, "session-list")}</div>`;
   return layout("Sessions", body, "sessions");
 }
@@ -516,7 +517,26 @@ function toolArgumentsSummary(args: any) {
   return compactText(JSON.stringify(args));
 }
 
-function historyPartHtml(sessionId: string, part: any, toolOutput = false) {
+type SessionLanguage = "en" | "zh-CN";
+const thinkingLabels = {
+  en: { title: "Thinking", redacted: "The provider encrypted this thinking; it cannot be displayed.", omitted: "Omitted", truncated: "Truncated", expand: "Expand all thinking", collapse: "Collapse all thinking" },
+  "zh-CN": { title: "思考过程", redacted: "思考内容已由提供方加密，无法显示。", omitted: "已省略", truncated: "已截断", expand: "展开全部思考", collapse: "折叠全部思考" },
+};
+function thinkingHtml(part: any, index: number, language: SessionLanguage) {
+  const labels = thinkingLabels[language];
+  const heading = `<span class="tool-heading"><strong>${labels.title}</strong></span>`;
+  const text = typeof part.text === "string" ? part.text : "";
+  const chars = part.chars ?? part.original_chars ?? [...text].length;
+  const count = language === "zh-CN" ? `${chars} 字` : `${chars} characters`;
+  if (part.redacted === true || part.omitted === true) {
+    const status = part.redacted === true ? labels.redacted : `${count} · ${labels.omitted}`;
+    return `<div class="tool-result session-thinking-placeholder" lang="${language}">${heading}<span class="tool-summary">${esc(status)}</span></div>`;
+  }
+  return `<details class="tool-result session-thinking" data-thinking-index="${index}" lang="${language}"><summary>${heading}<span class="tool-summary">${esc(count)}${part.truncated ? ` · ${labels.truncated}` : ""}</span></summary><div class="tool-detail"><pre class="tool-output">${esc(text)}</pre></div></details>`;
+}
+
+function historyPartHtml(sessionId: string, part: any, toolOutput: boolean, index: number, language: SessionLanguage) {
+  if (part?.type === "thinking") return thinkingHtml(part, index, language);
   if (part?.type === "text") return `<pre class="${toolOutput ? "tool-output" : "message-text"}">${esc(part.text)}</pre>`;
   if (part?.type === "image_ref" && part.artifact_path) return `<figure><a href="${esc(artifactUrl(sessionId, part.artifact_path))}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(artifactUrl(sessionId, part.artifact_path))}" alt="Session artifact"></a><figcaption><code>${esc(part.artifact_path)}</code> · ${esc(part.byte_size ?? "?")} bytes</figcaption></figure>`;
   if (part?.type === "toolCall") {
@@ -526,9 +546,9 @@ function historyPartHtml(sessionId: string, part: any, toolOutput = false) {
   return `<details><summary>${esc(part?.type ?? "content")}</summary><pre>${esc(JSON.stringify(part, null, 2))}</pre></details>`;
 }
 
-function historyContentHtml(sessionId: string, content: any, toolOutput = false) {
+function historyContentHtml(sessionId: string, content: any, language: SessionLanguage, toolOutput = false) {
   if (typeof content === "string") return `<pre class="${toolOutput ? "tool-output" : "message-text"}">${esc(content)}</pre>`;
-  if (Array.isArray(content)) return content.map(part => historyPartHtml(sessionId, part, toolOutput)).join("");
+  if (Array.isArray(content)) return content.map((part, index) => historyPartHtml(sessionId, part, toolOutput, index, language)).join("");
   if (content !== undefined) return `<pre class="${toolOutput ? "tool-output" : ""}">${esc(JSON.stringify(content, null, 2))}</pre>`;
   return "";
 }
@@ -539,19 +559,19 @@ function toolResultText(content: any) {
   return content.filter(part => part?.type === "text").map(part => part.text).join("\n");
 }
 
-function toolResultHtml(sessionId: string, entry: any) {
+function toolResultHtml(sessionId: string, entry: any, language: SessionLanguage) {
   const failed = Boolean(entry.is_error);
   const output = toolResultText(entry.content);
   const summary = compactText(output) || (failed ? "Tool reported an error" : "Result available");
-  return `<details class="tool-result${failed ? " failed" : ""}"><summary><span class="tool-heading"><code>${esc(entry.tool_name || "tool")}</code><span class="tool-status ${failed ? "failed" : "completed"}">${failed ? "Failed" : "Completed"}</span></span><span class="tool-summary">${esc(summary)}</span></summary><div class="tool-detail">${historyContentHtml(sessionId, entry.content, true) || '<pre class="tool-output">(empty result)</pre>'}</div></details>`;
+  return `<details class="tool-result${failed ? " failed" : ""}"><summary><span class="tool-heading"><code>${esc(entry.tool_name || "tool")}</code><span class="tool-status ${failed ? "failed" : "completed"}">${failed ? "Failed" : "Completed"}</span></span><span class="tool-summary">${esc(summary)}</span></summary><div class="tool-detail">${historyContentHtml(sessionId, entry.content, language, true) || '<pre class="tool-output">(empty result)</pre>'}</div></details>`;
 }
 
-export function sessionHistoryContent(sessionId: string, history: any[]) {
+export function sessionHistoryContent(sessionId: string, history: any[], language: SessionLanguage) {
   return history.map((entry) => {
     const role = entry.role ?? entry.type ?? "event";
-    let body = role === "toolResult" ? toolResultHtml(sessionId, entry) : historyContentHtml(sessionId, entry.content);
+    let body = role === "toolResult" ? toolResultHtml(sessionId, entry, language) : historyContentHtml(sessionId, entry.content, language);
     if (!body && entry.summary) body = `<pre class="message-text">${esc(entry.summary)}</pre>`;
-    const speaker = role === "user" ? "You" : role === "assistant" ? "Agent" : role === "toolResult" ? "Tool result" : role;
+    const speaker = role === "user" ? entry.origin === "cue" ? "Cue" : "You" : role === "assistant" ? "Agent" : role === "toolResult" ? "Tool result" : role;
     return `<article class="message" data-entry-id="${esc(entry.id)}" data-role="${esc(role)}"><header><strong>${esc(speaker)}</strong><small>${esc(entry.id ?? "")} · ${esc(formatTime(entry.timestamp))}</small></header>${body}</article>`;
   }).join("");
 }
@@ -565,18 +585,20 @@ export function pendingPromptHtml(pending: any, sessionId: string) {
 }
 
 function usageBlock(usage: any) {
-  return `<div class="usage-grid">${["current_turn", "session_total", "task_total"].map((key) => `<div><h3>${esc(key.replaceAll("_", " "))}</h3><pre>${esc(JSON.stringify(usage?.[key] ?? {}, null, 2))}</pre></div>`).join("")}</div>`;
+  return `<div class="usage-grid">${["current_turn", "session_total", "task_total", ...(usage?.by_origin?.cue ? ["by_origin"] : [])].map((key) => `<div><h3>${esc(key.replaceAll("_", " "))}</h3><pre>${esc(JSON.stringify(usage?.[key] ?? {}, null, 2))}</pre></div>`).join("")}</div>`;
 }
 
-export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, membership?: { seat: boolean }) {
+export function sessionDetailPage(sessionId: string, read: any, screen: any, isJaXon: boolean, membership: { seat: boolean } | undefined, language: SessionLanguage, cueTurn?: string) {
+  const labels = thinkingLabels[language];
   const body = `<a class="back" href="/sessions">← Sessions</a>
+${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href="/sessions/${encodeURIComponent(sessionId)}">Return to live session</a></p>` : ""}
 <header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${membership ? `<div class="status-group">${badge(membership.seat ? "Seat" : "Independent")}</div>` : ""}</div><span id="session-status">${badge(read.status)}</span></header>
-<section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}">
-  <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div>
+<section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}"${cueTurn ? ` data-cue-turn="${esc(cueTurn)}"` : ""}>
+  <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><div class="actions"><button type="button" class="secondary" id="session-thinking-toggle" aria-controls="session-history" lang="${language}" data-expand="${labels.expand}" data-collapse="${labels.collapse}" hidden>${labels.expand}</button><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div></div>
   <div id="session-scroll" role="region" aria-labelledby="conversation-heading" tabindex="0">
     <button type="button" class="secondary" id="session-older"${read.history_before ? "" : " hidden"}>Load earlier messages</button>
     <p class="empty" id="session-history-empty"${read.history.length ? " hidden" : ""}>No messages yet.</p>
-    <div id="session-history">${sessionHistoryContent(sessionId, read.history)}</div>
+    <div id="session-history">${sessionHistoryContent(sessionId, read.history, language)}</div>
   </div>
 </section>
 ${isJaXon ? `<button type="button" data-ask-jaxon="${esc(sessionId)}">Open in Ask JaXon</button>` : `<section class="card" id="pending-prompt"${read.pending_request ? "" : " hidden"}><h2>Pending prompt</h2><div id="pending-body" data-signature="${esc(JSON.stringify(read.pending_request || null))}">${pendingPromptHtml(read.pending_request, sessionId)}</div></section>

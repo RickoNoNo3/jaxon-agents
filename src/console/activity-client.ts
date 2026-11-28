@@ -1,0 +1,620 @@
+export const ACTIVITY_JS = String.raw`
+function mountStationActivity() {
+  const root = document.querySelector('[data-station-activity]');
+  if (!root || root.dataset.mounted) return;
+  root.dataset.mounted = 'true';
+  const overview = root.hasAttribute('data-overview-activity');
+  const find = selector => root.querySelector(selector);
+  const stage = find('[data-activity-stage]'), scene = stage.parentElement;
+  const nodesTarget = find('[data-activity-nodes]');
+  const hub = find('.activity-hub'), lanes = [...root.querySelectorAll('.activity-lane')];
+  const svg = find('[data-activity-edges]'), trails = find('[data-activity-trails]'), pulseLayer = find('[data-activity-pulses]');
+  const status = find('[data-activity-status]'), empty = find('[data-activity-empty]'), title = find('[data-activity-title]');
+  const buttons = [...root.querySelectorAll('[data-activity-window]')];
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  const cards = new Map(), edges = new Map(), watchTopics = new Map(), departures = new Map(), moves = new Map(), pulses = new Set();
+  const animated = new Set(), cueArrivals = new Map();
+  let windowName = '10m', snapshot, cursor, clock = 0, offline = false, ghost, tooltipOwner;
+  let generation = 0, controller, timer, lastStart = -Infinity, failures = 0, frame = 0, needsLayout = false, motionUntil = 0;
+  const svgNode = name => document.createElementNS('http://www.w3.org/2000/svg', name);
+  const label = (en, zh) => snapshot?.topic_language === 'zh-CN' ? zh : en;
+  const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+  const dates = value => Date.parse(value) || 0;
+  const edgeKey = edge => [edge.from, edge.to, edge.kind].join('\0');
+  const running = new Set(['starting', 'running', 'stopping']);
+  const hues = [204, 266, 172, 325, 218, 28];
+  const hueFor = id => hues[[...id].reduce((hash, ch) => (31 * hash + ch.codePointAt(0)) >>> 0, 0) % hues.length];
+  const tooltip = el('div', {className:'activity-tooltip', attrs:{'aria-hidden':'true'}});
+  tooltip.hidden = true;
+  root.append(tooltip);
+
+  function animate(element, keyframes, options, finish) {
+    if (motion.matches) { finish?.(); return; }
+    const animation = element.animate(keyframes, options);
+    animated.add(animation);
+    animation.onfinish = () => { animated.delete(animation); finish?.(); };
+    animation.oncancel = () => animated.delete(animation);
+    return animation;
+  }
+  const restOpacity = element => element.classList.contains('activity-node')
+    ? Number(getComputedStyle(element).getPropertyValue('--card-opacity')) : 1;
+  function fadeIn(element) { animate(element, [{opacity:0}, {opacity:restOpacity(element)}], {duration:420, easing:'ease-out'}); }
+  function leave(element, remove) {
+    if (departures.has(element)) return;
+    if (motion.matches) { remove(); return; }
+    element.inert = true;
+    const finish = () => { departures.delete(element); remove(); };
+    departures.set(element, {finish, animation:animate(element, [{opacity:getComputedStyle(element).opacity}, {opacity:0}],
+      {duration:380, easing:'ease-in', fill:'forwards'}, finish)});
+  }
+  function revive(element) {
+    const departure = departures.get(element);
+    if (!departure) return;
+    const opacity = getComputedStyle(element).opacity;
+    departure.animation.cancel(); departures.delete(element);
+    element.inert = false;
+    animate(element, [{opacity}, {opacity:restOpacity(element)}], {duration:350, easing:'ease-out'});
+  }
+
+  function toggleTopic(row, over, focus) {
+    if (over !== undefined) row.over = over;
+    if (focus !== undefined) row.focus = focus;
+    if (row.scroll) {
+      if (row.over || row.focus || document.hidden) row.scroll.pause();
+      else if (row.scroll.playState === 'paused') row.scroll.play();
+    }
+    if ((row.over || row.focus) && row.text) {
+      tooltipOwner = row;
+      setText(tooltip, row.description);
+      tooltip.hidden = false;
+      locateTooltip();
+    } else if (tooltipOwner === row) hideTooltip();
+  }
+  function hideTooltip() { tooltip.hidden = true; tooltipOwner = undefined; }
+  function locateTooltip() {
+    if (!tooltipOwner) return;
+    const box = tooltipOwner.link.getBoundingClientRect(), bounds = root.getBoundingClientRect();
+    const clip = tooltipOwner.link.closest('.activity-sessions').getBoundingClientRect();
+    if (box.bottom < clip.top || box.top > clip.bottom) { hideTooltip(); return; }
+    tooltip.style.left = Math.max(10, Math.min(box.left - bounds.left, bounds.width - tooltip.offsetWidth - 10)) + 'px';
+    tooltip.style.top = Math.min(bounds.height - tooltip.offsetHeight - 8, box.bottom - bounds.top + 6) + 'px';
+  }
+  function measureTopic(row) {
+    const distance = Math.ceil(row.track.offsetWidth - row.viewport.clientWidth);
+    if (row.distance === distance && row.reduced === motion.matches) return;
+    row.distance = distance; row.reduced = motion.matches;
+    row.scroll?.cancel(); row.scroll = null;
+    row.viewport.classList.toggle('overflowing', distance > 2);
+    if (motion.matches || distance <= 2) return;
+    const leg = distance / 45 * 1000, pause = 850, duration = (leg + pause) * 2;
+    row.scroll = row.track.animate([
+      {transform:'translateX(0px)', offset:0}, {transform:'translateX(0px)', offset:pause / duration},
+      {transform:'translateX(-' + distance + 'px)', offset:(pause + leg) / duration},
+      {transform:'translateX(-' + distance + 'px)', offset:(2 * pause + leg) / duration},
+      {transform:'translateX(0px)', offset:1},
+    ], {duration, iterations:Infinity});
+    if (row.over || row.focus || document.hidden) row.scroll.pause();
+  }
+  const resize = new ResizeObserver(entries => {
+    for (const entry of entries) {
+      const row = watchTopics.get(entry.target);
+      if (row) measureTopic(row);
+      else scheduleFrame(true);
+    }
+  });
+  resize.observe(stage);
+
+  function sessionState(session) {
+    if (session.status === 'closed') return ['closed', label('Closed', '已关闭')];
+    if (session.status === 'waiting_input') return ['waiting_input', label('Waiting for input', '等待输入')];
+    if (running.has(session.status)) return ['running', label('Running', '运行中')];
+    if (session.queued_turns > 0) return ['queued', label('Queued', '排队中')];
+    if (session.status === 'failed') return ['failed', label('Failed', '失败')];
+    return ['idle', label('Idle', '空闲')];
+  }
+  const cueLabels = {
+    scheduled: ['Will be delivered on the next turn', '将在下一轮送达'], cooldown: ['Wake cooling down', '唤醒冷却中'],
+    rate_limited: ['Wake limit reached', '已达唤醒上限'], deferred_cap: ['Wake deferred', '唤醒已延后'],
+    hop_limit: ['No wake: relay limit', '转发上限：仅送达'], blocked: ['Wake blocked', '唤醒受阻'],
+    not_runnable: ['Session cannot run', '会话暂不可运行'],
+  };
+  const unread = count => count + label(' unread cues', ' 条待读提醒');
+  function cueDescription(cue) {
+    if (!cue?.count) return '';
+    const state = cueLabels[cue.wake];
+    return [unread(cue.count), cue.senders?.join(', '), state && label(...state)].filter(Boolean).join(' · ');
+  }
+
+  function sessionRow(session) {
+    const badge = el('span', {className:'activity-state-dot', attrs:{'aria-hidden':'true'}});
+    const track = el('span', {className:'activity-topic-track'});
+    const viewport = el('span', {className:'activity-topic-viewport'}, [track]);
+    const cueBadge = el('span', {className:'cue-badge activity-cue-count'}); cueBadge.hidden = true;
+    const cueIcon = el('span', {className:'activity-cue-origin', text:'↯', attrs:{'aria-hidden':'true'}}); cueIcon.hidden = true;
+    const link = el('a', {className:'activity-session', attrs:{'data-session-id':session.session_id,
+      href:session.url, target:'_blank', rel:'noopener'}}, [badge, cueBadge, cueIcon, viewport]);
+    const row = {link, badge, cueBadge, cueIcon, track, viewport};
+    link.addEventListener('pointerenter', () => toggleTopic(row, true));
+    link.addEventListener('pointerleave', () => toggleTopic(row, false));
+    link.addEventListener('focus', () => toggleTopic(row, undefined, true));
+    link.addEventListener('blur', () => toggleTopic(row, undefined, false));
+    watchTopics.set(viewport, row); resize.observe(viewport);
+    return row;
+  }
+  function clearRow(row) {
+    if (tooltipOwner === row) hideTooltip();
+    resize.unobserve(row.viewport); watchTopics.delete(row.viewport);
+    row.scroll?.cancel(); row.link.remove();
+  }
+  function updateRow(row, session, arriving = false) {
+    row.latestSession = session;
+    const cue = session.pending_cues;
+    const rise = (cue?.count ?? 0) > (row.cueCount ?? 0);
+    const arrival = cueArrivals.get(session.session_id);
+    const startingCue = session.origin === 'cue' && !row.cueOrigin;
+    if (arrival && row.text !== undefined && (rise || startingCue)) {
+      arrival.startsTurn = startingCue;
+      arrival.row = row;
+      return false;
+    }
+    const [state, name] = sessionState(session), topic = session.topic;
+    const topicText = topic?.text || label('Session', '会话');
+    const summary = topic?.state === 'generating' || topic?.stale ? label('Updating summary', '正在更新主题')
+      : topic?.source === 'fallback' ? label('No model summary yet', '暂无模型主题') : '';
+    row.link.dataset.state = row.badge.dataset.state = state;
+    row.link.classList.toggle('closed', state === 'closed');
+    row.link.classList.toggle('activity-fallback', topic?.source === 'fallback');
+    row.link.dataset.topicSource = topic?.source ?? 'fallback';
+    row.cueCount = cue?.count ?? 0;
+    row.cueOrigin = session.origin === 'cue';
+    row.cueBadge.hidden = !row.cueCount;
+    if (row.cueCount) setText(row.cueBadge, String(row.cueCount));
+    row.cueIcon.hidden = !row.cueOrigin;
+    const cueText = cueDescription(cue);
+    const origin = row.cueOrigin ? label('Woken by a cue', '由同事提醒唤醒') : '';
+    row.cueBadge.title = cueText; row.cueIcon.title = origin;
+    if (arriving && rise) animate(row.cueBadge, [{transform:'scale(1.22)', color:'#fff'}, {transform:'scale(1)'}], {duration:340, easing:'ease-out'});
+    row.description = [topicText, name, cueText, origin, summary, session.session_id].filter(Boolean).join(' · ');
+    row.link.setAttribute('aria-label', [topicText, name, cueText, origin, label('opens in a new tab', '在新标签页打开')].filter(Boolean).join(' · '));
+    if (row.text !== topicText) {
+      const changed = row.text !== undefined;
+      row.text = topicText;
+      setText(row.track, topicText);
+      row.distance = undefined;
+      if (changed) fadeIn(row.track);
+    }
+    if (tooltipOwner === row) setText(tooltip, row.description);
+    return true;
+  }
+
+  function createCard(node) {
+    const master = node.kind === 'master';
+    const light = el('div', {className:'activity-light', attrs:{'aria-hidden':'true'}});
+    const badge = el('span', {className:'activity-emblem', attrs:{'aria-hidden':'true'}}, [el('span', {text:master ? '✦' : [...node.id][0]?.toUpperCase() ?? '•'})]);
+    const name = el('span', {text:master ? label('Master', '主控') : node.id});
+    const openSession = el('a', {text:node.id, attrs:{target:'_blank', rel:'noopener'}}); openSession.hidden = true;
+    const heading = el('h3', {className:'activity-name'}, [name, openSession]);
+    const count = el('small', {className:'activity-count'});
+    const identity = el('div', {className:'activity-identity'}, [heading, count]);
+    const top = el('div', {className:'activity-node-head'}, [badge, identity]);
+    const card = el('article', {className:'activity-node' + (master ? ' master' : ''), attrs:{'data-agent-id':node.id}}, [light, top]);
+    card.style.setProperty('--role-hue', String(master ? 42 : hueFor(node.id)));
+    const rows = new Map();
+    if (master) { hub.append(card); return {card, name, count, rows}; }
+    const gear = el('a', {className:'activity-gear', text:'⚙', attrs:{href:node.url}});
+    const cueCount = el('span', {className:'cue-badge'}); cueCount.hidden = true;
+    top.append(cueCount, gear);
+    const list = el('div', {className:'activity-sessions'});
+    const more = el('a', {className:'activity-more', attrs:{href:'/sessions?' + new URLSearchParams({station:snapshot.station_id, agent:node.id})}});
+    const stack = el('div', {className:'activity-session-stack'}, [more]);
+    list.append(stack); card.append(list);
+    const lane = lanes[0].childElementCount <= lanes[1].childElementCount ? lanes[0] : lanes[1];
+    lane.append(card);
+    return {card, name, openSession, count, cueCount, gear, list, stack, more, rows};
+  }
+  function fitSessions(view, change, first = false) {
+    const before = view.list.getBoundingClientRect().height;
+    const previous = view.listMotion;
+    change();
+    const max = parseFloat(getComputedStyle(view.list).maxHeight) || Infinity;
+    const after = Math.min(view.stack.offsetHeight, max);
+    if (previous && previous.target === after) return;
+    previous?.animation.cancel(); view.listMotion = undefined;
+    if (first || motion.matches || Math.abs(before - after) < 1) return;
+    // Resize in flow so the cards below move without crossing each other.
+    const animation = animate(view.list, [{height:before + 'px'}, {height:after + 'px'}],
+      {duration:460, easing:'cubic-bezier(.25,.7,.25,1)'}, () => { view.listMotion = undefined; scheduleFrame(true); });
+    view.listMotion = {animation, target:after};
+    motionUntil = performance.now() + 475;
+    scheduleFrame(true);
+  }
+  function updateCard(view, node, first) {
+    view.node = node;
+    if (node.kind === 'master') {
+      setText(view.name, label('Master', '主控'));
+      setText(view.count, label('Station coordinator', 'Station 协调者'));
+      return;
+    }
+    view.card.classList.toggle('former', !node.in_roster);
+    const count = node.active_sessions + label(' active', ' 活跃') + ' / ' + node.window_sessions + label(' in window', ' 个窗口内会话');
+    setText(view.count, count + (node.in_roster ? '' : label(' · former', ' · 已退出')));
+    const single = node.window_sessions === 1 && node.sessions.length === 1;
+    view.openSession.hidden = !single; view.name.hidden = single;
+    if (single) view.openSession.href = node.sessions[0].url;
+    view.gear.title = label('Open agent settings', '打开角色设置');
+    view.gear.setAttribute('aria-label', view.gear.title + ': ' + node.id);
+    view.cueCount.hidden = !node.pending_cues;
+    if (node.pending_cues) {
+      setText(view.cueCount, String(node.pending_cues)); view.cueCount.title = unread(node.pending_cues);
+      view.cueCount.setAttribute('aria-label', view.cueCount.title);
+    }
+    fitSessions(view, () => {
+      const truncated = node.window_sessions - node.sessions.length;
+      view.more.hidden = truncated <= 0;
+      if (truncated > 0) setText(view.more, label('View all sessions →', '查看全部会话 →'));
+      const ids = new Set(node.sessions.map(session => session.session_id));
+      for (const [id, row] of view.rows) {
+        if (!ids.has(id)) {
+          const clear = () => { clearRow(row); view.rows.delete(id); };
+          if (motion.matches) clear();
+          else leave(row.link, () => fitSessions(view, clear));
+        }
+      }
+      for (const session of node.sessions) {
+        let row = view.rows.get(session.session_id);
+        const fresh = !row;
+        if (fresh) { row = sessionRow(session); view.rows.set(session.session_id, row); }
+        revive(row.link);
+        if (!updateRow(row, session)) cueArrivals.get(session.session_id).view = view;
+        // Keep the relative order of existing rows; scrolling and focus stay in place.
+        if (fresh) { view.stack.insertBefore(row.link, view.more); fadeIn(row.link); measureTopic(row); }
+        else if (row.distance === undefined) measureTopic(row);
+      }
+    }, first);
+    cueCardActivity(view);
+  }
+  function cueCardActivity(view) {
+    const delayed = view.node.sessions.filter(session => session.origin === 'cue' &&
+      cueArrivals.get(session.session_id)?.startsTurn).length;
+    view.card.classList.toggle('active', view.node.active_sessions > delayed);
+  }
+  function compactCard(view) {
+    const before = new Map([...cards.values()].filter(other => other !== view && other.node.kind !== 'master')
+      .map(other => [other.card, other.card.getBoundingClientRect().top]));
+    disposeCard(view);
+    const after = [...before].map(([card, y]) => [card, y - (card.getBoundingClientRect().top - (moves.get(card) ? translateY(card) : 0))]);
+    if (!motion.matches) for (const [card, delta] of after) {
+      if (Math.abs(delta) < .5) continue;
+      moves.get(card)?.cancel();
+      moves.set(card, animate(card, [{transform:'translateY(' + delta + 'px)'}, {transform:'translateY(0px)'}],
+        {duration:520, easing:'cubic-bezier(.25,.7,.25,1)'}, () => { moves.delete(card); scheduleFrame(true); }));
+      motionUntil = performance.now() + 530;
+    }
+    scheduleFrame(true);
+  }
+  function translateY(card) {
+    const transform = getComputedStyle(card).transform;
+    return transform === 'none' ? 0 : new DOMMatrixReadOnly(transform).m42;
+  }
+  function disposeCard(view) {
+    for (const row of view.rows.values()) { departures.get(row.link)?.animation.cancel(); departures.delete(row.link); clearRow(row); }
+    view.listMotion?.animation.cancel();
+    moves.get(view.card)?.cancel(); moves.delete(view.card);
+    view.card.remove(); cards.delete(view.node.id);
+  }
+
+  function route(edge, boxes) {
+    const a = boxes.get(edge.from), b = boxes.get(edge.to);
+    if (!a || !b) return null;
+    const report = edge.kind === 'report';
+    const port = box => Math.min(box.bottom - 6, box.top + (edge.kind === 'cue' ? 25 : report ? 20 : 11));
+    const master = boxes.get('master');
+    if (edge.from === edge.to || (a.lane !== hub && b.lane !== hub && Math.abs(a.left - b.left) < 2)) {
+      // Same-column cues stay outside the lane rather than crossing other cards.
+      const left = master && a.right <= master.left;
+      const outer = box => left ? box.left : box.right;
+      const side = left ? -1 : 1;
+      const x = outer(a), y = port(a);
+      if (edge.from === edge.to) return [x, y - 12, x + side * 21, y - 14, x + side * 21, y + 15, x, y + 9];
+      const end = port(b);
+      return [x, y, x + side * 23, y, outer(b) + side * 23, end, outer(b), end];
+    }
+    const toMaster = edge.to === 'master';
+    const agent = toMaster ? a : b;
+    if (master && (toMaster || edge.from === 'master') && master.left < agent.right && master.right > agent.left) {
+      // The stacked mobile layout has a left gutter for dispatch and report.
+      const x = master.left + (report ? 17 : 8), y = master.bottom, end = port(agent);
+      const rail = agent.left - (report ? 11 : 18);
+      const curve = [x, y, rail, y + 9, rail, end, agent.left, end];
+      return toMaster ? [curve[6], curve[7], curve[4], curve[5], curve[2], curve[3], x, y] : curve;
+    }
+    const direction = a.left < b.left ? 1 : -1;
+    const x1 = direction > 0 ? a.right : a.left, x2 = direction > 0 ? b.left : b.right;
+    const y1 = port(a), y2 = port(b);
+    const bend = direction * Math.min(100, Math.abs(x1 - x2) * .45);
+    const bypassHub = edge.kind === 'cue' && master && master.left > Math.min(x1, x2) && master.right < Math.max(x1, x2);
+    const under = bypassHub ? (master.bottom + 10 - .125 * (y1 + y2)) / .75 : -Infinity;
+    return [x1, y1, x1 + bend, Math.max(y1, under), x2 - bend, Math.max(y2, under), x2, y2];
+  }
+  function layoutEdges() {
+    if (stage.hidden) return;
+    const rect = stage.getBoundingClientRect();
+    const boxes = new Map();
+    for (const [id, view] of cards) {
+      const box = view.card.getBoundingClientRect();
+      boxes.set(id, {left:box.left - rect.left, right:box.right - rect.left,
+        top:box.top - rect.top, bottom:box.bottom - rect.top, lane:view.card.parentNode});
+    }
+    for (const item of edges.values()) {
+      const next = route(item.edge, boxes);
+      if (!next) { item.curve = null; continue; }
+      item.curve = next;
+      const d = 'M ' + next[0] + ' ' + next[1] + ' C ' + next.slice(2).join(' ');
+      if (item.d !== d) { item.d = d; item.path.setAttribute('d', d); }
+    }
+  }
+  function flash(view, kind) {
+    if (!view || !view.card.isConnected) return;
+    view.flash?.cancel();
+    const color = kind === 'cue' ? '#cbafff' : kind === 'steer' ? '#ffb97c' : kind === 'dispatch' ? '#ffd592' : '#9ceceb';
+    view.flash = animate(view.card, [{outline:'2px solid ' + color, outlineOffset:'-1px'},
+      {outline:'2px solid transparent', outlineOffset:'5px'}], {duration:490, easing:'ease-out'});
+  }
+  function finishCueArrival(arrival, highlight = true) {
+    if (!arrival || cueArrivals.get(arrival.sessionId) !== arrival) return;
+    cueArrivals.delete(arrival.sessionId);
+    const { row, view } = arrival;
+    if (row?.link.isConnected) {
+      updateRow(row, row.latestSession, highlight);
+      if (row.distance === undefined) measureTopic(row);
+    }
+    if (view?.card.isConnected) { cueCardActivity(view); decay(); }
+  }
+  function clearPulses() {
+    for (const {point} of pulses) point.remove();
+    pulses.clear();
+    for (const arrival of cueArrivals.values()) finishCueArrival(arrival, false);
+  }
+  function launch(item, count) {
+    const edge = item.edge;
+    const arrival = edge.kind === 'cue' ? cueArrivals.get(edge.last?.to_session) : undefined;
+    const matchingArrival = arrival?.cueId === edge.last?.cue_id ? arrival : undefined;
+    const kind = edge.kind === 'dispatch' && edge.last?.delivery === 'steered' ? 'steer' : edge.kind;
+    for (let i = 0; i < count; i++) {
+      const point = svgNode('circle');
+      point.setAttribute('class', 'activity-pulse ' + kind);
+      point.setAttribute('r', kind === 'cue' ? '3.5' : '3');
+      point.setAttribute('visibility', 'hidden');
+      pulseLayer.append(point);
+      pulses.add({point, item, target:cards.get(edge.to), kind, start:performance.now() + i * 135, last:i === count - 1,
+        arrival:i === 0 ? matchingArrival : undefined});
+    }
+    scheduleFrame(true);
+  }
+  function movePulses(now) {
+    for (const pulse of pulses) {
+      const {point, item, target, kind, last, arrival} = pulse, p = item.curve;
+      const t = (now - pulse.start) / 890;
+      if (t < 0) continue;
+      if (t >= 1 || !p || !item.path.isConnected) {
+        point.remove(); pulses.delete(pulse);
+        finishCueArrival(arrival, t >= 1 && !!p);
+        if (t >= 1 && last) flash(target, kind);
+        continue;
+      }
+      const u = 1 - t;
+      point.setAttribute('visibility', 'visible');
+      point.setAttribute('transform', 'translate(' + (u*u*u*p[0] + 3*u*u*t*p[2] + 3*u*t*t*p[4] + t*t*t*p[6]) + ' '
+        + (u*u*u*p[1] + 3*u*u*t*p[3] + 3*u*t*t*p[5] + t*t*t*p[7]) + ')');
+    }
+  }
+  function scheduleFrame(layout = false) {
+    needsLayout ||= layout;
+    if (frame || document.hidden) return;
+    frame = requestAnimationFrame(now => {
+      frame = 0;
+      if (needsLayout || now < motionUntil) { needsLayout = false; layoutEdges(); locateTooltip(); }
+      movePulses(now);
+      if (pulses.size || now < motionUntil) scheduleFrame();
+    });
+  }
+  function newEdgeEvent(edge, old, previous) {
+    return old ? dates(edge.last_at) > dates(old.last_at) || edge.count > old.count
+      : dates(edge.last_at) >= dates(previous.now);
+  }
+  function syncEdges(previous, effects) {
+    const nextKeys = new Set(snapshot.edges.map(edgeKey));
+    for (const [key, item] of edges) {
+      if (!nextKeys.has(key)) leave(item.path, () => { item.path.remove(); edges.delete(key); });
+    }
+    const prior = new Map((previous?.edges ?? []).map(edge => [edgeKey(edge), edge]));
+    for (const edge of snapshot.edges) {
+      const key = edgeKey(edge);
+      let item = edges.get(key);
+      const fresh = !item;
+      if (fresh) {
+        const path = svgNode('path');
+        path.setAttribute('class', 'activity-edge ' + edge.kind);
+        trails.append(path);
+        item = {edge, path}; edges.set(key, item);
+      }
+      revive(item.path); item.edge = edge;
+      if (fresh) fadeIn(item.path);
+      if (!effects || motion.matches) continue;
+      const old = prior.get(key);
+      if (newEdgeEvent(edge, old, previous)) launch(item, old ? Math.min(3, Math.max(1, edge.count - old.count)) : 1);
+    }
+    scheduleFrame(true);
+  }
+
+  function brightness(at, now) {
+    const delta = Math.max(0, now - at);
+    return delta >= snapshot.window_ms ? 0 : Math.max(.08, Math.exp(-4 * delta / snapshot.window_ms));
+  }
+  function decay() {
+    if (!snapshot || document.hidden) return;
+    const now = Date.now() - clock;
+    let master = 0;
+    for (const edge of snapshot.edges) {
+      const value = brightness(dates(edge.last_at), now);
+      const item = edges.get(edgeKey(edge));
+      if (item) setHeat(item.path, value);
+      if (edge.to === 'master' || edge.from === 'master') master = Math.max(master, value);
+    }
+    for (const view of cards.values()) {
+      if (departures.has(view.card)) continue;
+      const node = view.node;
+      const value = node.kind === 'master' ? master : view.card.classList.contains('active') ? 1
+        : node.window_sessions ? brightness(dates(node.last_activity_at ?? node.sessions[0]?.last_activity_at), now) : .15;
+      setHeat(view.card, value);
+    }
+  }
+  function setHeat(element, value) {
+    const next = value.toFixed(4);
+    if (element.style.getPropertyValue('--heat') !== next) element.style.setProperty('--heat', next);
+  }
+
+  function crossFade() {
+    hideTooltip(); ghost?.remove();
+    if (!stage.hidden && !motion.matches) {
+      const old = stage.cloneNode(true);
+      old.classList.add('activity-outgoing'); old.setAttribute('aria-hidden', 'true'); old.inert = true;
+      old.style.height = stage.offsetHeight + 'px';
+      old.querySelector('[data-activity-pulses]').replaceChildren();
+      const oldRows = old.querySelectorAll('.activity-sessions');
+      stage.querySelectorAll('.activity-sessions').forEach((list, index) => { oldRows[index].dataset.scrollTop = list.scrollTop; });
+      scene.append(old); ghost = old;
+      for (const list of oldRows) list.scrollTop = Number(list.dataset.scrollTop);
+      animate(old, [{opacity:1}, {opacity:0}], {duration:460, easing:'ease-in-out'}, () => { old.remove(); if (ghost === old) ghost = null; });
+    }
+    for (const departure of departures.values()) departure.animation.cancel();
+    departures.clear();
+    for (const view of cards.values()) disposeCard(view);
+    clearPulses();
+    edges.clear(); trails.replaceChildren();
+    if (!stage.hidden) fadeIn(stage);
+  }
+  function updateStatus() {
+    const batch = snapshot?.topics_batch;
+    setText(status, offline ? label('Offline · retrying', '离线 · 正在重试') : batch?.pending
+      ? label('Updating topics', '正在更新主题') + ' · ' + batch.pending : batch?.state === 'off'
+      ? label('Topics off', '主题已关闭') : '');
+    root.classList.toggle('activity-offline', offline);
+  }
+  function render(previous, effects) {
+    if (overview && previous && snapshot._selected?.station_id !== previous._selected?.station_id) crossFade();
+    updateStatus();
+    if (overview) {
+      setText(title, snapshot._selected?.name ?? 'Activity');
+      title.href = snapshot._selected?.url ?? '/stations';
+    }
+    stage.hidden = !snapshot.nodes.length;
+    empty.hidden = false;
+    if (!snapshot.nodes.length) empty.replaceChildren(label('No Stations yet. ', '还没有 Station。'),
+      el('a', {text:label('Create a Station →', '新建 Station →'), attrs:{href:'/stations?view=new'}}));
+    else if (!snapshot.edges.length && !snapshot.nodes.some(node => node.window_sessions)) {
+      setText(empty, label('No activity in this window.', '该窗口内没有活动。'));
+    } else empty.hidden = true;
+    if (effects && !motion.matches) {
+      const prior = new Map(previous.edges.map(edge => [edgeKey(edge), edge]));
+      const visible = new Set(snapshot.nodes.map(node => node.id));
+      for (const edge of snapshot.edges) {
+        const sessionId = edge.last?.to_session, cueId = edge.last?.cue_id;
+        if (edge.kind !== 'cue' || !sessionId || !visible.has(edge.from) || !visible.has(edge.to)
+            || !newEdgeEvent(edge, prior.get(edgeKey(edge)), previous) || cueArrivals.has(sessionId)) continue;
+        cueArrivals.set(sessionId, { sessionId, cueId });
+      }
+    }
+    const ids = new Set(snapshot.nodes.map(node => node.id));
+    for (const [id, view] of cards) {
+      if (!ids.has(id)) leave(view.card, () => compactCard(view));
+    }
+    for (const node of snapshot.nodes) {
+      let view = cards.get(node.id);
+      const fresh = !view;
+      if (fresh) { view = createCard(node); cards.set(node.id, view); }
+      revive(view.card); updateCard(view, node, fresh);
+      if (fresh) fadeIn(view.card);
+    }
+    syncEdges(previous, effects);
+    decay();
+  }
+
+  const interval = () => windowName === '1m' || windowName === '10m' ? 5000 : 30000;
+  function queue(wait = 0) {
+    clearTimeout(timer);
+    if (!document.hidden) timer = setTimeout(requestActivity, Math.max(wait, lastStart + interval() + 12 - performance.now(), 0));
+  }
+  async function requestActivity() {
+    if (document.hidden) return;
+    const version = ++generation;
+    controller?.abort(); controller = new AbortController();
+    lastStart = performance.now();
+    const query = new URLSearchParams({window:windowName});
+    if (cursor) { query.set('since', cursor); query.set('wait_ms', interval() === 5000 ? '25000' : '55000'); }
+    const endpoint = overview ? '/api/overview/activity' : '/api/stations/' + encodeURIComponent(root.dataset.stationActivity) + '/activity';
+    try {
+      const response = await fetch(endpoint + '?' + query, {signal:controller.signal, cache:'no-store'});
+      if (!response.ok) throw new Error('activity_unavailable');
+      const body = await response.json();
+      if (version !== generation) return;
+      const next = overview ? {...(body.snapshot ?? {nodes:[], edges:[], topic_language:body.topic_language}), _selected:body.selected} : body;
+      const changed = !snapshot || body.changed !== false;
+      const recovered = offline;
+      offline = false; failures = 0;
+      if (next.now) clock = Date.now() - dates(next.now);
+      if (changed) {
+        const previous = snapshot;
+        const effects = Boolean(cursor && previous && previous.window === next.window &&
+          (!overview || previous._selected?.station_id === next._selected?.station_id));
+        snapshot = next;
+        render(previous, effects);
+      } else if (recovered) updateStatus();
+      cursor = body.cursor ?? next.cursor;
+      queue();
+    } catch (error) {
+      if (version !== generation || error.name === 'AbortError') return;
+      offline = true; updateStatus();
+      if (!snapshot) {
+        empty.hidden = false;
+        setText(empty, label('Activity is temporarily unavailable.', '活动图暂时不可用。'));
+      }
+      queue([5000, 15000, 60000][Math.min(2, failures++)]);
+    }
+  }
+  for (const button of buttons) button.addEventListener('click', () => {
+    if (windowName === button.dataset.activityWindow) return;
+    windowName = button.dataset.activityWindow;
+    for (const choice of buttons) choice.setAttribute('aria-pressed', String(choice === button));
+    generation++; controller?.abort(); cursor = undefined; lastStart = -Infinity;
+    queue();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      generation++; clearTimeout(timer); controller?.abort();
+      cancelAnimationFrame(frame); frame = 0;
+      clearPulses(); hideTooltip();
+      for (const row of watchTopics.values()) row.scroll?.pause();
+    } else {
+      for (const row of watchTopics.values()) if (!row.focus && !row.over) row.scroll?.play();
+      decay(); scheduleFrame(true); queue();
+    }
+  });
+  motion.addEventListener('change', () => {
+    if (motion.matches) {
+      for (const {animation, finish} of [...departures.values()]) { animation.cancel(); finish(); }
+      for (const animation of animated) animation.cancel();
+      animated.clear(); moves.clear(); motionUntil = 0;
+      for (const view of cards.values()) view.listMotion = undefined;
+      clearPulses();
+      ghost?.remove();
+    }
+    for (const row of watchTopics.values()) measureTopic(row);
+    scheduleFrame(true);
+  });
+  root.addEventListener('scroll', () => { if (tooltipOwner) hideTooltip(); }, true);
+  root.addEventListener('keydown', event => { if (event.key === 'Escape') hideTooltip(); });
+  setInterval(decay, 250);
+  queue();
+}
+`;

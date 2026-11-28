@@ -3,6 +3,8 @@ import type { BoardStore } from "../stations/boards.ts";
 import { badge, layout, viewNav } from "./pages.ts";
 import { PageQuery } from "./pagination.ts";
 import { esc, formatTime } from "./util.ts";
+import { activityPanel } from "./activity-page.ts";
+import type { CueLog, CueWake, PendingCues } from "../stations/cues.ts";
 
 export interface StationSummary extends StationStatus {
   station_id: string;
@@ -20,7 +22,8 @@ interface MemberSession {
   status: string;
   in_roster: boolean;
   updated_at: number;
-  turn_progress: { elapsed_ms: number; tool_calls: number; last_tool: string | null } | null;
+  turn_progress: { elapsed_ms: number; tool_calls: number; last_tool: string | null; origin?: "cue" } | null;
+  pending_cues?: PendingCues;
   station: { seat: boolean };
 }
 
@@ -31,7 +34,7 @@ export interface StationDetails extends Omit<StationSummary, "agents"> {
   lint: { missing_sections: string[] };
   station_context: { description: string };
   station_pending?: StationPending;
-  cue_log?: { at: number; from: { agent: string; session_id: string }; to: { target: string; session_id?: string }; message?: string; board: { owner: string; version: number } }[];
+  cue_log?: CueLog[];
 }
 
 type Boards = ReturnType<BoardStore["snapshot"]>;
@@ -142,6 +145,17 @@ function queueCard(station: StationDetails, regions: Record<string, string>) {
     </aside></section>`;
 }
 
+const cueWakeLabels: Record<CueWake, string> = {
+  scheduled: "Next turn", cooldown: "Wake cooling down", rate_limited: "Wake limit reached", deferred_cap: "Wake deferred",
+  hop_limit: "Relay limit — next turn only", blocked: "Wake blocked", not_runnable: "Session cannot run",
+};
+function pendingCueBadge(pending: PendingCues | undefined) {
+  if (!pending?.count) return "";
+  const wake = pending.wake ? cueWakeLabels[pending.wake] : undefined;
+  const title = [`${pending.count} unread cues`, pending.senders.join(", "), wake].filter(Boolean).join(" · ");
+  return `<span class="cue-badge" title="${esc(title)}" aria-label="${esc(title)}">${pending.count}</span>${wake ? `<small>${esc(wake)}</small>` : ""}`;
+}
+
 function membersContent(station: StationDetails, members: MemberSession[], pages: PageQuery) {
   const roster = station.agents.map(a => a.name);
   const joining = new Set(station.station_pending?.join);
@@ -166,7 +180,7 @@ function membersContent(station: StationDetails, members: MemberSession[], pages
     <section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2></div>
     ${pages.list("members_page", "Member sessions", orderedMembers, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
     <th scope="col">Member session</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col">Turn progress</th></tr></thead>
-    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${m.station.seat ? "" : "↳ "}${esc(m.agent)}</a>${badge(m.station.seat ? "Seat" : "Independent")}<small><code>${esc(m.session_id)}</code></small></td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}</div></td>
+    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${m.station.seat ? "" : "↳ "}${esc(m.agent)}</a>${badge(m.station.seat ? "Seat" : "Independent")}<small><code>${esc(m.session_id)}</code></small></td><td><div class="status-group">${badge(m.status)}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}</div></td>
     <td>${esc(formatTime(m.updated_at))}</td><td>${m.turn_progress ? `${esc(m.turn_progress.elapsed_ms)} ms · ${esc(m.turn_progress.tool_calls)} tool calls${m.turn_progress.last_tool ? `<small>Last tool: ${esc(m.turn_progress.last_tool)}</small>` : ""}` : "—"}</td></tr>`).join("")}</tbody></table></div>` : empty("No open member sessions."), "member-sessions")}</section>`;
 }
 
@@ -174,7 +188,7 @@ function boardsContent(station: StationDetails, boards: Boards, pages: PageQuery
   const id = field("station", station.station_id);
   return pages.list("boards_page", "Boards", boards, rows => `<div data-board-list>${rows.length ? rows.map(b => {
     const by = b.updated_by ? ` · ${b.updated_by.kind}${b.updated_by.kind === "member" ? ` (${b.updated_by.session_id})` : ""}` : "";
-    return `<article class="card station-board" data-board="${esc(b.owner)}" data-version="${b.version}">
+    return `<article class="card station-board" id="board-${esc(b.owner)}" data-board="${esc(b.owner)}" data-version="${b.version}">
       <div class="section-heading" data-board-title><h3>${esc(b.owner)}</h3><div class="status-group">${b.active_sessions.length ? badge(`${b.active_sessions.length} active session${b.active_sessions.length === 1 ? "" : "s"}`) : ""}${b.in_roster ? "" : badge("Former member")}${badge(b.owner_active ? "Active owner" : "No active owner")}</div></div>
       <p class="muted" data-board-meta>Version ${b.version}${esc(by)}${b.updated_at ? ` · ${esc(formatTime(b.updated_at))}` : ""}</p>
       <p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><pre data-board-content>\n${esc(b.content || "(empty)")}</pre>
@@ -194,12 +208,30 @@ function revisionsContent(station: StationDetails, pages: PageQuery) {
     <td class="row-action-cell"><div class="row-actions">${r === station.revision ? "—" : `${form("station_update", 'data-confirm="Publish a rollback as a new revision?"')}${target}${field("from_revision", r)}<button class="secondary" type="submit">Roll back</button></form>`}</div></td></tr>`).join("")}</tbody></table></div>` : empty("No revision history."), "station-revisions")}</section>`;
 }
 
+function cueLogRow(cue: CueLog) {
+  const to = cue.to.session_id ? `<a href="${sessionUrl(cue.to.session_id)}">${esc(cue.to.target)}</a> <small><code>${esc(cue.to.session_id)}</code></small>` : esc(cue.to.target);
+  const outcome = cue.woken_turn_id && cue.to.session_id
+    ? `<a href="${sessionUrl(cue.to.session_id)}?turn=${encodeURIComponent(cue.woken_turn_id)}">Woken · ${esc(cue.woken_turn_id)}</a>`
+    : cue.skipped ? "Skipped · no session" : cue.delivered_at ? "Delivered on a turn" : cue.wake ? `Pending · ${esc(cueWakeLabels[cue.wake])}` : "Pending";
+  return `<tr><td>${esc(formatTime(cue.at))}</td><td>${esc(cue.from.agent)} <small><code>${esc(cue.from.session_id)}</code></small> → ${to}</td>
+    <td><a href="?view=boards#${esc(encodeURIComponent(`board-${cue.board.owner}`))}">${esc(cue.board.owner)} · v${esc(cue.board.version)}</a></td>
+    <td>${esc(cue.message ?? "—")}</td><td>${outcome}<small>Hop ${esc(cue.hop ?? 0)}</small></td></tr>`;
+}
+
+function cueActivityContent(station: StationDetails, pages: PageQuery) {
+  const cues = (station.cue_log ?? []).slice().reverse();
+  return pages.list("cues_page", "Cue activity", cues, rows => rows.length
+    ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
+      <th scope="col">Time</th><th scope="col">From → to</th><th scope="col">Board</th><th scope="col">Reminder</th><th scope="col">Delivery</th>
+      </tr></thead><tbody>${rows.map(cueLogRow).join("")}</tbody></table></div>`
+    : empty("No cues sent yet."), "cue-activity");
+}
+
 function overviewContent(station: StationDetails) {
   return `<section class="card"><h2>Station details</h2><dl class="details"><dt>Station ID</dt><dd><code>${esc(station.station_id)}</code></dd>
     <dt>Station state</dt><dd>${stateBadge(station.state)}</dd><dt>Delivery state</dt><dd>${esc(deliveryLabels[station.delivery_state])}</dd>
     <dt>Current revision</dt><dd><code>${esc(station.revision)}</code></dd><dt>Effective revision</dt><dd><code>${esc(effectiveRevision(station))}</code></dd></dl></section>
-    <section class="card"><h2>Effective shared description</h2><pre>\n${esc(station.station_context.description)}</pre></section>
-    <section class="card"><h2>Cue activity</h2>${station.cue_log?.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Time</th><th>From → to</th><th>Board</th><th>Reminder</th></tr></thead><tbody>${station.cue_log.slice().reverse().slice(0, 20).map(cue => `<tr><td>${esc(formatTime(cue.at))}</td><td>${esc(cue.from.agent)} <small><code>${esc(cue.from.session_id)}</code></small> → ${esc(cue.to.target)}${cue.to.session_id ? ` <small><code>${esc(cue.to.session_id)}</code></small>` : ""}</td><td><a href="?view=boards">${esc(cue.board.owner)} · v${esc(cue.board.version)}</a></td><td>${esc(cue.message ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : empty("No cues sent yet.")}</section>`;
+    <section class="card"><h2>Effective shared description</h2><pre>\n${esc(station.station_context.description)}</pre></section>`;
 }
 
 export const hasRosterControls = (view: string) => view === "overview" || view === "members";
@@ -214,7 +246,10 @@ export function stationLiveRegions(station: StationDetails, members: MemberSessi
     regions["station-add-member"] = addMemberContent(station, presetNames);
   }
   switch (view) {
-    case "overview": regions["station-overview"] = overviewContent(station); break;
+    case "overview":
+      regions["station-overview"] = overviewContent(station);
+      regions["cue-activity-content"] = cueActivityContent(station, pages);
+      break;
     case "members": regions["station-members"] = membersContent(station, members, pages); break;
     case "boards": regions["station-board-content"] = boardsContent(station, boards, pages); break;
     case "revisions": regions["station-revisions-content"] = revisionsContent(station, pages); break;
@@ -239,13 +274,18 @@ export function stationDetailPage(station: StationDetails, members: MemberSessio
       ${form("station_update", 'class="grid-form"')}${target}${stationFields(station.description, agents.map(a => a.name), station.station_md)}<button type="submit">Publish revision</button></form></section>
       <details class="drawer destructive"><summary>Delete Station</summary><section class="card danger-zone"><p>Permanently delete this Station and its boards.</p>
       ${form("station_delete", 'data-redirect="/stations" data-confirm="Delete this Station and its boards?"')}${target}<button class="danger" type="submit">Delete Station</button></form></section></details>`; break;
-    default: content = `<div id="station-overview">${regions["station-overview"]}</div>`;
+    default: content = `<div id="station-overview">${regions["station-overview"]}</div>
+      <section class="card" id="cue-activity" aria-labelledby="cue-activity-heading">
+        <h2 id="cue-activity-heading">Cue activity</h2>
+        <p class="muted">Recent reminders, including ones that couldn’t be delivered or woke a member.</p>
+        <div id="cue-activity-content">${regions["cue-activity-content"]}</div>
+      </section>`;
   }
   return layout(name, `<a class="back" href="/stations">← Stations</a>
     <div data-station-live="${esc(station_id)}"><header class="page-heading"><div><div class="title-row"><h1>${esc(name)}</h1><div class="status-group" id="station-state">${regions["station-state"]}</div></div>
     <p id="station-summary">${regions["station-summary"]}</p><small data-station-connection role="status">Connecting to live updates…</small></div>
     <a class="primary-link" href="/sessions?view=new&amp;station=${encodeURIComponent(station_id)}">Start member session</a></header>
-    ${viewNav("Station sections", stationViews, view)}<div class="resource-content">${hasRosterControls(view) ? queueCard(station, regions) : ""}${content}</div></div>`, "station");
+    ${activityPanel(station_id)}${viewNav("Station sections", stationViews, view)}<div class="resource-content">${hasRosterControls(view) ? `<details class="drawer activity-secondary"><summary>Station operations &amp; queued changes</summary>${queueCard(station, regions)}</details>` : ""}${content}</div></div>`, "station");
 }
 
 export function stationRevisionPage(station: StationDetails, pages: PageQuery) {
