@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { contentSha256, findPersistedUser } from "./history-reader.ts";
+import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
 
 /**
  * Injected by the harness into every Pi process. Reads prompt envelopes from the session inbox
@@ -32,11 +32,12 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const inboxDir = process.env.MCP_INBOX_DIR!;
   const instanceId = process.env.MCP_INSTANCE_ID ?? "inst_unknown";
   if (!eventFile) return;
+  const activityPreview = process.env.MCP_MEMBER_TOKEN ? path.join(path.dirname(eventFile), 'activity-preview.json') : null;
 
   let seq = 0;
   let turnId: string | null = null;
   let lastStreamActivity = 0;
-  let pending: { turnId: string; matchKey: string } | null = null;
+  let pending: { turnId: string; matchKey: string; origin?: 'cue' } | null = null;
   const emit = (type: string, data: Record<string, unknown> = {}, ctx?: any) => {
     try {
       const rec = { seq: ++seq, ts: Date.now(), instance_id: instanceId, turn_id: turnId, type, leaf_id: ctx?.sessionManager.getLeafId() ?? null, ...data };
@@ -69,7 +70,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
       lastStreamActivity = 0;
-      pending = { turnId: id, matchKey: contentSha256(envelope.content, false) };
+      pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
+        ...(envelope.origin === "cue" ? { origin: "cue" as const } : {}) };
       try {
         pi.sendUserMessage(envelope.content, { expandPromptTemplates: false });
         emit("dispatched", {}, ctx);
@@ -82,15 +84,22 @@ export default function mcpBridge(pi: ExtensionAPI) {
   pi.on("session_start", async (_e: any, ctx: any) => emit("ready", { pid: process.pid }, ctx));
   pi.on("ui_prompt_start", async (e: any, ctx: any) => emit("ui_prompt_start", { kind: e.kind, title: e.title ?? null }, ctx));
   pi.on("ui_prompt_end", async (_e: any, ctx: any) => emit("ui_prompt_end", {}, ctx));
-  pi.on("agent_settled", async (e: any, ctx: any) => emit("settled", { aborted: Boolean(e.aborted) }, ctx));
+  pi.on("agent_settled", async (e: any, ctx: any) => {
+    if (activityPreview) try { fs.rmSync(activityPreview, { force: true }); } catch {}
+    emit("settled", { aborted: Boolean(e.aborted) }, ctx);
+  });
   pi.on("tool_execution_start", (e, ctx) => emit("tool_execution_start", { tool: e.toolName }, ctx));
   pi.on("tool_execution_end", (e, ctx) => emit("tool_execution_end", { tool: e.toolName }, ctx));
   pi.on("message_update", (e, ctx) => {
-    // Send activity only, not text or thinking deltas, at most once per second.
+    // Lifecycle events remain text-free. The optional activity projection has its own bounded preview.
     const now = Date.now();
     if (!turnId || e.message.role !== "assistant" || now - lastStreamActivity < 1_000) return;
     lastStreamActivity = now;
     emit("stream_activity", {}, ctx);
+    if (activityPreview) {
+      const text = [...assistantText(e.message).trim()].slice(-600).join("");
+      if (text) try { writeState(activityPreview, { turn_id:turnId, text }); } catch {}
+    }
   });
 
   pi.on("message_end", async (e: any, ctx: any) => {
@@ -99,7 +108,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
     // Only the user message carrying our envelope gets the anchor; Pi appends it right after this handler,
     // so the intent becomes its direct parent. The full hash covers what Pi actually persists.
     if (m.role !== "user" || !pending || contentSha256(m.content, false) !== pending.matchKey) return;
-    pi.appendEntry("mcp_turn_intent", { turn_id: pending.turnId, instance_id: instanceId, content_sha256: contentSha256(m.content) });
+    pi.appendEntry("mcp_turn_intent", { turn_id: pending.turnId, instance_id: instanceId, content_sha256: contentSha256(m.content), ...(pending.origin ? { origin: pending.origin } : {}) });
     pending = null;
     emit("user_message_appended", {}, ctx);
   });

@@ -25,7 +25,7 @@ function spawnDaemon() {
     const child = spawn(process.execPath, [daemonEntry()], {
       detached: true,
       stdio: ["ignore", log, log],
-      env: Object.fromEntries(["PATH", "LANG", "HOME", "XDG_RUNTIME_DIR"]
+      env: Object.fromEntries(["PATH", "LANG", "LC_ALL", "LC_MESSAGES", "HOME", "XDG_RUNTIME_DIR"]
         .filter((name) => process.env[name] !== undefined)
         .map((name) => [name, process.env[name]])),
     });

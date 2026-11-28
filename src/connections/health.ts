@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { createInterface } from "node:readline";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { STATE } from "../root.ts";
@@ -35,6 +36,7 @@ export function runPi(
   cwd: string,
   timeout: number,
   extraEnv: Record<string, string> = {},
+  onStdoutLine?: (line: string) => void,
 ): Promise<PiRunResult> {
   if (!args.length) throw new Error("runPi requires an executable");
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -66,6 +68,7 @@ export function runPi(
     let timedOut = false;
     let spawnError: string | undefined;
     child.stdout.on("data", (chunk: Buffer) => { stdout = boundedAppend(stdout, chunk); });
+    if (onStdoutLine) createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", onStdoutLine);
     child.stderr.on("data", (chunk: Buffer) => { stderr = boundedAppend(stderr, chunk); });
     child.once("error", (e) => { spawnError = e.message; });
 

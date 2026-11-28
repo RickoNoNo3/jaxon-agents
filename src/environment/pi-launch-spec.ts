@@ -7,7 +7,7 @@ import { CODE_ROOT } from "../root.ts";
 import { piExec } from "./runtime-binaries.ts";
 
 export const shellEscape = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`;
-const HARNESS_EXTENSION = path.join(CODE_ROOT, "dist/pi-host/mcp-bridge.entry.js");
+export const HARNESS_EXTENSION = path.join(CODE_ROOT, "dist/pi-host/mcp-bridge.entry.js");
 const JAXON_EXTENSION = path.join(CODE_ROOT, "dist/agents/jaxon-admin.entry.js");
 const MEMBER_EXTENSION = path.join(CODE_ROOT, "dist/stations/station-member.entry.js");
 

@@ -31,6 +31,7 @@ const defs: OperationDef[] = [
   { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage.", write: false, schema: {
     session_id: z.string(), after: z.string().optional(), wait_ms: wait, wait_until: z.enum(["turn_end", "change"]).optional(),
     at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
+    include_thinking: z.boolean().optional().describe("Default false. Avoid unless you specifically need a sub-agent's reasoning: thinking blocks greatly enlarge the context and work against context minimization. Track actions, boards and results instead."),
   } },
   { name: "session_send", description: "Send a follow-up. Busy turns queue by default; delivery=steer interrupts the current turn, preserves history and starts this instruction next.", write: true, schema: {
     session_id: z.string(), prompt: z.string(), attachments, delivery: z.enum(["queued", "steer"]).optional(),

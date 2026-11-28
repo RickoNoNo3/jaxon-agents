@@ -1,72 +1,79 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { atomic, json, type StationRef } from './station-store.ts';
+import type { StationRef } from './station-store.ts';
 
 export interface Cue {
   cue_id: string;
   from: { agent: string; session_id: string; seat: boolean };
   at: number;
   message?: string;
+  hop?: number; // Old journals and pending inboxes predate hops.
   board: { owner: string; version: number };
 }
-export interface CueLog extends Cue { to: { target: string; session_id?: string } }
-type Pending = { cues: Cue[]; dropped: number };
-const MAX_PENDING = 20;
+export type CueWake = 'scheduled' | 'cooldown' | 'rate_limited' | 'deferred_cap' | 'hop_limit' | 'blocked' | 'not_runnable';
+export type CueDelivery = { delivery: 'pending'; wake?: CueWake; error_code?: string } | { delivery: 'woken'; turn_id: string };
+export interface PendingCues { count: number; senders: string[]; wake?: CueWake; error_code?: string }
+export interface CueLog extends Cue {
+  to: { target: string; session_id?: string };
+  skipped?: string;
+  delivery?: CueDelivery['delivery'];
+  wake?: CueWake;
+  error_code?: string;
+  woken_turn_id?: string;
+  delivered_at?: number;
+}
+type CueEvent = { cue_ids: string[]; session_id: string; at: number } &
+  ({ woken_turn_id: string } | { delivered_at: number } | { wake: CueWake; error_code?: string });
+type CueEventState = Pick<CueLog, 'woken_turn_id' | 'delivered_at' | 'wake' | 'error_code'>;
 
-/** Station-scoped cue journal and the master's unread cue inbox. */
+/** The journal is a read-only history for humans; the live inbox is session metadata. */
 export class StationCueStore {
-  private root: string;
+  onChange?: (stationId: string) => void;
+  private readonly root: string;
   constructor(root: string) { this.root = root; }
-  private directory(ref: StationRef) { return path.join(this.root, ref.station_id); }
-  private logFile(ref: StationRef) { return path.join(this.directory(ref), 'cues.jsonl'); }
-  private masterFile(ref: StationRef) { return path.join(this.directory(ref), 'cues.master.json'); }
+  private logFile(ref: StationRef) { return path.join(this.root, ref.station_id, 'cues.jsonl'); }
 
-  private readMaster(ref: StationRef): Pending {
-    const file = this.masterFile(ref);
-    if (!fs.existsSync(file)) return { cues: [], dropped: 0 };
-    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { cues: Array.isArray(value.cues) ? value.cues : [], dropped: Number.isSafeInteger(value.dropped) ? value.dropped : 0 };
+  private write(ref: StationRef, row: CueLog | CueEvent) {
+    const file = this.logFile(ref);
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
+      this.onChange?.(ref.station_id);
+    } catch (error) { console.error('Writing cue journal', ref.station_id, error); }
   }
 
-  private writeMaster(ref: StationRef, pending: Pending) {
-    fs.mkdirSync(this.directory(ref), { recursive: true, mode: 0o700 });
-    atomic(this.masterFile(ref), json(pending));
-  }
-
-  enqueueMaster(ref: StationRef, cue: Cue) {
-    const pending = this.readMaster(ref);
-    pending.cues = pending.cues.filter((item) => item.from.session_id !== cue.from.session_id);
-    pending.cues.push(cue);
-    if (pending.cues.length > MAX_PENDING) {
-      const remove = pending.cues.length - MAX_PENDING;
-      pending.cues.splice(0, remove);
-      pending.dropped += remove;
-    }
-    this.writeMaster(ref, pending);
-  }
-
-  masterPending(ref: StationRef) {
-    const pending = this.readMaster(ref);
-    return { count: pending.cues.length, from: [...new Set(pending.cues.map((cue) => cue.from.agent))] };
-  }
-
-  consumeMaster(ref: StationRef) {
-    const pending = this.readMaster(ref);
-    if (pending.cues.length) this.writeMaster(ref, { cues: [], dropped: 0 });
-    return pending;
-  }
-
-  append(ref: StationRef, cue: Cue, to: CueLog['to']) {
-    fs.mkdirSync(this.directory(ref), { recursive: true, mode: 0o700 });
-    fs.appendFileSync(this.logFile(ref), JSON.stringify({ ...cue, to } satisfies CueLog) + '\n', { mode: 0o600 });
-  }
+  append(ref: StationRef, row: CueLog) { this.write(ref, row); }
+  event(ref: StationRef, row: CueEvent) { this.write(ref, row); }
 
   list(ref: StationRef, limit = 100): CueLog[] {
-    const file = this.logFile(ref);
-    if (!fs.existsSync(file)) return [];
-    return fs.readFileSync(file, 'utf8').split('\n').flatMap((line) => {
-      if (!line) return [];
-      try { return [JSON.parse(line) as CueLog]; } catch { return []; }
-    }).slice(-limit);
+    let content: string;
+    try { content = fs.readFileSync(this.logFile(ref), 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+    const rows: CueLog[] = [];
+    const events = new Map<string, CueEventState>();
+    for (const line of content.split('\n')) {
+      if (!line) continue;
+      let row: CueLog | CueEvent;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (!row || typeof row !== 'object') continue;
+      if ('from' in row && row.to) rows.push(row);
+      else if ('cue_ids' in row && Array.isArray(row.cue_ids)) {
+        for (const id of row.cue_ids) {
+          const key = `${row.session_id}:${id}`;
+          const details = events.get(key) ?? {};
+          if ('woken_turn_id' in row) details.woken_turn_id = row.woken_turn_id;
+          else if ('delivered_at' in row) details.delivered_at = row.delivered_at;
+          else { details.wake = row.wake; details.error_code = row.error_code; }
+          events.set(key, details);
+        }
+      }
+    }
+    return rows.slice(-limit).map(row => {
+      const event = events.get(`${row.to.session_id}:${row.cue_id}`);
+      if (!event) return row;
+      if (!event.woken_turn_id) return { ...row, ...event };
+      const { wake: _, error_code: __, ...delivery } = row;
+      return { ...delivery, ...event, delivery: 'woken' };
+    });
   }
 }

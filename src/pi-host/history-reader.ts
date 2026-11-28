@@ -1,6 +1,15 @@
 import * as fs from "node:fs";
 import { createHash } from "node:crypto";
 
+/** Extract only visible assistant text; tool calls, reasoning and attachments are not topic input. */
+export function assistantText(message: { role?: string; content?: unknown } | undefined) {
+  if (message?.role !== "assistant") return "";
+  const content = message.content;
+  const text = typeof content === "string" ? content : Array.isArray(content)
+    ? content.filter(part => part?.type === "text" && typeof part.text === "string").map(part => part.text).join("\n") : "";
+  return text.replace(/<attachment\b[^>]*>[\s\S]*?(?:<\/attachment>|$)/gi, " ");
+}
+
 export type Content = string | Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 
 /** imageData=false hashes text plus image count only, so it survives Pi re-encoding images. */
@@ -20,6 +29,17 @@ export function readEntries(sessionFile: string, sessionId = ""): any[] {
     } catch {
       return [];
     }
+  });
+}
+
+/** Origin follows the native branch, not global entry order (forks can diverge). */
+export function cueOriginEntries(entries: any[]) {
+  const cue = new Set<string>();
+  return entries.filter(entry => {
+    const intent = entry.type === "custom" && entry.customType === "mcp_turn_intent";
+    if (intent ? entry.data?.origin !== "cue" : !cue.has(entry.parentId)) return false;
+    cue.add(entry.id);
+    return true;
   });
 }
 

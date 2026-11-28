@@ -28,9 +28,9 @@ Waiting policy
   times out a wait, simply call it again with the same cursor.
 
 What you see
-- history shows text, tool calls/results and image refs, never thinking
-  (thinking_omitted counts removed blocks). Judge progress by actions, boards
-  and outcomes. Usage includes reasoning tokens.
+- History omits thinking by default (counted in thinking_omitted). Avoid
+  include_thinking for context minimization; track actions, boards and results.
+  Usage includes reasoning tokens.
 
 Human-only blocks and retries
 - On NEEDS_HUMAN_AUTH, relay user_action and console_url to the user, then retry
@@ -55,7 +55,8 @@ Stations
   short instructions pointing to boards instead of pasting plans or reports.
 - Use session_send to continue seat work; busy calls queue, and delivery=steer redirects.
   Use session_start(seat=none) for clean parallel work or seat=renew for stale context.
-  Members use cue only to remind peers to read boards; write conclusions there first.
+  Members use cue to remind peers to read boards, waking idle peers without interrupting
+  busy turns. Write conclusions on boards first.
 - While several members are busy, wait with session_list(station=..., wait_ms)
   sized by the member expected to finish first.
 - A result carrying station_pending means a roster change is queued. It applies

@@ -376,6 +376,8 @@ export async function main() {
       updater?.start();
     }
     startupComplete = true;
+    ops!.activityGraph.startBackground();
+    ops!.supervisor.startCueScheduler();
     if (!RELEASE) {
       ops!.admission.onChange = scheduleRestartCheck;
       restartTimer = setInterval(scheduleRestartCheck, 30_000);

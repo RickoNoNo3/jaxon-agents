@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { readEntries } from "../pi-host/history-reader.ts";
+import { cueOriginEntries, readEntries } from "../pi-host/history-reader.ts";
 
 export const usageParts = ["input", "cacheWrite", "cacheRead", "output"] as const;
 export type UsagePart = typeof usageParts[number];
@@ -12,6 +12,7 @@ const timestamp = (value: unknown) => {
 };
 
 interface UsageEntry {
+  origin?: "cue";
   ts: number | null;
   tokens: UsageAmounts;
   cost: UsageAmounts;
@@ -40,7 +41,9 @@ export class AssistantUsageLog {
     const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     if (this.cached?.identity === identity) return this.cached.entries;
     const entries: UsageEntry[] = [];
-    for (const entry of readEntries(file)) {
+    const history = readEntries(file);
+    const cue = new Set(cueOriginEntries(history));
+    for (const entry of history) {
       const usage = entry.type === "message" && entry.message?.role === "assistant" ? entry.message.usage : null;
       if (!usage || typeof usage !== "object" || Array.isArray(usage)) continue;
       const tokens = {
@@ -54,7 +57,7 @@ export class AssistantUsageLog {
       const cost = emptyAmounts();
       for (const key of usageParts) cost[key] = number(usage.cost?.[key]);
       cost.total = number(usage.cost?.total);
-      entries.push({ ts: timestamp(entry.timestamp), tokens, cost });
+      entries.push({ ts: timestamp(entry.timestamp), tokens, cost, ...(cue.has(entry) ? { origin: "cue" as const } : {}) });
     }
     this.cached = { identity, entries };
     return entries;
