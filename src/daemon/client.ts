@@ -81,7 +81,7 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = pla
       return await connect(header);
     } catch (error: any) {
       lastError = error;
-      if (error?.code !== "ENOENT" && error?.code !== "ECONNREFUSED") throw error;
+      if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(error?.code)) throw error;
       if (Date.now() >= deadline) break;
       if (!starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
           fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })))) {

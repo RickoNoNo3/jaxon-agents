@@ -24,7 +24,7 @@ export function ipcHeader<T extends object>(socket: Socket, state: string, heade
       if (error) reject(error);
       else resolve({ ...header, ipc_token: token });
     };
-    const closed = () => finish(new Error("IPC_AUTH_FAILED: pipe closed before server authentication"));
+    const closed = () => finish(Object.assign(new Error("IPC_AUTH_FAILED: pipe closed before server authentication"), { code: "ECONNRESET" }));
     const read = (chunk: Buffer | string) => {
       input += chunk.toString();
       if (input.length > 1024) { finish(new Error("IPC_AUTH_FAILED: invalid server reply")); return; }
@@ -37,7 +37,7 @@ export function ipcHeader<T extends object>(socket: Socket, state: string, heade
       } catch { finish(new Error("IPC_AUTH_FAILED: invalid server proof")); return; }
       finish();
     };
-    const timeout = setTimeout(() => finish(new Error("IPC_AUTH_FAILED: server authentication timed out")), 3_000);
+    const timeout = setTimeout(() => finish(Object.assign(new Error("IPC_AUTH_FAILED: server authentication timed out"), { code: "ETIMEDOUT" })), 3_000);
     socket.on("data", read);
     socket.once("close", closed);
     socket.write(JSON.stringify({ type: "ipc_challenge", nonce }) + "\n");
