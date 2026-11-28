@@ -3,7 +3,7 @@
   <h1>JaXon Agents</h1>
   <p><strong>Your coding agent is the lead. JaXon runs the station.</strong></p>
   <p>
-    🌐 <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · ⚡ <a href="#quick-start"><strong>Quick Start</strong></a> · 📦 <a href="./examples/"><strong>Examples</strong></a> · 🤖 <a href="./README.agent.md"><strong>Agent Manual (<code>README.agent.md</code>)</strong></a>
+    🌐 <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · ⚡ <a href="#quick-start"><strong>Quick Start</strong></a> · 📦 <a href="./examples/"><strong>Examples</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
   </p>
 </div>
 
@@ -146,19 +146,19 @@ Act as the lead agent (master) and use the jaxon-agents MCP server to complete t
 
 [Collaboration & Execution Guidelines]
 1. Ask JaXon to assemble the roles and Station: Call `ask_jaxon` first with the requirement above so the built-in `JaXon` quartermaster can inspect available model connections, create or reuse fitting role presets (configuring each role's instructions, tools, and best-fit model and running readiness checks), and assemble a dedicated Station (defining clear role boundaries and acceptance criteria in `STATION.md` without hardcoding a rigid workflow graph).
-2. Set the master board and delegate: Write the task goal, workspace path, hard boundaries, and current plan onto the Station's `master` board (`board_write`). Delegate with full autonomy—pass goals, boundaries, and board references rather than micromanaging implementation details, and dispatch independent tracks in parallel (`session_send` / `session_wait`).
+2. Set the master board and delegate: Write the task goal, workspace path, hard boundaries, and current plan onto the Station's `master` board (`board_write`). Delegate with full autonomy—pass goals, boundaries, and board references rather than micromanaging implementation details, dispatch independent tracks in parallel (`session_start` / `session_send`), and wait for active member turns to finish via `session_list(wait_ms)` or `session_read(wait_ms)`.
 3. Coordinate via boards and adapt live: Track progress through member boards (`board_read`) and session outputs (`session_read`), decide every next move from the new findings that emerge during execution (routing back for fixes, revising plans, or calling `ask_jaxon` mid-run to adjust the Station roster when extra hands are needed), and report back once acceptance criteria are verified.
 ```
 
 ---
 
-## Examples, Agent Manual & Daily CLI
+## Examples, Manual for Master Agents & Daily CLI
 
-- **Runnable Examples ([`examples/`](./examples/))**:
+- **Runnable Examples ([`examples/`](./examples/))** *(each example breaks down why the task maps to its team structure, why JaXon fits it, why each member is configured as it is, and what to watch for in practice)*:
   - **Stations ([`examples/stations/`](./examples/stations/))**: [`dev-loop`](./examples/stations/dev-loop/) (Plan ⇄ Code ⇄ Review), [`parallel-coders`](./examples/stations/parallel-coders/) (parallel coding + review), [`research-writer`](./examples/stations/research-writer/) (research → writing → fact check).
   - **Agent Presets ([`examples/agents/`](./examples/agents/))**: [`planner`](./examples/agents/planner/), [`coder`](./examples/agents/coder/), [`reviewer`](./examples/agents/reviewer/), [`local-qwen`](./examples/agents/local-qwen/) (zero-auth local Ollama/vLLM), [`custom-gateway`](./examples/agents/custom-gateway/) (enterprise `models.json`).
   - **End-to-End Traces ([`examples/workflows/`](./examples/workflows/))**: [`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md) (board handoffs & review bounce-back) and [`02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md) (`NEEDS_HUMAN_AUTH` resume & live `station_pending` roster cutover).
-- **Agent & Protocol Manual ([`README.agent.md`](./README.agent.md))**: Full specifications for all 25 MCP tools, daemon/relay topology, state machines, live roster switching, and atomic `src/ -> dist/` hot upgrades.
+- **[Manual for Master Agents](./README.agent.md) (`README.agent.md`)**: Authoritative specification for the MCP tool catalog & `jaxon://console` resource (`§2`), global invariants `I1–I9` (`§1.4`), session-switching policy (`session_switch`, `§7`), daemon/relay topology, state machines, live roster switching, and atomic `src/ -> dist/` hot upgrades.
 
 ```bash
 node dist/index.js console   # Ensure the background daemon is running and print the Web Console URL

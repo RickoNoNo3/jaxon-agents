@@ -1,11 +1,33 @@
 # 实战轨迹 01：`dev-loop` 有环研发全流程（含冷启动、编码硬阻塞回环与评审返工）
 
-本轨迹展示主控 Agent（MCP 客户端，如 Codex）如何在 `dev-loop` Station 中完成一次包含**两次真实回环**（编码发现计划硬阻塞退回 `planner`、评审发现实现缺陷退回 `coder`）的完整研发闭环。
+> 所属分类：[`examples/workflows/`](./README.md) · 对应协作站：[`examples/stations/dev-loop/`](../stations/dev-loop/)
 
-> **核心看点**：
-> 1. **零上下文搬运**：主控从不在提示词中粘贴 `PLAN.md` 全文、阻塞报告或评审意见，所有成员每轮 `system` 自动注入共享 Station 描述、`<master_board>` 与 `<your_board>`。
-> 2. **冷启动只送一次**：首次针对未激活 Station 的调用自动附带 `station_context(reason="cold_start")`，后续激活期内不再重复返回。
-> 3. **自适应长轮询**：`wait_ms` 不设上限，轮次一旦定稿即提前返回；子 Agent 仍在深水区调用工具时果断拉长 `wait_ms`。
+本轨迹展示主控 Agent（MCP 客户端，如 Claude Code、Codex 或 OpenCode）如何在 `dev-loop` Station 中完成一次包含**两次真实回环**（编码发现计划硬阻塞退回 `planner`、评审发现实现缺陷退回 `coder`）的完整研发闭环。
+
+---
+
+## 设计解析：从需求到轨迹的三级逻辑
+
+### ① 为什么这个任务需求对应的团队结构是这样？
+本任务要求在既有 `src/ratelimit/` 模块中新增滑动窗口限流器并保持向后兼容。这类需求在接触真实代码时极易暴露出**预先未知的接口约束**（如本例中现有 `LimiterStore.increment()` 接口缺少上一窗口计数支持），在实现代码里也容易出现**数值边界疏漏**（如 `windowMs <= 0` 除零）。
+- 若由单智能体包揽，模型遇到接口不足时常会擅自破坏向后兼容或降低验收标准；
+- 拆分为 **`master`（主控裁决）+ `planner`（定接口与改方案）+ `coder`（按定稿写代码）+ `reviewer`（只读审边界）** 后，方案变更归 `planner`、代码落地归 `coder`、独立挑刺归 `reviewer`，职责清晰且形成闭环制约。
+
+### ② 为什么用 JaXon 能良好实现？
+1. **零上下文搬运（自动看板注入）**：主控在整个轨迹中从不在 `prompt` 里粘贴 `PLAN.md` 全文、阻塞报告或评审意见——因为所有成员每轮 `system` 已自动注入共享 Station 描述、`<master_board>` 与 `<your_board>`，跨成员信息只需按需调一次 `board_read`。
+2. **冷启动描述单次送达（`cold_start`）**：首次针对未激活 Station 的成功调用（本例 Step 1.2 的 `board_clear`）自动附带完整 `station_context(reason="cold_start")`，后续激活期内不再重复返回，节省主控上下文开销。
+3. **持久会话复用与 `thinking` 剥离**：回环时通过 `session_send` 直接复用原有的 `ses_01plan` 和 `ses_example_coder` 会话（保留完整代码库记忆与提示缓存）；同时 `session_read` 默认自动剔除庞大的 `thinking` 块（计入 `thinking_omitted`），保护主控上下文不被推理过程淹没。
+4. **自适应长轮询（`wait_ms`）**：`wait_ms` 不设上限，轮次一旦结束即毫秒级提前返回（如 Step 2 传 `120000ms`，48 秒定稿即刻返回）；子 Agent 仍在深水区调用工具时果断拉长 `wait_ms`。
+
+### ③ 为什么每个成员在轨迹中这样行动（身份与配置映射）？
+- **`planner`（`ses_01plan`）**：拥有读写工具与高推理配置，首轮调研代码并写出 `PLAN.md`；在 Step 3 回环中读取 `coder` 看板的阻塞报告，精准修订 `PLAN.md` 第 2.2 节。
+- **`coder`（`ses_example_coder`）**：系统提示严令**保持 `PLAN.md` 只读**。因此在 Step 3 发现 `LimiterStore` 接口不足时，它没有擅自篡改 `PLAN.md`，而是立即在看板写明卡点与两个可选方案并主动停手，交由 `master` 裁决。
+- **`reviewer`（`ses_03rev`）**：仅配备 `["read", "grep", "find", "ls"]` 只读工具，无法直接修改代码；在 Step 4 中精准指出 `src/ratelimit/sliding-window.ts:42` 的除零漏洞，并明确标注为**「实现问题」**，使 `master` 能够直接将问题派回 `coder` 而非误退给 `planner`。
+
+### ④ 具体怎么设计编排、有什么值得注意？
+- **定稿哈希锁定**：`master` 在 Step 2 定稿及 Step 3 修订定稿后，均在 `master` 看板写入 `PLAN.md` 的 `sha256`，防止计划版本混淆。
+- **深水区等待切忌越等越短**：如 Step 3 所示，当 `session_read` 超时返回且 `turn_progress.last_tool` 仍为 `"edit"` 时，说明 `coder` 正在密集改代码，下一次 `wait_ms` 必须果断拉长（`60000 → 120000`）。
+- **收尾及时关闭会话**：全部验收通过后，依次调用 `session_close` 关闭各成员会话并回收 `total_usage`，让 Station 干净退出激活期。
 
 ---
 

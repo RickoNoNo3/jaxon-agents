@@ -1,8 +1,30 @@
 # 实战轨迹 02：`NEEDS_HUMAN_AUTH` 显式凭据阻塞续做与激活期排队增减员
 
-本轨迹演示 **JaXon Agents** 两个极具代表性的生产级状态机机制：
-1. **人类介入是显式阻塞而非隐式失败**：缺少凭据或令牌过期时，返回包含 `console_url`、`user_action` 与完整 `resume` 参数的 `NEEDS_HUMAN_AUTH`，人工在浏览器配置后主控零改造原参重试。
-2. **激活期动态增减员与自动“一波切入”**：在 Station 运行中途通过 `station_update` 加入新成员、移出旧成员，守护进程持续附带 `station_pending` 指出 `blocked_by` 卡点，待在途轮次收尾且离职会话关闭后原子切换快照并送达 `station_context(reason="revised")`。
+> 所属分类：[`examples/workflows/`](./README.md) · 对应协作站：[`examples/stations/dev-loop/`](../stations/dev-loop/)
+
+本轨迹演示 **JaXon Agents** 在真实长周期任务中应对「外部凭据缺失」与「团队中途变阵」两大动态场景的生产级机制。
+
+---
+
+## 设计解析：从需求到轨迹的三级逻辑
+
+### ① 为什么真实任务演进需要这套团队与弹性变阵结构？
+在真实工程推进中，团队配置从来不是一成不变的伊甸园：
+1. **多模型混编时的凭据按需就位**：当团队为第二编码席位 `coder-alt` 分配了新的提供商（如 `openrouter`），首次派单时可能发现本机尚未录入该提供商凭据或 OAuth 令牌已过期；此时团队不能崩溃丢失现场，也不能诱导人类在聊天窗口明文粘贴密钥。
+2. **任务阶段演进催生新席位与旧席位退场**：当核心代码实现与 `reviewer` 审查接近尾声、临时需要补齐模块文档时，最合理的做法是**动态引入一名专职文档成员（`docs-specialist`），并在 `reviewer` 完成使命后将其移出编制**，而不是让编码员分心写长篇文档。
+
+### ② 为什么用 JaXon 能良好实现？
+1. **显式凭据门禁（`NEEDS_HUMAN_AUTH`）+ 原参无损续做（`resume`）**：当预设缺少有效连接时，守护进程在入口门禁直接拦截并返回结构化的 `NEEDS_HUMAN_AUTH`，内含本地控制台地址 `console_url`、人类操作指引 `user_action` 以及完整的 `resume` 调用载荷。人类在浏览器配好凭据后，主控无需重新拼装上下文，直接用 `resume` 原参即可一键续做。
+2. **激活期排队切换（`station_pending`）+ 原子“一波切入”（`revised`）**：当 Station 正有成员处于 `running` 状态时，直接修改名单若立即生效会导致上下文撕裂。JaXon 的 `station_update` 会将新版本放入排队区（`takes_effect: "queued"`），并在后续响应中持续附带 `station_pending` 清晰列出 `blocked_by` 卡点（如正在运行的 `busy_turn` 和待离职未关闭的 `must_close_to_leave`）。一旦在途轮次收尾且离职者会话关闭，守护进程当场原子切换快照并送达 `station_context(reason="revised")`。
+
+### ③ 为什么涉及的成员是这样设计的身份与配置？
+- **`coder-alt`（触发凭据门禁的编码席位）**：预设本身只声明模型与提供商需求，不包含任何密钥；人类在 Web 控制台完成连接绑定后自动通过真实 `Pi` 探针转为 `ready`。
+- **`docs-specialist`（中途克隆入阵的专职席位）**：主控无需从头手写全套配置文件，只需调用 `agent_duplicate(source="coder-alt", name="docs-specialist", instructions="...")` 覆盖系统指令。由于复用了 `coder-alt` 已就绪的 `openrouter` 连接且未改模型，**新预设直接继承 `readiness: "ready"`**，切入名单后立即可用。
+
+### ④ 具体怎么设计编排、有什么值得注意？
+- **严禁向人类索要明文 API Key**：遇到 `NEEDS_HUMAN_AUTH` 时，主控只需把 `console_url` 和 `user_action` 转告人类，待人类确认后再用 `error.resume` 重试。
+- **看到 `station_pending` 后立即停派新活**：收到 `station_pending` 意味着协作站正在等待安全切换窗口——主控应先等待 `busy_turn` 的在途会话自然收尾，再调用 `session_close` 关闭 `must_close_to_leave` 的待离职会话，切勿在切换前继续派发新轮次。
+- **离职成员的看板记录不会丢失**：成员移出名单且关闭会话后，其此前写下的非空看板依然保留在协作站中（`in_roster: false`），后续新成员仍可通过 `board_read` 查阅历史交接结论。
 
 ---
 
