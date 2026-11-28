@@ -35,6 +35,8 @@ export interface Platform {
   makeExecutable(file: string): void;
   sealReadOnly(dir: string): void;
   unsealReadOnly(dir: string): void;
+  publishSealedRelease(incoming: string, final: string): void;
+  isSealedRelease?(dir: string): boolean;
   spawnDetached(command: string, args: string[], options: Omit<SpawnOptions, "detached">): ChildProcess;
   signalProcess(pid: number, signal: NodeJS.Signals | 0): void;
   runForeground(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number>;

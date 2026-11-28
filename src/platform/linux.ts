@@ -153,6 +153,10 @@ export const linux: Platform = {
   makeExecutable: file => fs.chmodSync(file, 0o755),
   sealReadOnly: dir => setWritable(dir, false),
   unsealReadOnly: dir => setWritable(dir, true),
+  publishSealedRelease(incoming, final) {
+    setWritable(incoming, false);
+    fs.renameSync(incoming, final);
+  },
   createPrivateDirectory(dir) {
     fs.mkdirSync(dir, { recursive: true, mode: privateDirectoryMode });
   },

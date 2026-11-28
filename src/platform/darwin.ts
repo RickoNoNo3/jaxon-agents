@@ -113,6 +113,19 @@ export const darwin: Platform = {
   makeExecutable: linux.makeExecutable,
   sealReadOnly: linux.sealReadOnly,
   unsealReadOnly: linux.unsealReadOnly,
+  isSealedRelease: dir => !(fs.lstatSync(dir).mode & 0o222),
+  publishSealedRelease(incoming, final) {
+    // Some Darwin filesystems reject rename of a read-only directory.
+    // Seal its contents first and seal the moved directory before committing current.json.
+    for (const child of fs.readdirSync(incoming)) linux.sealReadOnly(path.join(incoming, child));
+    const mode = fs.lstatSync(incoming).mode;
+    fs.renameSync(incoming, final);
+    try { fs.chmodSync(final, mode & ~0o222); }
+    catch (error) {
+      fs.renameSync(final, incoming);
+      throw error;
+    }
+  },
   spawnDetached: linux.spawnDetached,
   signalProcess: linux.signalProcess,
   signalProcessGroup: linux.signalProcessGroup,

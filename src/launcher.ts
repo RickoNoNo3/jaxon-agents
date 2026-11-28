@@ -65,6 +65,7 @@ export function safeId(id: unknown): id is string {
 export function readRelease(root: string, dataRoot: string): ReleaseMarker {
   if (fs.realpathSync(root) !== root || fs.realpathSync(path.join(root, ".jaxon-release.json")) !== path.join(root, ".jaxon-release.json"))
     throw new Error("Invalid release directory");
+  if (platform.isSealedRelease && !platform.isSealedRelease(root)) throw new Error("Invalid writable release directory");
   const m = readJson(path.join(root, ".jaxon-release.json"));
   if (m?.data_root !== dataRoot || !safeId(m.id) || root !== path.join(dataRoot, "runtime", "releases", m.id) ||
       typeof m.version !== "string" || !semverPattern.test(m.version) || typeof m.content_hash !== "string" || !/^[a-f0-9]{64}$/.test(m.content_hash) ||
@@ -382,8 +383,7 @@ export async function installSelf(root: string, source: string, packageName: str
     const incoming = path.join(path.dirname(final), `${unpublishedReleasePrefix}${randomUUID()}`);
     fs.renameSync(pkg, incoming);
     unpublished = incoming;
-    platform.sealReadOnly(incoming);
-    fs.renameSync(incoming, final);
+    platform.publishSealedRelease(incoming, final);
     unpublished = undefined;
     return marker;
   } finally {
