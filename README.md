@@ -62,7 +62,7 @@ True collective intelligence is never created by pinning three different job tit
 
 To make that real, **JaXon** opens the full **Model — Prompt — Tools — Skills — Memory** chain for every sub-agent:
 
-- **Model**: assign each role its best-fit model and billing path in the same Station—freely mixing **subscription OAuth** *(Anthropic, OpenAI, OpenAI Codex)*, **built-in provider APIs** *(Claude, GPT, Gemini, OpenRouter, DeepSeek, xAI, Groq, etc.)*, **any OpenAI-, Anthropic-, or Google-compatible custom endpoint** *(`baseUrl` + `modelId` for third-party relays, self-hosted routers, or enterprise gateways)*, and **zero-auth local `127.0.0.1` models** *(Ollama / vLLM)*. Credentials stay `0600`-isolated inside the local daemon (`NEEDS_HUMAN_AUTH` when missing) and never enter model context.
+- **Model**: assign each role its best-fit model and billing path in the same Station—freely mixing **subscription OAuth** *(Anthropic, OpenAI, OpenAI Codex)*, **built-in provider APIs** *(Claude, GPT, Gemini, OpenRouter, DeepSeek, xAI, Groq, etc.)*, **any OpenAI-, Anthropic-, or Google-compatible custom endpoint** *(`baseUrl` + `modelId` for third-party relays, self-hosted routers, or enterprise gateways)*, and **zero-auth local `127.0.0.1` models** *(Ollama / vLLM)*. Credentials stay in the local daemon’s data directory (`NEEDS_HUMAN_AUTH` when missing) and never enter model context.
 - **Prompt & Tools**: give each preset its own versioned system instructions (`APPEND_SYSTEM.md`), default toolset (`settings.json`), and dedicated external MCP servers (`mcp.json`).
 - **Skills & Memory**: attach role-specific skill directories (`skills/`) while preserving long-lived session transcripts and self-maintained board conclusions (`<your_board>`) across turns.
 
@@ -72,7 +72,7 @@ To make that real, **JaXon** opens the full **Model — Prompt — Tools — Ski
 
 <h2 id="quick-start">⚡ Quick Start</h2>
 
-> **Requirements:** Linux (including Windows WSL2) or macOS (Apple Silicon/arm64 or Intel/x64), on an OS release from **2022 or later**; 2021 and older system releases are unsupported. **Node.js `>= 22.19.0`** is required. macOS also needs **Xcode Command Line Tools** (`xcode-select --install`) for its process-identity helper. Native Windows is not supported yet; use WSL2.
+> **Requirements:** Linux, macOS (Apple Silicon/arm64 or Intel/x64), or native Windows x64, on an OS release from **2022 or later**, with **Node.js `>= 22.19.0`** including npm. macOS needs **Xcode Command Line Tools** (`xcode-select --install`). Windows needs NTFS, Windows PowerShell, .NET Framework 4, Git and the built-in `tar.exe`; enable Developer Mode or grant the file symbolic-link privilege so sessions can share credentials.
 
 ### 1. Build & Start the Background Daemon
 
@@ -85,6 +85,10 @@ cd jaxon-agents
 `./init.sh` checks Node.js, installs dependencies (`npm ci --include=dev`), atomically builds `dist/`, starts the singleton background daemon (seeding the unconfigured built-in `JaXon` preset), and **prints the local Web Console URL** to your terminal (starting from `http://127.0.0.1:7391` and choosing the first available loopback port; it prints the URL without auto-opening a browser).
 
 On macOS, either `./init.sh` or `node scripts/init.mjs` performs the same ordinary `npm ci`, build, and daemon startup—no platform override is needed. Application data lives under `~/Library/Application Support/jaxon-agents`, and short IPC sockets under `~/Library/Caches/jaxon-agents/r`.
+
+On Windows, use `node scripts/init.mjs` or `.\init.cmd` in PowerShell. The script installs dependencies, builds and starts the source daemon, then prints its local console URL. Source mode stores data in the checkout; the npm-installed launcher defaults to `%LOCALAPPDATA%\jaxon-agents` (overridable with `JAXON_HOME`) and uses authenticated named pipes for IPC. A standalone clone on Windows keeps Git metadata local to that operating system.
+
+Windows data files inherit access from their containing directory. Release publication uses an atomic directory rename; the Windows adapter does not apply custom ACLs or recursively make releases read-only. A small process helper provides creation-time identity and termination of the same process handle for reliable restart and orphan cleanup.
 
 Open that printed URL in your browser to inspect the console. *(On a remote Linux host, forward the printed port via `ssh -L 7391:127.0.0.1:7391 user@example-host`.)*
 

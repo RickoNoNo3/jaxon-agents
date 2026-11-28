@@ -1,4 +1,6 @@
 import { platform } from "../platform/index.ts";
+import { ipcHeader } from "../platform/ipc.ts";
+import { STATE } from "../root.ts";
 import { randomUUID } from 'node:crypto';
 import { Type } from 'typebox';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
@@ -27,11 +29,16 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
     socket.setEncoding('utf8');
     socket.once('error', failed);
     socket.once('end', () => failed(new Error('DAEMON_CONTROL_DISCONNECTED')));
-    socket.once('connect', () => socket.write(JSON.stringify({ type: 'control', identity: 'member',
-      session_id: process.env.MCP_SESSION_ID, instance_id: process.env.MCP_INSTANCE_ID, member_token: process.env.MCP_MEMBER_TOKEN,
-    }) + '\n' + JSON.stringify({ id, op, params }) + '\n'));
+    socket.once('connect', async () => {
+      try {
+        const header = await ipcHeader(socket, STATE, { type: 'control', identity: 'member',
+          session_id: process.env.MCP_SESSION_ID, instance_id: process.env.MCP_INSTANCE_ID, member_token: process.env.MCP_MEMBER_TOKEN });
+        socket.on('data', onData);
+        socket.write(JSON.stringify(header) + '\n' + JSON.stringify({ id, op, params }) + '\n');
+      } catch (error) { failed(error); }
+    });
     let buffer = '';
-    socket.on('data', (text: string) => {
+    const onData = (text: string) => {
       buffer += text;
       const index = buffer.indexOf('\n');
       if (index < 0) return;
@@ -46,7 +53,7 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
         close();
         resolve(result.result as T);
       } catch (e) { failed(e); }
-    });
+    };
   });
 }
 

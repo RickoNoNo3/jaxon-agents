@@ -62,7 +62,7 @@
 
 为此，**JaXon** 为每个子智能体开放**「模型 — 提示 — 工具 — 技能 — 记忆」**全自由链路，让智能独立生长：
 
-- **模型自由（Model）**：同一座 Station 内的每个角色都能独立绑定最契合的模型与计费通道——**订阅制 OAuth**（Anthropic、OpenAI、OpenAI Codex）、**内置提供商 API**（Claude、GPT、Gemini、OpenRouter、DeepSeek、xAI、Groq 等）、**任意 OpenAI / Anthropic / Google 兼容的自定义 API 端点**（填入 `baseUrl` + `modelId` 即可接入第三方中转、自建路由或企业网关）与 **`127.0.0.1` 免凭据本地模型**（Ollama / vLLM）无缝混编。所有凭据以 `0600` 权限锁在本机守护进程内（缺失时返回 `NEEDS_HUMAN_AUTH`），永不暴露给模型上下文。
+- **模型自由（Model）**：同一座 Station 内的每个角色都能独立绑定最契合的模型与计费通道——**订阅制 OAuth**（Anthropic、OpenAI、OpenAI Codex）、**内置提供商 API**（Claude、GPT、Gemini、OpenRouter、DeepSeek、xAI、Groq 等）、**任意 OpenAI / Anthropic / Google 兼容的自定义 API 端点**（填入 `baseUrl` + `modelId` 即可接入第三方中转、自建路由或企业网关）与 **`127.0.0.1` 免凭据本地模型**（Ollama / vLLM）无缝混编。所有凭据保存在本机守护进程的数据目录内（缺失时返回 `NEEDS_HUMAN_AUTH`），永不暴露给模型上下文。
 - **提示与工具自由（Prompt & Tools）**：每个预设拥有独立的版本化系统提示（`APPEND_SYSTEM.md`）、默认工具集（`settings.json`）与专属外部 MCP 服务（`mcp.json`）。
 - **技能与记忆自由（Skills & Memory）**：按角色挂载专属技能目录（`skills/`），并在跨轮次延续的持久会话与每轮自动注入 `system` 的个人看板（`<your_board>`）中沉淀各自的工作判断。
 
@@ -72,7 +72,7 @@
 
 <h2 id="quick-start">⚡ 立即试用（Quick Start）</h2>
 
-> **环境要求**：Linux（含 Windows WSL2）或 macOS（Apple Silicon/arm64、Intel/x64），系统须为 **2022 年及之后发布的版本**，不支持 2021 年及更早的系统版本；另需 **Node.js `>= 22.19.0`**。macOS 的进程身份助手还依赖 **Xcode Command Line Tools**（`xcode-select --install`）。暂不支持 Windows 原生环境，请使用 WSL2。
+> **环境要求**：Linux、macOS（Apple Silicon/arm64、Intel/x64）或原生 Windows x64，系统须为 **2022 年及之后发布的版本**，另需含 npm 的 **Node.js `>= 22.19.0`**。macOS 依赖 **Xcode Command Line Tools**（`xcode-select --install`）。Windows 需要 NTFS、Windows PowerShell、.NET Framework 4、Git 和系统自带的 `tar.exe`；启用开发者模式或授予文件符号链接权限，以便会话共享凭据。
 
 ### 1. 构建并启动后台常驻守护进程
 
@@ -85,6 +85,10 @@ cd jaxon-agents
 `./init.sh` 会校验 Node.js 版本、安装依赖（`npm ci --include=dev`）、原子编译 `dist/`、拉起全机唯一的后台守护进程（首次启动生成未绑定模型的内置系统预设 `JaXon`），并在终端**打印本地 Web 控制台 URL**（默认从 `http://127.0.0.1:7391` 起自动选取可用环回端口；脚本仅打印 URL，不会自动弹出浏览器）。
 
 macOS 下运行 `./init.sh` 或 `node scripts/init.mjs` 都会走普通的 `npm ci`、构建和守护进程启动流程，无需额外平台绕过参数。应用数据位于 `~/Library/Application Support/jaxon-agents`，较短的 IPC Socket 位于 `~/Library/Caches/jaxon-agents/r`。
+
+Windows 下在 PowerShell 中执行 `node scripts/init.mjs` 或 `.\init.cmd`，即可安装依赖、构建并启动源码守护进程，然后获取本地控制台 URL。源码模式的数据位于仓库目录；通过 npm 安装的启动器默认将数据保存在 `%LOCALAPPDATA%\jaxon-agents`（可用 `JAXON_HOME` 指定），进程间通信使用经过认证的命名管道。在 Windows 上独立克隆仓库，可确保 Git 元数据中的路径属于当前操作系统。
+
+Windows 数据文件继承所在目录的访问权限，发布版本通过原子目录重命名完成；Windows 适配器使用系统默认权限，不设置自定义访问控制列表（ACL），也不递归锁定发布目录。轻量进程助手提供创建时间识别和同一句柄终止，用于可靠重启与孤儿进程清理。
 
 复制终端打印的 URL 到浏览器即可查看控制台。*（若在远程 Linux 主机运行，可通过 `ssh -L 7391:127.0.0.1:7391 user@example-host` 转发对应端口。）*
 

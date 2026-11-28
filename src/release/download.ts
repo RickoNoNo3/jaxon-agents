@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { platform } from "../platform/index.ts";
+import { npmInvocation } from "../platform/commands.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -18,7 +19,7 @@ export function npmSelector(input: string) {
 export async function npmQuery(args: string[], cwd: string, timeout = 25_000) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(JAXON_|NODE_PATH$|NODE_OPTIONS$)/.test(key)) delete env[key];
-  const { stdout } = await run(platform.npmCommand, ["--global=false", "--workspaces=false", "--ignore-scripts", "--no-update-notifier", "--fetch-retries=0", ...args],
+  const { stdout } = await run(...npmInvocation(["--global=false", "--workspaces=false", "--ignore-scripts", "--no-update-notifier", "--fetch-retries=0", ...args], env),
     { cwd, env, timeout, maxBuffer: 8 * 1024 * 1024 });
   return JSON.parse(stdout);
 }
@@ -31,11 +32,12 @@ export async function integrityOf(name: string) {
 
 export async function extractArchive(archive: string, dir: string) {
     const tar = (args: string[]) => run(platform.tarCommand, args, { cwd: dir, timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
-      env: { PATH: platform.systemPath, LANG: "C", LC_ALL: "C" } });
-    const list = async (option: string) => (await tar([option, archive, ...platform.tarListOptions])).stdout.trimEnd().split("\n");
+      env: { ...platform.runtimeEnv?.(), PATH: platform.systemPath, LANG: "C", LC_ALL: "C" } });
+    const list = async (option: string) => (await tar([option, archive, ...platform.tarListOptions])).stdout.trimEnd().split(/\r?\n/);
     const names = await list("-tzf");
     const entries = await list("-tvzf");
-    if (names.length !== entries.length || names.length !== new Set(names).size ||
+    const keys = platform.archiveEntryKey ? names.map(platform.archiveEntryKey) : names;
+    if (names.length !== entries.length || names.length !== new Set(keys).size || keys.includes("") ||
         names.some(n => !/^package\/[0-9A-Za-z_@+./ -]+$/.test(n) || n.split("/").some(s => !s || s === "." || s === "..")) ||
         entries.some(e => !e.startsWith("-"))) throw new Error("RELEASE_VERIFY_FAILED: unsafe archive entries");
     await tar(["-xzf", archive, ...platform.tarExtractOptions]);

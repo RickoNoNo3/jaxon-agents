@@ -34,7 +34,8 @@
   },
   "os": [
     "linux",
-    "darwin"
+    "darwin",
+    "win32"
   ],
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.0",
