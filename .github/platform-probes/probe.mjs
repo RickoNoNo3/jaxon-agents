@@ -107,7 +107,7 @@ const makeInstance = async (label,tgz=artifact,extra={})=>{
   const cli=(...a)=>ok(process.execPath,[launcher,...a],{env:e,timeout:180_000});
   const info=()=>get(file(data,'state','daemon.json'));
   const release=()=>get(file(data,'runtime','current.json'));
-  const remember=async()=>{const x=await info(), current=await release(); await ownedPid(x.pid,file(versionDirectory(data,current.release),'dist','daemon','main.js')); return x;};
+  const remember=async(observed)=>{const x=observed??await info(), current=await release();if(observed)assert.equal(x.release,current.release,'Daemon metadata no longer matches current');await ownedPid(x.pid,file(versionDirectory(data,current.release),'dist','daemon','main.js')); return x;};
   const init=async()=>{const m=mcp(launcher,e); try{await m.init();await remember();return m;}catch(err){m.close();throw err;}};
   return {data,e,info,release,remember,init,launcher,cli, state:file(data,'state'),runtime:file(data,'runtime')};
 };
@@ -259,7 +259,17 @@ try {
       await preset(m);const {session_id:id}=await begin(m,'XP_HOLD');await within('live Pi before T1',()=>holds.has('XP_HOLD'));
       try{await r.cli('upgrade','--resume','--json');await within('busy session blocks T1',async()=>{const s=(await m.op('service_status')).runtime.update;return s.state==='waiting_quiet'&&s.waiting_on.some(x=>x.includes(id));});assert.equal((await r.release()).release,from);}
       finally{holds.get('XP_HOLD')?.();}
-      const now=await within('T1 commit',async()=>{const x=await r.release();return x.release!==from?x:null;},75_000);assert.equal(now.previous,from);assert.match(now.release,/^0\.3\.1-/);const x=await r.remember();assert.notEqual(x.pid,old);await within('tools/list_changed',()=>m.events.some(e=>e.method==='notifications/tools/list_changed'));assert.equal((await m.op('service_status')).runtime.version,'0.3.1');await m.op('session_close',{session_id:id});return {from,to:now.release,fixtureCommit:nextMeta.commit,fixtureSha256:args['next-sha256']};
+      const now=await within('T1 commit',async()=>{const x=await r.release();return x.release!==from?x:null;},75_000);
+      assert.equal(now.previous,from);assert.match(now.release,/^0\.3\.1-/);
+      // current.json commits before the new daemon publishes daemon.json. Never
+      // run the live-PID assertion against the retired daemon's metadata.
+      const metadata=await within('new daemon metadata after T1 commit',async()=>{
+        const x=await r.info();return x.release===now.release&&x.pid!==old?x:null;
+      },28_000);
+      const x=await r.remember(metadata);assert.notEqual(x.pid,old);
+      await within('tools/list_changed',()=>m.events.some(e=>e.method==='notifications/tools/list_changed'));
+      const status=await m.op('service_status');assert.equal(status.runtime.version,'0.3.1');assert.equal(status.runtime.release,now.release);assert.equal(status.daemon_instance,x.daemon_instance);
+      await m.op('session_close',{session_id:id});return {from,to:now.release,oldPid:old,newPid:x.pid,fixtureCommit:nextMeta.commit,fixtureSha256:args['next-sha256']};
     }finally{m.close();}});
   });
   for(const variant of ['early','hang']) await step('XP7',`T1 candidate ${variant} recovery`,async()=>{
