@@ -1522,7 +1522,8 @@ export class SessionSupervisor {
   private rejectSwitch(s: ManagedSession, target: SessionSource, from: SessionSource | null, reason: string,
     errorCode?: string, consoleUrl?: string): SwitchOutcome {
     const record = from ?? sourceOfMeta(s.meta);
-    if (record) s.set({ source: { ...record, confirmed: s.meta.source?.confirmed ?? true,
+    // A closed session keeps its record exactly as it ran; only the attempt is reported.
+    if (record && s.meta.status !== "closed") s.set({ source: { ...record, confirmed: s.meta.source?.confirmed ?? true,
       switch: { state: "rejected", target, from: record, reason, ...(errorCode ? { error_code: errorCode } : {}), since: Date.now() } } });
     this.emitSessionEvent(s, "source_switch_rejected", { from: record ? sourceFields(record) : null, to: sourceFields(target),
       path: null, result: "rejected", reason, ...(errorCode ? { error_code: errorCode } : {}) });
