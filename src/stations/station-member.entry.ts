@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { Type } from 'typebox';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { Snapshot } from './station-store.ts';
+import { stationMemberInstructions, stationMemberLanguage } from './member-instructions.ts';
+
+const cueDescription = {
+  zh: `cue 是向同事提出的请求：先把内容写在你的看板上，再发 cue 指向它。cue 的文字（可选，≤ 100 字）写清请求本身，例如'请按看板上的 v3 评审意见更新实现'。`,
+  en: 'A cue is a request to a colleague: write the details on your board first, then send a cue pointing to them. The cue message (optional, ≤ 100 characters) should state the request itself, for example "Please update the implementation according to the v3 review notes on my board."',
+} as const;
 
 async function operation<T>(op: string, params: object, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
@@ -78,16 +84,13 @@ function cueBlock(cues: Cue[] = [], dropped = 0) {
 }
 
 export default function stationMember(pi: ExtensionAPI) {
+  const language = process.env.MCP_STATION_MEMBER_LANGUAGE === 'zh' ? 'zh'
+    : process.env.MCP_STATION_MEMBER_LANGUAGE === 'en' ? 'en' : stationMemberLanguage();
   pi.on('before_agent_start', async (event, ctx) => {
     const { station, agent, session_id, member_instructions, master_board, board, cues, dropped_cues } = await operation<MemberContext>('member_context', {}, ctx.signal);
     // An old daemon can load this extension before it has had a chance to restart.
     const master = master_board ?? (await operation<{ board: Board }>('board_read', { owner: 'master' }, ctx.signal)).board;
-    const instructions = member_instructions ?? [
-      `你是该 Station 的成员 ${agent}。下方已在 system 中自动注入 master 看板与你们共用的角色看板，无需再调用 board_read(owner="master")；`,
-      '你只能修改自己角色的看板（board_write），需要其他同事的看板时用 board_read。',
-      '同一角色可能还有其他会话，它们与你共用这块看板；写入前以最新内容为底，保留他人仍有效的结论。',
-      '需要同事知道的结论与指针先写在你的看板上，再发 cue；cue 的文字只用来说明为什么提醒，例如“评审意见已更新”。',
-    ].join('\n');
+    const instructions = member_instructions ?? stationMemberInstructions(agent, language);
     // Fixed ordering and delimiters; preserve Markdown and the pending inbox order as-is.
     const prompt = [stationBlock(station), `<station_member agent="${agent}" session="${session_id}">`,
       instructions, '</station_member>', boardBlock('master_board', master), boardBlock('your_board', board),
@@ -103,7 +106,7 @@ export default function stationMember(pi: ExtensionAPI) {
     parameters: Type.Object({ content: Type.String(), expected_version: Type.Optional(Type.Integer({ minimum: 0 })) }, { additionalProperties: false }),
     async execute(_id, params, signal) { return toolResult(await operation('board_write', params, signal)); },
   });
-  pi.registerTool({ name: 'cue', label: 'Cue Station colleagues', description: 'Remind 1-8 roles or member sessions to check boards. No text is preferred. Write conclusions and pointers on your board first, then cue; message is only an optional one-line reason (at most 100 Unicode characters). A role cue is sent to its existing member sessions. It can wake idle recipients; busy recipients read it on a later turn. If the role has no session, write on your board so the master can open one. The master is not a cue target; write on the board instead.',
+  pi.registerTool({ name: 'cue', label: 'Cue Station colleagues', description: cueDescription[language],
     parameters: Type.Object({ to: Type.Array(Type.String(), { minItems: 1, maxItems: 8, uniqueItems: true }), message: Type.Optional(Type.String()) }, { additionalProperties: false }),
     async execute(_id, params, signal) { return toolResult(await operation('cue', params, signal)); },
   });

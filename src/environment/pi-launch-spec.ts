@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { AGENTS, JAXON } from "../agents/directory-store.ts";
 import { daemonSocketPath } from "../daemon/paths.ts";
 import { CODE_ROOT } from "../root.ts";
+import { stationMemberLanguage } from "../stations/member-instructions.ts";
 import { piExec } from "./runtime-binaries.ts";
 
 import { platform } from "../platform/index.ts";
@@ -66,7 +67,8 @@ export function buildLaunchSpec(sessionDir: string, agent: string, workspace: st
   };
   const args = piArguments(snapshot, agent, spec.sessionFile, Boolean(member));
   const mcpServerEnv = piEnvironment(snapshot, home, {
-    ...(member ? { MCP_SESSION_ID: member.session_id, MCP_MEMBER_TOKEN: member.token } : {}),
+    ...(member ? { MCP_SESSION_ID: member.session_id, MCP_MEMBER_TOKEN: member.token,
+      MCP_STATION_MEMBER_LANGUAGE: stationMemberLanguage() } : {}),
     MCP_EVENT_FILE: spec.eventFile,
     MCP_INBOX_DIR: spec.inboxDir,
     MCP_INSTANCE_ID: instanceId,

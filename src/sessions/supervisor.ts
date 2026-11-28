@@ -5,6 +5,7 @@ import { performance } from "node:perf_hooks";
 import { waitForChange, type WaitOptions } from "../ops/wait.ts";
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
 import type { StationRef } from "../stations/station-store.ts";
+import { stationMemberLanguage } from "../stations/member-instructions.ts";
 import * as store from "../agents/directory-store.ts";
 import { JAXON, STATE } from "../agents/directory-store.ts";
 import { ConnectionManager } from "../connections/manager.ts";
@@ -1137,8 +1138,11 @@ export class SessionSupervisor {
             if (s.meta.status === "starting") s.set({ status: "idle" });
             return;
           }
+          const guidance = stationMemberLanguage() === "zh"
+            ? "请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。"
+            : "Read the sender’s board and respond to their request—this is an open item. If the request conflicts with master’s direction, follow the master board.";
           const content = cues.map(cue => `[cue] 来自 ${cue.from.agent}（${cue.from.session_id}，看板 v${cue.board.version}）：${cue.message || "（无文字）"}`)
-            .concat("请查看发送者的看板并与之对齐；方向性问题以 master 看板为准。").join("\n");
+            .concat(guidance).join("\n");
           const hop = Math.max(...cues.filter(cue => (cue.hop ?? 0) < CUE_HOP_LIMIT).map(cue => cue.hop ?? 0), 0);
           turnId = `turn_${++s.meta.turn_seq}`;
           writeJson(s.file(path.join("inbox", `${turnId}.json`)), { turn_id: turnId, content, origin: "cue" });
