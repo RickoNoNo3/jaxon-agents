@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
@@ -56,6 +57,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let lastStreamActivity = 0;
   let lastPreviewBucket = -1;
   let lastPreviewWrite = 0;
+  let lastCheckpointPreview = 0;
+  const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
+  const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
   let pending: { turnId: string; matchKey: string; origin?: 'cue' } | null = null;
   const emit = (type: string, data: Record<string, unknown> = {}, ctx?: any) => {
     try {
@@ -275,15 +279,38 @@ export default function mcpBridge(pi: ExtensionAPI) {
   pi.on("agent_settled", async (e: any, ctx: any) => {
     latestCtx = ctx;
     if (activityPreview) try { fs.rmSync(activityPreview, { force: true }); } catch {}
+    clearCheckpointPreview();
     emit("settled", { aborted: Boolean(e.aborted) }, ctx);
   });
-  pi.on("tool_execution_start", (e, ctx) => emit("tool_execution_start", { tool: e.toolName }, ctx));
-  pi.on("tool_execution_end", (e, ctx) => emit("tool_execution_end", { tool: e.toolName }, ctx));
+  pi.on("tool_execution_start", (e, ctx) => {
+    clearCheckpointPreview();
+    const args = e.args;
+    const command = typeof args?.command === 'string' ? args.command.trim().split(/\s+/, 1)[0] : undefined;
+    const value = args?.path ?? args?.file_path ?? args?.owner ?? (command && !command.includes('=') ? command : undefined);
+    const target = typeof value === 'string' ? Array.from(value.slice(0, 320).replace(/[\u0000-\u001f\u007f]/g, ' ')).slice(0, 160).join('') : undefined;
+    // Fingerprints compare calls without persisting their arguments in the telemetry.
+    const serialized = JSON.stringify(args ?? null, (_key, input) => input && typeof input === 'object' && !Array.isArray(input)
+      ? Object.fromEntries(Object.keys(input).sort().map(key => [key, input[key]])) : input);
+    const fingerprint = createHash('sha256').update(serialized).digest('hex');
+    emit("tool_execution_start", { tool: e.toolName, tool_call_id: e.toolCallId, target, fingerprint }, ctx);
+  });
+  pi.on("tool_execution_end", (e, ctx) => {
+    const exit = e.toolName === 'bash' ? e.result?.structuredContent?.exit_code ?? e.result?.details?.exitCode : undefined;
+    emit("tool_execution_end", { tool: e.toolName, tool_call_id: e.toolCallId,
+      is_error: Boolean(e.isError || e.result?.isError || (typeof exit === 'number' && exit !== 0)) }, ctx);
+  });
   pi.on("message_update", (e, ctx) => {
     // Lifecycle events remain text-free. The optional activity projection has its own bounded preview.
     if (!turnId || e.message.role !== "assistant") return;
     writePreview(e.message);
     const now = Date.now();
+    if (now - lastCheckpointPreview >= 250) {
+      const text = Array.from(assistantText(e.message).trim()).slice(-160).join('');
+      if (text) {
+        lastCheckpointPreview = now;
+        try { writeState(checkpointPreview, { turn_id: turnId, text }); } catch {}
+      }
+    }
     if (now - lastStreamActivity < 1_000) return;
     lastStreamActivity = now;
     emit("stream_activity", {}, ctx);
@@ -292,8 +319,10 @@ export default function mcpBridge(pi: ExtensionAPI) {
   pi.on("message_end", async (e: any, ctx: any) => {
     const m = e.message;
     if (m.role === "assistant") {
+      clearCheckpointPreview();
       writePreview(m);
-      return void emit("assistant_message_end", { stop_reason: m.stopReason ?? null, error_message: m.errorMessage ?? null }, ctx);
+      return void emit("assistant_message_end", { stop_reason: m.stopReason ?? null, error_message: m.errorMessage ?? null,
+        has_text: Boolean(assistantText(m).trim()) }, ctx);
     }
     // Only the user message carrying our envelope gets the anchor; Pi appends it right after this handler,
     // so the intent becomes its direct parent. The full hash covers what Pi actually persists.

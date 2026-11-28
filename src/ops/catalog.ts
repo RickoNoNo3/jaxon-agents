@@ -33,9 +33,10 @@ const defs: OperationDef[] = [
     source: z.string(), at_leaf: z.string().optional(), prompt: z.string().optional(), workspace: z.string().optional(), task_id: z.string().optional(),
     preset_revision: z.enum(["same", "latest"]).optional(), client_request_id: requestId,
   } },
-  { name: "session_read", description: "Read status, final outcome, incremental history, pending prompt, screen and usage. With wait_ms it waits for the turn to end, the session to block on input, or the session to fail or close.", write: false, schema: {
-    session_id: z.string(), after: z.string().optional(), wait_ms: wait,
-    wait_until: z.enum(["turn_end", "change"]).optional().describe("turn_end returns when the turn ends or the session blocks on input; change also returns when new history arrives."),
+  { name: "session_read", description: "Read a session after cursor and wait in short slices (wait_ms: 10000–20000, capped at 30000; default wait_until=\"checkpoint\"). Wakes early on board/cue updates, write-phase entry, step budget, tool/drift warnings, or same-station events so you can steer or interrupt mid-turn.", write: false, schema: {
+    session_id: z.string(), after: z.string().optional(), wait_ms: wait.describe("Max wait in ms for this slice (recommended 10000–20000; values > 30000 are clamped to 30000). Use short slices to supervise progress rather than waiting blindly to turn end."),
+    wait_until: z.enum(["checkpoint", "change", "turn_end"]).optional().describe("\"checkpoint\" (default: wake on board/cue, first write/exec tool, every 3 tool steps, drift/error, station event, or turn end) | \"change\" (any new entry/event) | \"turn_end\" (until turn end, still capped at 30s and woken on drift/error or station failure)."),
+    watch_station: z.boolean().optional().describe("Wake early and include station_digest when another session or board in the same Station changes (default true for Station sessions)."),
     at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
@@ -53,7 +54,7 @@ const defs: OperationDef[] = [
   { name: "session_close", description: "Close a session and terminate its processes; history and usage remain readable.", write: true, schema: {
     session_id: z.string(), client_request_id: requestId,
   } },
-  { name: "session_list", description: "List matching sessions as an immediate snapshot. Filter by agent, status, task_id or station; to wait for one session use session_read.", write: false, schema: {
+  { name: "session_list", description: "Read-only collective snapshot; returns immediately and never waits. To wait and supervise a session, use session_read.", write: false, schema: {
     agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(),
     station: station.optional(),
   } },

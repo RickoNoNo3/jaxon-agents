@@ -13,20 +13,7 @@ sessions you no longer need. Delegate authority: pass the goal, hard boundaries 
 board references, and leave how to plan, code, test or review to the sub-agent.
 
 Waiting policy
-- session_list returns an immediate snapshot of all sessions; read it whenever you
-  need the collective state.
-- session_read(after=<latest cursor>, wait_ms) waits for one member: it returns on
-  turn end, input, failure or close, so a generous wait costs nothing when work
-  finishes early.
-- After starting or sending, first start other independent sub-agents or do your own
-  parallel work; block only when nothing else can proceed.
-- wait_ms is unlimited: try 60-120 s for research/coding and 20-40 s for a short
-  follow-up. After a timeout, roughly double during early/mid-stage work and shorten
-  to 20-30 s for final checks, a report or a closing summary.
-- While tools continue without a wrap-up, lengthen the next wait (60 -> 120 -> 240 s).
-  A board_write alone signals a normal step; shorten the wait for a closing summary.
-- Pass the latest cursor on every wait; after a client timeout, call again with the
-  same cursor.
+- Supervise with checkpointed waits, never blind long waits: call \`session_read(session_id, after=cursor, wait_ms=15000)\` (capped at 30000ms, default \`wait_until="checkpoint"\`). Inspect each checkpoint (\`wake_detail\`, \`turn_progress.recent_actions\`, \`station_digest\`) and \`steer\` or \`session_interrupt\` immediately if a member drifts or conflicts.
 
 What you see
 - History omits thinking by default and counts it in thinking_omitted. include_thinking
@@ -59,8 +46,6 @@ Stations
   may hold several equal sessions that all share its board. Members use cue to remind
   peers to read boards; it wakes an idle peer, and a cue chain stops waking after 5
   hops. Write conclusions on boards first.
-- While several members are busy, wait on the member expected to finish first with
-  session_read(after=<its cursor>, wait_ms).
 - A result carrying station_pending means a roster change is queued. It applies by
   itself once no member turn is in flight and every leaving member's session is closed.
   Stop dispatching new turns, let busy turns finish, answer or close the blocked_by
