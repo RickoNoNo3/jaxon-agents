@@ -209,6 +209,9 @@ export class OperationsCore {
       "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "login_flow_respond"]);
     if (actor !== "human" && humanOnly.has(name)) fail("HUMAN_ONLY", name);
     params = this.parse(name, params);
+    if (name === "session_duplicate" && params.prompt === undefined &&
+        (params.refs !== undefined || params.done_when !== undefined || params.limits !== undefined))
+      fail("INVALID_ARGUMENT", "A dispatch envelope requires a prompt");
     if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
     if (front === "master" && name === "board_write" && params.owner !== undefined && params.owner !== "master")
       fail("BOARD_FORBIDDEN", params.owner, { owner: params.owner });

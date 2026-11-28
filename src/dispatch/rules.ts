@@ -40,8 +40,6 @@ const MAX_ENVELOPE_CHARS = 2000;
 const MAX_ACCUMULATED_CHARS = 1500;
 const MAX_FINDINGS = 16;
 const MAX_SPAN_CHARS = 120;
-/** Bound the copy scan so a dense corpus cannot push the p99 past §25.3.3's 20 ms. */
-const MAX_CORPUS_CHARS = 262_144;
 const CACHE_MAX_ENTRIES = 256;
 const CACHE_MAX_CHARS = 1_000_000;
 
@@ -124,12 +122,14 @@ function truncateForReason(value: string) {
 // ---------------------------------------------------------------- R1: position
 
 const EDIT_VERB = /(改成|改写成|改写|修改|重写|替换|插入|删除|删掉|去掉|移除|加入|加上|添加|补充|调整|移动|搬|提到|加|改|\bchange[ds]?\b|\bedit(?:ed|s)?\b|\brewrite\b|\brewrote\b|\breplace[ds]?\b|\binsert(?:ed|s)?\b|\bdelete[ds]?\b|\bremove[ds]?\b|\badd(?:ed|s)?\b|\bupdate[ds]?\b|\bmove[ds]?\b|\brename[ds]?\b)/i;
-const SUBFILE_LOCATION = /(第\s*[0-9一二三四五六七八九十百]+\s*(?:小节|章节|节|章|段落|段|行|条|句|部分|层|块)|§\s*[0-9][0-9.]*|\bline\s+[0-9]+\b|行号|函数名|方法名|字段名|变量名|类名|小节|章节|段落|标题(?:栏)?|(?:这|那|该|本|此|前|后|上|下|整)(?:一)?段(?!落)|(?:这|那|该|本|此)(?:一)?部分|正文第|\bsection\b|\bparagraph\b|\bheading\b|\bfunction\s+name\b|\bfield\s+name\b|\bline\s+number\b|\bthe\s+install\s+section\b)/i;
+const SUBFILE_LOCATION = /(第\s*[0-9一二三四五六七八九十百]+\s*(?:小节|章节|节|章|段落|段|行|条|句|部分|层|块)|§\s*[0-9][0-9.]*|\bline\s+[0-9]+\b|行号|函数名|方法名|字段名|变量名|类名|[A-Za-z_$][\w.$]*\s*(?:函数|方法|字段)|(?:错误处理|安装|配置|认证|验证|解析|说明|文档)部分|小节|章节|段落|标题(?:栏)?|(?:这|那|该|本|此|前|后|上|下|整)(?:一)?段(?!落)|(?:这|那|该|本|此)(?:一)?部分|正文第|\bsection\b|\bparagraph\b|\bheading\b|\b(?:function|field)\s+name\b|\b[\w.$]+\s+(?:function|field)\b|\b(?:function|field)\s+[\w.$]+|\bline\s+number\b|\bthe\s+install\s+section\b)/i;
 const CLAUSE_SEPARATOR = /[，,；;。！？!?、\n]/u;
 
 function positionFindings(flat: string): DispatchFinding[] {
   const findings: DispatchFinding[] = [];
-  for (const clause of flat.split(CLAUSE_SEPARATOR)) {
+  // A leading location followed by a comma is still attached to the same edit.
+  const prose = flat.replace(/(\b(?:at|on|in)\s+(?:line\s+\d+|the\s+[\w-]+\s+section)|(?:第\s*[\d一二三四五六七八九十]+\s*[节行段]))\s*[,，]\s*/gi, "$1 ");
+  for (const clause of prose.split(CLAUSE_SEPARATOR)) {
     if (!EDIT_VERB.test(clause) || !SUBFILE_LOCATION.test(clause)) continue;
     findings.push({ class: "D1", rule: "R1", span: span(clause), reason: "edit verb next to a sub-file location" });
     if (findings.length >= 4) break;
@@ -145,7 +145,7 @@ const BLOCKQUOTE_LINE = /(^|\n)\s*>\s?\S/u;
 /** Quote first, framing verb after it: `"…" 写成` / `"…" as`. */
 const VERB_AFTER_QUOTE = /^[\s，,：:；;、—\-]*(?:写成|改写成|改成|说成|称为|称作|写作|表述为|表达为|输出为|as\b|say\b|phrases?\b|word\s+it\s+as\b)/i;
 /** Framing verb first, quote after it: `写成 “…”` / `word it as "…"`. */
-const VERB_BEFORE_QUOTE = /(写成|改写成|改成|说成|称为|称作|写作|表述为|表达为|输出为|as|say|phrase|word it as)[\s，,：:；;、—\-]*$/i;
+const VERB_BEFORE_QUOTE = /(写成|改写成|用|改成|说成|称为|称作|写作|表述为|表达为|输出为|as|say|phrase|word it as)[\s，,：:；;、—\-]*$/i;
 const QUOTE_PAIRS: readonly (readonly [string, string])[] = [["“", "”"], ["「", "」"], ["『", "』"], ["‘", "’"], ["\"", "\""]];
 
 function verbatimQuote(flat: string): string | undefined {
@@ -177,12 +177,12 @@ function wordingFindings(lines: string, flat: string): DispatchFinding[] {
 
 // ---------------------------------------------------------------- R3: structure
 
-const LIST_LINE = /^\s*(?:[-*+•·]|\d+[.)、](?!\d)\s*(?=\S))/u;
+const LIST_LINE = /^\s*(?:[-*+•·]|(?:\d+|[一二三四五六七八九十]+)[.)、](?!\d)\s*(?=\S))/u;
 /** Only counts enumerations, not decimals or version numbers ("1.2", "22.19"). */
 const INLINE_ENUM = /(?:^|[\s，,；;、])[0-9]+[.)、](?!\d)\s*(?=\S)/gu;
-const SEGMENT_COUNT = /(分\s*[0-9一二三四五六七八九十百]+\s*(?:段|步|部分|块|章)|拆成\s*[0-9一二三四五六七八九十百]+\s*(?:步|段|部分|块)|共\s*[0-9一二三四五六七八九十百]+\s*个?\s*部分|\b\d+\s+(?:paragraphs?|sections?|steps?|parts?|bullets?)\b|\bin\s+\d+\s+(?:paragraphs?|sections?|steps?)\b)/i;
+const SEGMENT_COUNT = /(分\s*[0-9一二三四五六七八九十百]+\s*(?:个\s*)?(?:段|步骤?|部分|块|章)|拆成\s*[0-9一二三四五六七八九十百]+\s*(?:个\s*)?(?:步骤?|段|部分|块)|共\s*[0-9一二三四五六七八九十百]+\s*个?\s*部分|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:paragraphs?|sections?|steps?|parts?|bullets?)\b|\bin\s+\d+\s+(?:paragraphs?|sections?|steps?)\b)/i;
 const ORDER_CHAIN = /(先[\s\S]{0,80}?再[\s\S]{0,80}?最后|\bfirst\b[\s\S]{0,80}?\bthen\b[\s\S]{0,80}?\bfinally\b|\bstep\s*1\b[\s\S]{0,80}?\bstep\s*2\b)/i;
-const STEP_LIST_INTRO = /(步骤\s*[:：]|清单\s*[:：]|checklist\s*:|\bsteps\s*:|\bprocedure\s*:)/i;
+const STEP_LIST_INTRO = /(步骤\s*[:：]|清单(?:形式)?[^:\n]{0,12}\s*[:：]|checklist\s*:|\bsteps\s*:|\bprocedure\s*:)/i;
 
 function structureFindings(lines: string, flat: string): DispatchFinding[] {
   const findings: DispatchFinding[] = [];
@@ -208,7 +208,7 @@ function structureFindings(lines: string, flat: string): DispatchFinding[] {
  * numerals are skipped after a demonstrative or ordinal ("这一段", "第 3 段") and only take
  * unambiguous units, because "一段代码" is ordinary prose rather than a size.
  */
-const SIZE_UNIT = /(?<![\w.\-/])[0-9]+(?:[.,][0-9]+)?\s*(?:个|条|份)?\s*(?:字符|字|词|行|句|段|页|千字|words?|chars?|characters?|lines?|sentences?|paragraphs?|pages?|tokens?|kb|mb|gb)(?![\w.])|(?<![\w.\-/这那另每同前后上下哪某第])[一二三四五六七八九十百千万两几]+\s*(?:个|条|份)?\s*(?:字符|字|词|行|句|页|千字)(?![\w.])/iu;
+const SIZE_UNIT = /(?<![\w.\-/])(?:[0-9]+(?:[.,][0-9]+)?|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|hundred)\b)\s*(?:个|条|份)?\s*(?:字符|字|词|行|句|段|页|千字|words?|chars?|characters?|lines?|sentences?|paragraphs?|pages?|tokens?|bytes?|kib|mib|gib|kb|mb|gb)(?!\w|\.[\w])|(?<![\w.\-/这那另每同前后上下哪某第])[一二三四五六七八九十百千万两几]+\s*(?:个|条|份)?\s*(?:字符|字|词|行|句|页|千字)(?!\w|\.[\w])/iu;
 
 function sizeFindings(flat: string): DispatchFinding[] {
   const match = SIZE_UNIT.exec(flat);
@@ -221,12 +221,17 @@ const HASH_BASE = 131;
 /** LG7: the shared fragment is measured in Unicode code points, not UTF-16 units. */
 const COPY_MIN_CODE_POINTS = 80;
 /**
+ * Comparison points required inside the shared run. The authoritative LG7 threshold is the code-point
+ * span on the source (corpus) side: a sub-80 coincidence never rejects, while a copy that only edited
+ * punctuation or whitespace still does. This bound just keeps a short kept-run from counting.
+ */
+const COPY_MIN_MATCH_POINTS = 48;
+/**
  * Hash window over the comparison form. It is deliberately shorter than 80 so a copied fragment
  * keeps matching when punctuation and whitespace differ; the `≥ 80 code points on both sides`
  * check below then keeps sub-80 coincidences out.
  */
 const COPY_HASH_WINDOW = 48;
-const MAX_CANDIDATES_PER_ENTRY = 64;
 
 const POWERS = (() => {
   let power = 1;
@@ -247,6 +252,14 @@ function hashWindow(points: string[], from: number) {
  * Both sides must contribute ≥ 80 code points of original text, so a short coincidence never rejects.
  * The small side is indexed and the corpus streamed, keeping the scan linear in corpus size.
  */
+/** Extends a raw span end over at most a few trailing punctuation/whitespace code points. */
+const TRAILING_SLACK = 4;
+function trailSpan(side: Comparison, end: number) {
+  let to = end;
+  for (let step = 0; step < TRAILING_SLACK && to < side.all.length && DROPPED_FOR_COPY.test(side.all[to]!); step++) to++;
+  return to;
+}
+
 function copiedFragment(dispatch: Comparison, corpus: Comparison): string | undefined {
   const width = COPY_HASH_WINDOW;
   const need = dispatch.kept, have = corpus.kept;
@@ -258,21 +271,23 @@ function copiedFragment(dispatch: Comparison, corpus: Comparison): string | unde
     rolling = (Math.imul(rolling - Math.imul(pointValue(need, i - 1), POWERS), HASH_BASE) + pointValue(need, i + width - 1)) | 0;
     if (!index.has(rolling)) index.set(rolling, i);
   }
-  let candidates = 0;
   let current = hashWindow(have, 0);
   for (let i = 0; ; i++) {
     const start = index.get(current);
-    if (start !== undefined && candidates < MAX_CANDIDATES_PER_ENTRY) {
+    if (start !== undefined) {
       let equal = true;
       for (let k = 0; k < width; k++) if (need[start + k] !== have[i + k]) { equal = false; break; }
       if (equal) {
-        candidates++;
         let from = start, at = i, end = start + width, cursor = i + width;
         while (from > 0 && at > 0 && need[from - 1] === have[at - 1]) { from--; at--; }
         while (end < need.length && cursor < have.length && need[end] === have[cursor]) { end++; cursor++; }
-        const dispatchFrom = dispatch.at[from]!, dispatchTo = end < need.length ? dispatch.at[end]! : dispatch.all.length;
-        const corpusFrom = corpus.at[at]!, corpusTo = cursor < have.length ? corpus.at[cursor]! : corpus.all.length;
-        if (dispatchTo - dispatchFrom >= COPY_MIN_CODE_POINTS && corpusTo - corpusFrom >= COPY_MIN_CODE_POINTS)
+        // LG7 counts the fragment as the copy carries it: interior punctuation counts, and so does a
+        // little trailing punctuation or whitespace (a copy may keep the source's comma or turn it
+        // into a space). Measuring the copied side only keeps a shorter coincidence below the
+        // threshold even when the source carries punctuation right after it.
+        const dispatchFrom = dispatch.at[from]!;
+        const dispatchTo = trailSpan(dispatch, dispatch.at[end - 1]! + 1);
+        if (end - from >= COPY_MIN_MATCH_POINTS && dispatchTo - dispatchFrom >= COPY_MIN_CODE_POINTS)
           return dispatch.all.slice(dispatchFrom, Math.min(dispatchTo, dispatchFrom + MAX_SPAN_CHARS)).join("");
       }
     }
@@ -285,13 +300,12 @@ function transcriptionFindings(dispatchText: string, corpus: readonly string[]):
   if (dispatchText.length < COPY_HASH_WINDOW) return [];
   const dispatch = comparisonFor(dispatchText);
   if (dispatch.kept.length < COPY_HASH_WINDOW) return [];
-  let budget = MAX_CORPUS_CHARS;
+  // Every corpus entry is scanned (LG7): a byte budget here would silently miss a paste in the
+  // part it skipped. The caller bounds the corpus by design (24h boards + the last 20 outputs).
   for (const entry of corpus) {
     if (typeof entry !== "string" || !entry) continue;
     const candidate = comparisonFor(entry);
     if (candidate.kept.length < COPY_HASH_WINDOW) continue;
-    if (budget <= 0) break;
-    budget -= candidate.flat.length;
     const overlap = copiedFragment(dispatch, candidate);
     if (overlap) return [{ class: "D5", rule: "R5", span: span(overlap), reason: "copies another role's board or output" }];
   }
@@ -302,9 +316,9 @@ function transcriptionFindings(dispatchText: string, corpus: readonly string[]):
 
 function lengthFindings(text: string, rendered: string): DispatchFinding[] {
   const findings: DispatchFinding[] = [];
-  const goal = codePointLength(normalizeDispatchText(text).flat);
+  const goal = Math.max(codePointLength(text), codePointLength(normalizeDispatchText(text).flat));
   if (goal > MAX_GOAL_CHARS) findings.push({ class: "D6", rule: "R6", span: `text ${goal}/${MAX_GOAL_CHARS}`, reason: "goal exceeds the per-dispatch limit" });
-  const envelope = codePointLength(normalizeDispatchText(rendered).lines);
+  const envelope = Math.max(codePointLength(rendered), codePointLength(normalizeDispatchText(rendered).lines));
   if (envelope > MAX_ENVELOPE_CHARS) findings.push({ class: "D6", rule: "R6", span: `envelope ${envelope}/${MAX_ENVELOPE_CHARS}`, reason: "envelope exceeds the per-dispatch limit" });
   return findings;
 }
@@ -322,16 +336,18 @@ function inspectOne(lines: string, flat: string, corpus: readonly string[]): Dis
  * LG8 forbids — the window boundary is the only cut.
  */
 function accumulatedFindings(text: string, priorTexts: readonly string[], corpus: readonly string[]): DispatchFinding[] {
-  const prior = priorTexts.map((entry) => cachedNormalize(entry)).filter((entry) => entry.flat);
-  if (!prior.length) return [];
+  if (!priorTexts.length) return [];
+  const normalized = priorTexts.map(entry => cachedNormalize(entry));
+  const prior = normalized.filter(entry => entry.flat);
   const findings: DispatchFinding[] = [];
   const current = cachedNormalize(text);
-  const total = prior.reduce((sum, entry) => sum + codePointLength(entry.flat), 0) + codePointLength(current.flat);
+  const total = priorTexts.reduce((sum, entry, i) => sum + Math.max(codePointLength(entry), codePointLength(normalized[i]!.flat)), 0) +
+    Math.max(codePointLength(text), codePointLength(current.flat));
   if (total > MAX_ACCUMULATED_CHARS) {
     findings.push({ class: "D6", rule: "R7", span: `${total}/${MAX_ACCUMULATED_CHARS} chars in the window`, reason: "the same target accumulates too much dispatch text" });
   }
   // A field that already violates on its own needs no cumulative finding.
-  if (inspectOne(current.lines, current.flat, []).length) return findings;
+  if (!prior.length || inspectOne(current.lines, current.flat, []).length) return findings;
 
   // Phrase rules read the fragments as one clause stream; structure rules need the line breaks. The
   // separator-free reading is what a fragmented prescription looks like once it is read together

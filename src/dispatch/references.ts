@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { assistantText } from "../pi-host/history-reader.ts";
+import { DATA_ROOT } from "../root.ts";
 import type { BoardStore } from "../stations/boards.ts";
 import type { StationRef } from "../stations/station-store.ts";
 import type { DispatchInput, DispatchReference } from "./envelope.ts";
@@ -30,11 +31,17 @@ function localReference(workspace: string, requested: string) {
       if (dir === path.dirname(dir)) break;
     }
     const lexical = path.resolve(base, requested);
-    if (!inside(root, lexical) || path.relative(root, lexical).split(path.sep).includes(".git")) return;
     const filename = fs.realpathSync(lexical);
-    if (!inside(root, filename) || path.relative(root, filename).split(path.sep).includes(".git")) return;
     if (!fs.statSync(filename).isFile()) return;
-    return { filename, repository };
+    // Ordinary refs can point across worktrees. An independent size source must
+    // be within the target repository, not its Git metadata or an escaping link.
+    // Source installs share a checkout with data that master tools can generate.
+    // Treat references into those data trees as data, not as independent repo files.
+    const dataRoot = fs.existsSync(DATA_ROOT) ? fs.realpathSync(DATA_ROOT) : path.resolve(DATA_ROOT);
+    const appData = ["agents", "stations", "state", "runtime"].some(dir => inside(path.join(dataRoot, dir), filename));
+    return { filename, independent: !appData && repository && inside(root, lexical) && inside(root, filename) &&
+      !path.relative(root, lexical).split(path.sep).includes(".git") &&
+      !path.relative(root, filename).split(path.sep).includes(".git") };
   } catch (error) { if (!missing(error)) throw error; }
 }
 
@@ -77,7 +84,7 @@ export async function checkReferences(input: DispatchInput, workspace: string, r
     } else if ("file" in item) {
       const local = localReference(workspace, item.file);
       if (!local) return "reference_not_found";
-      if (independent && !local.repository) return "size_source_not_independent";
+      if (independent && !local.independent) return "size_source_not_independent";
       if (item.sha256 && await fileDigest(local.filename) !== item.sha256.toLowerCase()) return "sha256_mismatch";
     } else {
       if (independent) return "size_source_not_independent";
