@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { platform } from "../platform/index.ts";
 import * as path from "node:path";
 import { npmQuery, npmSelector } from "../release/download.ts";
 import { appVersion, compare, isPre } from "./semver.ts";
@@ -41,7 +42,7 @@ export function fileCatalog(filename: string, name: string): Catalog {
     let data: unknown;
     try {
       const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.mode & 0o022 || stat.size > 8 * 1024 * 1024) invalid("catalog must be a private, owned regular file");
+      if (!platform.isOwnedNonWritableFile(stat) || stat.size > 8 * 1024 * 1024) invalid("catalog must be a private, owned regular file");
       data = JSON.parse(fs.readFileSync(fd, "utf8"));
     } finally { fs.closeSync(fd); }
     return decodeCatalog(data, name, "file");

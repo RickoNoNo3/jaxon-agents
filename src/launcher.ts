@@ -1,9 +1,7 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import * as net from "node:net";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -135,19 +133,12 @@ function validateDataRoot(dir: string, packageName: string, create: boolean) {
 }
 
 export async function acquireRootLock(root: string, name: string, timeoutMs: number) {
-  const address = "\0jaxon-agents:" + hash(`${root}:${name}`);
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const server = net.createServer((connection) => connection.destroy());
-    try {
-      await new Promise<void>((resolve, reject) => server.once("error", reject).listen(address, resolve));
-      server.unref();
-      return () => new Promise<void>((resolve) => server.close(() => resolve()));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EADDRINUSE") throw error;
-      if (Date.now() >= deadline) throw Object.assign(new Error(`LOCK_BUSY: ${name}`), { code: "LOCK_BUSY" });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+  try {
+    const server = await platform.instanceLock(root, name, timeoutMs, { discardConnections: true });
+    return () => new Promise<void>(resolve => server.close(() => resolve()));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EADDRINUSE") throw error;
+    throw Object.assign(new Error(`LOCK_BUSY: ${name}`), { code: "LOCK_BUSY" });
   }
 }
 
@@ -164,7 +155,7 @@ export function writeCurrent(root: string, current: Current) {
   const runtime = path.join(root, "runtime");
   const temp = path.join(runtime, `.current-${randomUUID()}`);
   try {
-    fs.writeFileSync(temp, JSON.stringify(current) + "\n", { mode: 0o600, flag: "wx" });
+    fs.writeFileSync(temp, JSON.stringify(current) + "\n", { mode: platform.privateFileMode, flag: "wx" });
     fs.renameSync(temp, path.join(runtime, "current.json"));
   } finally { fs.rmSync(temp, { force: true }); }
 }
@@ -227,7 +218,7 @@ export async function copyAndVerify(source: string, dest: string, packageName: s
     const file = path.join(source, name);
     const target = path.join(dest, name);
     if (fs.realpathSync(file) !== file) throw new Error("RELEASE_VERIFY_FAILED: package changed during copy");
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    platform.createPrivateDirectory(path.dirname(target));
     fs.copyFileSync(file, target, fs.constants.COPYFILE_EXCL);
   }
   const manifest = readJson(path.join(dest, manifestPath));
@@ -290,14 +281,6 @@ function runChild(command: string, args: string[], cwd: string, env: NodeJS.Proc
   });
 }
 
-export function setWritable(dir: string, writable: boolean) {
-  const stat = fs.lstatSync(dir);
-  if (stat.isSymbolicLink()) return; // dependency bins link to files within node_modules
-  if (writable) fs.chmodSync(dir, stat.mode | 0o200);
-  if (stat.isDirectory()) for (const name of fs.readdirSync(dir)) setWritable(path.join(dir, name), writable);
-  if (!writable) fs.chmodSync(dir, stat.mode & ~0o222);
-}
-
 export const unpublishedReleasePrefix = ".publishing-";
 
 // Caller holds the store lock through installation and publication.
@@ -315,7 +298,7 @@ export async function installSelf(root: string, source: string, packageName: str
   let log: number | undefined;
   let unpublished: string | undefined;
   try {
-    fs.mkdirSync(pkg, { mode: 0o700 });
+    fs.mkdirSync(pkg, { mode: platform.privateDirectoryMode });
     let meta: Awaited<ReturnType<typeof copyAndVerify>>;
     try { meta = await copyAndVerify(source, pkg, packageName); }
     catch (error) {
@@ -338,20 +321,20 @@ export async function installSelf(root: string, source: string, packageName: str
     }
     const marker: ReleaseMarker = { version: meta.version, runtime: meta.runtime, content_hash: meta.content_hash, id, data_root: root, source: options.origin ?? "self", verified_at: new Date().toISOString(),
       node: { exec_path: executable, abi, stat } };
-    log = fs.openSync(logPath, "wx", 0o600);
-    fs.mkdirSync(deps, { mode: 0o700 });
+    log = fs.openSync(logPath, "wx", platform.privateFileMode);
+    fs.mkdirSync(deps, { mode: platform.privateDirectoryMode });
     fs.copyFileSync(path.join(pkg, "runtime/runtime-package.json"), path.join(deps, "package.json"));
     fs.copyFileSync(path.join(pkg, "runtime/runtime-lock.json"), path.join(deps, "package-lock.json"));
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(JAXON_|NODE_OPTIONS$|NODE_PATH$)/.test(key)));
-    Object.assign(env, { PATH: `${path.dirname(executable)}:${env.PATH ?? "/usr/bin:/bin"}`, npm_config_global: "false" });
+    Object.assign(env, { PATH: `${path.dirname(executable)}${path.delimiter}${env.PATH ?? platform.systemPath}`, npm_config_global: "false" });
     let config;
     try { config = readJson(path.join(root, "config.json"))?.update; }
     catch { /* configuration validation belongs to discovery */ }
     const offline = options.offline === true || config?.catalog?.kind === "file" ||
       Object.entries(env).some(([key, value]) => key.toLowerCase() === "npm_config_offline" && /^(?:true|1)$/i.test(value ?? ""));
     if (offline) env.npm_config_offline = "true";
-    const npm = (args: string[]) => runChild("npm", ["--prefix", deps, "--global=false", "--workspaces=false", ...(offline ? ["--offline"] : []), ...args], deps, env, log!, 90_000);
-    const loadPty = () => runChild(executable, ["-e", "require('node-pty')"], deps, env, log!, 10_000);
+    const npm = (args: string[]) => runChild(platform.npmCommand, ["--prefix", deps, "--global=false", "--workspaces=false", ...(offline ? ["--offline"] : []), ...args], deps, env, log!, 90_000);
+    const loadPty = () => runChild(executable, ["-e", `require('${platform.ptyPackage}')`], deps, env, log!, 10_000);
     try { await npm(["ci", "--package-lock-only=false", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--no-update-notifier", "--prefer-offline"]); }
     catch { throw new Error(`RELEASE_INSTALL_FAILED: npm ci (see ${logPath})`); }
     let installer: typeof import("./release/install-runtime.ts");
@@ -373,7 +356,7 @@ export async function installSelf(root: string, source: string, packageName: str
           policy: process.env.JAXON_NATIVE_HEADERS ?? config?.native_headers, offline });
         native = rebuild.native;
         fs.writeSync(log, `${JSON.stringify({ native })}\n`);
-        await runChild("npm", rebuild.args, deps, rebuild.env, log, 90_000);
+        await runChild(platform.npmCommand, rebuild.args, deps, rebuild.env, log, 90_000);
         await loadPty();
       } catch (error) {
         const detail = error instanceof Error && error.message === "headers_unavailable" ? "; detail: headers_unavailable" : "";
@@ -388,26 +371,26 @@ export async function installSelf(root: string, source: string, packageName: str
     catch (error) { return verificationFailure(error); }
     try {
       await runChild(executable, [path.join(pkg, "dist/index.js"), "--self-test"], pkg,
-        { PATH: `${path.dirname(executable)}:/usr/bin:/bin`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);
+        { PATH: `${path.dirname(executable)}${path.delimiter}${platform.systemPath}`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);
     } catch { throw new Error(`RELEASE_VERIFY_FAILED: preflight_failed (see ${logPath})`); }
     if (!sameStat(stat, nodeStat(executable))) throw new Error("NODE_RUNTIME_CHANGED: Node changed during installation");
-    fs.writeFileSync(path.join(pkg, ".jaxon-release.json"), JSON.stringify(marker) + "\n", { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(path.join(pkg, ".jaxon-release.json"), JSON.stringify(marker) + "\n", { flag: "wx", mode: platform.privateFileMode });
     // Linux requires a moved directory to be writable when its parent changes.
     // Move into a non-release sibling first; seal it before publishing the ID.
     const incoming = path.join(path.dirname(final), `${unpublishedReleasePrefix}${randomUUID()}`);
     fs.renameSync(pkg, incoming);
     unpublished = incoming;
-    setWritable(incoming, false);
+    platform.sealReadOnly(incoming);
     fs.renameSync(incoming, final);
     unpublished = undefined;
     return marker;
   } finally {
     if (log !== undefined) fs.closeSync(log);
     if (unpublished) {
-      setWritable(unpublished, true);
+      platform.unsealReadOnly(unpublished);
       fs.rmSync(unpublished, { force: true, recursive: true });
     }
-    if (pathExists(pkg)) setWritable(pkg, true);
+    if (pathExists(pkg)) platform.unsealReadOnly(pkg);
     fs.rmSync(stage, { force: true, recursive: true });
   }
 }
@@ -480,7 +463,7 @@ async function launch() {
     const starttime = platform.launcherStarttime();
     privateDirectory(leaseDir, true);
     const name = path.join(leaseDir, `${process.pid}-${starttime}.json`);
-    fs.writeFileSync(name, JSON.stringify({ release: selected.marker.id, pid: process.pid, starttime }), { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(name, JSON.stringify({ release: selected.marker.id, pid: process.pid, starttime }), { flag: "wx", mode: platform.privateFileMode });
     lease = name;
   } finally { await unlock(); }
   const cleanupLease = () => { if (lease) fs.rmSync(lease, { force: true }); };
@@ -488,18 +471,9 @@ async function launch() {
   const env: NodeJS.ProcessEnv = { ...process.env, JAXON_RELEASE_ROOT: dataRoot, JAXON_OFFER_NODE: process.execPath };
   for (const key of ["JAXON_PREFLIGHT", "JAXON_DAEMON_PREFLIGHT", "JAXON_HANDOFF_ID", "JAXON_BOOT_ID", "JAXON_OFFER_PACKAGE", "NODE_OPTIONS", "NODE_PATH"]) delete env[key];
   if (compareVersions(context.pkg.version, selected.marker.version) > 0) env.JAXON_OFFER_PACKAGE = context.codeRoot;
-  const child = spawn(process.execPath, [path.join(selected.releaseRoot, "dist/index.js"), ...args], { stdio: "inherit", env });
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-  const handlers = signals.map((signal) => () => { child.kill(signal); });
-  signals.forEach((signal, i) => process.on(signal, handlers[i]));
   try {
-    const result = await new Promise<number>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code, signal) => resolve(code ?? (signal ? 128 + os.constants.signals[signal] : 1)));
-    });
-    process.exitCode = result;
+    process.exitCode = await platform.runForeground(process.execPath, [path.join(selected.releaseRoot, "dist/index.js"), ...args], env);
   } finally {
-    signals.forEach((signal, i) => process.off(signal, handlers[i]));
     cleanupLease();
     process.off("exit", cleanupLease);
   }

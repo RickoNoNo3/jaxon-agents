@@ -1,5 +1,5 @@
 import { adminScope } from "./admin-scope.ts";
-import * as net from "node:net";
+import { platform } from "../platform/index.ts";
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { sessionSwitchValues } from "./session-switch.ts";
@@ -14,7 +14,7 @@ function probeDaemonFingerprint(): string | undefined {
   try {
     const fingerprint = computeFingerprint();
     if (!fingerprint) return;
-    const socket = net.createConnection(socketPath);
+    const socket = platform.connectIpc(socketPath);
     const timeout = setTimeout(() => socket.destroy(), 1_000).unref();
     socket.once("connect", () => socket.end(JSON.stringify({ type: "mcp", fingerprint }) + "\n"));
     socket.once("error", () => socket.destroy());
@@ -29,7 +29,7 @@ function probeDaemonFingerprint(): string | undefined {
 async function operation(op: string, params: Record<string, unknown>, fingerprint?: string) {
   const socketPath = process.env.MCP_DAEMON_SOCKET!;
   return await new Promise<any>((resolve, reject) => {
-    const socket = net.createConnection(socketPath);
+    const socket = platform.connectIpc(socketPath);
     const id = randomUUID();
     const timer = setTimeout(() => { socket.destroy(); reject(new Error("DAEMON_CONTROL_TIMEOUT")); }, 65_000);
     let buffer = "";

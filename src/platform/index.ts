@@ -1,4 +1,6 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
+import type { Stats } from "node:fs";
+import type { Server, Socket } from "node:net";
 import { linux } from "./linux.ts";
 
 // The bootstrap launcher imports this before runtime dependencies exist.
@@ -9,16 +11,44 @@ export interface Platform {
   readonly systemRoot: string;
   processIdentity(pid: number): ProcessIdentity | null;
   launcherStarttime(): string;
-  processIds(): number[];
   processEnvironmentHas(pid: number, entry: string): boolean;
+  processesWithEnvironmentEntry(entry: string): ProcessIdentity[];
   processArgs(pid: number): string[];
   dataRoot(): string;
   otherUserHomes(): Iterable<string>;
+  instanceLock(root: string, name: string, timeoutMs: number, options: {
+    discardConnections: boolean; referenced?: boolean;
+  }): Promise<Server>;
+  ipcEndpoint(root: string, state: string, release: boolean): string;
+  prepareIpc(endpoint: string, secureParent: boolean): void;
+  createIpcServer(onConnection: (socket: Socket) => void): Server;
+  connectIpc(endpoint: string): Socket;
+  listenIpc(server: Server, endpoint: string): Promise<void>;
   createPrivateDirectory(dir: string): void;
   assertPrivateDirectory(dir: string): void;
+  readonly privateDirectoryMode: number;
+  readonly privateFileMode: number;
+  isOwnedNonWritableFile(stat: Stats): boolean;
+  copyPermissions(dest: string, stat: Stats): void;
+  makePrivateFile(file: string): void;
+  makeExecutable(file: string): void;
+  sealReadOnly(dir: string): void;
+  unsealReadOnly(dir: string): void;
   spawnDetached(command: string, args: string[], options: Omit<SpawnOptions, "detached">): ChildProcess;
-  signalProcess(pid: number, signal: NodeJS.Signals): void;
+  signalProcess(pid: number, signal: NodeJS.Signals | 0): void;
+  runForeground(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number>;
+  reexecSelf(entry: string, env: NodeJS.ProcessEnv): void;
   signalProcessGroup(pid: number, signal: NodeJS.Signals): void;
+  readonly systemPath: string;
+  readonly npmCommand: string;
+  readonly tarCommand: string;
+  readonly ptyPackage: string;
+  probePty(root: string): Promise<void>;
+  runtimeLibc(): string | undefined;
+  hasGui(): boolean;
+  openUrl(url: string): void;
+  piShellEnvironment(home: string): { PATH: string; SHELL: string };
+  shellExec(args: string[]): string;
   releaseId(version: string, content: string, abi: string): string;
   isReleaseId(id: unknown): id is string;
 }

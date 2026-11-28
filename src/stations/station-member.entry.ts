@@ -1,4 +1,4 @@
-import * as net from 'node:net';
+import { platform } from "../platform/index.ts";
 import { randomUUID } from 'node:crypto';
 import { Type } from 'typebox';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
@@ -7,7 +7,7 @@ import type { Snapshot } from './station-store.ts';
 async function operation<T>(op: string, params: object, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection(process.env.MCP_DAEMON_SOCKET!);
+    const socket = platform.connectIpc(process.env.MCP_DAEMON_SOCKET!);
     const id = randomUUID();
     const close = () => {
       clearTimeout(timer);

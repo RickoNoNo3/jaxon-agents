@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { platform } from "../platform/index.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -17,7 +18,7 @@ export function npmSelector(input: string) {
 export async function npmQuery(args: string[], cwd: string, timeout = 25_000) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(JAXON_|NODE_PATH$|NODE_OPTIONS$)/.test(key)) delete env[key];
-  const { stdout } = await run("npm", ["--global=false", "--workspaces=false", "--ignore-scripts", "--no-update-notifier", "--fetch-retries=0", ...args],
+  const { stdout } = await run(platform.npmCommand, ["--global=false", "--workspaces=false", "--ignore-scripts", "--no-update-notifier", "--fetch-retries=0", ...args],
     { cwd, env, timeout, maxBuffer: 8 * 1024 * 1024 });
   return JSON.parse(stdout);
 }
@@ -29,8 +30,8 @@ export async function integrityOf(name: string) {
 }
 
 export async function extractArchive(archive: string, dir: string) {
-    const tar = (args: string[]) => run("tar", args, { cwd: dir, timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
-      env: { PATH: "/usr/bin:/bin", LANG: "C", LC_ALL: "C" } });
+    const tar = (args: string[]) => run(platform.tarCommand, args, { cwd: dir, timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
+      env: { PATH: platform.systemPath, LANG: "C", LC_ALL: "C" } });
     const list = async (option: string) => (await tar([option, archive, "--quoting-style=escape"])).stdout.trimEnd().split("\n");
     const names = await list("-tzf");
     const entries = await list("-tvzf");
@@ -45,7 +46,7 @@ export async function inspectPackage(name: string, source: { self: string } | { 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jaxon-package-"));
   try {
     const dest = path.join(dir, "verified");
-    fs.mkdirSync(dest, { mode: 0o700 });
+    fs.mkdirSync(dest, { mode: platform.privateDirectoryMode });
     if ("self" in source) return { ...await copyAndVerify(source.self, dest, name), integrity: undefined };
     const copy = path.join(dir, "input.tgz");
     if (!fs.statSync(source.tarball).isFile()) throw new Error("INVALID_UPGRADE_TARGET: expected a tarball file");
@@ -62,7 +63,7 @@ export async function inspectPackage(name: string, source: { self: string } | { 
 export async function installArchive(root: string, packageName: string, source: ({ tarball: string } | { version: string }) & { integrity?: string },
   options: Parameters<typeof installSelf>[3]) {
   const staging = file(root, "staging");
-  fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+  platform.createPrivateDirectory(staging);
   const dir = fs.mkdtempSync(path.join(staging, "archive-"));
   const archive = path.join(dir, "candidate.tgz");
   try {

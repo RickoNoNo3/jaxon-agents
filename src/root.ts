@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { platform } from "./platform/index.ts";
 import * as path from "node:path";
 import { codeContext, diskSchema } from "./launcher.ts";
 import { fail } from "./ops/errors.ts";
@@ -41,7 +42,7 @@ export function ensureStateSchema() {
   const file = path.join(STATE, "schema.json");
   if (!fs.existsSync(file)) {
     const temporary = `${file}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify({ state_schema: STATE_SCHEMA }) + "\n", { mode: 0o600 });
+    fs.writeFileSync(temporary, JSON.stringify({ state_schema: STATE_SCHEMA }) + "\n", { mode: platform.privateFileMode });
     fs.renameSync(temporary, file);
   }
 }

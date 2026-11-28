@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
 import type { StationRef } from './station-store.ts';
 
@@ -32,8 +33,8 @@ export class StationCueStore {
   private write(ref: StationRef, row: CueLog | CueEvent) {
     const file = this.logFile(ref);
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
+      platform.createPrivateDirectory(path.dirname(file));
+      fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: platform.privateFileMode });
       this.onChange?.(ref.station_id);
     } catch (error) { console.error('Writing cue journal', ref.station_id, error); }
   }

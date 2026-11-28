@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import * as net from "node:net";
+import { platform } from "../src/platform/index.ts";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runtimeFromLock, sourceUpgrade, validateVersions } from "./release-version.mjs";
@@ -11,8 +11,6 @@ const src = path.join(root, "src");
 const dist = path.join(root, "dist");
 const staging = path.join(root, ".dist-staging");
 const old = path.join(root, ".dist-old");
-const lock = net.createServer((socket) => socket.destroy());
-const address = "\0jaxon-agents:" + createHash("sha256").update(`${root}:build`).digest("hex");
 
 function files(directory, prefix = "") {
   return fs.readdirSync(path.join(directory, prefix), { withFileTypes: true }).flatMap((entry) => {
@@ -51,7 +49,7 @@ function build() {
     for (const name of ["DESCRIPTION", "settings.json", "APPEND_SYSTEM.md"]) {
       fs.copyFileSync(path.join(root, jaxonTemplate, name), path.join(templateDest, name), fs.constants.COPYFILE_EXCL);
     }
-    for (const bin of ["index.js", "launcher.js"]) fs.chmodSync(path.join(staging, bin), 0o755);
+    for (const bin of ["index.js", "launcher.js"]) platform.makeExecutable(path.join(staging, bin));
 
     const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
     const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8"));
@@ -91,7 +89,7 @@ function build() {
 }
 
 try {
-  await new Promise((resolve, reject) => lock.once("error", reject).listen(address, resolve));
+  const lock = await platform.instanceLock(root, "build", 0, { discardConnections: true, referenced: true });
   try {
     build();
   } finally {

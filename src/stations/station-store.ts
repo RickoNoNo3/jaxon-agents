@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -23,7 +24,7 @@ export const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
 export function atomic(file: string, value: string) {
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(temp, value, { mode: 0o600 });
+    fs.writeFileSync(temp, value, { mode: platform.privateFileMode });
     fs.renameSync(temp, file);
   } finally { fs.rmSync(temp, { force: true }); }
 }

@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { platform } from "../platform/index.ts";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { loadSkills } from "@earendil-works/pi-coding-agent";
@@ -95,7 +96,7 @@ function copyBundle(bundle: string, to: string) {
     const stat = fs.statSync(real);
     if (stat.isFile()) {
       fs.copyFileSync(real, dest, fs.constants.COPYFILE_EXCL);
-      fs.chmodSync(dest, stat.mode & 0o777);
+      platform.copyPermissions(dest, stat);
     } else if (stat.isDirectory()) {
       fs.mkdirSync(dest, { recursive: true });
       ancestors.add(real);

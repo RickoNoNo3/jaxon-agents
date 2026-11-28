@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
 import { atomic, type StationRef } from './station-store.ts';
 
@@ -39,7 +40,7 @@ export class InteractionStore {
       const cutoff = Date.now() - 7 * 86_400_000;
       const rows = this.list(ref).filter((row) => Date.parse(row.at) >= cutoff).slice(-20_000);
       const body = rows.map((row) => JSON.stringify(row)).join('\n') + (rows.length ? '\n' : '');
-      fs.mkdirSync(path.dirname(this.file(ref)), { recursive: true, mode: 0o700 });
+      platform.createPrivateDirectory(path.dirname(this.file(ref)));
       atomic(this.file(ref), body);
       this.reported.set(ref.station_id, new Set(rows.filter((row) => row.kind === 'report' && row.turn_id)
         .map((row) => this.key(row.session_id, row.turn_id!))));
@@ -60,8 +61,8 @@ export class InteractionStore {
       this.reported.set(ref.station_id, seen);
     }
     try {
-      fs.mkdirSync(path.dirname(this.file(ref)), { recursive: true, mode: 0o700 });
-      fs.appendFileSync(this.file(ref), JSON.stringify(interaction) + '\n', { mode: 0o600 });
+      platform.createPrivateDirectory(path.dirname(this.file(ref)));
+      fs.appendFileSync(this.file(ref), JSON.stringify(interaction) + '\n', { mode: platform.privateFileMode });
       const count = (this.writes.get(ref.station_id) ?? 0) + 1;
       this.writes.set(ref.station_id, count);
       if (count % 1000 === 0) this.compact(ref);

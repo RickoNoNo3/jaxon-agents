@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { acquireRootLock, missing, readJson, readRelease, safeId, setWritable, unpublishedReleasePrefix, type ReleaseMarker } from "../launcher.ts";
+import { acquireRootLock, missing, readJson, readRelease, safeId, unpublishedReleasePrefix, type ReleaseMarker } from "../launcher.ts";
 
 import { platform, type ProcessIdentity } from "../platform/index.ts";
 
@@ -32,8 +32,8 @@ export function readOptional<T>(name: string): T | null {
 export function writeAtomic(name: string, value: unknown) {
   const temp = `${name}.${randomUUID()}.tmp`;
   try {
-    fs.mkdirSync(path.dirname(name), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(temp, JSON.stringify(value) + "\n", { mode: 0o600, flag: "wx" });
+    platform.createPrivateDirectory(path.dirname(name));
+    fs.writeFileSync(temp, JSON.stringify(value) + "\n", { mode: platform.privateFileMode, flag: "wx" });
     fs.renameSync(temp, name);
   } finally { fs.rmSync(temp, { force: true }); }
 }
@@ -49,12 +49,6 @@ export function processIdentity(pid: number): ProcessIdentity | null {
 
 export function isAlive(identity?: ProcessIdentity) {
   return identity !== undefined && processIdentity(identity.pid)?.starttime === identity.starttime;
-}
-
-export function containsEnv(identity: ProcessIdentity, keyValue: string) {
-  try {
-    return isAlive(identity) && platform.processEnvironmentHas(identity.pid, keyValue) && isAlive(identity);
-  } catch { return false; }
 }
 
 export function pending(root: string): Pending | null {
@@ -118,12 +112,12 @@ export function collect(root: string, keep: Iterable<string>) {
       /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id.slice(unpublishedReleasePrefix.length));
     if (!unpublished && !safeId(id)) continue;
     const name = file(root, `releases/${id}`);
-    setWritable(name, true);
+    platform.unsealReadOnly(name);
     fs.rmSync(name, { recursive: true, force: true });
   }
   for (const entry of directoryEntries(file(root, "staging"))) {
     const name = file(root, `staging/${entry}`);
-    setWritable(name, true);
+    platform.unsealReadOnly(name);
     fs.rmSync(name, { recursive: true, force: true });
   }
 }

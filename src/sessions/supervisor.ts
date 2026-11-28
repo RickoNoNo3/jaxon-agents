@@ -13,6 +13,7 @@ import { fail } from "../ops/errors.ts";
 import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
+import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import type { Cue, CueDelivery, CueWake, PendingCues } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -114,11 +115,26 @@ const writeJson = (file: string, data: unknown) => {
 };
 const readJson = (file: string) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
 
-/** Kills a recorded PID only if that process really belongs to the given instance (PIDs get reused). */
-function killOwned(pid: number, instanceId: string) {
-  try {
-    if (platform.processEnvironmentHas(pid, `MCP_INSTANCE_ID=${instanceId}`)) platform.signalProcess(pid, "SIGKILL");
-  } catch {}
+/** Only the registered child of this launch may be cleaned up. */
+function killOwned(instanceId: unknown, children: ChildRegistration[], recordedPids: unknown) {
+  if (typeof instanceId !== "string" || !instanceId) return;
+  const owned = children.filter(child => child.kind !== "candidate" && child.instance_id === instanceId);
+  if (Array.isArray(recordedPids)) {
+    for (const pid of new Set(recordedPids)) {
+      if (typeof pid === "number" && !owned.some(child => child.pid === pid) && platform.processIdentity(pid))
+        console.warn("Skipping session child:", { pid, reason: "missing_registration" });
+    }
+  }
+  for (const child of owned) {
+    const reason = childMismatch(child);
+    if (!reason) {
+      try { platform.signalProcess(child.pid, "SIGKILL"); } catch { /* already exited or inaccessible */ }
+      setTimeout(() => forgetExitedChild(STATE, child), 1000).unref();
+    } else if (reason !== "identity_unavailable") {
+      console.warn("Skipping session child:", { pid: child.pid, kind: child.kind, reason });
+    }
+    forgetExitedChild(STATE, child);
+  }
 }
 
 class ManagedSession {
@@ -218,13 +234,15 @@ export class SessionSupervisor {
 
   /** Start only once the Station hooks are wired and the full roster of sessions is loaded. */
   recoverOnStartup() {
+    const children = registeredChildren(STATE);
+    for (const child of children) forgetExitedChild(STATE, child);
     for (const s of this.sessions.values()) {
       if (!LIVE.includes(s.meta.status)) {
         this.releaseCueReservation(s);
         if (s.meta.status === "dormant" && (s.meta.queue ?? []).length) this.scheduleDrain(s);
         continue;
       }
-      for (const pid of s.meta.pids ?? []) killOwned(pid, s.meta.instance_id);
+      killOwned(s.meta.instance_id, children, s.meta.pids);
       const done = this.admission.enter(`session_recovery:${s.meta.session_id}`);
       s.run(() => {
         this.pump(s);
@@ -1158,7 +1176,7 @@ export class SessionSupervisor {
     // Closing a pending dialog must never type /quit into its input field.
     if (mode === "close_pty") await host?.terminate();
     else await host?.gracefulTerminate(5_000);
-    for (const pid of s.meta.pids ?? []) killOwned(pid, s.meta.instance_id);
+    if (s.meta.instance_id) killOwned(s.meta.instance_id, registeredChildren(STATE), s.meta.pids);
     s.set({ pids: [] });
   }
 

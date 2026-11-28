@@ -3,11 +3,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireRootLock, readCurrent, writeCurrent, type ReleaseMarker } from "../launcher.ts";
 import { platform } from "../platform/index.ts";
+import { childMismatch, handoffEnvironmentEntry, registeredChildren, trackCandidate } from "../platform/children.ts";
 import { assertRestartable, releaseTier, sameNode } from "./meta.ts";
-import { attachBoot, containsEnv, file, forgetPending, isAlive, markBoot, pending, processIdentity, recordBoot, recordFailure, releaseFor,
+import { attachBoot, file, forgetPending, isAlive, markBoot, pending, processIdentity, recordBoot, recordFailure, releaseFor,
   releasePath, sleep, storeLock, writeAtomic, type Pending, type ProcessIdentity } from "./store.ts";
 
-const nonceKey = (id: string) => `JAXON_HANDOFF_ID=${id}`;
 const logPath = (root: string, id: string) => file(root, `logs/handoff-${id}.log`);
 const defaultDeadline = 60_000;
 const deadlineDuration = () => {
@@ -17,8 +17,8 @@ const deadlineDuration = () => {
 const transitionDeadline = (p: Pending) => p.deadline ?? p.started_at + 20_000;
 
 function launch(command: string, args: string[], env: NodeJS.ProcessEnv, log: string) {
-  fs.mkdirSync(path.dirname(log), { recursive: true, mode: 0o700 });
-  const fd = fs.openSync(log, "a", 0o600);
+  platform.createPrivateDirectory(path.dirname(log));
+  const fd = fs.openSync(log, "a", platform.privateFileMode);
   try {
     const child = platform.spawnDetached(command, args, { env, cwd: platform.systemRoot, stdio: ["ignore", fd, fd] });
     child.on("error", error => console.error(error.message));
@@ -38,6 +38,7 @@ export function startReleaseDaemon(root: string, target: ReleaseMarker, boot: st
   env.JAXON_BOOT_ID = boot;
   if (nonce) env.JAXON_HANDOFF_ID = nonce;
   const child = launch(target.node.exec_path, [path.join(releasePath(root, target.id), "dist/daemon/main.js")], env, log);
+  trackCandidate(path.join(root, "state"), child, nonce);
   attachBoot(root, boot, child.pid ? processIdentity(child.pid) : null);
   return child;
 }
@@ -82,22 +83,35 @@ export async function armHandoff(root: string, from: ReleaseMarker, to: ReleaseM
   }
 }
 
-function matchingCandidate(identity: ProcessIdentity, id: string) { return containsEnv(identity, nonceKey(id)); }
-function signal(identity: ProcessIdentity, sig: NodeJS.Signals, marker?: string) {
-  if (!isAlive(identity) || (marker && !matchingCandidate(identity, marker))) return;
+function signal(identity: ProcessIdentity, sig: NodeJS.Signals) {
+  if (!isAlive(identity)) return;
   try { platform.signalProcess(identity.pid, sig); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
 }
 
-function candidates(p: Pending) {
-  const found: ProcessIdentity[] = [];
-  for (const pid of platform.processIds()) {
-    const who = processIdentity(pid);
-    if (!who || !matchingCandidate(who, p.handoff_id)) continue;
-    if (who.pid === p.candidate?.pid && who.starttime !== p.candidate.starttime) continue;
-    found.push(who);
-  }
-  return found;
+function candidateRegistrations(root: string, p: Pending) {
+  return registeredChildren(path.join(root, "state")).filter(who => who.kind === "candidate" && who.handoff_id === p.handoff_id);
+}
+
+type CandidateRegistration = ReturnType<typeof candidateRegistrations>[number];
+function candidateMismatch(who: CandidateRegistration, expected: Pending["candidate"]) {
+  if (who.pid === expected?.pid && who.starttime !== expected.starttime)
+    return processIdentity(who.pid) ? "pending_identity_mismatch" : "identity_unavailable";
+  return childMismatch(who);
+}
+
+function logSkippedCandidate(root: string, id: string, pid: number, reason: string) {
+  const log = logPath(root, id);
+  const row = JSON.stringify({ event: "handoff_cleanup_skipped", handoff_id: id, pid, reason });
+  try {
+    platform.createPrivateDirectory(path.dirname(log));
+    const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    const fd = fs.openSync(log, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, platform.privateFileMode);
+    try {
+      if (!platform.isOwnedNonWritableFile(fs.fstatSync(fd))) throw new Error("Unexpected handoff log permissions or file type");
+      fs.appendFileSync(fd, row + "\n");
+    } finally { fs.closeSync(fd); }
+  } catch (error) { console.warn("Could not append handoff cleanup diagnostic:", row, error); }
 }
 
 export async function abortHandoff(root: string, id: string, reason: string) {
@@ -111,10 +125,37 @@ export async function abortHandoff(root: string, id: string, reason: string) {
     return p;
   });
   if (!abandoned) return;
-  for (const who of candidates(abandoned)) signal(who, "SIGTERM", id);
+  const warned = new Set<string>();
+  const warn = (pid: number, reason: string) => {
+    const key = `${pid}:${reason}`;
+    if (warned.has(key)) return;
+    warned.add(key);
+    logSkippedCandidate(root, id, pid, reason);
+  };
+  const registrations = () => candidateRegistrations(root, abandoned);
+  const signalCandidates = (sig: "SIGTERM" | "SIGKILL") => {
+    const registered = registrations();
+    const expected = abandoned.candidate;
+    if (expected && !registered.some(who => who.pid === expected.pid && who.starttime === expected.starttime)) {
+      const live = processIdentity(expected.pid);
+      if (live) warn(expected.pid, live.starttime === expected.starttime ? "missing_registration" : "starttime_mismatch");
+    }
+    for (const who of registered) {
+      const reason = candidateMismatch(who, expected);
+      if (!reason) signal(who, sig);
+      else if (reason !== "identity_unavailable") warn(who.pid, reason);
+    }
+    // Unregistered PIDs discovered by the marker are diagnostic-only, never signal targets.
+    const registeredPids = new Set(registered.map(who => who.pid));
+    try {
+      for (const who of platform.processesWithEnvironmentEntry(handoffEnvironmentEntry(id)))
+        if (!registeredPids.has(who.pid)) warn(who.pid, "missing_registration");
+    } catch (error) { console.warn("Could not inspect handoff environment markers:", error); }
+  };
+  signalCandidates("SIGTERM");
   const grace = Date.now() + 5_000;
-  while (Date.now() < grace && candidates(abandoned).length) await sleep(100);
-  for (const who of candidates(abandoned)) signal(who, "SIGKILL", id);
+  while (Date.now() < grace && registrations().some(who => !candidateMismatch(who, abandoned.candidate))) await sleep(100);
+  signalCandidates("SIGKILL");
   let unlock: () => Promise<void>;
   try { unlock = await acquireRootLock(root, "host", 20_000); }
   catch { throw new Error(`HANDOFF_STUCK: could not release the candidate host lock (pid ${abandoned.candidate?.pid ?? "unknown"})`); }

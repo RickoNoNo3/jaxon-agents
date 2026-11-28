@@ -2,9 +2,9 @@ import { copySkill, overlaySkills, skillEntries, skillsLocation, workingSkills }
 import { changeServer, serverChange } from "./mcp-server-config.ts";
 import { defaultSessionSwitch, isSessionSwitch, sessionSwitchKey, sessionSwitchValues, type SessionSwitch } from "./session-switch.ts";
 import * as fs from "node:fs";
-import * as net from "node:net";
+import { platform } from "../platform/index.ts";
 import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
@@ -18,7 +18,6 @@ const SESSIONS = path.join(STATE, "sessions");
 export type Patch = Record<string, string | null>;
 export interface RevisionInfo { presetId: string; rev: string; dir: string }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const read = (p: string) => fs.readFileSync(p, "utf8").trim();
 const readJson = (p: string, fallback: any = null) => {
   try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return fallback; }
@@ -36,17 +35,11 @@ const writeAtomic = (file: string, data: string, mode?: number) => {
 
 /** Kernel-held mutex: no stale lock files and no PID to trust. */
 export async function acquireLock(name: string, timeoutMs = 10_000): Promise<() => void> {
-  const addr = "\0jaxon-agents:" + createHash("sha256").update(`${DATA_ROOT}:${name}`).digest("hex");
-  for (const end = Date.now() + timeoutMs; ;) {
-    const server = net.createServer();
-    try {
-      await new Promise<void>((ok, err) => server.once("error", err).listen(addr, ok));
-      server.unref();
-      return () => server.close();
-    } catch (e: any) {
-      if (e.code !== "EADDRINUSE" || Date.now() >= end) fail("LOCK_BUSY", name);
-      await sleep(50);
-    }
+  try {
+    const server = await platform.instanceLock(DATA_ROOT, name, timeoutMs, { discardConnections: false });
+    return () => server.close();
+  } catch {
+    return fail("LOCK_BUSY", name);
   }
 }
 
@@ -140,8 +133,8 @@ export function setMcpAuth(name: string, json: string) {
   return withPresetLock(name, () => {
     const cur = current(name);
     const dir = path.join(presetDir(name), "credentials");
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeAtomic(path.join(dir, "mcp-auth.json"), json, 0o600);
+    platform.createPrivateDirectory(dir);
+    writeAtomic(path.join(dir, "mcp-auth.json"), json, platform.privateFileMode);
     return { name, preset_id: cur.presetId };
   });
 }
@@ -289,8 +282,8 @@ function createFrom(name: string, fromDir: string | null, patch: Patch, desc: st
       fs.writeFileSync(path.join(dir, "PRESET_ID"), presetId + "\n");
       fs.writeFileSync(descriptionFile(name), desc.trim() + "\n");
       const cred = path.join(dir, "credentials");
-      fs.mkdirSync(cred, { recursive: true, mode: 0o700 });
-      if (!fs.existsSync(path.join(cred, "mcp-auth.json"))) fs.writeFileSync(path.join(cred, "mcp-auth.json"), "{}", { mode: 0o600 });
+      platform.createPrivateDirectory(cred);
+      if (!fs.existsSync(path.join(cred, "mcp-auth.json"))) fs.writeFileSync(path.join(cred, "mcp-auth.json"), "{}", { mode: platform.privateFileMode });
       return { name, preset_id: presetId, revision: rev, ...sessionSwitchFields(name, path.join(dir, "revisions", rev)) };
     } catch (e) {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -461,7 +454,7 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     const auth = path.join(targetDir, "auth.json");
     fs.rmSync(auth, { force: true });
     if (connection) fs.symlinkSync(connectionAuthFile(connection), auth);
-    else fs.writeFileSync(auth, "{}", { mode: 0o600 });
+    else fs.writeFileSync(auth, "{}", { mode: platform.privateFileMode });
     const mcp = path.join(targetDir, "mcp-auth.json");
     fs.rmSync(mcp, { force: true });
     fs.symlinkSync(path.join(mcpCredentialSource(name, cur.presetId), "mcp-auth.json"), mcp);
@@ -486,8 +479,8 @@ export async function migrateLegacyCredentials() {
     for (const [p, credential] of Object.entries(auth)) {
       const id = `conn_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
       const dir = path.join(STATE, "connections", id);
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeJson(path.join(dir, "auth.json"), { [p]: credential }, 0o600);
+      platform.createPrivateDirectory(dir);
+      writeJson(path.join(dir, "auth.json"), { [p]: credential }, platform.privateFileMode);
       writeJson(path.join(dir, "meta.json"), {
         connection_id: id, label: `${name} ${p}`, provider: p, method: (credential as any)?.type === "oauth" ? "oauth" : "api_key",
         status: "active", generation: 1, created_at: Date.now(), updated_at: Date.now(),

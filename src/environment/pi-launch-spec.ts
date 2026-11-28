@@ -6,7 +6,7 @@ import { daemonSocketPath } from "../daemon/paths.ts";
 import { CODE_ROOT } from "../root.ts";
 import { piExec } from "./runtime-binaries.ts";
 
-export const shellEscape = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`;
+import { platform } from "../platform/index.ts";
 export const HARNESS_EXTENSION = path.join(CODE_ROOT, "dist/pi-host/mcp-bridge.entry.js");
 const JAXON_EXTENSION = path.join(CODE_ROOT, "dist/agents/jaxon-admin.entry.js");
 const MEMBER_EXTENSION = path.join(CODE_ROOT, "dist/stations/station-member.entry.js");
@@ -22,12 +22,12 @@ export interface PiLaunchSpec {
 
 export function piEnvironment(agentDir: string, _home?: string, extra: Record<string, string> = {}) {
   const userHome = process.env.HOME || os.homedir();
-  const basePath = `${path.dirname(process.execPath)}:${path.join(userHome, ".local", "bin")}:/usr/local/bin:/usr/bin:/bin`;
+  const shell = platform.piShellEnvironment(userHome);
   return {
-    PATH: process.env.PATH ? `${basePath}:${process.env.PATH}` : basePath,
+    PATH: shell.PATH,
     LANG: process.env.LANG ?? "C.UTF-8",
     TERM: "xterm-256color",
-    SHELL: "/bin/bash",
+    SHELL: shell.SHELL,
     HOME: userHome,
     ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
     PI_CODING_AGENT_DIR: agentDir,
@@ -71,5 +71,5 @@ export function buildLaunchSpec(sessionDir: string, agent: string, workspace: st
     MCP_INBOX_DIR: spec.inboxDir,
     MCP_INSTANCE_ID: instanceId,
   });
-  return { ...spec, mcpServerEnv, piCommand: "exec " + args.map(shellEscape).join(" ") };
+  return { ...spec, mcpServerEnv, piCommand: platform.shellExec(args) };
 }

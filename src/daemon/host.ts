@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
-import * as net from "node:net";
+import type * as net from "node:net";
+import { platform } from "../platform/index.ts";
+import { forgetSelfOnExit, registeredChildren } from "../platform/children.ts";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -30,17 +31,6 @@ interface ConnectionHeader extends MemberCredentials {
   identity?: string;
   relay_protocol?: number;
   offer?: { node?: string };
-}
-
-function listen(server: net.Server, socketPath: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onError = (error: Error) => reject(error);
-    server.once("error", onError);
-    server.listen(socketPath, () => {
-      server.off("error", onError);
-      resolve();
-    });
-  });
 }
 
 function readHeader(socket: net.Socket): Promise<ConnectionHeader> {
@@ -127,6 +117,8 @@ export async function main() {
     checkStateSchema();
     const handoff = RELEASE && nonce ? await candidateHandoff(DATA_ROOT, RELEASE, nonce) : null;
     if (handoff) {
+      forgetSelfOnExit(STATE, registeredChildren(STATE).find(child => child.kind === "candidate" &&
+        child.handoff_id === nonce && child.pid === process.pid && child.starttime === handoff.candidate?.starttime));
       candidateTimer = candidateTimeout(handoff);
       readStateForHandoff();
     } else if (RELEASE) {
@@ -144,8 +136,8 @@ export async function main() {
     if (!fingerprint) throw new Error("No complete build is available; run npm run build.");
     const entry = daemonEntry();
     const initialize = async () => {
-      fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(path.join(STATE, "logs"), { recursive: true, mode: 0o700 });
+      platform.createPrivateDirectory(STATE);
+      platform.createPrivateDirectory(path.join(STATE, "logs"));
       ensureStateSchema();
       if (!RELEASE) await migrateLegacyCredentials();
       await ensureJaXonPreset();
@@ -179,8 +171,7 @@ export async function main() {
     const spawnReplacement = () => {
       const log = fs.openSync(daemonLog(), "a");
       try {
-        const child = spawn(process.execPath, [entry], {
-          detached: true,
+        const child = platform.spawnDetached(process.execPath, [entry], {
           stdio: ["ignore", log, log],
           env: { ...process.env, JAXON_AGENTS_REEXEC: "1" },
         });
@@ -209,12 +200,8 @@ export async function main() {
           started_at: startedAt, reexec_at: Date.now() });
         // Native exec retains the PID and log descriptors. Sockets and the host lock
         // are close-on-exec; the relay then reconnects and replays initialize.
-        if (process.execve) {
-          try {
-            process.execve(process.execPath, [process.execPath, entry],
-              { ...process.env, JAXON_AGENTS_REEXEC: "1" });
-          } catch (error) { console.warn("Native daemon exec failed; spawning a replacement:", error); }
-        }
+        try { platform.reexecSelf(entry, { ...process.env, JAXON_AGENTS_REEXEC: "1" }); }
+        catch (error) { console.warn("Native daemon exec failed; spawning a replacement:", error); }
         if (restartTimer) clearInterval(restartTimer);
         socketServer?.close();
         for (const server of activeMcp) void server.close().catch(() => {});
@@ -302,7 +289,7 @@ export async function main() {
       }
     };
 
-    socketServer = net.createServer((socket) => {
+    socketServer = platform.createIpcServer((socket) => {
       connections.add(socket);
       socket.once("close", () => connections.delete(socket));
       socket.on("error", () => {});
@@ -324,12 +311,8 @@ export async function main() {
       }).catch(() => socket.destroy());
     });
 
-    if (!handoff || path.dirname(socketPath) !== STATE) {
-      fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-      fs.chmodSync(path.dirname(socketPath), 0o700);
-    }
-    fs.rmSync(socketPath, { force: true });
-    if (!RELEASE || handoff) await listen(socketServer, socketPath);
+    platform.prepareIpc(socketPath, !handoff || path.dirname(socketPath) !== STATE);
+    if (!RELEASE || handoff) await platform.listenIpc(socketServer, socketPath);
 
     const port = await listenConsole(web);
     if (handoff) {
@@ -362,7 +345,7 @@ export async function main() {
       runtime: updater?.status() ?? { mode, version },
     });
     web.ops = ops!;
-    if (RELEASE && !handoff) await listen(socketServer, socketPath);
+    if (RELEASE && !handoff) await platform.listenIpc(socketServer, socketPath);
     ops!.connections.callbackLanding.listen();
 
     writeDaemonInfo({

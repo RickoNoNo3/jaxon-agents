@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { platform } from "../platform/index.ts";
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { JAXON, snapshotRevision, settingsOf } from '../agents/directory-store.ts';
@@ -524,8 +525,8 @@ export class ActivityTopicGenerator {
     const home = path.join(root, 'home');
     const workspace = path.join(root, 'workspace');
     try {
-      fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
+      platform.createPrivateDirectory(home);
+      platform.createPrivateDirectory(workspace);
       await snapshotRevision(JAXON, snapshot);
       const settings = settingsOf(snapshot);
       const model = settings.defaultModel;
@@ -583,8 +584,8 @@ export class ActivityTopicGenerator {
 
   private recordUsage(ref: StationRef, model: string, usage: Record<string, any>, trigger: 'on_demand' | 'background') {
     try {
-      fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
-      fs.appendFileSync(USAGE_FILE, JSON.stringify({ at: Date.now(), station_id: ref.station_id, agent: JAXON, task_id: 'activity-topic', model, trigger, ...usage }) + '\n', { mode: 0o600 });
+      platform.createPrivateDirectory(STATE);
+      fs.appendFileSync(USAGE_FILE, JSON.stringify({ at: Date.now(), station_id: ref.station_id, agent: JAXON, task_id: 'activity-topic', model, trigger, ...usage }) + '\n', { mode: platform.privateFileMode });
     } catch (error) { console.error('Recording activity topic usage', error); }
   }
 
