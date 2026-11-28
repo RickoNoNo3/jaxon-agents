@@ -86,7 +86,7 @@ jobs:
           }
 
   platform-fixtures:
-    if: github.ref == 'refs/heads/feature/xplat-x1'
+    if: github.ref == 'refs/heads/feature/xplat-x2'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -97,7 +97,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ee3802a4dd4bad6fdf7e7c15813097e030120338
+          ref: 878b3502c099353794b306c47e7c01f84b3e3bb2
           path: candidate-source
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -139,7 +139,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         if: runner.os != 'Windows'
         with:
-          ref: ee3802a4dd4bad6fdf7e7c15813097e030120338
+          ref: 878b3502c099353794b306c47e7c01f84b3e3bb2
           path: candidate-source
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -149,7 +149,7 @@ jobs:
         with:
           name: npm-candidate
           path: ${{ runner.temp }}/xp-candidate
-          run-id: 46142650047
+          run-id: 46148480267
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: runner.os != 'Windows'
@@ -160,7 +160,7 @@ jobs:
         shell: bash
         env:
           CANDIDATE: ${{ runner.temp }}/xp-candidate/jaxon-agents-0.3.0.tgz
-          CANDIDATE_SHA256: 95d8eaebbb5324b4abb2f0ed69f080452b7951085c4a85312aa7d9475f932c61
+          CANDIDATE_SHA256: e2086177112a859a8fe75d1542dc5634522cf8cd68760c73ce60411f0b74bb00
           XP7: ${{ runner.temp }}/xp-fixtures
           XP_REPORT: ${{ runner.temp }}/xp-report
         run: |
