@@ -119,7 +119,22 @@ export default function mcpBridge(pi: ExtensionAPI) {
     return next;
   };
 
-  const applySource = async (ctx: any, source: any) => {
+  /** The last native model_change the session file records, or null for a fresh session. */
+  const lastModelChange = (ctx: any) => {
+    const entries: any[] = ctx?.sessionManager?.getEntries?.() ?? [];
+    return [...entries].reverse().find((entry: any) => entry?.type === "model_change") ?? null;
+  };
+  const historyOn = (ctx: any, source: any) => {
+    const change = lastModelChange(ctx);
+    return Boolean(change && change.provider === source.provider && change.modelId === source.model);
+  };
+
+  /**
+   * Puts the live model on one source. `audit` makes the session file record the switch even when
+   * Pi already restored the target model from settings: a relaunch or a recorded switch must leave
+   * a model_change for the target before the first delivered turn (§16.14.4 step 6, MS4/MS5).
+   */
+  const applySource = async (ctx: any, source: any, audit = false) => {
     const from = liveModel(ctx);
     const find = () => ctx?.modelRegistry?.find?.(source.provider, source.model);
     let target = find();
@@ -129,40 +144,46 @@ export default function mcpBridge(pi: ExtensionAPI) {
       target = find();
     }
     if (!target) return { ok: false as const, error_code: "model_unavailable", from };
-    if (!runsOn(ctx, source)) {
+    if (!runsOn(ctx, source) || (audit && !historyOn(ctx, source))) {
       let switched = false;
       try { switched = await pi.setModel(target); } catch { switched = false; }
       if (!switched) return { ok: false as const, error_code: "model_unavailable", from };
     }
     if (source.thinking) { try { pi.setThinkingLevel(source.thinking as any); } catch {} }
     if (!runsOn(ctx, source)) return { ok: false as const, error_code: "model_unavailable", from };
-    const entries: any[] = ctx?.sessionManager?.getEntries?.() ?? [];
-    const change = [...entries].reverse().find((entry: any) => entry?.type === "model_change");
-    return { ok: true as const, model_change_id: change?.id ?? null, from, to: liveModel(ctx) };
+    return { ok: true as const, model_change_id: lastModelChange(ctx)?.id ?? null, from, to: liveModel(ctx) };
   };
 
-  const answerSourceRequest = async (ctx: any) => {
+  /** Answers one daemon request; true when this call answered it (the record catches up after). */
+  const answerSourceRequest = async (ctx: any): Promise<boolean> => {
     let request: any;
-    try { request = JSON.parse(fs.readFileSync(sourceRequestFile, "utf8")); } catch { return; }
-    if (!request?.request_id || !request.source || request.request_id === answeredRequest) return;
+    try { request = JSON.parse(fs.readFileSync(sourceRequestFile, "utf8")); } catch { return false; }
+    if (!request?.request_id || !request.source || request.request_id === answeredRequest) return false;
     answeredRequest = request.request_id;
     const source = request.source;
     const route = request.path ?? null;
     emitSource("source_switch_requested", { from: liveModel(ctx), to: desired(source), path: route }, ctx);
-    const result = await applySource(ctx, source);
+    // The daemon asked for this source explicitly: always leave a model_change for it.
+    const result = await applySource(ctx, source, true);
     writeState(sourceResultFile, { request_id: request.request_id, path: route, ok: result.ok,
       ...(result.ok ? { model_change_id: result.model_change_id, applied: result.to } : { error_code: result.error_code }) });
     emitSource(result.ok ? "source_switched" : "source_switch_rejected", { from: result.from,
       to: result.ok ? result.to : desired(source), path: route, result: result.ok ? "switched" : "rejected",
       model_change_id: result.ok ? result.model_change_id : null, ...(result.ok ? {} : { error_code: result.error_code }) }, ctx);
+    try { fs.rmSync(sourceRequestFile, { force: true }); } catch {}
+    return true;
   };
 
   /** Compares the live model with the record; a divergence is aligned before the next turn. */
   const reconcileSource = async (ctx: any) => {
     const source = recordSource();
-    if (!source || runsOn(ctx, source)) return;
+    if (!source) return;
+    // An unconfirmed record (relaunch in flight, recorded switch awaiting its wake) also needs
+    // the audit entry when Pi already came back on the target model.
+    const settling = source.confirmed === false || ["pending", "applying", "recorded"].includes(source.switch?.state);
+    if (runsOn(ctx, source) && (!settling || historyOn(ctx, source))) return;
     const from = liveModel(ctx);
-    const result = await applySource(ctx, source);
+    const result = await applySource(ctx, source, settling);
     emitSource(result.ok ? "source_reconciled" : "source_switch_rejected", { from,
       to: result.ok ? result.to : desired(source), result: result.ok ? "reconciled" : "rejected",
       model_change_id: result.ok ? result.model_change_id : null, ...(result.ok ? {} : { error_code: result.error_code }) }, ctx);
@@ -170,7 +191,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
 
   const syncSource = async (ctx: any) => {
     latestCtx = ctx ?? latestCtx;
-    await answerSourceRequest(ctx);
+    // A just-answered request moves the live model before the daemon writes the new record;
+    // reconciling in the same pass would revert it, so the next pass compares against the record.
+    if (await answerSourceRequest(ctx)) return;
     await reconcileSource(ctx);
   };
 

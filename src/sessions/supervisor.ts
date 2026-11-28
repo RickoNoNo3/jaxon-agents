@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -48,6 +49,31 @@ const STOP_TIMEOUT_MS = 20_000;
 const CONSOLE_HISTORY_SIZE = 30;
 const STEER_TIMEOUT_MS = 15_000;
 const SOURCE_TIMEOUT_MS = 20_000;
+const ENDPOINT_PROBE_TIMEOUT_MS = 2_000;
+const ENDPOINT_PROBE_TTL_MS = 5_000;
+// Pi writes its transport failure to stderr; only consulted where no base URL can be probed.
+const NETWORK_FAILURE = /ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|fetch failed|socket hang up|connect(?:ion)? (?:refused|timed out|reset)/i;
+
+/** A TCP connect separates "nothing is listening" from "the endpoint answered and refused the request". */
+function probeEndpoint(url: URL, timeoutMs = ENDPOINT_PROBE_TIMEOUT_MS): Promise<boolean> {
+  const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    let settled = false;
+    const done = (reachable: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(reachable);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
+  });
+}
 const MAX_QUEUED_TURNS = 8;
 const MAX_PENDING_CUES = 20;
 const CUE_WAKE_COOLDOWN = 60_000;
@@ -228,6 +254,7 @@ export class SessionSupervisor {
   beforeMemberLaunch?: (ref: StationRef) => StationRef;
   private readonly admission: ActivityRegistry;
   private readonly activeLeases = new Map<string, () => void>();
+  private readonly endpointProbes = new Map<string, { at: number; reachable: boolean }>();
   private onSave = (s: ManagedSession, before: string) => {
     const after = s.meta.status;
     if (before !== after) this.syncSessionLease(s);
@@ -1608,6 +1635,9 @@ export class SessionSupervisor {
     }
     const credential = this.sourceCredentialProblem(s, target);
     if (credential) return this.rejectSwitch(s, target, from, credential.reason, credential.error_code, credential.console_url);
+    // Only a live process needs a reachable endpoint now; a recorded switch waits for its wake.
+    if (s.host && await this.endpointUnreachable(s.meta.agent, target))
+      return this.rejectSwitch(s, target, from, "provider_unavailable", "PROVIDER_UNREACHABLE");
     const readiness = this.sourceReadiness(s.meta.agent, target);
     if (readiness?.pending) return this.markSwitchPending(s, target, from, "awaiting_ready");
     if (readiness?.rejected) return this.rejectSwitch(s, target, from, readiness.rejected.reason, readiness.rejected.error_code);
@@ -1659,16 +1689,22 @@ export class SessionSupervisor {
 
   /** Same provider and connection: the bridge switches the running model in place. */
   private async switchInPlace(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
-    const applied = await this.requestSource(s, target, "in_place");
-    if (!applied.ok) {
-      const reason = applied.error_code === "model_unavailable" ? "model_unavailable" : "relaunch_failed";
-      return this.rejectSwitch(s, target, from, reason, applied.error_code ?? "model_unavailable");
-    }
-    try { syncSnapshotSource(s.dir, s.meta.agent, target); }
+    // The layer goes first so a model declared only by the target revision can be resolved by the
+    // live registry; a refused switch restores the previous declarations.
+    let layerChanged = false;
+    try { layerChanged = syncSnapshotSource(s.dir, s.meta.agent, target); }
     catch (error) {
       console.error("Writing source layer", s.meta.session_id, error);
-      await this.requestSource(s, from, "in_place");
       return this.rejectSwitch(s, target, from, "relaunch_failed", "SOURCE_LAYER_FAILED");
+    }
+    const applied = await this.requestSource(s, target, "in_place");
+    if (!applied.ok) {
+      if (layerChanged) {
+        try { syncSnapshotSource(s.dir, s.meta.agent, from); }
+        catch (error) { console.error("Restoring the source layer", s.meta.session_id, error); }
+      }
+      const reason = applied.error_code === "model_unavailable" ? "model_unavailable" : "relaunch_failed";
+      return this.rejectSwitch(s, target, from, reason, applied.error_code ?? "model_unavailable");
     }
     s.set({ source: { ...target, confirmed: true,
       switch: { state: "switched", target, from, path: "in_place", since: Date.now() } } });
@@ -1721,6 +1757,10 @@ export class SessionSupervisor {
     if (BUSY.includes(s.meta.status)) return;
     const credential = this.sourceCredentialProblem(s, pending.target);
     if (credential) { this.rejectSwitch(s, pending.target, from, credential.reason, credential.error_code, credential.console_url); return; }
+    if (s.host && await this.endpointUnreachable(s.meta.agent, pending.target)) {
+      this.rejectSwitch(s, pending.target, from, "provider_unavailable", "PROVIDER_UNREACHABLE");
+      return;
+    }
     const readiness = this.sourceReadiness(s.meta.agent, pending.target);
     if (readiness?.pending) return;
     if (readiness?.rejected) { this.rejectSwitch(s, pending.target, from, readiness.rejected.reason, readiness.rejected.error_code); return; }
@@ -1787,11 +1827,19 @@ export class SessionSupervisor {
   /** Asks the bridge to put the live model on one source and waits for its answer. */
   private async requestSource(s: ManagedSession, source: SessionSource, route: SwitchPath) {
     const requestId = `src_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const requestFile = path.join(s.dir, "inbox", "source-request.json");
     const resultFile = path.join(s.dir, "inbox", "source-result.json");
     fs.rmSync(resultFile, { force: true });
-    writeJson(path.join(s.dir, "inbox", "source-request.json"), { request_id: requestId, path: route, source: { ...sourceFields(source), preset_revision: source.preset_revision } });
-    const arrived = await this.waitFor(s, () => readJson(resultFile)?.request_id === requestId, SOURCE_TIMEOUT_MS);
-    const result = arrived ? readJson(resultFile) : null;
+    writeJson(requestFile, { request_id: requestId, path: route, source: { ...sourceFields(source), preset_revision: source.preset_revision } });
+    let result: any = null;
+    try {
+      const arrived = await this.waitFor(s, () => readJson(resultFile)?.request_id === requestId, SOURCE_TIMEOUT_MS);
+      result = arrived ? readJson(resultFile) : null;
+    } finally {
+      // A finished request never replays on the next launch, which could otherwise resurrect a
+      // target that a rollback already abandoned.
+      fs.rmSync(requestFile, { force: true });
+    }
     if (!result) return { ok: false as const, error_code: "SOURCE_TIMEOUT" };
     return { ok: Boolean(result.ok), error_code: (result.error_code as string | undefined) ?? null,
       model_change_id: (result.model_change_id as string | null | undefined) ?? null };
@@ -1805,7 +1853,9 @@ export class SessionSupervisor {
       try { meta = this.connections.get(target.connection); }
       catch { return { reason: "provider_unavailable", error_code: "CONNECTION_NOT_FOUND" }; }
       if (meta.provider !== target.provider) return { reason: "model_unavailable", error_code: "MODEL_NOT_IN_PROVIDER" };
-      if (meta.status !== "active")
+      // An active connection may still lack its private credential file: never stop the old
+      // process before this is known to be usable (0.3 I11, "先验后换").
+      if (meta.status !== "active" || !fs.existsSync(store.connectionAuthFile(target.connection)))
         return { reason: "auth_required", error_code: "NEEDS_HUMAN_AUTH", console_url: `${base}/connections` };
       return null;
     }
@@ -1822,11 +1872,49 @@ export class SessionSupervisor {
     let currentRevision: string;
     try { currentRevision = store.current(agent).rev; } catch { return null; }
     if (target.preset_revision !== currentRevision) return null;
-    let status: { readiness: string };
+    let status: { readiness: string; last_test?: { error?: string } };
     try { status = this.readiness.status(agent); } catch { return null; }
     if (status.readiness === "ready") return null;
     if (status.readiness === "testing") return { pending: true };
+    // A probe that failed because nothing answered the endpoint is an unreachable provider, not
+    // an unready preset (§16.14.6). Endpoints we can probe directly are classified before this.
+    const failure = status.last_test?.error;
+    if (typeof failure === "string" && NETWORK_FAILURE.test(failure) && !this.sourceEndpoint(agent, target))
+      return { rejected: { reason: "provider_unavailable", error_code: "PROVIDER_UNREACHABLE" } };
     return { rejected: { reason: "not_ready", error_code: "AGENT_NOT_READY" } };
+  }
+
+  /** The base URL the target source will actually call: the revision's models.json, else the connection. */
+  private sourceEndpoint(agent: string, target: SessionSource): URL | null {
+    let declared: unknown;
+    try {
+      const models = readJson(path.join(store.current(agent, target.preset_revision).dir, "models.json"));
+      const provider = models?.providers?.[target.provider];
+      const selected = Array.isArray(provider?.models) ? provider.models.find((entry: any) => entry?.id === target.model) : undefined;
+      declared = selected?.baseUrl ?? provider?.baseUrl;
+    } catch { /* the revision may be gone; fall back to the connection */ }
+    if (typeof declared !== "string" || !declared) {
+      if (target.connection) {
+        try {
+          const meta = this.connections.get(target.connection);
+          declared = meta.base_url;
+        } catch { /* a missing connection is reported as CONNECTION_NOT_FOUND */ }
+      }
+    }
+    if (typeof declared !== "string" || !declared) return null;
+    try { return new URL(declared); } catch { return null; }
+  }
+
+  /** True when the target endpoint refuses connections; cached briefly so several sessions do not all probe. */
+  private async endpointUnreachable(agent: string, target: SessionSource): Promise<boolean> {
+    const endpoint = this.sourceEndpoint(agent, target);
+    if (!endpoint) return false;
+    const key = endpoint.href;
+    const cached = this.endpointProbes.get(key);
+    if (cached && Date.now() - cached.at < ENDPOINT_PROBE_TTL_MS) return !cached.reachable;
+    const reachable = await probeEndpoint(endpoint);
+    this.endpointProbes.set(key, { at: Date.now(), reachable });
+    return !reachable;
   }
 
   /** Source events share events.jsonl with the bridge; one line per event keeps appends atomic. */

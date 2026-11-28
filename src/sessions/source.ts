@@ -94,6 +94,20 @@ function revisionModels(name: string, revision: string): string | null {
 }
 
 /**
+ * A revision's own models.json declares the whole source layer, often several models of one
+ * provider. A connection-derived file names a single model, so it must never replace a
+ * declaration that already covers the target provider (MS2: in-place switches to a second
+ * model of the same provider).
+ */
+function declaresProvider(text: string | null | undefined, provider: string): boolean {
+  if (!text) return false;
+  try {
+    const providers = JSON.parse(text)?.providers;
+    return Boolean(providers && typeof providers === "object" && Object.hasOwn(providers, provider));
+  } catch { return false; }
+}
+
+/**
  * Rewrites the source layer of a snapshot directory from the record. Instruction-layer
  * files (system prompt, tools, skills, extension files) are left byte-identical.
  * Returns true when at least one file changed.
@@ -118,7 +132,7 @@ export function writeSourceLayer(dir: string, source: SessionSource, modelsFallb
   }
 
   const modelsFile = path.join(dir, "models.json");
-  const modelsText = custom.modelsJson ?? modelsFallback ?? null;
+  const modelsText = declaresProvider(modelsFallback, source.provider) ? modelsFallback! : custom.modelsJson ?? null;
   if (modelsText !== null) {
     if (readText(modelsFile) !== modelsText) {
       writeAtomic(modelsFile, modelsText);
