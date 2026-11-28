@@ -172,7 +172,7 @@
    - **来源层（`source`）**：`provider`、`model`、`thinking` 以及由连接派生的 `connection`、`models.json`、`auth.json` 软链、`settings.json` 中的 `defaultProvider / defaultModel`，可在会话生命周期内经 `agent_update(apply_to_sessions / source_revision)` 动态切换，对话历史 `session.jsonl` 逐字节保留（仅由 Pi 追加 `model_change` 条目）。
    - **指令层**：`APPEND_SYSTEM.md`、工具集、技能与扩展文件，在会话创建时快照并在该会话内保持恒定（避免 `system` 前缀变化导致提示缓存失效，`I6`）；若需应用新版指令层，使用 `session_start` 新开会话或 `session_duplicate(preset_revision="latest")`。
 2. **权威归属与轮前对账**：会话元数据 `source` 是该会话运行来源的唯一权威记录，仅在会话创建或显式执行 `agent_update` 切换时变更。每轮开始前及 Pi 启动/恢复后，`mcp-bridge` 扩展比对 `ctx.model` 与 `source` 记录；若不一致则自动调用 `pi.setModel` 与 `pi.setThinkingLevel` 对齐到记录，并在 `events.jsonl` 写入 `source_reconciled`。
-3. **凭据先验后换**：执行任何来源层替换前，先按 G1/G2 校验目标连接凭据（存在、未过期、与 provider 匹配）。若不通过，该会话返回 `state: "rejected", reason: "auth_required"`（附 `error_code: "NEEDS_HUMAN_AUTH"` 与 `console_url`），保持原来源继续工作；`agent_update` 本身正常返回逐会话 `results`。
+3. **凭据与端点先验后换**：执行任何来源层替换前，先校验目标连接凭据（G1/G2）及运行中会话的目标端点可达性。凭据不通过时该会话返回 `state: "rejected", reason: "auth_required"`（附 `error_code: "NEEDS_HUMAN_AUTH"` 与 `console_url`）；目标连接缺失或目标端点不可达时返回 `state: "rejected", reason: "provider_unavailable"`（附 `error_code: "PROVIDER_UNREACHABLE"` 或 `"CONNECTION_NOT_FOUND"`，恢复动作见 `§4`）。上述情形下会话均留在原来源继续工作，`agent_update` 本身正常返回逐会话 `results`。
 4. **按会话状态的切换路径（均在会话串行队列的轮次边界执行，绝不打断进行中轮次，排队轮次顺序与内容守恒）**：
 
 | 会话状态 / 条件 | 切换路径与结果 (`switch.results[]`) |
@@ -196,7 +196,9 @@
 | `NEEDS_HUMAN_AUTH` | 门禁 G1 / G2 缺少有效连接或连接已 `expired` | `{ agent, provider, connection_id, console_url, user_action, resume: { operation, arguments } }`<br>**恢复动作**：将 `console_url` 与 `user_action` 转告人类；人类在浏览器控制台完成配置后，直接使用 `resume.operation` 与 `resume.arguments` 原参重试。 |
 | `AGENT_NOT_READY` | 预设 `readiness` 为 `draft \| testing \| test_failed` | `{ readiness, reason, hint: "agent_test" \| "agent_update" }`<br>**恢复动作**：`testing` 或本地服务刚就绪时调 `agent_test(name, wait_ms)` 等待变为 `ready`；配置有误时调 `agent_update` 修正。 |
 | `AUTH_EXPIRED` | 轮次因 `model_error` 结束且核实连接凭据失效 | 出现在 `session_read.error_code`；下一次 `session_send` 将返回带 `resume` 的 `NEEDS_HUMAN_AUTH`，交由人类重登后恢复。 |
+| `provider_unavailable`（附 `PROVIDER_UNREACHABLE` / `CONNECTION_NOT_FOUND`） | `agent_update` 的会话来源切换结果（`switch.results[]` 及 `session_list / session_read` 的 `source.switch`）返回 `state: "rejected", reason: "provider_unavailable"`（或操作直接报 `CONNECTION_NOT_FOUND`） | `{ state: "rejected", reason: "provider_unavailable", error_code: "PROVIDER_UNREACHABLE" \| "CONNECTION_NOT_FOUND" }`（**含义：本次换源被拒，该会话留在原来源继续工作**）<br>**恢复动作**：① 若 `error_code` 为 `PROVIDER_UNREACHABLE`（目标端点连不上，如本地 Ollama/vLLM 或自定义 `baseUrl` 未响应）：确认或请人类启动/修复目标端点服务，调 `agent_test(name, wait_ms)` 验证就绪后，用 `agent_update(name, source_revision, apply_to_sessions)` 重新推送换源；② 若为 `CONNECTION_NOT_FOUND`（目标连接不存在或已被删除）：先调 `connection_list` 查明可用连接（或请人类在控制台创建），再调 `agent_update(name, connection=..., apply_to_sessions)` 绑定有效连接并切换。 |
 | `DAEMON_RESTARTED` | 请求在途时守护进程重启 | `{ retryable: true }` —— 按 `§1.3` 重试（写操作复用原 `client_request_id`）。 |
+| `HANDOFF_STUCK` | 发布或热重执行（handoff）接棒时，看门狗（`handoff-watchdog`）在时限内未能让旧守护进程退出，或候选进程未释放宿主锁（旧进程仍持 `host` 互斥锁） | **含义**：版本热切换接棒卡住，旧守护进程仍占用宿主锁，新守护进程暂无法完成接管。<br>**恢复动作**：① **等待重试**：稍候片刻再调 `service_status`（或执行 `jaxon-agents status`），看门狗可能正在完成超期终止与自动回滚；② **检查残留进程**：若重试仍报 `HANDOFF_STUCK`，请人类结合报错中的 `pid` 与 `state/logs/handoff-*.log` 检查本机残留的 `jaxon-agents` 守护进程（`dist/daemon/main.js`）并结束卡住的旧进程，随后运行 `jaxon-agents console` 或 `jaxon-agents status` 恢复服务；③ **反馈**：若重复发生，请人类保留 `state/logs/handoff-*.log` 与 `state/logs/daemon.log` 反馈排查。 |
 | `DELIVERY_UNKNOWN` | 上一轮在 `dispatched` 与 `persisted` 之间遭遇崩溃 | `{ session_id, turn_id }` —— 先 `session_read` 核对末尾历史，再调用 `session_send(..., resolve_unknown_turn: { turn_id, action: "retry" \| "abandon" })`。 |
 | `SESSION_BUSY` | 会话排队队列已满，或对忙碌中的 `JaXon` 会话发起并发请求 | `{ queue_length?, limit? }` —— 用 `session_read(wait_ms)` 等待轮次推进，或用 `session_send(delivery="steer")` / `session_interrupt` 处置。 |
 | `STATION_SESSION_LIMIT` | `session_start` 或 `session_duplicate` 时，同一 (Station, 角色) 的未关闭会话数已达 `MAX_SESSIONS_PER_ROLE`（默认 5） | `{ limit, sessions }` —— 续用或关闭 `sessions` 中的会话后再新建或分叉。 |
@@ -361,7 +363,7 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 
 1. **源码与运行态隔离**：守护进程、薄中继与内置 Pi 扩展均从 `<ROOT>/dist/` 加载。修改 `src/` 或运行 `npm run typecheck`（`tsc --noEmit`）期间，`dist/` 指纹保持不变，运行中的守护进程与会话持续稳定工作。
 2. **原子构建发布 (`npm run build` / `scripts/build.mjs`)**：在构建锁内将 `src/` 编译至 `.dist-staging/`，拷贝静态资源并生成含确定性哈希的 `BUILD_INFO.json`，最后通过 `rename` 原子替换 `dist/`。
-3. **代码指纹与静默原地热升级 (`execWhenQuiet`)**：守护进程比对 `sha256(dist/BUILD_INFO.json.content_hash + package-lock.json)`；发现新构建后将 `service_status.outdated` 置为 `true`，并在无忙碌会话、无运行中登录流程、无正在执行的操作时，将 `idle` 会话优雅转为 `dormant` 后原地重启切入新版本。
+3. **代码指纹与静默原地热升级 (`execWhenQuiet`)**：守护进程比对 `sha256(dist/BUILD_INFO.json.content_hash + package-lock.json)`；发现新构建后将 `service_status.outdated` 置为 `true`，并在无忙碌会话、无运行中登录流程、无正在执行的操作时，将 `idle` 会话优雅转为 `dormant` 后原地重启切入新版本（若接棒在看门狗时限内因旧守护进程未释放宿主锁而卡住，将抛出 `HANDOFF_STUCK`，处置动作见 `§4`）。
 
 ---
 
