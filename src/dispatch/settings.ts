@@ -25,7 +25,18 @@ function mode(value: unknown): DispatchGate {
   return value === "advisory" || value === "off" ? value : "enforce";
 }
 
-let observed: DispatchGate | undefined;
+function lastObservedGate(): DispatchGate {
+  try {
+    const rows = fs.readFileSync(policyLog, "utf8").trimEnd().split("\n");
+    const last = rows.at(-1);
+    if (last) return mode(JSON.parse(last).gate);
+  } catch { /* No prior policy record, or an unreadable tail: fail closed to enforce. */ }
+  return "enforce";
+}
+
+// Initial reads are observations, not policy changes. Resume from the last recorded
+// mode so dispatchGate() does not invent a local_config entry on first use.
+let observed: DispatchGate | undefined = lastObservedGate();
 function record(previous: DispatchGate | undefined, gate: DispatchGate, origin: "local_config" | "console") {
   platform.createPrivateDirectory(dispatchDirectory);
   fs.appendFileSync(policyLog, JSON.stringify({ at: Date.now(), previous: previous ?? null, gate, origin }) + "\n",

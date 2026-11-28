@@ -105,7 +105,7 @@ export class DispatchGateService {
     const { client_request_id, ...args } = input;
     const retry = client_request_id ? { request_key: sha(client_request_id), request_sha: sha(op + "\0" + JSON.stringify(args)) } : undefined;
     const previous = retry && this.rejected.get(retry.request_key);
-    if (previous && previous.at > Date.now() - RETENTION) {
+    if (mode === "enforce" && target.station && previous && previous.at > Date.now() - RETENTION) {
       if (previous.request_sha !== retry!.request_sha) fail("REQUEST_ID_CONFLICT", client_request_id);
       fail("DISPATCH_PRESCRIPTIVE", MESSAGE, { findings: previous.findings, allowed: ALLOWED, fix: FIX });
     }
@@ -139,11 +139,18 @@ export class DispatchGateService {
     const pending = target.sessionId ? { sessionId: target.sessionId, at: now, text: input.prompt } : undefined;
     if (pending) this.pending.add(pending);
     try {
-      append(files.passed, { ...summary, text_chars: Array.from(input.prompt).length, ref_count: input.refs?.length ?? 0,
-        done_when_count: input.done_when?.length ?? 0, limit_count: Object.keys(input.limits ?? {}).length,
-        ...(advisory ? { advisory: findings.map(({ rule, reason }) => ({ rule, reason })) } : {}) });
       const result = await call(prompt);
       const sessionId = result.session_id ?? target.sessionId;
+      try {
+        append(files.passed, { ...summary,
+          target: { agent: target.agent, station_id: target.station?.station_id, session_id: sessionId },
+          text_chars: Array.from(input.prompt).length, ref_count: input.refs?.length ?? 0,
+          done_when_count: input.done_when?.length ?? 0, limit_count: Object.keys(input.limits ?? {}).length,
+          ...(advisory ? { advisory: findings.map(({ rule, reason }) => ({ rule, reason })) } : {}) });
+      } catch (error) {
+        // Allocation already happened; do not turn this into a false delivery failure.
+        console.error("Unable to persist dispatch acceptance:", error);
+      }
       if (sessionId && result.turn_id && result.delivery !== "not_delivered") {
         const at = Date.now();
         try { this.saveWindow([...this.window().filter(item => item.at > at - WINDOW), { sessionId, at, text: input.prompt }]); }

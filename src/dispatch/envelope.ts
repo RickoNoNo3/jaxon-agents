@@ -38,10 +38,15 @@ export function referenceLabel(ref: DispatchReference) {
   return `url: ${ref.url}`;
 }
 
+/** Canonical free text: the master controls meaning, not insignificant layout. */
+function folded(value: string) {
+  return value.normalize("NFKC").replace(/[\p{Cf}\s]+/gu, " ").trim();
+}
+
 export function renderDispatch(input: DispatchInput) {
-  const lines = ["[dispatch from master]", `Goal: ${input.prompt}`];
+  const lines = ["[dispatch from master]", `Goal: ${folded(input.prompt)}`];
   if (input.refs?.length) lines.push("Read:", ...input.refs.map(item => `- ${referenceLabel(item)}`));
-  if (input.done_when?.length) lines.push("Done when:", ...input.done_when.map(item => `- ${item}`));
+  if (input.done_when?.length) lines.push("Done when:", ...input.done_when.map(item => `- ${folded(item)}`));
   const values: string[] = [];
   const { time_ms, budget, size } = input.limits ?? {};
   if (time_ms !== undefined) values.push(`time: ${time_ms} ms`);

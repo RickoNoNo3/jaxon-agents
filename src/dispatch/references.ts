@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { assistantText } from "../pi-host/history-reader.ts";
 import { DATA_ROOT } from "../root.ts";
 import type { BoardStore } from "../stations/boards.ts";
@@ -39,8 +40,16 @@ function localReference(workspace: string, requested: string) {
     // Treat references into those data trees as data, not as independent repo files.
     const dataRoot = fs.existsSync(DATA_ROOT) ? fs.realpathSync(DATA_ROOT) : path.resolve(DATA_ROOT);
     const appData = ["agents", "stations", "state", "runtime"].some(dir => inside(path.join(dataRoot, dir), filename));
-    return { filename, independent: !appData && repository && inside(root, lexical) && inside(root, filename) &&
-      !path.relative(root, lexical).split(path.sep).includes(".git") &&
+    const relative = repository && inside(root, lexical) ? path.relative(root, lexical).split(path.sep).join("/") : "";
+    let tracked = false;
+    if (relative && !relative.split("/").includes(".git")) {
+      try {
+        execFileSync("git", ["-C", root, "ls-files", "--error-unmatch", "--", relative],
+          { stdio: "ignore", timeout: 5000 });
+        tracked = true;
+      } catch { /* Untracked or outside-index files are not independent sources. */ }
+    }
+    return { filename, independent: !appData && tracked && inside(root, filename) &&
       !path.relative(root, filename).split(path.sep).includes(".git") };
   } catch (error) { if (!missing(error)) throw error; }
 }
@@ -80,6 +89,7 @@ export async function checkReferences(input: DispatchInput, workspace: string, r
       if (independent && owner.toLowerCase() === "master") return "size_source_not_independent";
       const board = ref && boards.dispatchBoard(ref, owner, version === undefined ? undefined : Number(version));
       if (!board) return "reference_not_found";
+      if (independent && board.version === 0 && !board.content.trim()) return "size_source_not_independent";
       if (independent && board.updated_by?.kind === "master") return "size_source_not_independent";
     } else if ("file" in item) {
       const local = localReference(workspace, item.file);
@@ -122,7 +132,10 @@ function tailAssistantText(filename: string, length: number) {
         const complete = partial.length ? Buffer.concat([head, ...partial.reverse()]) : head;
         try {
           const entry = JSON.parse(complete.toString("utf8"));
-          if (entry.type === "message" && entry.message?.role === "assistant") texts.push(assistantText(entry.message));
+          if (entry.type === "message" && entry.message?.role === "assistant") {
+            const text = assistantText(entry.message);
+            if (text.trim()) texts.push(text);
+          }
         } catch { /* Skip empty or invalid history records. */ }
       }
       partial = [];

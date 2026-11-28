@@ -121,7 +121,7 @@ function truncateForReason(value: string) {
 
 // ---------------------------------------------------------------- R1: position
 
-const EDIT_VERB = /(改成|改写成|改写|修改|重写|替换|插入|删除|删掉|去掉|移除|加入|加上|添加|补充|调整|移动|搬|提到|加|改|\bchange[ds]?\b|\bedit(?:ed|s)?\b|\brewrite\b|\brewrote\b|\breplace[ds]?\b|\binsert(?:ed|s)?\b|\bdelete[ds]?\b|\bremove[ds]?\b|\badd(?:ed|s)?\b|\bupdate[ds]?\b|\bmove[ds]?\b|\brename[ds]?\b)/i;
+const EDIT_VERB = /(改成|改写成|改写|修改|重写|替换|插入|删除|删掉|去掉|移除|加入|加上|添加|补充|调整|移动|搬|提到|(?<!参)加|(?<!改)改(?![善进])|\bchange[ds]?\b|\bedit(?:ed|s)?\b|\brewrite\b|\brewrote\b|\breplace[ds]?\b|\binsert(?:ed|s)?\b|\bdelete[ds]?\b|\bremove[ds]?\b|\bdrop(?:ped|s)?\b|\badd(?:ed|s)?\b|\bupdate[ds]?\b|\bmove[ds]?\b|\brename[ds]?\b)/i;
 const SUBFILE_LOCATION = /(第\s*[0-9一二三四五六七八九十百]+\s*(?:小节|章节|节|章|段落|段|行|条|句|部分|层|块)|§\s*[0-9][0-9.]*|\bline\s+[0-9]+\b|行号|函数名|方法名|字段名|变量名|类名|[A-Za-z_$][\w.$]*\s*(?:函数|方法|字段)|(?:错误处理|安装|配置|认证|验证|解析|说明|文档)部分|小节|章节|段落|标题(?:栏)?|(?:这|那|该|本|此|前|后|上|下|整)(?:一)?段(?!落)|(?:这|那|该|本|此)(?:一)?部分|正文第|\bsection\b|\bparagraph\b|\bheading\b|\b(?:function|field)\s+name\b|\b[\w.$]+\s+(?:function|field)\b|\b(?:function|field)\s+[\w.$]+|\bline\s+number\b|\bthe\s+install\s+section\b)/i;
 const CLAUSE_SEPARATOR = /[，,；;。！？!?、\n]/u;
 
@@ -146,7 +146,7 @@ const BLOCKQUOTE_LINE = /(^|\n)\s*>\s?\S/u;
 const VERB_AFTER_QUOTE = /^[\s，,：:；;、—\-]*(?:写成|改写成|改成|说成|称为|称作|写作|表述为|表达为|输出为|as\b|say\b|phrases?\b|word\s+it\s+as\b)/i;
 /** Framing verb first, quote after it: `写成 “…”` / `word it as "…"`. */
 const VERB_BEFORE_QUOTE = /(写成|改写成|用|改成|说成|称为|称作|写作|表述为|表达为|输出为|as|say|phrase|word it as)[\s，,：:；;、—\-]*$/i;
-const QUOTE_PAIRS: readonly (readonly [string, string])[] = [["“", "”"], ["「", "」"], ["『", "』"], ["‘", "’"], ["\"", "\""]];
+const QUOTE_PAIRS: readonly (readonly [string, string])[] = [["“", "”"], ["「", "」"], ["『", "』"], ["‘", "’"], ["\"", "\""], ["'", "'"]];
 
 function verbatimQuote(flat: string): string | undefined {
   for (const [open, close] of QUOTE_PAIRS) {
@@ -180,8 +180,8 @@ function wordingFindings(lines: string, flat: string): DispatchFinding[] {
 const LIST_LINE = /^\s*(?:[-*+•·]|(?:\d+|[一二三四五六七八九十]+)[.)、](?!\d)\s*(?=\S))/u;
 /** Only counts enumerations, not decimals or version numbers ("1.2", "22.19"). */
 const INLINE_ENUM = /(?:^|[\s，,；;、])[0-9]+[.)、](?!\d)\s*(?=\S)/gu;
-const SEGMENT_COUNT = /(分\s*[0-9一二三四五六七八九十百]+\s*(?:个\s*)?(?:段|步骤?|部分|块|章)|拆成\s*[0-9一二三四五六七八九十百]+\s*(?:个\s*)?(?:步骤?|段|部分|块)|共\s*[0-9一二三四五六七八九十百]+\s*个?\s*部分|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:paragraphs?|sections?|steps?|parts?|bullets?)\b|\bin\s+\d+\s+(?:paragraphs?|sections?|steps?)\b)/i;
-const ORDER_CHAIN = /(先[\s\S]{0,80}?再[\s\S]{0,80}?最后|\bfirst\b[\s\S]{0,80}?\bthen\b[\s\S]{0,80}?\bfinally\b|\bstep\s*1\b[\s\S]{0,80}?\bstep\s*2\b)/i;
+const SEGMENT_COUNT = /(分\s*[0-9一二三四五六七八九十百两]+\s*(?:个\s*)?(?:段|步骤?|部分|块|章)|拆成\s*[0-9一二三四五六七八九十百两]+\s*(?:个\s*)?(?:步骤?|段|部分|块)|共\s*[0-9一二三四五六七八九十百两]+\s*个?\s*部分|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:paragraphs?|sections?|steps?|parts?|bullets?)\b|\bin\s+\d+\s+(?:paragraphs?|sections?|steps?)\b)/i;
+const ORDER_CHAIN = /(先[\s\S]{0,200}?再[\s\S]{0,200}?最后|\bfirst\b[\s\S]{0,200}?\bthen\b[\s\S]{0,200}?\bfinally\b|\bstep\s*1\b[\s\S]{0,200}?\bstep\s*2\b)/i;
 const STEP_LIST_INTRO = /(步骤\s*[:：]|清单(?:形式)?[^:\n]{0,12}\s*[:：]|checklist\s*:|\bsteps\s*:|\bprocedure\s*:)/i;
 
 function structureFindings(lines: string, flat: string): DispatchFinding[] {
@@ -208,7 +208,7 @@ function structureFindings(lines: string, flat: string): DispatchFinding[] {
  * numerals are skipped after a demonstrative or ordinal ("这一段", "第 3 段") and only take
  * unambiguous units, because "一段代码" is ordinary prose rather than a size.
  */
-const SIZE_UNIT = /(?<![\w.\-/])(?:[0-9]+(?:[.,][0-9]+)?|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|hundred)\b)\s*(?:个|条|份)?\s*(?:字符|字|词|行|句|段|页|千字|words?|chars?|characters?|lines?|sentences?|paragraphs?|pages?|tokens?|bytes?|kib|mib|gib|kb|mb|gb)(?!\w|\.[\w])|(?<![\w.\-/这那另每同前后上下哪某第])[一二三四五六七八九十百千万两几]+\s*(?:个|条|份)?\s*(?:字符|字|词|行|句|页|千字)(?!\w|\.[\w])/iu;
+const SIZE_UNIT = /(?<!第\s*)(?<![\w.\-/])(?:[0-9]+(?:[.,][0-9]+)?|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|hundred)\b)\s*(?:个|条|份)?\s*(?:字符|字|词|行|句|段|页|千字|字节|words?|chars?|characters?|lines?|sentences?|paragraphs?|pages?|tokens?|bytes?|kib|mib|gib|kb|mb|gb)(?!\w|\.[\w])|(?<![\w.\-/这那另每同前后上下哪某第])(?:[一二三四五六七八九十百千万两几]+\s*(?:个|条|份)?\s*(?:字符|字|词|行|句|页|千字|字节)|[二三四五六七八九十百千万两]+\s*(?:个)?\s*段)(?!\w|\.[\w])/iu;
 
 function sizeFindings(flat: string): DispatchFinding[] {
   const match = SIZE_UNIT.exec(flat);
@@ -252,14 +252,6 @@ function hashWindow(points: string[], from: number) {
  * Both sides must contribute ≥ 80 code points of original text, so a short coincidence never rejects.
  * The small side is indexed and the corpus streamed, keeping the scan linear in corpus size.
  */
-/** Extends a raw span end over at most a few trailing punctuation/whitespace code points. */
-const TRAILING_SLACK = 4;
-function trailSpan(side: Comparison, end: number) {
-  let to = end;
-  for (let step = 0; step < TRAILING_SLACK && to < side.all.length && DROPPED_FOR_COPY.test(side.all[to]!); step++) to++;
-  return to;
-}
-
 function copiedFragment(dispatch: Comparison, corpus: Comparison): string | undefined {
   const width = COPY_HASH_WINDOW;
   const need = dispatch.kept, have = corpus.kept;
@@ -281,13 +273,14 @@ function copiedFragment(dispatch: Comparison, corpus: Comparison): string | unde
         let from = start, at = i, end = start + width, cursor = i + width;
         while (from > 0 && at > 0 && need[from - 1] === have[at - 1]) { from--; at--; }
         while (end < need.length && cursor < have.length && need[end] === have[cursor]) { end++; cursor++; }
-        // LG7 counts the fragment as the copy carries it: interior punctuation counts, and so does a
-        // little trailing punctuation or whitespace (a copy may keep the source's comma or turn it
-        // into a space). Measuring the copied side only keeps a shorter coincidence below the
-        // threshold even when the source carries punctuation right after it.
+        // Both original strings must span at least 80 code points. Punctuation and
+        // whitespace inside the match count, but trailing slack outside it never does.
         const dispatchFrom = dispatch.at[from]!;
-        const dispatchTo = trailSpan(dispatch, dispatch.at[end - 1]! + 1);
-        if (end - from >= COPY_MIN_MATCH_POINTS && dispatchTo - dispatchFrom >= COPY_MIN_CODE_POINTS)
+        const dispatchTo = dispatch.at[end - 1]! + 1;
+        const corpusFrom = corpus.at[at]!;
+        const corpusTo = corpus.at[cursor - 1]! + 1;
+        if (end - from >= COPY_MIN_MATCH_POINTS && dispatchTo - dispatchFrom >= COPY_MIN_CODE_POINTS &&
+            corpusTo - corpusFrom >= COPY_MIN_CODE_POINTS)
           return dispatch.all.slice(dispatchFrom, Math.min(dispatchTo, dispatchFrom + MAX_SPAN_CHARS)).join("");
       }
     }
