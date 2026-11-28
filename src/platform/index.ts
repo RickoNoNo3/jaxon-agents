@@ -51,6 +51,7 @@ export interface Platform {
   readonly ptyPackage: string;
   probePty(root: string): Promise<void>;
   prepareNativeRuntime?(root: string): void;
+  handoffPreflightEnv?(): Record<string, string>;
   runtimeLibc(): string | undefined;
   hasGui(): boolean;
   openUrl(url: string): void;

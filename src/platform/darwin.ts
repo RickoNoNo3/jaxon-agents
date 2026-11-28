@@ -13,8 +13,8 @@ const digest = (value: Buffer | string) => createHash("sha256").update(value).di
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-function privateCache() {
-  const home = fs.realpathSync(os.homedir());
+function privateCache(homeDirectory = os.homedir()) {
+  const home = fs.realpathSync(homeDirectory);
   const base = path.join(home, "Library", "Caches", "jaxon-agents");
   const runtime = path.join(base, "r");
   for (const dir of [base, runtime]) {
@@ -37,7 +37,11 @@ function nativeHelper() {
   if (helper) return helper;
   const source = fileURLToPath(new URL("./darwin-process.c", import.meta.url));
   const data = fs.readFileSync(source);
-  const runtime = privateCache();
+  // Handoff probes intentionally use the sealed release as HOME. Only the
+  // helper cache uses the parent daemon's home; the probe's HOME stays isolated.
+  const preflightHome = process.env.JAXON_DAEMON_PREFLIGHT === "1" && process.env.JAXON_HANDOFF_ID
+    ? process.env.JAXON_PREFLIGHT_CACHE_HOME : undefined;
+  const runtime = privateCache(preflightHome);
   const binary = path.join(runtime, `proc-${process.arch}-${digest(data).slice(0, 16)}`);
   const installed = fs.lstatSync(binary, { throwIfNoEntry: false });
   if (!installed) {
@@ -195,6 +199,7 @@ export const darwin: Platform = {
       }
     }
   },
+  handoffPreflightEnv: () => ({ JAXON_PREFLIGHT_CACHE_HOME: os.homedir() }),
   prepareNativeRuntime(root) {
     // The pinned npm prebuilds ship spawn-helper without execute bits.
     const pkg = path.join(root, "node_modules", darwin.ptyPackage);
