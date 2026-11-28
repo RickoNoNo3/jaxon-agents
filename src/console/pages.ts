@@ -8,7 +8,7 @@ import { activityPanel } from "./activity-page.ts";
 import { isSessionSwitch, sessionSwitchKey, sessionSwitchValues } from "../agents/session-switch.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const CONSOLE_UI_VERSION = "station-ui-4";
+const CONSOLE_UI_VERSION = "station-ui-6";
 const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {
@@ -41,11 +41,7 @@ export function layout(title: string, body: string, page = "") {
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <main id="main" tabindex="-1">${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
 <button id="jaxon-launch" type="button" aria-expanded="false" aria-controls="jaxon-panel">${consoleIcon("spark")} Ask JaXon</button>
-<section id="jaxon-panel" role="dialog" aria-labelledby="jaxon-title" hidden>
-<header class="jaxon-head"><div><h2 id="jaxon-title">Ask JaXon</h2><small id="jaxon-status" role="status">Console assistant</small></div><div class="jaxon-tools"><button class="secondary" id="jaxon-new" type="button">New chat</button><button class="secondary" id="jaxon-hide" type="button" aria-label="Minimize chat">${consoleIcon("minimize")}</button></div></header>
-<div class="jaxon-scroll"><div id="jaxon-messages"></div><section id="jaxon-question" hidden><div></div></section></div>
-<p id="jaxon-error" role="alert" hidden></p>
-<form id="jaxon-chat"><textarea name="text" rows="2" aria-label="Message JaXon" placeholder="Ask about agents, connections or skills…" required></textarea><div class="jaxon-actions"><small class="key-hint">Enter to send · Shift/Ctrl + Enter for a new line</small><button type="button" class="secondary" id="jaxon-stop" hidden>Stop turn</button><button type="submit">Send</button></div></form>
+<section id="jaxon-panel" class="jaxon-conversation" role="dialog" aria-label="Ask JaXon" hidden>
 </section></aside></body></html>`;
 }
 

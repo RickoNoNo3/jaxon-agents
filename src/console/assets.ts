@@ -348,16 +348,7 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 .jaxon-dock { position:fixed; bottom:max(1rem,env(safe-area-inset-bottom)); right:max(1rem,env(safe-area-inset-right)); z-index:8; }
 #jaxon-launch { display:flex; align-items:center; gap:.5rem; border-radius:2rem; padding:.75rem 1.15rem; box-shadow:0 4px 18px #0005; }
 .jaxon-dock [hidden] { display:none !important; }
-#jaxon-panel { display:flex; flex-direction:column; width:min(27rem,calc(100vw - 2rem)); height:min(37rem,calc(100dvh - 2rem)); background:var(--panel); border:1px solid #435461; border-radius:1rem; overflow:hidden; box-shadow:0 14px 60px #0007; }
-.jaxon-head,.jaxon-tools,.jaxon-actions { display:flex; align-items:center; gap:.5rem; }
-.jaxon-head { justify-content:space-between; padding:1rem; border-bottom:1px solid var(--line); }
-.jaxon-head h2 { margin:0; font-size:1.12rem; }.jaxon-head small { color:var(--muted); }
-.jaxon-tools button { font-size:.8rem; padding:.3rem .65rem; }
-.jaxon-scroll { flex:1; overflow:auto; overscroll-behavior:contain; padding:1rem; min-height:0; }
-.jaxon-bubble { margin:0 1.4rem .8rem 0; padding:.7rem .85rem; border:1px solid var(--line); border-radius:.8rem .8rem .8rem .2rem; background:#1d2933; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.5; }
-.jaxon-bubble.user { margin:0 0 .8rem 1.4rem; background:#20362f; border-color:#355749; border-radius:.8rem .8rem .2rem .8rem; }
-.jaxon-bubble.assistant { white-space:normal; }
-.jaxon-bubble > strong { display:block; color:var(--accent); font-size:.75rem; margin-bottom:.25rem; }
+
 .jaxon-markdown > :first-child { margin-top:0; }
 .jaxon-markdown > :last-child { margin-bottom:0; }
 .jaxon-markdown p { margin:.55rem 0; }
@@ -368,20 +359,8 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 .jaxon-markdown code { font-size:.88em; }
 .jaxon-markdown table { display:block; max-width:100%; overflow-x:auto; margin:.55rem 0; font-size:.82rem; }
 .jaxon-markdown th, .jaxon-markdown td { padding:.35rem .5rem; }
-.jaxon-tool { margin:0 0 .65rem; border:1px solid var(--line); border-radius:.65rem; background:#141e27; overflow:hidden; }
-.jaxon-tool > summary { padding:.55rem .65rem; }
-.jaxon-tool .tool-heading { margin-bottom:.2rem; }
-.jaxon-tool .tool-summary { display:block; padding-left:1.1rem; }
-.jaxon-tool .tool-detail, .jaxon-tool > pre { margin:0 .55rem .55rem; }
-.jaxon-tool .tool-output { max-height:14rem; font-size:.78rem; }
-.jaxon-tool .tool-arguments-label { margin:.35rem 0; color:var(--muted); font-size:.75rem; }
-#jaxon-chat { border-top:1px solid var(--line); padding:.8rem; margin:0; }
-#jaxon-chat textarea { width:100%; min-height:3.6rem; max-height:8rem; margin:0; resize:vertical; font:inherit; }
-.jaxon-actions { justify-content:flex-end; flex-wrap:wrap; margin-top:.4rem; }.jaxon-actions button { padding:.35rem .85rem; }
-.jaxon-actions .key-hint { margin-right:auto; }
-#jaxon-error { margin:.4rem .85rem; color:#ffb6ae; max-height:5rem; overflow:auto; }
-#jaxon-question { padding:.7rem; border:1px solid var(--accent); border-radius:.6rem; }
-#jaxon-question pre { max-height:9rem; }
+.jaxon-chat-question { flex:none; margin:.55rem 0 0; padding:.65rem; border:1px solid var(--accent); border-radius:.6rem; }
+.jaxon-chat-question pre { max-height:9rem; }
 body:has(.jaxon-dock) main { padding-bottom:6rem; }
 body:has(#jaxon-launch:not([hidden])) .toast { bottom:4.9rem; }
 
@@ -525,19 +504,25 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:4.9rem; }
   .activity-topic-viewport.overflowing .activity-topic-track { display:inline; }
 }
 .jaxon-chat-root { position:fixed; inset:0; z-index:900; pointer-events:none; }
-.jaxon-chat-window {
+.jaxon-conversation {
   --chat-shell:#18242e; --chat-deck:#101921; --chat-line:#2e404c; --chat-muted:#a5b9c8;
-  position:fixed; display:flex; flex-direction:column; margin:0; pointer-events:auto; container-type:inline-size;
-  overflow:hidden; overscroll-behavior:none; resize:both;
-  min-width:min(18rem,calc(100% - 1rem)); min-height:min(16rem,calc(100% - 1rem));
-  max-width:calc(100% - 1rem); max-height:calc(100dvh - 1rem);
+  display:flex; flex-direction:column; margin:0; pointer-events:auto; container-type:inline-size;
+  overflow:hidden; overscroll-behavior:none;
   background:var(--chat-deck); border:1px solid #415762; border-radius:15px; box-shadow:0 16px 48px #0009,0 2px 8px #0005;
 }
-.jaxon-chat-window [hidden] { display:none !important; }
-.jaxon-chat-window:focus-within { border-color:#56746f; }
+.jaxon-chat-window {
+  position:fixed; resize:both;
+  min-width:min(18rem,calc(100% - 1rem)); min-height:min(16rem,calc(100% - 1rem));
+  max-width:calc(100% - 1rem); max-height:calc(100dvh - 1rem);
+}
+#jaxon-panel { width:min(456px,calc(100vw - 2rem)); height:min(568px,calc(100dvh - 2rem)); }
+.jaxon-conversation [hidden] { display:none !important; }
+.jaxon-conversation:focus-within { border-color:#56746f; }
 .jaxon-chat-head { display:flex; flex:none; align-items:center; gap:.6rem; padding:.65rem .75rem;
-  background:linear-gradient(110deg,#1b2d37,var(--chat-shell) 65%); border-bottom:1px solid var(--chat-line); cursor:grab; user-select:none; }
-.jaxon-chat-head:active { cursor:grabbing; }
+  background:linear-gradient(110deg,#1b2d37,var(--chat-shell) 65%); border-bottom:1px solid var(--chat-line); }
+.jaxon-chat-head, .jaxon-chat-head * { -webkit-user-select:none; user-select:none; }
+.jaxon-chat-window .jaxon-chat-head { cursor:grab; }
+.jaxon-chat-window .jaxon-chat-head:active { cursor:grabbing; }
 .jaxon-chat-emblem { display:grid; place-items:center; flex:none; width:2rem; height:2rem; border-radius:9px;
   color:#b3e4d6; background:#213d3c; border:1px solid #426864; }
 .jaxon-chat-emblem .ui-icon { width:1.1rem; height:1.1rem; }
@@ -592,7 +577,7 @@ button.jaxon-chat-older { flex:none; align-self:center; margin:0 0 .65rem; min-h
 button.jaxon-chat-stop { background:transparent; color:#e3b8ac; border-color:#664c4c; }
 button.jaxon-chat-stop:disabled { color:var(--chat-muted); border-color:transparent; }
 .jaxon-chat-note { margin:.4rem 0 0; color:var(--chat-muted); font-size:.71rem; line-height:1.4; }
-.jaxon-chat-window.closed .jaxon-chat-note { color:#ccd5de; }
+.jaxon-conversation.closed .jaxon-chat-note { color:#ccd5de; }
 .jaxon-chat-window.minimized { height:auto !important; min-height:0; resize:none; }
 .jaxon-chat-window.minimized .jaxon-chat-head { border-bottom:0; }
 .jaxon-chat-window.minimized :is(.jaxon-chat-scroll,.jaxon-chat-footer) { display:none; }
@@ -600,6 +585,7 @@ button.jaxon-chat-stop:disabled { color:var(--chat-muted); border-color:transpar
   max-width:100%; height:min(78dvh,40rem) !important; border-radius:15px 15px 0 0; resize:none; }
 .jaxon-chat-window.drawer.minimized { height:auto !important; }
 .jaxon-chat-window.drawer .jaxon-chat-head { cursor:default; }
+button.jaxon-chat-new { min-height:1.9rem; padding:0 .45rem; font-size:.73rem; white-space:nowrap; }
 @container (max-width:21rem) {
   .jaxon-chat-emblem { display:none; }
   .jaxon-chat-head,.jaxon-chat-footer { padding-inline:.55rem; }
@@ -904,7 +890,7 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
   showProviderFields();
   window.addEventListener("pageshow", showProviderFields);
 }
-for (const input of document.querySelectorAll('#jaxon-chat textarea[name="text"], form[data-op="session_send"] textarea[name="prompt"]')) {
+for (const input of document.querySelectorAll('form[data-op="session_send"] textarea[name="prompt"]')) {
   input.addEventListener("keydown", event => {
     if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
     if (event.ctrlKey) {
@@ -967,7 +953,7 @@ document.addEventListener("submit", async event => {
         if (el) el.value = "";
       }
     }
-    document.dispatchEvent(new CustomEvent("console-operation", {detail: {operation, result}}));
+    document.dispatchEvent(new CustomEvent("console-operation", {detail: {operation, result, sessionId: params.session_id}}));
   } catch (e) {
     toast(e.code === "BOARD_VERSION_CONFLICT" ? "Board changed while you were editing. Your draft was not saved. Use the latest version before retrying."
       : (e.code ? e.code + ": " : "") + e.message, true);
@@ -1552,204 +1538,6 @@ function renderMarkdown(text) {
   }
   return output;
 }
-// The conversation pop-out (jaxon-chat.js) reuses this exact safe renderer via window.JaxonMarkdown.
-window.JaxonMarkdown = { render: renderMarkdown };
-
-function chatToolSummary(args) {
-  if (!args || typeof args !== "object") return String(args ?? "").replace(/\s+/g, " ").trim().slice(0, 150);
-  let value = args.path || args.command || args.code || (args.pattern ? args.pattern + (args.path ? " · " + args.path : "") : "");
-  if (!value) { try { value = JSON.stringify(args); } catch { value = "Arguments available"; } }
-  const summary = String(value).replace(/\s+/g, " ").trim();
-  return summary.length > 150 ? summary.slice(0, 149) + "…" : summary;
-}
-
-function chatResultText(content) {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    const text = content.filter(part => part?.type === "text").map(part => part.text).join("\n");
-    if (text) return text;
-  }
-  if (content === undefined) return "";
-  try { return JSON.stringify(content, null, 2); } catch { return String(content); }
-}
-
-function chatRows(history, sessionStatus) {
-  const rows = [], calls = new Map();
-  const addText = (role, text, id) => { if (text) rows.push({kind:"message", role, text, id}); };
-  for (const entry of history) {
-    if (entry.role === "user" || entry.role === "assistant") {
-      if (typeof entry.content === "string") addText(entry.role, entry.content, entry.id);
-      else if (Array.isArray(entry.content)) {
-        let text = [];
-        const flush = () => { if (text.length) addText(entry.role, text.join("\n"), entry.id); text = []; };
-        for (const part of entry.content) {
-          if (part?.type === "text") text.push(part.text);
-          else if (part?.type === "toolCall") {
-            flush();
-            const row = {kind:"tool", id:part.id || entry.id, name:part.name || "tool", args:part.arguments,
-              argsSummary:chatToolSummary(part.arguments), done:false, result:"", failed:false};
-            rows.push(row); if (part.id) calls.set(part.id, row);
-          }
-        }
-        flush();
-      }
-    } else if (entry.role === "toolResult") {
-      const result = chatResultText(entry.content);
-      let row = calls.get(entry.tool_call_id);
-      if (!row) {
-        row = {kind:"tool", id:entry.tool_call_id || entry.id, name:entry.tool_name || "tool", args:undefined, argsSummary:"", done:false};
-        rows.push(row);
-      }
-      row.done = true; row.result = result; row.failed = Boolean(entry.is_error);
-    }
-  }
-  const active = ["starting", "running", "waiting_input", "stopping"].includes(sessionStatus);
-  for (const row of rows) if (row.kind === "tool" && !row.done) row.running = active;
-  return rows;
-}
-
-function chatToolNode(row, open) {
-  const status = row.done ? (row.failed ? "Failed" : "Completed") : (row.running ? "Running" : "Stopped");
-  const node = el("details", {className:"jaxon-tool", attrs:{"data-tool-id":row.id}});
-  node.open = open;
-  const heading = el("span", {className:"tool-heading"}, [
-    el("code", {text:row.name}), el("span", {className:"tool-status " + status.toLowerCase(), text:status})
-  ]);
-  const resultSummary = (row.done ? row.result : row.argsSummary).replace(/\s+/g, " ").trim();
-  const summary = el("summary", {}, [heading, el("span", {className:"tool-summary", text:resultSummary ? (resultSummary.length > 150 ? resultSummary.slice(0, 149) + "…" : resultSummary) : (row.done ? "Result available" : "Waiting for a result")})]);
-  node.append(summary);
-  if (row.args !== undefined) node.append(el("p", {className:"tool-arguments-label", text:"Arguments"}), el("pre", {className:"tool-output", text:JSON.stringify(row.args, null, 2)}));
-  if (row.done) node.append(el("p", {className:"tool-arguments-label", text:"Result"}), el("pre", {className:"tool-output", text:row.result || "(empty result)"}));
-  return node;
-}
-
-function mountJaXonChat() {
-  const byId = id => document.getElementById(id);
-  const panel = byId("jaxon-panel"), launch = byId("jaxon-launch"), form = byId("jaxon-chat");
-  const messages = byId("jaxon-messages"), question = byId("jaxon-question"), status = byId("jaxon-status");
-  const error = byId("jaxon-error"), stop = byId("jaxon-stop"), fresh = byId("jaxon-new"), input = form.elements.text;
-  const key = "jaxon.console.chat";
-  let state = {};
-  try { state = JSON.parse(sessionStorage.getItem(key)) || {}; } catch {}
-  const save = () => { try { sessionStorage.setItem(key, JSON.stringify(state)); } catch {} };
-  let cursor, chatHistory = [];
-  let snapshot, generation = 0, reading = false, writing = false, historyKey, opener = launch;
-  const busy = s => ["starting","running","waiting_input","stopping"].includes(s);
-  const report = message => { error.textContent = message || ""; error.hidden = !message; };
-  const controls = () => {
-    const s = snapshot?.status;
-    form.querySelector('[type="submit"]').disabled = writing || Boolean(state.id && !snapshot) || busy(s) || s === "closed";
-    input.readOnly = writing;
-    fresh.disabled = writing;
-    stop.hidden = !snapshot?.turn_id || !["running","waiting_input"].includes(s);
-    stop.disabled = writing;
-  };
-  function resetView() {
-    generation++;
-    snapshot = undefined; cursor = undefined; chatHistory = []; historyKey = undefined;
-    input.value = state.draft || "";
-    messages.replaceChildren();
-    question.hidden = true; question.firstElementChild.replaceChildren();
-    delete question.firstElementChild.dataset.signature;
-    report("");
-    status.textContent = state.id ? "Loading conversation…" : "Console assistant";
-    if (!state.id) messages.append(el("p", {text:"What would you like to manage?"}));
-    controls();
-  }
-  function draw(read) {
-    snapshot = read;
-    const labels = {starting:"Starting…", running:"Working…", stopping:"Stopping…", waiting_input:"Waiting for your reply", idle:"Ready", dormant:"Sleeping · send to resume", closed:"Closed", failed:"Turn failed"};
-    status.textContent = labels[read.status] || read.status;
-    const rows = chatRows(read.history || [], read.status);
-    const signature = JSON.stringify(rows);
-    if (signature !== historyKey) {
-      const scroll = messages.parentElement;
-      const atEnd = historyKey === undefined || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
-      const openTools = new Set([...messages.querySelectorAll(".jaxon-tool[open]")].map(node => node.dataset.toolId));
-      const nodes = rows.map(row => {
-        if (row.kind === "tool") return chatToolNode(row, openTools.has(row.id));
-        const bubble = el("div", {className:"jaxon-bubble " + row.role});
-        bubble.append(el("strong", {text:row.role === "assistant" ? "JaXon" : "You"}));
-        if (row.role === "assistant") {
-          const content = el("div", {className:"jaxon-markdown"}); content.append(renderMarkdown(row.text)); bubble.append(content);
-        } else bubble.append(document.createTextNode(row.text));
-        return bubble;
-      });
-      messages.replaceChildren(...nodes);
-      historyKey = signature;
-      if (atEnd) scroll.scrollTop = scroll.scrollHeight;
-    }
-    const changed = question.firstElementChild.dataset.signature !== JSON.stringify(read.pending_request || null);
-    question.hidden = !read.pending_request;
-    renderPending(read.pending_request, state.id, question.firstElementChild);
-    if (read.pending_request && changed) {
-      if (read.screen && read.pending_request.kind === "select") question.firstElementChild.prepend(el("pre", {text:read.screen}));
-      question.scrollIntoView({block:"nearest"});
-    }
-    if (read.last_error) report(read.last_error);
-    controls();
-  }
-  async function poll() {
-    if (!state.id || panel.hidden || document.hidden || reading || writing) return;
-    const version = generation;
-    reading = true;
-    try {
-      const read = await api("session_read", {session_id:state.id, after:cursor, include_inline_images:false});
-      if (generation === version) {
-        if (!cursor || read.history_reset) chatHistory = [];
-        chatHistory.push(...(read.history || []));
-        cursor = read.cursor;
-        draw({...read, history:chatHistory});
-      }
-    } catch (e) { if (generation === version) report(e.message); }
-    finally { reading = false; if (generation !== version) void poll(); }
-  }
-  function openChat(trigger, id) {
-    if (id && id !== state.id) {
-      if (writing) return;
-      state = {id}; save(); resetView();
-    }
-    opener = trigger || launch;
-    state.open = true; save();
-    panel.hidden = false; launch.hidden = true; launch.setAttribute("aria-expanded","true");
-    input.focus({preventScroll:true}); void poll();
-  }
-  function hideChat() {
-    state.open = false; save(); panel.hidden = true; launch.hidden = false;
-    launch.setAttribute("aria-expanded","false"); opener.focus({preventScroll:true});
-  }
-  launch.onclick = () => openChat(launch);
-  byId("jaxon-hide").onclick = hideChat;
-  panel.addEventListener("keydown", e => { if (e.key === "Escape") { e.preventDefault(); hideChat(); } });
-  document.querySelectorAll("[data-ask-jaxon]").forEach(button => {
-    button.onclick = () => openChat(button, button.dataset.askJaxon);
-  });
-  fresh.onclick = () => { state = {open:true}; save(); resetView(); input.focus(); };
-  input.oninput = () => { state.draft = input.value; save(); };
-  form.onsubmit = async e => {
-    e.preventDefault();
-    const text = input.value.trim();
-    if (!text || form.querySelector('[type="submit"]').disabled) return;
-    if (state.retry?.text !== text) state.retry = {text, id:crypto.randomUUID()};
-    save(); writing = true; generation++; report(""); controls(); status.textContent = "Sending…";
-    try {
-      const result = await api("ask_jaxon", {text, ...(state.id ? {session_id:state.id} : {}), client_request_id:state.retry.id});
-      state.id = result.session_id || state.id; state.draft = ""; delete state.retry; save(); input.value = "";
-      draw({...snapshot, status:result.status, turn_id:result.turn_id, history:snapshot?.history || []});
-    } catch (err) { report(err.message); status.textContent = "Message could not be sent"; }
-    finally { writing = false; controls(); void poll(); }
-  };
-  stop.onclick = async () => {
-    if (writing || !snapshot?.turn_id) return;
-    writing = true; generation++; controls(); report("");
-    try { await api("session_interrupt", {session_id:state.id, turn_id:snapshot.turn_id}); }
-    catch (err) { report(err.message); }
-    finally { writing = false; controls(); void poll(); }
-  };
-  resetView();
-  if (state.open || (location.pathname === "/sessions" && new URL(location.href).searchParams.get("view") === "jaxon")) openChat(launch);
-  document.addEventListener("visibilitychange", poll);
-  document.addEventListener("console-operation", e => { if (e.detail.operation === "session_reply") void poll(); });
-  setInterval(poll, 2000);
-}
-` + ACTIVITY_JS + `\nmountStationActivity();\nmountJaXonChat();\n`;
+// The shared conversation surface consumes the same Markdown and prompt helpers.
+window.JaxonConversation = { renderMarkdown, renderPending };
+` + ACTIVITY_JS + `\nmountStationActivity();\n`;

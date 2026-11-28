@@ -28,7 +28,6 @@ function mountStationActivity() {
     template.innerHTML = icons[name];
     return template.content.firstElementChild;
   };
-  const label = (en, zh) => snapshot?.topic_language === 'zh-CN' ? zh : en;
   const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
   const dates = value => Date.parse(value) || 0;
   const edgeKey = edge => [edge.from, edge.to, edge.kind].join('\0');
@@ -116,24 +115,24 @@ function mountStationActivity() {
   resize.observe(stage);
 
   function sessionState(session) {
-    if (session.status === 'closed') return ['closed', label('Closed', '已关闭')];
-    if (session.status === 'waiting_input') return ['waiting_input', label('Waiting for input', '等待输入')];
-    if (running.has(session.status)) return ['running', label('Running', '运行中')];
-    if (session.queued_turns > 0) return ['queued', label('Queued', '排队中')];
-    if (session.status === 'failed') return ['failed', label('Failed', '失败')];
-    return ['idle', label('Idle', '空闲')];
+    if (session.status === 'closed') return ['closed', 'Closed'];
+    if (session.status === 'waiting_input') return ['waiting_input', 'Waiting for input'];
+    if (running.has(session.status)) return ['running', 'Running'];
+    if (session.queued_turns > 0) return ['queued', 'Queued'];
+    if (session.status === 'failed') return ['failed', 'Failed'];
+    return ['idle', 'Idle'];
   }
   const cueLabels = {
-    scheduled: ['Will be delivered on the next turn', '将在下一轮送达'], cooldown: ['Wake cooling down', '唤醒冷却中'],
-    rate_limited: ['Wake limit reached', '已达唤醒上限'], deferred_cap: ['Wake deferred', '唤醒已延后'],
-    hop_limit: ['No wake: relay limit', '转发上限：仅送达'], blocked: ['Wake blocked', '唤醒受阻'],
-    not_runnable: ['Session cannot run', '会话暂不可运行'],
+    scheduled: 'Will be delivered on the next turn', cooldown: 'Wake cooling down',
+    rate_limited: 'Wake limit reached', deferred_cap: 'Wake deferred',
+    hop_limit: 'No wake: relay limit', blocked: 'Wake blocked',
+    not_runnable: 'Session cannot run',
   };
-  const unread = count => count + label(' unread cues', ' 条待读提醒');
+  const unread = count => count + ' unread cues';
   function cueDescription(cue) {
     if (!cue?.count) return '';
     const state = cueLabels[cue.wake];
-    return [unread(cue.count), cue.senders?.join(', '), state && label(...state)].filter(Boolean).join(' · ');
+    return [unread(cue.count), cue.senders?.join(', '), state].filter(Boolean).join(' · ');
   }
 
   function setChatTarget(trigger, agent, session) {
@@ -176,9 +175,9 @@ function mountStationActivity() {
       return false;
     }
     const [state, name] = sessionState(session), topic = session.topic;
-    const topicText = topic?.text || label('Session', '会话');
-    const summary = topic?.state === 'generating' || topic?.stale ? label('Updating summary', '正在更新主题')
-      : topic?.source === 'fallback' ? label('No model summary yet', '暂无模型主题') : '';
+    const topicText = topic?.text || 'Session';
+    const summary = topic?.state === 'generating' || topic?.stale ? 'Updating summary'
+      : topic?.source === 'fallback' ? 'No model summary yet' : '';
     row.trigger.dataset.state = row.badge.dataset.state = state;
     row.trigger.classList.toggle('closed', state === 'closed');
     row.trigger.classList.toggle('activity-fallback', topic?.source === 'fallback');
@@ -189,11 +188,11 @@ function mountStationActivity() {
     if (row.cueCount) setText(row.cueBadge, String(row.cueCount));
     row.cueIcon.hidden = !row.cueOrigin;
     const cueText = cueDescription(cue);
-    const origin = row.cueOrigin ? label('Woken by a cue', '由同事提醒唤醒') : '';
+    const origin = row.cueOrigin ? 'Woken by a cue' : '';
     row.cueBadge.title = cueText; row.cueIcon.title = origin;
     if (arriving && rise) animate(row.cueBadge, [{transform:'scale(1.22)', color:'#fff'}, {transform:'scale(1)'}], {duration:340, easing:'ease-out'});
     row.description = [topicText, name, cueText, origin, summary, session.session_id].filter(Boolean).join(' · ');
-    row.trigger.setAttribute('aria-label', [label('Open chat', '打开对话'), topicText, name, cueText, origin].filter(Boolean).join(' · '));
+    row.trigger.setAttribute('aria-label', ['Open chat', topicText, name, cueText, origin].filter(Boolean).join(' · '));
     if (row.text !== topicText) {
       row.text = topicText;
       setText(row.track, topicText);
@@ -208,7 +207,7 @@ function mountStationActivity() {
     const light = el('div', {className:'activity-light', attrs:{'aria-hidden':'true'}});
     const badge = el('span', {className:'activity-emblem', attrs:{'aria-hidden':'true'}},
       [master ? icon('spark') : el('span', {text:[...node.id][0]?.toUpperCase() ?? ''})]);
-    const name = el('span', {text:master ? label('Master', '主控') : node.id});
+    const name = el('span', {text:master ? 'Master' : node.id});
     const heading = el('h3', {className:'activity-name'}, [name]);
     const count = el('small', {className:'activity-count'});
     const identity = el('div', {className:'activity-identity'}, [heading, count]);
@@ -251,23 +250,23 @@ function mountStationActivity() {
   function updateCard(view, node, first) {
     view.node = node;
     if (node.kind === 'master') {
-      setText(view.name, label('Master', '主控'));
-      setText(view.count, label('Station coordinator', 'Station 协调者'));
+      setText(view.name, 'Master');
+      setText(view.count, 'Station coordinator');
       return;
     }
     view.card.classList.toggle('former', !node.in_roster);
-    const count = node.active_sessions + label(' active', ' 活跃') + ' / ' + node.window_sessions + label(' in window', ' 个窗口内会话');
-    setText(view.count, count + (node.in_roster ? '' : label(' · former', ' · 已退出')));
+    const count = node.active_sessions + ' active' + ' / ' + node.window_sessions + ' in window';
+    setText(view.count, count + (node.in_roster ? '' : ' · former'));
     const single = node.window_sessions === 1 && node.sessions.length === 1;
     view.openSession.hidden = !single; view.name.hidden = single;
     if (single) {
       setChatTarget(view.openSession, node.id, node.sessions[0]);
-      view.openSession.setAttribute('aria-label', label('Open chat with ', '打开对话：') + node.id);
+      view.openSession.setAttribute('aria-label', 'Open chat with ' + node.id);
     } else {
       delete view.openSession.dataset.jaxonChat;
       view.openSession.removeAttribute('href');
     }
-    view.gear.title = label('Open agent settings', '打开角色设置');
+    view.gear.title = 'Open agent settings';
     view.gear.setAttribute('aria-label', view.gear.title + ': ' + node.id);
     view.cueCount.hidden = !node.pending_cues;
     if (node.pending_cues) {
@@ -277,7 +276,7 @@ function mountStationActivity() {
     fitSessions(view, () => {
       const truncated = node.window_sessions - node.sessions.length;
       view.more.hidden = truncated <= 0;
-      if (truncated > 0) setText(view.more, label('View all sessions →', '查看全部会话 →'));
+      if (truncated > 0) setText(view.more, 'View all sessions →');
       const ids = new Set(node.sessions.map(session => session.session_id));
       for (const [id, row] of view.rows) {
         if (!ids.has(id)) {
@@ -391,7 +390,7 @@ function mountStationActivity() {
     if (!arrival || cueArrivals.get(arrival.sessionId) !== arrival) return;
     cueArrivals.delete(arrival.sessionId);
     const { row, view } = arrival;
-    if (row?.link.isConnected) {
+    if (row?.trigger.isConnected) {
       updateRow(row, row.latestSession, highlight);
       if (row.distance === undefined) measureTopic(row);
     }
@@ -523,9 +522,9 @@ function mountStationActivity() {
   }
   function updateStatus() {
     const batch = snapshot?.topics_batch;
-    setText(status, offline ? label('Offline · retrying', '离线 · 正在重试') : batch?.pending
-      ? label('Updating topics', '正在更新主题') + ' · ' + batch.pending : batch?.state === 'off'
-      ? label('Topics off', '主题已关闭') : '');
+    setText(status, offline ? 'Offline · retrying' : batch?.pending
+      ? 'Updating topics' + ' · ' + batch.pending : batch?.state === 'off'
+      ? 'Topics off' : '');
     root.classList.toggle('activity-offline', offline);
   }
   function render(previous, effects) {
@@ -537,10 +536,10 @@ function mountStationActivity() {
     }
     stage.hidden = !snapshot.nodes.length;
     empty.hidden = false;
-    if (!snapshot.nodes.length) empty.replaceChildren(label('No Stations yet. ', '还没有 Station。'),
-      el('a', {text:label('Create a Station →', '新建 Station →'), attrs:{href:'/stations?view=new'}}));
+    if (!snapshot.nodes.length) empty.replaceChildren('No Stations yet. ',
+      el('a', {text:'Create a Station →', attrs:{href:'/stations?view=new'}}));
     else if (!snapshot.edges.length && !snapshot.nodes.some(node => node.window_sessions)) {
-      setText(empty, label('No activity in this window.', '该窗口内没有活动。'));
+      setText(empty, 'No activity in this window.');
     } else empty.hidden = true;
     if (effects && !motion.matches) {
       const prior = new Map(previous.edges.map(edge => [edgeKey(edge), edge]));
@@ -604,7 +603,7 @@ function mountStationActivity() {
       offline = true; updateStatus();
       if (!snapshot) {
         empty.hidden = false;
-        setText(empty, label('Activity is temporarily unavailable.', '活动图暂时不可用。'));
+        setText(empty, 'Activity is temporarily unavailable.');
       }
       queue([5000, 15000, 60000][Math.min(2, failures++)]);
     }

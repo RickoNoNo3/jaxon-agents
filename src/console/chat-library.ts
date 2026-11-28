@@ -16,7 +16,7 @@ export const CHAT_JS = String.raw`
   var NOTE = "Text only. To share a file, give its workspace path.";
   var BUSY = ["starting", "running", "stopping", "waiting_input"];
   var STATUS = { unknown: "Connecting…", starting: "Starting", running: "Running", stopping: "Stopping",
-    waiting_input: "Waiting for input", idle: "Idle", closed: "Closed", failed: "Failed", open: "Open" };
+    waiting_input: "Waiting for input", idle: "Idle", dormant: "Dormant", closed: "Closed", failed: "Failed", open: "Open" };
   var MINIMIZE = ${JSON.stringify(consoleIcon("minimize"))};
   var RESTORE = ${JSON.stringify(consoleIcon("restore"))};
   var HUMAN_LINK = { NEEDS_HUMAN_AUTH: "/connections", AGENT_NOT_READY: "/agents", PRESET_NOT_FOUND: "/agents", CONNECTION_NOT_FOUND: "/connections" };
@@ -26,15 +26,17 @@ export const CHAT_JS = String.raw`
     CONNECTION_NOT_FOUND: "The preset connection is missing.",
     PRESET_NOT_FOUND: "This preset no longer exists.",
     SESSION_CLOSED: "This session is closed and cannot receive messages.",
-    SESSION_BUSY: "The queue is full; wait for a turn to finish or interrupt it.",
+    SESSION_BUSY: "This session cannot accept another message yet. Wait for a turn to finish or interrupt it.",
     INVALID_PARAMS: "That message could not be sent. Check it and try again.",
     NOT_FOUND: "This session no longer exists.",
-    CONSOLE_NOT_AVAILABLE: "The console did not answer; try again."
+    CONSOLE_NOT_AVAILABLE: "The console did not answer; try again.",
+    TURN_FAILED: "The turn failed."
   };
   var wins = Object.create(null);
   var mru = [];
   var lastUsed = 0;
   var root = null;
+  var dockConversation;
   var channel = null;
   try { channel = new BroadcastChannel("jaxon-chat"); } catch (e) { channel = null; }
 
@@ -62,10 +64,9 @@ export const CHAT_JS = String.raw`
     return template.content;
   }
 
-  // Reuse the Ask JaXon safe renderer (no raw HTML, validated links) for assistant text.
-  // Tool results and thinking stay collapsed plain text inside their <details> blocks.
+  // Both surfaces use server-rendered tool and thinking blocks and the same safe Markdown renderer.
   function decorateMarkdown(container) {
-    var renderer = window.JaxonMarkdown && window.JaxonMarkdown.render;
+    var renderer = window.JaxonConversation && window.JaxonConversation.renderMarkdown;
     if (!renderer) return;
     var blocks = container.querySelectorAll('article.message[data-role="assistant"] > pre.message-text');
     for (var i = 0; i < blocks.length; i++) {
@@ -145,9 +146,11 @@ export const CHAT_JS = String.raw`
     var status = rec.status || "unknown";
     rec.badge.textContent = STATUS[status] || status.replace(/_/g, " ");
     rec.badge.dataset.status = status;
-    rec.stop.disabled = rec.closed || !rec.busy || !rec.turnId;
-    rec.send.disabled = rec.closed || rec.sending;
+    rec.stop.disabled = rec.closed || !rec.busy || !rec.turnId || rec.interrupting;
+    rec.send.disabled = rec.closed || rec.sending || (rec.transport.canSend && !rec.transport.canSend(rec));
     rec.input.disabled = rec.closed;
+    rec.input.readOnly = rec.sending;
+    if (rec.newChat) rec.newChat.disabled = rec.sending || rec.interrupting;
     rec.el.classList.toggle("closed", rec.closed);
     rec.note.textContent = rec.closed ? "This session is closed; the conversation is read-only." : NOTE;
     rec.queueEl.hidden = !rec.queued;
@@ -191,28 +194,60 @@ export const CHAT_JS = String.raw`
       if (atBottom) rec.scroll.scrollTop = rec.scroll.scrollHeight;
     }
     rec.cursor = initial ? (read.cursor || null) : (read.cursor || rec.cursor);
+    var pending = read.pending_request;
+    var renderer = window.JaxonConversation && window.JaxonConversation.renderPending;
+    rec.question.hidden = !pending || !renderer;
+    if (renderer) {
+      var changed = rec.pending.dataset.signature !== JSON.stringify(pending || null);
+      renderer(pending, rec.id, rec.pending);
+      if (pending && changed) {
+        if (read.screen && pending.kind === "select") rec.pending.prepend(h("pre", { text: read.screen }));
+        rec.scroll.scrollTop = rec.scroll.scrollHeight;
+      }
+    }
+    var turnError = read.error_code || (read.last_error ? "TURN_FAILED" : null);
+    if (turnError !== rec.turnError) {
+      if (turnError) showError(rec, turnError);
+      else if (rec.turnError) rec.error.hidden = true;
+      rec.turnError = turnError;
+    }
     updateControls(rec);
   }
 
   function refresh(rec, initial) {
-    if (!rec.open || rec.loading) return;
+    if (!rec.id || !rec.open || rec.minimized || rec.el.hidden) return;
+    if (rec.loading) { rec.refreshAfterLoad = true; return; }
     rec.loading = true;
-    var query = (!initial && rec.cursor) ? "?after=" + encodeURIComponent(rec.cursor) : "";
+    initial = initial || !rec.cursor;
+    var query = initial ? "" : "?after=" + encodeURIComponent(rec.cursor);
     fetch("/sessions/" + encodeURIComponent(rec.id) + "/live" + query, { credentials: "same-origin" })
-      .then(function (response) { if (!response.ok) throw new Error("status"); return response.json(); })
-      .then(function (data) { applyRead(rec, data.read || {}, data.conversation || "", initial); rec.lastPoll = Date.now(); })
-      .catch(function () {
-        if (!initial) return;
-        rec.empty.textContent = "Could not load the conversation.";
-        rec.empty.hidden = false;
-        rec.badge.textContent = "Unavailable";
-        rec.badge.dataset.status = "failed";
+      .then(function (response) {
+        if (response.ok) return response.json();
+        return response.json().catch(function () { return {}; }).then(function (body) {
+          throw Object.assign(new Error(), { code: body.error && body.error.code });
+        });
       })
-      .then(function () { rec.loading = false; });
+      .then(function (data) {
+        if (!rec.open) return;
+        if (rec.readFailed) { rec.error.hidden = true; rec.turnError = undefined; }
+        rec.readFailed = false;
+        applyRead(rec, data.read || {}, data.conversation || "", initial);
+      })
+      .catch(function (error) {
+        if (!rec.open) return;
+        rec.readFailed = true;
+        showError(rec, error.code || "CONSOLE_NOT_AVAILABLE");
+        if (initial) { rec.empty.textContent = "Could not load the conversation."; rec.empty.hidden = false; }
+      })
+      .then(function () {
+        rec.loading = false;
+        rec.lastPoll = Date.now();
+        if (rec.refreshAfterLoad) { rec.refreshAfterLoad = false; refresh(rec, false); }
+      });
   }
 
   function poll(rec) {
-    if (!rec.open || rec.minimized || document.hidden) return;
+    if (!rec.id || !rec.open || rec.minimized || rec.el.hidden || document.hidden || rec.loading) return;
     if (Date.now() - rec.lastPoll < POLL_MS) return;
     rec.lastPoll = Date.now();
     refresh(rec, false);
@@ -226,6 +261,7 @@ export const CHAT_JS = String.raw`
     fetch("/sessions/" + encodeURIComponent(rec.id) + "/history" + query, { credentials: "same-origin" })
       .then(function (response) { if (!response.ok) throw new Error("status"); return response.json(); })
       .then(function (page) {
+        if (!rec.open) return;
         if (page.reset) { rec.before = null; refresh(rec, true); return; }
         var anchor = rec.history.firstElementChild;
         var top = anchor ? anchor.getBoundingClientRect().top : 0;
@@ -237,23 +273,36 @@ export const CHAT_JS = String.raw`
         rec.older.hidden = !rec.before;
         if (anchor) rec.scroll.scrollTop += anchor.getBoundingClientRect().top - top;
       })
-      .catch(function () {})
+      .catch(function () { if (rec.open) showError(rec, "CONSOLE_NOT_AVAILABLE"); })
       .then(function () { rec.loadingOlder = false; rec.older.disabled = false; });
   }
 
   function send(rec) {
     var text = rec.input.value.trim();
-    if (!text || rec.closed || rec.sending) return;
+    if (!text || rec.send.disabled) return;
     rec.sending = true;
     rec.error.hidden = true;
+    if (!rec.retry || rec.retry.text !== text) rec.retry = { text: text, id: requestId() };
+    rec.save({ retry: rec.retry });
     updateControls(rec);
-    request("session_send", { session_id: rec.id, prompt: text, delivery: "queued", client_request_id: requestId() })
+    rec.transport.send(rec, text, rec.retry.id)
       .then(function (body) {
         if (!body || body.ok !== true) { showError(rec, body && body.error && body.error.code); return; }
+        var result = body.result || {};
+        if (!rec.id && result.session_id) {
+          rec.id = result.session_id;
+          rec.onSession(rec.id);
+        }
+        if (result.status) {
+          rec.status = result.status;
+          rec.busy = BUSY.indexOf(result.status) >= 0;
+          if (!result.queued) rec.turnId = result.turn_id;
+        }
         rec.input.value = "";
-        rec.input.style.height = "auto";
-        saveState(rec.id, { draft: "" });
-        if (channel) channel.postMessage({ session_id: rec.id });
+        sizeDraft(rec.input);
+        rec.retry = undefined;
+        rec.save({ draft: "", retry: undefined });
+        if (channel && rec.id) channel.postMessage({ session_id: rec.id });
         refresh(rec, false);
       })
       .catch(function () { showError(rec, "CONSOLE_NOT_AVAILABLE"); })
@@ -261,15 +310,22 @@ export const CHAT_JS = String.raw`
   }
 
   function interrupt(rec) {
-    if (rec.closed || !rec.busy || !rec.turnId) return;
+    if (rec.stop.disabled) return;
     var extra = rec.queued ? " This also cancels " + rec.queued + " queued message" + (rec.queued === 1 ? "" : "s") + "." : "";
     if (!window.confirm("Interrupt the current turn?" + extra)) return;
     rec.error.hidden = true;
-    rec.stop.disabled = true;
+    rec.interrupting = true;
+    updateControls(rec);
     request("session_interrupt", { session_id: rec.id, turn_id: rec.turnId })
-      .then(function (body) { if (!body || body.ok !== true) showError(rec, body && body.error && body.error.code); else refresh(rec, false); })
+      .then(function (body) {
+        if (!body || body.ok !== true) showError(rec, body && body.error && body.error.code);
+        else {
+          if (channel) channel.postMessage({ session_id: rec.id });
+          refresh(rec, false);
+        }
+      })
       .catch(function () { showError(rec, "CONSOLE_NOT_AVAILABLE"); })
-      .then(function () { rec.stop.disabled = false; updateControls(rec); });
+      .then(function () { rec.interrupting = false; updateControls(rec); });
   }
 
   function moveWindow(el, x, y) {
@@ -313,32 +369,25 @@ export const CHAT_JS = String.raw`
     if (input.value && input.offsetHeight) input.style.height = Math.min(input.scrollHeight, 132) + "px";
   }
 
-  function create(id, opts) {
-    var state = readState(id);
-    var geom = state.w && state.h ? { w: state.w, h: state.h } : defaultGeom();
-    var index = openIds().length;
+  // Both shells mount the same conversation, changing only the send operation and chrome.
+  function mountConversation(el, options) {
+    var agentName = options.agent, seat = options.seat;
     var head = h("header", { class: "jaxon-chat-head" });
-    var agentName = (opts && (opts.agent || opts.title)) || state.agent || "Session";
-    var seat = (opts && opts.seat !== undefined) ? opts.seat : state.seat;
-    var badge = h("span", { class: "jaxon-chat-status" });
+    var badge = h("span", { class: "jaxon-chat-status", attrs: { role: "status" } });
     var identity = h("div", { class: "jaxon-chat-identity" }, [
       h("strong", { text: agentName, attrs: { title: agentName } }),
       h("span", { class: "jaxon-chat-meta" }, [badge,
         typeof seat === "boolean" ? h("small", { text: seat ? "Seat" : "Independent" }) : null])
     ]);
     var emblem = h("span", { class: "jaxon-chat-emblem" }, frag(${JSON.stringify(consoleIcon("chat"))}));
-    var openLink = h("a", { class: "jaxon-chat-open", attrs: { title: "Open details in a new tab", href: "/sessions/" + encodeURIComponent(id), target: "_blank", rel: "noopener" } },
-      ["Open details", frag(${JSON.stringify(consoleIcon("external"))})]);
-    var minimize = h("button", { class: "secondary jaxon-chat-icon", attrs: { type: "button" } });
-    var close = h("button", { class: "secondary jaxon-chat-icon jaxon-chat-close", attrs: { type: "button", title: "Close", "aria-label": "Close chat" } },
-      frag(${JSON.stringify(consoleIcon("close"))}));
-    head.append(emblem, identity, h("div", { class: "jaxon-chat-tools" }, [openLink, minimize, close]));
-
+    head.append(emblem, identity, h("div", { class: "jaxon-chat-tools" }, options.tools));
     var history = h("div", { class: "jaxon-chat-history" });
     var older = h("button", { class: "secondary jaxon-chat-older", text: "Load earlier messages", attrs: { type: "button" } });
     older.hidden = true;
     var empty = h("p", { class: "jaxon-chat-empty", text: "Loading conversation…" });
-    var scroll = h("div", { class: "jaxon-chat-scroll", attrs: { role: "region", tabindex: "0", "aria-label": "Conversation" } }, [older, empty, history]);
+    var question = h("div", { class: "jaxon-chat-question", attrs: { hidden: "" } });
+    var pending = h("div"); question.appendChild(pending);
+    var scroll = h("div", { class: "jaxon-chat-scroll", attrs: { role: "region", tabindex: "0", "aria-label": "Conversation" } }, [older, empty, history, question]);
     var queueEl = h("p", { class: "jaxon-chat-queue", attrs: { role: "status" } }); queueEl.hidden = true;
     var error = h("p", { class: "jaxon-chat-error", attrs: { role: "alert" } }); error.hidden = true;
     var input = h("textarea", { class: "jaxon-chat-input", attrs: { rows: "1", placeholder: "Message " + agentName, "aria-label": "Message " + agentName } });
@@ -347,37 +396,81 @@ export const CHAT_JS = String.raw`
     var composer = h("div", { class: "jaxon-chat-composer" }, [input, stop, sendBtn]);
     var note = h("p", { class: "jaxon-chat-note", text: NOTE });
     var footer = h("footer", { class: "jaxon-chat-footer" }, [queueEl, error, composer, note]);
-    var el = h("section", { class: "jaxon-chat-window" + (isMobile() ? " drawer" : ""), attrs: { role: "dialog", "aria-label": "Chat with " + agentName, "data-session-id": id } },
-      [head, scroll, footer]);
-
-    el.style.width = geom.w + "px";
-    el.style.height = geom.h + "px";
-    var rec = { id: id, el: el, agent: agentName, seat: seat, minimize: minimize, history: history, empty: empty, older: older, scroll: scroll, queueEl: queueEl, error: error,
-      input: input, send: sendBtn, stop: stop, badge: badge, note: note, cursor: null, before: null, status: "unknown",
+    el.replaceChildren(head, scroll, footer);
+    var rec = { el: el, head: head, id: options.id, agent: agentName, seat: seat, transport: options.transport,
+      save: options.save, onSession: options.onSession, retry: options.retry,
+      history: history, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
+      queueEl: queueEl, error: error, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
+      cursor: null, before: null, status: options.id ? "unknown" : "idle",
       turnId: null, busy: false, closed: false, queued: 0, queuePosition: 0, minimized: false, open: true, loading: false,
       loadingOlder: false, sending: false, lastPoll: 0 };
 
     input.addEventListener("input", function () {
       sizeDraft(input);
-      saveState(id, { draft: input.value });
+      rec.save({ draft: input.value });
     });
     input.addEventListener("keydown", function (event) {
-      if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); send(rec); }
+      if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+      if (event.ctrlKey) {
+        event.preventDefault();
+        if (input.readOnly) return;
+        input.setRangeText("\n", input.selectionStart, input.selectionEnd, "end");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      } else if (!event.shiftKey) {
+        event.preventDefault();
+        send(rec);
+      }
     });
     sendBtn.addEventListener("click", function () { send(rec); });
     stop.addEventListener("click", function () { interrupt(rec); });
     older.addEventListener("click", function () { loadOlder(rec); });
+    el.addEventListener("wheel", containWheel, { passive: false, signal: options.signal });
+    if (typeof options.draft === "string") input.value = options.draft;
+    if (!rec.id) empty.textContent = "No messages yet.";
+    updateControls(rec);
+    return rec;
+  }
+
+  var memberTransport = {
+    send: function (rec, text, clientId) {
+      return request("session_send", { session_id: rec.id, prompt: text, delivery: "queued", client_request_id: clientId });
+    }
+  };
+  var jaxonTransport = {
+    // ask_jaxon starts or continues a management session; the operation has no queued mode.
+    canSend: function (rec) { return !rec.id || (rec.status !== "unknown" && !rec.busy); },
+    send: function (rec, text, clientId) {
+      return request("ask_jaxon", { text: text, session_id: rec.id || undefined, client_request_id: clientId });
+    }
+  };
+
+  function create(id, opts) {
+    var state = readState(id);
+    var geom = state.w && state.h ? { w: state.w, h: state.h } : defaultGeom();
+    var index = openIds().length;
+    var agentName = opts.agent || opts.title || state.agent || "Session";
+    var seat = opts.seat === undefined ? state.seat : opts.seat;
+    var openLink = h("a", { class: "jaxon-chat-open", attrs: { title: "Open details in a new tab", href: "/sessions/" + encodeURIComponent(id), target: "_blank", rel: "noopener" } },
+      ["Open details", frag(${JSON.stringify(consoleIcon("external"))})]);
+    var minimize = h("button", { class: "secondary jaxon-chat-icon", attrs: { type: "button" } });
+    var close = h("button", { class: "secondary jaxon-chat-icon jaxon-chat-close", attrs: { type: "button", title: "Close", "aria-label": "Close chat" } },
+      frag(${JSON.stringify(consoleIcon("close"))}));
+    var el = h("section", { class: "jaxon-conversation jaxon-chat-window" + (isMobile() ? " drawer" : ""),
+      attrs: { role: "dialog", "aria-label": "Chat with " + agentName, "data-session-id": id } });
+    el.style.width = geom.w + "px";
+    el.style.height = geom.h + "px";
+    var rec = mountConversation(el, { id: id, agent: agentName, seat: seat, tools: [openLink, minimize, close],
+      transport: memberTransport, draft: state.draft, retry: state.retry, save: function (patch) { saveState(id, patch); } });
+    rec.minimize = minimize;
     minimize.addEventListener("click", function () { setMinimized(rec, !rec.minimized); });
     close.addEventListener("click", function () { closeWindow(id); });
     el.addEventListener("pointerdown", function () { touch(id); });
     el.addEventListener("focusin", function () { touch(id); });
-    el.addEventListener("wheel", containWheel, { passive: false });
-    enableDrag(rec, head);
+    enableDrag(rec, rec.head);
 
-    if (typeof state.draft === "string") input.value = state.draft;
     paintMinimized(rec, opts.restore && state.minimized === true);
     ensureRoot().appendChild(el);
-    sizeDraft(input);
+    sizeDraft(rec.input);
     if (!isMobile()) {
       moveWindow(el, Number.isFinite(state.x) ? state.x : document.documentElement.clientWidth - el.offsetWidth - 28 - (index % 4) * 26,
         Number.isFinite(state.y) ? state.y : 68 + (index % 4) * 24);
@@ -480,6 +573,61 @@ export const CHAT_JS = String.raw`
     return rec;
   }
 
+  function mountDock() {
+    var panel = document.getElementById("jaxon-panel"), launch = document.getElementById("jaxon-launch");
+    if (!panel || !launch) return;
+    var key = "jaxon.console.chat", state = {}, opener = launch, events;
+    try { state = JSON.parse(sessionStorage.getItem(key) || "null") || {}; } catch (e) {}
+    function save(patch) {
+      Object.assign(state, patch);
+      try { sessionStorage.setItem(key, JSON.stringify(state)); } catch (e) {}
+    }
+    function render() {
+      if (dockConversation) dockConversation.open = false;
+      if (events) events.abort();
+      events = new AbortController();
+      var fresh = h("button", { class: "secondary jaxon-chat-new", text: "New chat", attrs: { type: "button" } });
+      var hide = h("button", { class: "secondary jaxon-chat-icon", attrs: { type: "button", title: "Minimize chat", "aria-label": "Minimize chat" } }, frag(MINIMIZE));
+      dockConversation = mountConversation(panel, { id: state.id, agent: "JaXon", tools: [fresh, hide],
+        transport: jaxonTransport, draft: state.draft, retry: state.retry, signal: events.signal,
+        save: save, onSession: function (id) { save({ id: id }); } });
+      dockConversation.newChat = fresh;
+      hide.addEventListener("click", hideDock);
+      fresh.addEventListener("click", function () {
+        state = { open: true }; save({}); render(); dockConversation.input.focus({ preventScroll: true });
+      });
+    }
+    function openDock(trigger, id) {
+      if (id && id !== state.id) {
+        if (dockConversation.sending || dockConversation.interrupting) return;
+        state = { id: id, open: true }; render();
+      }
+      opener = trigger;
+      save({ open: true });
+      panel.hidden = false; launch.hidden = true;
+      launch.setAttribute("aria-expanded", "true");
+      sizeDraft(dockConversation.input);
+      (dockConversation.closed ? dockConversation.newChat : dockConversation.input).focus({ preventScroll: true });
+      refresh(dockConversation, false);
+    }
+    function hideDock() {
+      save({ open: false });
+      panel.hidden = true; launch.hidden = false;
+      launch.setAttribute("aria-expanded", "false");
+      (opener.isConnected ? opener : launch).focus({ preventScroll: true });
+    }
+    launch.addEventListener("click", function () { openDock(launch); });
+    panel.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") { event.preventDefault(); hideDock(); }
+    });
+    document.addEventListener("click", function (event) {
+      var trigger = event.target.closest && event.target.closest("[data-ask-jaxon]");
+      if (trigger) openDock(trigger, trigger.dataset.askJaxon);
+    });
+    render();
+    if (state.open || (location.pathname === "/sessions" && new URL(location.href).searchParams.get("view") === "jaxon")) openDock(launch);
+  }
+
   function closeAll() { openIds().forEach(closeWindow); }
 
   document.addEventListener("click", function (event) {
@@ -494,13 +642,22 @@ export const CHAT_JS = String.raw`
     });
   });
 
-  if (channel) channel.onmessage = function (event) {
-    var id = event.data && event.data.session_id;
-    if (id && wins[id]) refresh(wins[id], false);
-  };
+  function refreshSession(id) {
+    if (!id) return;
+    if (wins[id]) refresh(wins[id], false);
+    if (dockConversation && dockConversation.id === id) refresh(dockConversation, false);
+  }
+  if (channel) channel.onmessage = function (event) { refreshSession(event.data && event.data.session_id); };
+  document.addEventListener("console-operation", function (event) {
+    if (event.detail.operation === "session_reply") refreshSession(event.detail.sessionId);
+  });
 
-  window.setInterval(function () { for (var id in wins) poll(wins[id]); }, 1000);
-  document.addEventListener("visibilitychange", function () { if (!document.hidden) for (var id in wins) poll(wins[id]); });
+  function pollAll() {
+    for (var id in wins) poll(wins[id]);
+    if (dockConversation) poll(dockConversation);
+  }
+  window.setInterval(pollAll, 1000);
+  document.addEventListener("visibilitychange", pollAll);
   // Capture the live frame even if navigation beats the last resize or drag callback.
   window.addEventListener("pagehide", function () { openIds().forEach(function (id) { saveFrame(wins[id], true); }); });
 
@@ -527,5 +684,6 @@ export const CHAT_JS = String.raw`
 
   window.addEventListener("pageshow", function (event) { if (event.persisted) restoreWindows(); });
   restoreWindows();
+  mountDock();
 })();
 `;
