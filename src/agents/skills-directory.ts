@@ -30,11 +30,13 @@ export function skillsLocation(revisionDir: string) {
   if (existing && !existing.isSymbolicLink()) return work;
   if (existing) {
     const pointer = fs.readlinkSync(link);
-    if (pointer === target) return link;
-    if (!/^\.skill-work\/rev_\d+\/skills$/.test(pointer)) return work;
+    const relative = path.isAbsolute(pointer) ? path.relative(preset, pointer) : pointer;
+    if ((platform.samePath?.(relative, target) ?? pointer === target)) return link;
+    if (!/^\.skill-work\/rev_\d+\/skills$/.test(relative.split(path.sep).join("/"))) return work;
   }
   const tempLink = path.join(preset, ".skills-link-" + randomUUID());
-  fs.symlinkSync(target, tempLink, "dir");
+  if (platform.createDirectoryLink) platform.createDirectoryLink(work, tempLink);
+  else fs.symlinkSync(target, tempLink, "dir");
   try { fs.renameSync(tempLink, link); }
   finally { fs.rmSync(tempLink, { force: true }); }
   return link;

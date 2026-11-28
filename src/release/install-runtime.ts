@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { platform } from "../platform/index.ts";
+import { npmInvocation } from "../platform/commands.ts";
 
 interface Pin { name?: string; version: string; integrity: string; dev?: boolean; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }
 interface Lock { packages: Record<string, Pin> }
@@ -81,7 +82,7 @@ function npmValue(key: string, cwd: string, env: NodeJS.ProcessEnv) {
   const read = Object.entries(env).find(([name, value]) => name.toLowerCase() === `npm_config_${key}` && value?.trim())?.[1];
   if (read) return read;
   // config get is local-only already; passing --offline would mask the real setting.
-  const text = execFileSync(platform.npmCommand, ["--prefix", cwd, "--global=false", "--no-update-notifier", "config", "get", key], {
+  const text = execFileSync(...npmInvocation(["--prefix", cwd, "--global=false", "--no-update-notifier", "config", "get", key], env), {
     cwd, env, encoding: "utf8", timeout: 5_000, maxBuffer: 8192, stdio: ["ignore", "pipe", "pipe"],
   }).trim();
   if (/[\r\n]/.test(text)) throw new Error("invalid native npm configuration");

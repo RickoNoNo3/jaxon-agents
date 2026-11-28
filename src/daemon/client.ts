@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
+import { ipcHeader } from "../platform/ipc.ts";
 import * as path from "node:path";
 import { checkStateSchema, DATA_ROOT, PACKAGE, RELEASE, STATE } from "../root.ts";
 import { pathExists } from "../launcher.ts";
@@ -24,9 +25,9 @@ function spawnDaemon() {
   try {
     const child = platform.spawnDetached(process.execPath, [daemonEntry()], {
       stdio: ["ignore", log, log],
-      env: Object.fromEntries(["PATH", "LANG", "LC_ALL", "LC_MESSAGES", "HOME", "XDG_RUNTIME_DIR"]
+      env: { ...platform.runtimeEnv?.(), ...Object.fromEntries(["PATH", "LANG", "LC_ALL", "LC_MESSAGES", "HOME", "XDG_RUNTIME_DIR"]
         .filter((name) => process.env[name] !== undefined)
-        .map((name) => [name, process.env[name]])),
+        .map((name) => [name, process.env[name]])) },
     });
     child.on("error", () => {});
     child.unref();
@@ -41,12 +42,13 @@ function connect(header: DaemonHeader): Promise<net.Socket> {
     const socket = platform.connectIpc(daemonSocketPath());
     const onError = (error: Error) => reject(error);
     socket.once("error", onError);
-    socket.once("connect", () => {
-      socket.off("error", onError);
+    socket.once("connect", async () => {
       const handshake = RELEASE ? { ...header, relay_protocol: RELEASE.runtime.protocol, release: RELEASE.id,
         offer: { package: process.env.JAXON_OFFER_PACKAGE, node: process.env.JAXON_OFFER_NODE } }
         : header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
-      socket.write(JSON.stringify(handshake) + "\n");
+      try { socket.write(JSON.stringify(await ipcHeader(socket, STATE, handshake)) + "\n"); }
+      catch (error) { socket.destroy(); reject(error); return; }
+      socket.off("error", onError);
       resolve(socket);
     });
   });

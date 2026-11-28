@@ -3,6 +3,7 @@ import type { Stats } from "node:fs";
 import type { Server, Socket } from "node:net";
 import { linux } from "./linux.ts";
 import { darwin } from "./darwin.ts";
+import { windows } from "./windows.ts";
 
 // The bootstrap launcher imports this before runtime dependencies exist.
 export interface ProcessIdentity { pid: number; starttime: string }
@@ -20,7 +21,7 @@ export interface Platform {
   otherUserHomes(): Iterable<string>;
   instanceLock(root: string, name: string, timeoutMs: number, options: {
     discardConnections: boolean; referenced?: boolean;
-  }): Promise<Server>;
+  }, address?: string): Promise<Server>;
   ipcEndpoint(root: string, state: string, release: boolean): string;
   prepareIpc(endpoint: string, secureParent: boolean): void;
   createIpcServer(onConnection: (socket: Socket) => void): Server;
@@ -30,7 +31,7 @@ export interface Platform {
   assertPrivateDirectory(dir: string): void;
   readonly privateDirectoryMode: number;
   readonly privateFileMode: number;
-  isOwnedNonWritableFile(stat: Stats): boolean;
+  isOwnedNonWritableFile(stat: Stats, filename?: string): boolean;
   copyPermissions(dest: string, stat: Stats): void;
   makePrivateFile(file: string): void;
   makeExecutable(file: string): void;
@@ -45,9 +46,19 @@ export interface Platform {
   signalProcessGroup(pid: number, signal: NodeJS.Signals): void;
   readonly systemPath: string;
   readonly npmCommand: string;
+  npmInvocation?(executable: string, args: string[], env: NodeJS.ProcessEnv): [string, string[]];
+  runtimeEnv?(): Record<string, string>;
+  issueIpcToken?(state: string): string;
+  readIpcToken?(state: string): string;
+  verifyIpcToken?(token: string, actual: unknown): boolean;
+  removeCollectedDirectory?(dir: string): void;
+  samePath?(left: string, right: string): boolean;
+  createCredentialLink?(source: string, destination: string): void;
+  createDirectoryLink?(source: string, destination: string): void;
   readonly tarCommand: string;
   readonly tarListOptions: readonly string[];
   readonly tarExtractOptions: readonly string[];
+  archiveEntryKey?(entry: string): string;
   readonly ptyPackage: string;
   probePty(root: string): Promise<void>;
   prepareNativeRuntime?(root: string): void;
@@ -74,11 +85,9 @@ function unsupported(tag: NodeJS.Platform): Platform {
   });
 }
 
-// Windows remains an explicit placeholder until X2.
-const win32 = unsupported("win32");
 export const platform = process.platform === "linux" ? linux :
-  process.platform === "darwin" ? darwin : process.platform === "win32" ? win32 : unsupported(process.platform);
+  process.platform === "darwin" ? darwin : process.platform === "win32" ? windows : unsupported(process.platform);
 
 export function assertSupportedPlatform() {
-  if (platform !== linux && platform !== darwin) throw unsupportedError(platform.tag);
+  if (platform !== linux && platform !== darwin && platform !== windows) throw unsupportedError(platform.tag);
 }

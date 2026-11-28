@@ -112,14 +112,18 @@ export function collect(root: string, keep: Iterable<string>) {
       /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id.slice(unpublishedReleasePrefix.length));
     if (!unpublished && !safeId(id)) continue;
     const name = file(root, `releases/${id}`);
-    platform.unsealReadOnly(name);
-    fs.rmSync(name, { recursive: true, force: true });
+    removeCollectedDirectory(name);
   }
   for (const entry of directoryEntries(file(root, "staging"))) {
     const name = file(root, `staging/${entry}`);
-    platform.unsealReadOnly(name);
-    fs.rmSync(name, { recursive: true, force: true });
+    removeCollectedDirectory(name);
   }
+}
+
+function removeCollectedDirectory(dir: string) {
+  if (platform.removeCollectedDirectory) { platform.removeCollectedDirectory(dir); return; }
+  platform.unsealReadOnly(dir);
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 interface Boot { id: string; release: string; spawned_at: number; state: "spawned" | "healthy" | "stable" | "handed_off";

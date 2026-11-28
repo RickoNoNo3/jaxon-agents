@@ -42,7 +42,7 @@ export function fileCatalog(filename: string, name: string): Catalog {
     let data: unknown;
     try {
       const stat = fs.fstatSync(fd);
-      if (!platform.isOwnedNonWritableFile(stat) || stat.size > 8 * 1024 * 1024) invalid("catalog must be a private, owned regular file");
+      if (!platform.isOwnedNonWritableFile(stat, filename) || stat.size > 8 * 1024 * 1024) invalid("catalog must be a private, owned regular file");
       data = JSON.parse(fs.readFileSync(fd, "utf8"));
     } finally { fs.closeSync(fd); }
     return decodeCatalog(data, name, "file");

@@ -453,11 +453,11 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     const { connection } = harnessOf(cur.dir);
     const auth = path.join(targetDir, "auth.json");
     fs.rmSync(auth, { force: true });
-    if (connection) fs.symlinkSync(connectionAuthFile(connection), auth);
+    if (connection) (platform.createCredentialLink ?? fs.symlinkSync)(connectionAuthFile(connection), auth);
     else fs.writeFileSync(auth, "{}", { mode: platform.privateFileMode });
     const mcp = path.join(targetDir, "mcp-auth.json");
     fs.rmSync(mcp, { force: true });
-    fs.symlinkSync(path.join(mcpCredentialSource(name, cur.presetId), "mcp-auth.json"), mcp);
+    (platform.createCredentialLink ?? fs.symlinkSync)(path.join(mcpCredentialSource(name, cur.presetId), "mcp-auth.json"), mcp);
     return { presetId: cur.presetId, rev: cur.rev, connection };
   });
 }
