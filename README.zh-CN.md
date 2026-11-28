@@ -37,6 +37,10 @@
 
 因此，**JaXon** 拒绝预设箭头指向，拥抱灵活变化——看板只承载结论而绝不自动触发步骤；运行前用 `STATION.md` 立好职责与准则，运行中专注于**目标的理解、研判与调整，是谓智能**。
 
+![Web 控制台中的真实 Station 活动图：展示各角色节点的明暗活跃状态、会话单行主题（进行中与已完成）以及派单、汇报与互 cue 连线](docs/assets/station-activity.png)
+
+上图是 Web 控制台里真实运行的 **Station 活动图**：每个成员对应一个节点，按当前活跃度自然明暗区分；节点内列出各会话的一行主题（运行中以 `-ing` 呈现、结束后转为过去式）；成员之间的派单（dispatch）、汇报（report）与互提醒（`cue`）连线随时间自然衰减，观测窗口可在 `1m / 10m / 1h / 1d` 四档间自由切换。
+
 ### 2. 老板是老板，员工是员工：老板可以换，席位来自持续的担当
 
 在真实的团队里，老板可以换，员工要一如既往稳步前行。当一名成员接下明确的职责、带着一段延续的过往、在案头留存记录、持续回应同伴的期待时，他才真正拥有自己的**席位（Seat）**。
@@ -126,15 +130,25 @@ tool_timeout_sec = 1800
 ```
 </details>
 
-### 3. 绑定模型并运行你的第一个 Station
+### 3. 绑定模型连接，直接 Ask JaXon 装配协作站
 
-默认干净启动仅包含内置的 `JaXon` 预设，尚未预创建示例角色或示例 Station：
+默认干净启动仅包含内置的 `JaXon` 预设，无需手动预建角色或协作站：
 
-1. 在 Web 控制台 → **Connections（连接）** 中添加 **OAuth**、**API** 或 **Custom** 连接（支持任意 OpenAI / Anthropic / Google 兼容的 `baseUrl` + `modelId`），或参考 [`examples/agents/local-qwen/`](./examples/agents/local-qwen/) 直接使用本机 `127.0.0.1` 免凭据 Ollama/vLLM 端点。
-2. 在 **Agents（预设）** 中为 `JaXon` 绑定模型（或参考 [`examples/agents/`](./examples/agents/) 创建 `planner`、`coder`、`reviewer` 预设）。每次绑定都会执行真实的一次性 `Pi` 就绪检测，通过后变为 `ready`。
-3. 参照 [`dev-loop` 示例](./examples/stations/dev-loop/) 创建协作站（可在控制台网页端创建，也可通过 `ask_jaxon` 让 `JaXon` 帮你装配），随后在主控 CLI 中下达任务：
+1. 在 Web 控制台 → **Connections（连接）** 中添加你的模型连接——支持 **OAuth**、**API** 或 **Custom**（填入 `baseUrl` + `modelId` 即可接入任意 OpenAI / Anthropic / Google 兼容端点），也可参考 [`examples/agents/local-qwen/`](./examples/agents/local-qwen/) 直接使用本机 `127.0.0.1` 免凭据 Ollama/vLLM 模型。
+2. 在 **Agents（预设）** 中为内置管家 **`JaXon`** 绑定模型（绑定时会自动执行真实的一次性 `Pi` 就绪检测，通过后变为 `ready`）。
+3. 将你的编码 CLI 通过 MCP 连上后，**直接复制下方提示词模板发送给你的主控 CLI**（把 `<你的需求...>` 替换为实际任务）。主控会直接调用 `ask_jaxon`，由 **`JaXon`** 根据你的需求与可用连接自动创建角色预设、装配专属 Station 并启动团队协作：
 
-> **“在 `dev-loop` Station 中，为 `/path/to/app` 设计并实现滑动窗口限流器：先在 `master` 看板写清目标与验收条件，派 `planner` 起草 `PLAN.md`，定稿后派 `coder` 实现代码，最后交 `reviewer` 独立评审——根据看板结论决定下一步或打回修订。”**
+```text
+请作为主控（master），使用 jaxon-agents MCP 协作完成以下任务：
+
+【任务目标与工作区】
+<你的需求，例如：工作区位于 /path/to/your-project，请完成……（写明核心目标、技术约束与期望交付物）>
+
+【协作与执行要求】
+1. 找 JaXon 装配团队与协作站：先调用 `ask_jaxon`，把上述需求告诉内置管家 `JaXon`，让它结合当前已配置的模型连接，按需创建或复用合适的角色预设（分别配置好系统提示、工具集与契合的模型并通过就绪检测），并装配一座专属 Station（在 `STATION.md` 中写明各角色职责边界、交接与验收准则，不预设死板流程图）。
+2. 主控立项与派单：在 Station 的 `master` 看板（`board_write`）写清本次任务的最终目标、工作区路径、硬边界与当前计划；彻底放权给各专业角色（派单只传目标、边界与看板引用，不替下级手写实现细节），能并行的工作优先并行派出（`session_send` / `session_wait`）。
+3. 看板协同与动态演进：每轮通过角色看板（`board_read`）和会话输出（`session_read`）跟进实际进展，根据工作推进中浮现的新情况实时决定下一步（如派回修复、调整方案，或在需要增援时再次调用 `ask_jaxon` 动态调整 Station 成员名单），直至完成独立验收后向我汇报最终交付结果。
+```
 
 ---
 

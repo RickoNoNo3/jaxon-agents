@@ -28,8 +28,11 @@ pairing only - any model can fill any role. The frame itself carries no legend.
 
 Usage:
     python3 docs/assets/demo/render_demo.py [--out docs/assets/jaxon-demo.gif]
-                                            [--logo path/to/logo.png] [--fps 15]
+                                            [--logo path/to/logo.png]
                                             [--frame T]   # one PNG preview
+
+The defaults give a README-friendly file (< 1 MB, 800x450, same 34.9 s timeline): a 192-colour
+palette, lossy inter-frame deltas and an adaptive frame budget (see the flags below).
 
 Requires Pillow. Fonts: Noto Sans / Noto Sans Mono if present, else DejaVu.
 """
@@ -42,7 +45,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 # ------------------------------------------------------------------ canvas
 W, H = 800, 450          # output size (logical px)
 S = 2                    # supersampling factor
-COLORS = int(os.environ.get("JX_COLORS", "255"))   # index COLORS = transparent
+COLORS = int(os.environ.get("JX_COLORS", "192"))   # index COLORS = transparent
 
 # ------------------------------------------------------------------ palette
 # Aligned with assets/jaxon-logo.svg and the console palette:
@@ -1139,7 +1142,14 @@ def main():
     ap.add_argument("--out", default=os.path.join(here, "..", "jaxon-demo.gif"))
     ap.add_argument("--logo", default=None,
                     help="optional square PNG to use instead of the built-in redraw of assets/jaxon-logo.svg")
-    ap.add_argument("--fps", type=int, default=15)
+    ap.add_argument("--scale", type=float, default=1.0, help="output size factor (1 = 800x450)")
+    ap.add_argument("--grid-cs", type=int, default=4, help="render grid, centiseconds")
+    ap.add_argument("--min-cs", type=int, default=16, help="shortest time one kept frame is shown")
+    ap.add_argument("--max-cs", type=int, default=24, help="longest time before a forced refresh")
+    ap.add_argument("--change-px", type=int, default=2000, help="pixels that must change to keep a frame")
+    ap.add_argument("--refresh-cs", type=int, default=100,
+                    help="every so often a kept frame is exact, clearing lossy residue")
+    ap.add_argument("--lossy", type=int, default=16, help="delta tolerance per channel (0 = exact)")
     ap.add_argument("--frame", type=float, default=None, help="render a single PNG at time t (preview)")
     args = ap.parse_args()
 
@@ -1155,36 +1165,77 @@ def main():
         render_frame(args.frame, bg, logos).save(os.path.splitext(args.out)[0] + f"-{args.frame:.1f}.png")
         return
 
-    cs = max(2, round(100 / args.fps))  # GIF delays are in centiseconds
-    step = cs / 100
+    # Frame budget: render on a fine grid, then keep only the frames that earn their bytes.
+    # A frame is kept once at least `min_cs` has passed AND the picture moved noticeably
+    # (>= `change_px` pixels differ from what is on screen), or when `max_cs` has passed
+    # (that frame is an exact refresh). Lossy deltas (`--lossy`) skip sub-perceptual change; an exact frame every `--refresh-cs` clears
+    # any residue. Each kept frame is shown until the next kept one, so
+    # the timeline and total length are unchanged; quiet stretches simply hold longer.
+    grid = args.grid_cs
+    OW, OH = round(W * args.scale), round(H * args.scale)
+
+    def shot(t):
+        im = render_frame(t, bg, logos)
+        return im if (OW, OH) == (W, H) else im.resize((OW, OH), Image.LANCZOS)
+    step = grid / 100
     n = int(round(T_TOTAL / step))
-    frames = [render_frame(k * step, bg, logos) for k in range(n)]
 
     # one global palette -> no flicker between frames
-    samples = frames[:: max(1, n // 32)]
-    sheet = Image.new("RGB", (W, H * len(samples)))
+    samples = [shot(k * step) for k in range(0, n, max(1, n // 32))]
+    sheet = Image.new("RGB", (OW, OH * len(samples)))
     for k, im in enumerate(samples):
-        sheet.paste(im, (0, H * k))
+        sheet.paste(im, (0, OH * k))
     pal = build_palette(sheet)
-    q = [im.quantize(palette=pal, dither=Image.Dither.NONE) for im in frames]
-    # inter-frame delta: unchanged pixels -> transparent index (decodes identically)
-    tidx = COLORS
+    tidx = COLORS                              # transparent index = "same as before"
     pal_bytes = pal.getpalette()[: 3 * COLORS] + [0, 0, 0]
-    out, prev = [], None
-    for im in q:
+
+    def as_rgb(idx):
+        p = Image.frombytes("P", idx.size, idx.tobytes())
+        p.putpalette(pal_bytes)
+        return p.convert("RGB")
+
+    def keep_mask(cur, shown, tol):
+        """255 where `cur` still looks like `shown` (within `tol` per channel)."""
+        if tol <= 0:
+            return ImageChops.difference(cur, shown).point(lambda v: 255 if v == 0 else 0)
+        r, g, b = ImageChops.difference(as_rgb(cur), as_rgb(shown)).split()
+        diff = ImageChops.lighter(ImageChops.lighter(r, g), b)
+        return diff.point(lambda v, t=tol: 255 if v <= t else 0)
+
+    out, times = [], []
+    shown, last, last_exact = None, 0, 0
+    for k in range(n):
+        im = shot(k * step).quantize(palette=pal, dither=Image.Dither.NONE)
         cur = Image.frombytes("L", im.size, im.tobytes())
-        if prev is None:
-            idx = cur
+        if shown is None:
+            idx, shown = cur, cur
         else:
-            same = ImageChops.difference(cur, prev).point(lambda v: 255 if v == 0 else 0)
+            gap = (k - last) * grid
+            if gap < args.min_cs:
+                continue
+            exact = (k - last_exact) * grid >= args.refresh_cs
+            keep = keep_mask(cur, shown, 0 if exact else args.lossy)
+            moved = OW * OH - keep.histogram()[255]
+            if moved < args.change_px and gap < args.max_cs:
+                continue
+            if gap >= args.max_cs and not exact and moved < args.change_px:
+                exact, keep = True, keep_mask(cur, shown, 0)   # quiet stretch: exact refresh
+            if exact:
+                last_exact = k
             idx = cur.copy()
-            idx.paste(tidx, mask=same)
-        prev = cur
+            idx.paste(tidx, mask=keep)
+            shown = shown.copy()
+            shown.paste(cur, mask=ImageChops.invert(keep))
+        last = k
         p = Image.frombytes("P", im.size, idx.tobytes())
         p.putpalette(pal_bytes)
         out.append(p)
-    out[0].save(os.path.abspath(args.out), save_all=True, append_images=out[1:], duration=cs * 10, loop=0,
+        times.append(k * grid)
+    times.append(round(T_TOTAL * 100))
+    durations = [(times[i + 1] - times[i]) * 10 for i in range(len(out))]
+    out[0].save(os.path.abspath(args.out), save_all=True, append_images=out[1:], duration=durations, loop=0, palette=bytes(pal_bytes),
                 optimize=False, disposal=1, transparency=tidx)
+    n = len(out)
     print(f"wrote {os.path.abspath(args.out)}: {n} frames, {os.path.getsize(args.out) / 1e6:.2f} MB")
 
 

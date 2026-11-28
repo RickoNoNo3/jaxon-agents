@@ -37,6 +37,10 @@ Consider what happens when a **`reviewer`** raises an objection or a task uncove
 
 **JaXon** refuses predetermined pipeline topologies and hardwired arrows. Boards carry conclusions without ever auto-triggering steps; you set role boundaries and acceptance criteria up front (`STATION.md`), and the runtime stays focused on **understanding the goal, judging new developments, and adjusting course—which is what real intelligence is for**.
 
+![Live Station activity graph in the Web Console showing member nodes shaded by activity, one-line session topics, and time-decaying dispatch, report, and cue links](docs/assets/station-activity.png)
+
+Above is a **Station Activity Graph** running live in the Web Console: each member appears as a node whose brightness reflects current activity, listing one-line topics for its sessions (`-ing` while running, past tense once finished). Dispatch, report, and peer `cue` links between members fade over time, with the observation window switchable across `1m / 10m / 1h / 1d`.
+
 ### 2. The Lead Is the Lead; The Crew Is the Crew: Seats Are Earned by Continuity
 
 In a real team, the lead can change while the crew keeps moving steadily forward. A member truly holds a **seat** at the station when they take on a clear responsibility, carry an unbroken working history, keep a record on their desk, and respond to teammates' expectations over time.
@@ -126,15 +130,25 @@ tool_timeout_sec = 1800
 ```
 </details>
 
-### 3. Bind Models & Run Your First Station
+### 3. Bind a Model & Ask JaXon to Assemble Your Station
 
-A clean startup includes only the built-in `JaXon` preset—no example roles or stations are pre-created until you add them:
+A clean startup includes only the built-in `JaXon` preset—you do not need to manually pre-build roles or stations before starting work:
 
-1. In the Web Console → **Connections**, add an **OAuth**, **API**, or **Custom** connection *(any OpenAI-, Anthropic-, or Google-compatible `baseUrl` + `modelId`)*—or point an agent directly at a zero-auth local `127.0.0.1` Ollama/vLLM endpoint ([`examples/agents/local-qwen/`](./examples/agents/local-qwen/)).
-2. In **Agents**, bind a model to `JaXon` (or create `planner`, `coder`, and `reviewer` presets from [`examples/agents/`](./examples/agents/)). Each preset runs a real one-shot `Pi` readiness probe before becoming `ready`.
-3. Create the [`dev-loop`](./examples/stations/dev-loop/) station (in the console UI or by asking `JaXon` via `ask_jaxon`), then prompt your main coding CLI:
+1. In the Web Console → **Connections**, add your model connection(s)—**OAuth**, **API**, or **Custom** *(any OpenAI-, Anthropic-, or Google-compatible `baseUrl` + `modelId`)*, or use a zero-auth local `127.0.0.1` Ollama/vLLM endpoint ([`examples/agents/local-qwen/`](./examples/agents/local-qwen/)).
+2. In **Agents**, bind a model to the built-in **`JaXon`** preset (which runs a real one-shot `Pi` readiness probe before becoming `ready`).
+3. Once your coding CLI is connected via MCP, **copy the prompt template below into your coding CLI** and replace `<Your requirement...>` with your task. Your CLI will call `ask_jaxon` directly, and **`JaXon`** will automatically scaffold the required role presets and assemble a tailored **Station** around your requirement:
 
-> *"In the `dev-loop` station, design and implement a sliding-window rate limiter for `/path/to/app`: post the goal and acceptance criteria on the `master` board, have `planner` draft `PLAN.md`, send `coder` to implement the finalized plan, and have `reviewer` audit the diff—deciding the next step from their boards."*
+```text
+Act as the lead agent (master) and use the jaxon-agents MCP server to complete the following task:
+
+[Task Goal & Workspace]
+<Your requirement, e.g., In workspace /path/to/your-project, build / refactor / investigate ... (state the goal, constraints, and expected deliverables)>
+
+[Collaboration & Execution Guidelines]
+1. Ask JaXon to assemble the roles and Station: Call `ask_jaxon` first with the requirement above so the built-in `JaXon` quartermaster can inspect available model connections, create or reuse fitting role presets (configuring each role's instructions, tools, and best-fit model and running readiness checks), and assemble a dedicated Station (defining clear role boundaries and acceptance criteria in `STATION.md` without hardcoding a rigid workflow graph).
+2. Set the master board and delegate: Write the task goal, workspace path, hard boundaries, and current plan onto the Station's `master` board (`board_write`). Delegate with full autonomy—pass goals, boundaries, and board references rather than micromanaging implementation details, and dispatch independent tracks in parallel (`session_send` / `session_wait`).
+3. Coordinate via boards and adapt live: Track progress through member boards (`board_read`) and session outputs (`session_read`), decide every next move from the new findings that emerge during execution (routing back for fixes, revising plans, or calling `ask_jaxon` mid-run to adjust the Station roster when extra hands are needed), and report back once acceptance criteria are verified.
+```
 
 ---
 
