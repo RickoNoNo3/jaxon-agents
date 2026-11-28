@@ -96,6 +96,21 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const sourceResultFile = path.join(inboxDir, "source-result.json");
   const metaFile = path.join(sessionDir, "meta.json");
   let latestCtx: any = null;
+  const cueSteerFile = path.join(inboxDir, 'cue-steer.json');
+  const runningTools = new Set<string>();
+  let stoppedForCue: string | null = null;
+  let waitingForInput = false;
+  const stopForCue = (ctx: ExtensionContext) => {
+    if (!turnId || waitingForInput || runningTools.size || stoppedForCue === turnId || !fs.existsSync(cueSteerFile)) return false;
+    try {
+      if (ctx.isIdle()) return false;
+      const request = JSON.parse(fs.readFileSync(cueSteerFile, 'utf8'));
+      if (request.instance_id !== instanceId || request.turn_id !== turnId) return false;
+      ctx.abort();
+      stoppedForCue = turnId;
+      return true;
+    } catch { return false; }
+  };
   let answeredRequest: string | null = null;
 
   const recordSource = (): any | null => {
@@ -267,6 +282,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
   });
   if (process.env.MCP_INSTANCE_ID) {
     // Idle in-place switches arrive as inbox requests; the daemon only asks at turn boundaries.
+    const cueTimer = setInterval(() => { if (latestCtx) stopForCue(latestCtx); }, 100);
+    cueTimer.unref();
     const timer = setInterval(() => {
       const ctx = latestCtx;
       if (!ctx || ctx.isIdle?.() === false || !fs.existsSync(sourceRequestFile)) return;
@@ -274,15 +291,27 @@ export default function mcpBridge(pi: ExtensionAPI) {
     }, 1_000);
     timer.unref?.();
   }
-  pi.on("ui_prompt_start", async (e: any, ctx: any) => emit("ui_prompt_start", { kind: e.kind, title: e.title ?? null }, ctx));
-  pi.on("ui_prompt_end", async (_e: any, ctx: any) => emit("ui_prompt_end", {}, ctx));
+  pi.on("ui_prompt_start", async (e: any, ctx: any) => {
+    waitingForInput = true;
+    emit("ui_prompt_start", { kind: e.kind, title: e.title ?? null }, ctx);
+  });
+  pi.on("ui_prompt_end", async (_e: any, ctx: any) => {
+    waitingForInput = false;
+    emit("ui_prompt_end", {}, ctx);
+  });
+  pi.on('before_provider_request', (_event, ctx) => { stopForCue(ctx); });
+  pi.on('tool_call', (_event, ctx) => {
+    if ((turnId !== null && stoppedForCue === turnId) || stopForCue(ctx)) return { block: true };
+  });
   pi.on("agent_settled", async (e: any, ctx: any) => {
     latestCtx = ctx;
     if (activityPreview) try { fs.rmSync(activityPreview, { force: true }); } catch {}
     clearCheckpointPreview();
+    runningTools.clear();
     emit("settled", { aborted: Boolean(e.aborted) }, ctx);
   });
   pi.on("tool_execution_start", (e, ctx) => {
+    runningTools.add(e.toolCallId);
     clearCheckpointPreview();
     const args = e.args;
     const command = typeof args?.command === 'string' ? args.command.trim().split(/\s+/, 1)[0] : undefined;
@@ -298,6 +327,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
     const exit = e.toolName === 'bash' ? e.result?.structuredContent?.exit_code ?? e.result?.details?.exitCode : undefined;
     emit("tool_execution_end", { tool: e.toolName, tool_call_id: e.toolCallId,
       is_error: Boolean(e.isError || e.result?.isError || (typeof exit === 'number' && exit !== 0)) }, ctx);
+    runningTools.delete(e.toolCallId);
+    // The provider hook also checks before a next request, after Pi records tool results.
+    setImmediate(() => stopForCue(ctx));
   });
   pi.on("message_update", (e, ctx) => {
     // Lifecycle events remain text-free. The optional activity projection has its own bounded preview.

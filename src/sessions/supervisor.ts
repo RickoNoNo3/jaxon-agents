@@ -7,7 +7,6 @@ import { waitForChange, type WaitOptions } from "../ops/wait.ts";
 import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitMode, type Wake } from "./checkpoint.ts";
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
 import type { StationRef } from "../stations/station-store.ts";
-import { stationMemberLanguage } from "../stations/member-instructions.ts";
 import * as store from "../agents/directory-store.ts";
 import { JAXON, STATE } from "../agents/directory-store.ts";
 import { ConnectionManager } from "../connections/manager.ts";
@@ -203,6 +202,7 @@ class ManagedSession {
   drainScheduled = false;
   sourceSwitchScheduled = false;
   cueWaking = false;
+  cueSteer?: AbortController;
   lastStop: string | null = null;
   lastScreen?: string;
   watcher?: fs.FSWatcher;
@@ -254,7 +254,7 @@ export class SessionSupervisor {
   private readonly checkpointEpoch = randomUUID();
   onCueChange?: (ref: StationRef) => void;
   onCueBlocked?: (ref: StationRef, sessionId: string, cueIds: string[], code: string) => void;
-  onCueWoken?: (ref: StationRef, sessionId: string, cueIds: string[], turnId: string) => void;
+  onCueWoken?: (ref: StationRef, sessionId: string, cueIds: string[], turnId: string, steeredTurnId?: string) => void;
   admitCueWake?: (ref: StationRef, agent: string, sessionId: string) => () => void;
   cueWakePaused?: () => boolean;
   private cueSchedulerStarted = false;
@@ -567,6 +567,7 @@ export class SessionSupervisor {
     const s = this.get(p.session_id);
     if (s.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const content = this.buildContent(p.prompt, p.attachments, s.meta.workspace);
+    if (p.delivery === "steer") s.cueSteer?.abort();
     return s.run(async () => {
       await this.refresh(s);
       if (s.meta.status === "closed") fail("SESSION_CLOSED");
@@ -620,6 +621,7 @@ export class SessionSupervisor {
   /** No turn_id: a session is single-threaded, so the live turn is the interrupt target (§16.9.4). */
   interruptSession(p: any, accepted?: () => void) {
     const s = this.get(p.session_id);
+    s.cueSteer?.abort();
     return s.run(async () => {
       await this.refresh(s);
       const turnId = s.meta.active_turn_id;
@@ -635,6 +637,7 @@ export class SessionSupervisor {
 
   closeSession(sessionId: string, onClosed?: () => void) {
     const s = this.get(sessionId);
+    s.cueSteer?.abort();
     return s.run(async () => {
       if (s.meta.status !== "closed") {
         this.cancelQueued(s);
@@ -1107,14 +1110,17 @@ export class SessionSupervisor {
     if (meta.status === "failed") return { wake: "not_runnable" };
     if (!this.cueConfigEnabled()) return {};
     if (!cues.some(cue => (cue.hop ?? 0) < CUE_HOP_LIMIT)) return { wake: "hop_limit" };
-    if (BUSY.includes(meta.status) || meta.queue?.length || meta.cue_wake_paused) return { wake: "scheduled" };
+    if (meta.status === "waiting_input") return { wake: "blocked" };
+    if (meta.status === "starting" && (!meta.active_turn_id || meta.last_turn_outcome)) return { wake: "scheduled" };
+    if (pollBusy(meta.status) && meta.turn_origin === "cue" && !meta.last_turn_outcome) return { wake: "cooldown" };
+    if ((!pollBusy(meta.status) && meta.queue?.length) || meta.cue_wake_paused) return { wake: "scheduled" };
     if (!this.cueSchedulerStarted || this.admission.closed || this.cueWakePaused?.())
       return { wake: "scheduled", at: now + 1000 };
     if (meta.cue_deferred_until > now) return { wake: "deferred_cap", at: meta.cue_deferred_until };
     const cooled = (meta.cue_wake_finished_at ?? 0) + CUE_WAKE_COOLDOWN;
     if (cooled > now) return { wake: "cooldown", at: cooled };
     const quota = this.cueQuota(meta, now);
-    if (quota > now) return { wake: "rate_limited" };
+    if (quota > now) return { wake: "rate_limited", at: quota };
     if (meta.cue_retry_at > now) return { wake: "blocked", at: meta.cue_retry_at, error_code: meta.cue_wake_error };
     return { wake: "scheduled", at: now };
   }
@@ -1122,8 +1128,9 @@ export class SessionSupervisor {
   pendingCueSummary(meta: any): PendingCues {
     const cues: Cue[] = meta.pending_cues ?? [];
     const { wake, error_code } = this.cueEligibility(meta);
+    const projected = cues.length && wake === "scheduled" && this.sessions.get(meta.session_id)?.cueWaking ? "cooldown" : wake;
     return { count: cues.length, senders: [...new Set(cues.map(cue => cue.from.agent))],
-      ...(wake ? { wake } : {}), ...(error_code ? { error_code } : {}) };
+      ...(projected ? { wake: projected } : {}), ...(error_code ? { error_code } : {}) };
   }
 
   pendingCues(sessionId: string) {
@@ -1147,14 +1154,16 @@ export class SessionSupervisor {
   }
 
   /** Queue priority, cooldown and hourly limits are rechecked under the recipient's lock. */
-  triggerCueWake(sessionId: string, allowImmediate: boolean): { reserved: boolean; result: Promise<CueDelivery> } {
+  triggerCueWake(sessionId: string, allowImmediate: boolean, cyclic = false, hop = 0): { reserved: boolean; result: Promise<CueDelivery> } {
     const s = this.get(sessionId);
     const pending = (): CueDelivery => {
       const { wake, error_code } = this.cueEligibility(s.meta);
       return { delivery: "pending", ...(wake ? { wake } : {}), ...(error_code ? { error_code } : {}) };
     };
+    if (hop >= CUE_HOP_LIMIT) return { reserved: false, result: Promise.resolve({ delivery: "pending", wake: "hop_limit" }) };
     const due = this.cueEligibility(s.meta).at;
-    if (s.cueWaking || due === undefined || due > Date.now()) {
+    if (s.cueWaking) return { reserved: false, result: Promise.resolve({ delivery: "pending", wake: "cooldown" }) };
+    if (due === undefined || due > Date.now()) {
       this.scheduleCueWake(s);
       return { reserved: false, result: Promise.resolve(pending()) };
     }
@@ -1164,7 +1173,13 @@ export class SessionSupervisor {
       this.scheduleCueWake(s);
       return { reserved: false, result: Promise.resolve(pending()) };
     }
-    const result = this.wakeCue(s).then(turn_id => turn_id ? { delivery: "woken" as const, turn_id } : pending());
+    if (cyclic) {
+      // A synchronous cue tool in the target cannot finish while waiting on its own caller.
+      s.set({ cue_retry_at: Date.now() + CUE_BLOCK_RETRY, cue_wake_error: null });
+      this.scheduleCueWake(s);
+      return { reserved: false, result: Promise.resolve({ delivery: "pending", wake: "blocked" }) };
+    }
+    const result = this.wakeCue(s).then(delivery => delivery ?? pending());
     return { reserved: true, result };
   }
 
@@ -1202,8 +1217,35 @@ export class SessionSupervisor {
     s.set({ cue_launch_pending: null, cue_wake_starts: (s.meta.cue_wake_starts ?? []).filter((start: number) => start !== at) });
   }
 
-  private async wakeCue(s: ManagedSession): Promise<string | undefined> {
+  private async stopAtCueBoundary(s: ManagedSession, turnId: string, signal: AbortSignal) {
+    if (s.meta.status === "stopping") {
+      await this.waitFor(s, () => signal.aborted || s.meta.status !== "stopping", STEER_TIMEOUT_MS);
+      return !signal.aborted && s.meta.status === "idle";
+    }
+    if (!s.host || s.meta.status !== "running") return false;
+    const file = path.join(s.dir, "inbox", "cue-steer.json");
+    const previous = s.meta.abort_reason;
+    s.set({ abort_reason: "steer" });
+    try {
+      writeJson(file, { instance_id: s.meta.instance_id, turn_id: turnId });
+      while (!signal.aborted && this.cueConfigEnabled() && !this.admission.closed && !this.cueWakePaused?.() &&
+          s.meta.active_turn_id === turnId && s.meta.status === "running") {
+        await sleep(100);
+        this.pump(s);
+        if (s.host?.closed) await this.refresh(s);
+      }
+      this.syncDisk(s);
+      return !signal.aborted && s.meta.active_turn_id === turnId && s.meta.status === "idle";
+    } finally {
+      fs.rmSync(file, { force: true });
+      if (s.meta.active_turn_id === turnId && !s.meta.last_turn_outcome && s.meta.abort_reason === "steer") s.set({ abort_reason: previous });
+    }
+  }
+
+  private async wakeCue(s: ManagedSession): Promise<CueDelivery | undefined> {
     s.cueWaking = true;
+    const controller = new AbortController();
+    if (pollBusy(s.meta.status)) s.cueSteer = controller;
     try {
       return await s.run(async () => {
         const ref: StationRef = s.meta.station;
@@ -1213,22 +1255,37 @@ export class SessionSupervisor {
         let release: (() => void) | undefined;
         let reservedAt: number | undefined;
         let turnId: string | undefined;
+        let steeredTurnId: string | undefined;
         let submitted = false;
+        const delivery = (turn_id: string): CueDelivery => steeredTurnId
+          ? { delivery: "steered", turn_id, steered_turn_id: steeredTurnId } : { delivery: "woken", turn_id };
         try {
           await this.refresh(s);
           const now = Date.now();
           const { at } = this.cueEligibility(s.meta, now);
-          if (!["idle", "dormant"].includes(s.meta.status) || s.meta.queue?.length || at === undefined || at > now) return;
+          if (controller.signal.aborted || at === undefined || at > now) return;
+          const busy = pollBusy(s.meta.status);
+          const interrupted = busy ? s.meta.active_turn_id : undefined;
+          if (busy && !interrupted || !busy && (!['idle', 'dormant'].includes(s.meta.status) || s.meta.queue?.length)) return;
           if (s.meta.error_code === "DELIVERY_UNKNOWN") fail("DELIVERY_UNKNOWN");
-          if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
+          if (!busy && s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
           this.gateSnapshot(s, "session_send", params);
           release = this.admitCueWake?.(ref, s.meta.agent, params.session_id);
-          // Reserve the hourly slot before an asynchronous dormant launch.
-          reservedAt = now;
-          s.set({ cue_launch_pending: now, cue_wake_starts: [...(s.meta.cue_wake_starts ?? []).filter((at: number) => at > now - CUE_WAKE_HOUR), now] });
+          // Recheck shared quota after any asynchronous source transition, then reserve before yielding.
+          const slot = Date.now();
+          if (this.cueQuota(s.meta, slot) > slot) return;
+          reservedAt = slot;
+          s.set({ cue_launch_pending: slot, cue_wake_starts: [...(s.meta.cue_wake_starts ?? []).filter((at: number) => at > slot - CUE_WAKE_HOUR), slot] });
+          if (interrupted) {
+            s.cueSteer = controller;
+            if (!await this.stopAtCueBoundary(s, interrupted, controller.signal)) return;
+            steeredTurnId = interrupted;
+            if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
+            if (controller.signal.aborted) return;
+          }
           if (!s.host) await this.launch(s);
           await this.confirmSourceBeforeTurn(s, "session_send", params);
-          if (!this.cueConfigEnabled() || this.cueWakePaused?.()) {
+          if (!this.cueConfigEnabled() || this.cueWakePaused?.() || s.cueSteer?.signal.aborted) {
             if (s.meta.status === "starting") s.set({ status: "idle" });
             return;
           }
@@ -1238,18 +1295,18 @@ export class SessionSupervisor {
             if (s.meta.status === "starting") s.set({ status: "idle" });
             return;
           }
-          // The whole wake message follows one language, the same one as the injected instructions.
-          const content = cueWakeContent(cues, stationMemberLanguage());
+          const content = cueWakeContent(cues);
           const hop = Math.max(...cues.filter(cue => (cue.hop ?? 0) < CUE_HOP_LIMIT).map(cue => cue.hop ?? 0), 0);
           turnId = `turn_${++s.meta.turn_seq}`;
           writeJson(s.file(path.join("inbox", `${turnId}.json`)), { turn_id: turnId, content, origin: "cue" });
-          writeJson(s.turnState(turnId), { state: "staged", updated_at: Date.now(), origin: "cue", hop, cues, dropped: s.meta.dropped_cues ?? 0 });
+          writeJson(s.turnState(turnId), { state: "staged", updated_at: Date.now(), origin: "cue", hop, cues,
+            ...(steeredTurnId ? { steered_turn_id: steeredTurnId } : {}), dropped: s.meta.dropped_cues ?? 0 });
           // The rolling hour counts actual turn starts, not time spent booting Pi.
           s.meta.cue_wake_starts[s.meta.cue_wake_starts.length - 1] = Date.now();
           submitted = true;
           await this.submit(s, turnId);
           if (s.meta.turn_outcomes?.[turnId]?.outcome === "not_delivered" || s.meta.error_code === "DELIVERY_UNKNOWN") return;
-          return s.meta.delivery?.stage === "sent_to_terminal" ? undefined : turnId;
+          return s.meta.delivery?.stage === "sent_to_terminal" ? undefined : delivery(turnId);
         } catch (error) {
           const code = (error as { code?: string })?.code ?? "START_FAILED";
           if (submitted && turnId) {
@@ -1261,7 +1318,7 @@ export class SessionSupervisor {
               s.set({ status: "failed", error_code: code, last_turn_outcome: "not_delivered" });
             } else if (state?.state === "persisted" || (s.meta.turn_outcomes?.[turnId] && s.meta.turn_outcomes[turnId].outcome !== "not_delivered")) {
               this.recordCueWake(s, turnId, state);
-              return turnId;
+              return delivery(turnId);
             } else if (!s.meta.turn_outcomes?.[turnId]) this.markUnknown(s, turnId, code);
           } else if (s.meta.status === "starting" && s.ready && s.host) s.set({ status: "idle" });
           const changed = s.meta.cue_wake_error !== code;
@@ -1277,6 +1334,7 @@ export class SessionSupervisor {
         }
       });
     } finally {
+      s.cueSteer = undefined;
       s.cueWaking = false;
       this.scheduleCueWake(s);
     }
@@ -1384,7 +1442,7 @@ export class SessionSupervisor {
   private recordCueWake(s: ManagedSession, turnId: string, state: any) {
     if (state?.origin !== "cue" || s.meta.error_code === "DELIVERY_UNKNOWN" ||
         s.meta.turn_outcomes?.[turnId]?.outcome === "not_delivered") return;
-    this.onCueWoken?.(s.meta.station, s.meta.session_id, (state.cues ?? []).map((cue: Cue) => cue.cue_id), turnId);
+    this.onCueWoken?.(s.meta.station, s.meta.session_id, (state.cues ?? []).map((cue: Cue) => cue.cue_id), turnId, state.steered_turn_id);
   }
 
   /**

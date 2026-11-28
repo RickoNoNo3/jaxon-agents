@@ -62,6 +62,33 @@ export class OperationsCore {
   private idempotency = new IdempotencyStore((id) => this.supervisor.sessions.get(id)?.meta.status ?? "unknown");
   private memberBoardVersions = new Map<string, number>();
   private checkpointFeeds = new Map<string, CheckpointFeed>();
+  private cueWaits = new Map<string, Map<string, number>>();
+
+  private cueWaitCycle(from: string, target: string) {
+    const seen = new Set<string>();
+    const todo = [target];
+    while (todo.length) {
+      const id = todo.pop()!;
+      if (id === from) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const next of this.cueWaits.get(id)?.keys() ?? []) todo.push(next);
+    }
+    return false;
+  }
+
+  private trackCueWait(from: string, target: string, result: Promise<CueDelivery>) {
+    let targets = this.cueWaits.get(from);
+    if (!targets) this.cueWaits.set(from, targets = new Map());
+    targets.set(target, (targets.get(target) ?? 0) + 1);
+    const edges = targets;
+    return result.finally(() => {
+      const count = edges.get(target)! - 1;
+      if (count) edges.set(target, count);
+      else edges.delete(target);
+      if (!edges.size) this.cueWaits.delete(from);
+    });
+  }
 
   constructor() {
     this.connections.onConnectionChanged = (id) => this.readiness.onConnectionChanged(id);
@@ -70,8 +97,8 @@ export class OperationsCore {
     this.supervisor.onCueChange = ref => this.stationChanged(ref.station_id);
     this.supervisor.onCueBlocked = (ref, session_id, cue_ids, error_code) =>
       this.cues.event(ref, { session_id, cue_ids, wake: "blocked", error_code, at: Date.now() });
-    this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id) =>
-      this.cues.event(ref, { session_id, cue_ids, woken_turn_id, at: Date.now() });
+    this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id, steered_turn_id) =>
+      this.cues.event(ref, { session_id, cue_ids, woken_turn_id, ...(steered_turn_id ? { steered_turn_id } : {}), at: Date.now() });
     this.supervisor.cueWakePaused = () => ["waiting_quiet", "handing_off", "maintenance"].includes(this.serviceInfo?.()?.runtime?.update?.state);
     this.supervisor.admitCueWake = (ref, agent, sessionId) => {
       this.activity.validateAdmittedStart(ref, agent);
@@ -408,13 +435,15 @@ export class OperationsCore {
 
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
-    const recipientIds = [...new Set(plans.flatMap((plan) => plan.sessions))];
+    const recipients = new Set(plans.flatMap(plan => plan.sessions));
+    const recipientIds = metadata.map(m => m.session_id).filter(id => recipients.has(id));
     for (const session_id of recipientIds) this.supervisor.enqueueCue(session_id, cue);
     const deliveries = new Map<string, Promise<CueDelivery>>();
     let reserved = 0;
     for (const session_id of recipientIds) {
-      const delivery = this.supervisor.triggerCueWake(session_id, reserved < 4);
-      deliveries.set(session_id, delivery.result);
+      const sender = member.session_id;
+      const delivery = this.supervisor.triggerCueWake(session_id, reserved < 4, this.cueWaitCycle(sender, session_id), base.hop);
+      deliveries.set(session_id, delivery.reserved ? this.trackCueWait(sender, session_id, delivery.result) : delivery.result);
       const { wake, error_code } = this.supervisor.pendingCueSummary(this.supervisor.sessions.get(session_id)!.meta);
       for (const plan of plans) {
         if (!plan.sessions.includes(session_id)) continue;
