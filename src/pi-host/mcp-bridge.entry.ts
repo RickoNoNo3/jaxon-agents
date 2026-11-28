@@ -82,6 +82,98 @@ export default function mcpBridge(pi: ExtensionAPI) {
     try { writeState(activityPreview, { active_turn_id:turnId, turn_id:turnId, text:full.slice(-600).join(""), chars:raw.length }); } catch {}
   };
 
+  const sessionDir = path.dirname(eventFile);
+  const desired = (source: any) => ({ provider: source.provider, model: source.model, thinking: source.thinking ?? "", connection: source.connection ?? null });
+
+  // ---- source layer: model and connection (PLAN §16.14) ----
+  // meta.json holds the authoritative record; this extension makes the live session match it and
+  // answers daemon requests for an in-place switch through inbox/source-request.json.
+  const sourceRequestFile = path.join(inboxDir, "source-request.json");
+  const sourceResultFile = path.join(inboxDir, "source-result.json");
+  const metaFile = path.join(sessionDir, "meta.json");
+  let latestCtx: any = null;
+  let answeredRequest: string | null = null;
+
+  const recordSource = (): any | null => {
+    try {
+      const source = JSON.parse(fs.readFileSync(metaFile, "utf8"))?.source;
+      return source && typeof source.provider === "string" && typeof source.model === "string" ? source : null;
+    } catch { return null; }
+  };
+  const liveModel = (ctx: any) => ctx?.model ? { provider: ctx.model.provider, model: ctx.model.id } : null;
+  const runsOn = (ctx: any, source: any) => {
+    const live = liveModel(ctx);
+    return Boolean(live && live.provider === source.provider && live.model === source.model);
+  };
+  const emitSource = (type: string, data: Record<string, unknown>, ctx?: any) => {
+    try {
+      const rec = { seq: ++seq, ts: Date.now(), instance_id: instanceId, turn_id: null, type, leaf_id: ctx?.sessionManager?.getLeafId?.() ?? null, ...data };
+      fs.appendFileSync(eventFile, JSON.stringify(rec) + "\n");
+    } catch {}
+  };
+
+  let sourceQueue: Promise<unknown> = Promise.resolve();
+  const serialized = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = sourceQueue.then(fn, fn);
+    sourceQueue = next.catch(() => {});
+    return next;
+  };
+
+  const applySource = async (ctx: any, source: any) => {
+    const from = liveModel(ctx);
+    const find = () => ctx?.modelRegistry?.find?.(source.provider, source.model);
+    let target = find();
+    if (!target) {
+      // A source change may rewrite models.json; reload before declaring the model missing.
+      try { await ctx?.modelRegistry?.refresh?.(); } catch {}
+      target = find();
+    }
+    if (!target) return { ok: false as const, error_code: "model_unavailable", from };
+    if (!runsOn(ctx, source)) {
+      let switched = false;
+      try { switched = await pi.setModel(target); } catch { switched = false; }
+      if (!switched) return { ok: false as const, error_code: "model_unavailable", from };
+    }
+    if (source.thinking) { try { pi.setThinkingLevel(source.thinking as any); } catch {} }
+    if (!runsOn(ctx, source)) return { ok: false as const, error_code: "model_unavailable", from };
+    const entries: any[] = ctx?.sessionManager?.getEntries?.() ?? [];
+    const change = [...entries].reverse().find((entry: any) => entry?.type === "model_change");
+    return { ok: true as const, model_change_id: change?.id ?? null, from, to: liveModel(ctx) };
+  };
+
+  const answerSourceRequest = async (ctx: any) => {
+    let request: any;
+    try { request = JSON.parse(fs.readFileSync(sourceRequestFile, "utf8")); } catch { return; }
+    if (!request?.request_id || !request.source || request.request_id === answeredRequest) return;
+    answeredRequest = request.request_id;
+    const source = request.source;
+    const route = request.path ?? null;
+    emitSource("source_switch_requested", { from: liveModel(ctx), to: desired(source), path: route }, ctx);
+    const result = await applySource(ctx, source);
+    writeState(sourceResultFile, { request_id: request.request_id, path: route, ok: result.ok,
+      ...(result.ok ? { model_change_id: result.model_change_id, applied: result.to } : { error_code: result.error_code }) });
+    emitSource(result.ok ? "source_switched" : "source_switch_rejected", { from: result.from,
+      to: result.ok ? result.to : desired(source), path: route, result: result.ok ? "switched" : "rejected",
+      model_change_id: result.ok ? result.model_change_id : null, ...(result.ok ? {} : { error_code: result.error_code }) }, ctx);
+  };
+
+  /** Compares the live model with the record; a divergence is aligned before the next turn. */
+  const reconcileSource = async (ctx: any) => {
+    const source = recordSource();
+    if (!source || runsOn(ctx, source)) return;
+    const from = liveModel(ctx);
+    const result = await applySource(ctx, source);
+    emitSource(result.ok ? "source_reconciled" : "source_switch_rejected", { from,
+      to: result.ok ? result.to : desired(source), result: result.ok ? "reconciled" : "rejected",
+      model_change_id: result.ok ? result.model_change_id : null, ...(result.ok ? {} : { error_code: result.error_code }) }, ctx);
+  };
+
+  const syncSource = async (ctx: any) => {
+    latestCtx = ctx ?? latestCtx;
+    await answerSourceRequest(ctx);
+    await reconcileSource(ctx);
+  };
+
   pi.registerCommand("jaxon-submit", {
     description: "Internal: submit a prompt envelope from the session inbox",
     handler: async (args: string, ctx: any) => {
@@ -100,6 +192,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       if (prev?.state === "dispatched" && prev.instance_id === instanceId) return emit("duplicate_in_flight", { turn_id: id }, ctx);
       if (prev && prev.state !== "staged") return emit("delivery_unknown", { turn_id: id, previous: prev }, ctx);
 
+      await serialized(() => syncSource(ctx));
       writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
       lastStreamActivity = 0;
@@ -116,10 +209,25 @@ export default function mcpBridge(pi: ExtensionAPI) {
     },
   });
 
-  pi.on("session_start", async (_e: any, ctx: any) => emit("ready", { pid: process.pid }, ctx));
+  pi.on("session_start", async (_e: any, ctx: any) => {
+    latestCtx = ctx;
+    emit("ready", { pid: process.pid }, ctx);
+    // A restored session may come back on the last model_change; align it with the record first.
+    await serialized(() => syncSource(ctx)).catch(() => {});
+  });
+  if (process.env.MCP_INSTANCE_ID) {
+    // Idle in-place switches arrive as inbox requests; the daemon only asks at turn boundaries.
+    const timer = setInterval(() => {
+      const ctx = latestCtx;
+      if (!ctx || ctx.isIdle?.() === false || !fs.existsSync(sourceRequestFile)) return;
+      void serialized(() => answerSourceRequest(ctx)).catch(() => {});
+    }, 1_000);
+    timer.unref?.();
+  }
   pi.on("ui_prompt_start", async (e: any, ctx: any) => emit("ui_prompt_start", { kind: e.kind, title: e.title ?? null }, ctx));
   pi.on("ui_prompt_end", async (_e: any, ctx: any) => emit("ui_prompt_end", {}, ctx));
   pi.on("agent_settled", async (e: any, ctx: any) => {
+    latestCtx = ctx;
     if (activityPreview) try { fs.rmSync(activityPreview, { force: true }); } catch {}
     emit("settled", { aborted: Boolean(e.aborted) }, ctx);
   });

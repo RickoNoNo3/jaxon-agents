@@ -83,9 +83,12 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
     instructions: Type.Optional(Type.String()), tools: Type.Optional(Type.Array(Type.String())), thinking: Type.Optional(Type.String()),
     model: Type.Optional(Type.String()), connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), patch: Type.Optional(Patch), session_switch,
   }));
-  tool("agent_update", "Publish a revision, change description/connection, or roll back from_revision.", Type.Object({
+  tool("agent_update", "Publish a revision, change description/connection, or roll back from_revision. apply_to_sessions pushes the revision's source to live sessions; source_revision applies an existing revision's source.", Type.Object({
     name: Type.String(), patch: Type.Optional(Patch), description: Type.Optional(Type.String()),
     connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), from_revision: Type.Optional(Type.String()), expected_rev: Type.Optional(Type.String()), session_switch,
+    apply_to_sessions: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("none"), Type.Array(Type.String())],
+      { description: "Which live sessions of this preset take the new source. Defaults to all when the revision's source fields change, otherwise none." })),
+    source_revision: Type.Optional(Type.String({ description: "Apply an existing revision's source to the selected sessions without publishing a revision." })),
   }));
   tool("agent_delete", "Delete a non-JaXon preset.", Type.Object({ name: Type.String(), expected_rev: Type.Optional(Type.String()) }));
   tool("agent_test", "Run or await a real Pi readiness test.", Type.Object({ name: Type.String(), wait_ms: Type.Optional(Type.Number()) }));

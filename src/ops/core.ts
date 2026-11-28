@@ -4,6 +4,7 @@ import { sessionSwitchKey } from "../agents/session-switch.ts";
 import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
+import { sameSourceFields, sourceOfRevision, type SessionSource } from "../sessions/source.ts";
 import type { UsageBounds } from "../sessions/dashboard-usage.ts";
 import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
@@ -358,6 +359,32 @@ export class OperationsCore {
     return { cue_ids: [cueId], delivered_to, skipped, ...(hint ? { hint } : {}) };
   }
 
+  /** Selects the sessions of one preset and hands them to the supervisor (§16.14.3). */
+  private validateApplySelection(name: string, selection: string[]) {
+    const known = new Set([...this.supervisor.sessions.values()].filter((s) => s.meta.agent === name).map((s) => s.meta.session_id));
+    const not_of_preset = selection.filter((id) => !known.has(id));
+    if (not_of_preset.length)
+      fail("INVALID_ARGUMENT", "Every session_id in apply_to_sessions must belong to this preset", { not_of_preset });
+  }
+
+  private async applySourceToSessions(name: string, target: SessionSource, selection: "all" | "none" | string[]) {
+    const sessions = [...this.supervisor.sessions.values()].filter((s) => s.meta.agent === name);
+    let selected: typeof sessions;
+    if (selection === "all") selected = sessions.filter((s) => s.meta.status !== "closed");
+    else if (selection === "none") selected = [];
+    else {
+      const byId = new Map(sessions.map((s) => [s.meta.session_id, s]));
+      selected = [...new Set(selection)].map((id) => byId.get(id)!);
+    }
+    selected.sort((a, b) => (a.meta.created_at ?? 0) - (b.meta.created_at ?? 0) || a.meta.session_id.localeCompare(b.meta.session_id, "en"));
+    const outcomes = selected.length ? await this.supervisor.applySources(selected.map((s) => s.meta.session_id), target) : [];
+    const summary = { switched: 0, recorded: 0, pending: 0, rejected: 0, unchanged: 0 };
+    for (const outcome of outcomes) summary[outcome.state]++;
+    return { target: { preset_revision: target.preset_revision, provider: target.provider, model: target.model,
+      thinking: target.thinking, connection: target.connection },
+      results: outcomes.slice(0, 100), summary, ...(outcomes.length > 100 ? { truncated: true } : {}) };
+  }
+
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void): Promise<any> {
     switch (name) {
       case "session_start": {
@@ -474,7 +501,8 @@ export class OperationsCore {
           throw error;
         }
       }) };
-      case "agent_get": return { ...store.getPresetRedacted(p.name), readiness: this.readiness.status(p.name) };
+      case "agent_get": return { ...store.getPresetRedacted(p.name), readiness: this.readiness.status(p.name),
+        sessions: this.supervisor.sourceOverview(p.name) };
       case "agent_create": {
         const settings: any = {
           ...(p.provider ? { defaultProvider: p.provider } : {}), ...(p.model ? { defaultModel: p.model } : {}),
@@ -496,9 +524,26 @@ export class OperationsCore {
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
       case "agent_update": {
+        const applyTo = p.apply_to_sessions as "all" | "none" | string[] | undefined;
+        // Applying an existing revision's source does not publish anything (16.14.3).
+        if (p.source_revision !== undefined) {
+          if (p.patch !== undefined || p.description !== undefined || p.connection !== undefined ||
+              p.from_revision !== undefined || p.session_switch !== undefined)
+            fail("INVALID_ARGUMENT", "source_revision cannot be combined with patch, description, connection, from_revision or session_switch",
+              { field: "source_revision" });
+          const target = sourceOfRevision(p.name, p.source_revision);
+          const info = store.getPresetRedacted(p.name, false);
+          const switchResult = await this.applySourceToSessions(p.name, target, applyTo ?? "all");
+          return { name: p.name, description: info.description, preset_id: info.preset_id, revision: info.revision,
+            connection: info.connection, ...store.sessionSwitchFields(p.name), readiness: this.readiness.status(p.name).readiness,
+            switch: switchResult };
+        }
+        // Whole-call validation happens before publishing, so a bad selection changes nothing.
+        if (Array.isArray(applyTo)) this.validateApplySelection(p.name, applyTo);
         const files: store.Patch = { ...(p.patch ?? {}) };
         if (!Object.keys(files).length && p.description === undefined && p.connection === undefined && p.from_revision === undefined && p.session_switch === undefined)
           fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, from_revision, or session_switch");
+        const before = sourceOfRevision(p.name);
         if (p.connection !== undefined) files["harness.json"] = json({ connection: p.connection });
         const bound = p.connection !== undefined ? p.connection : store.harnessOf(store.current(p.name).dir).connection;
         if (bound && (p.connection !== undefined || files["settings.json"] || p.patch?.["harness.json"])) {
@@ -515,7 +560,11 @@ export class OperationsCore {
           }
         }
         const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch);
-        return { ...result, readiness: this.readiness.status(p.name).readiness };
+        const after = sourceOfRevision(p.name, result.revision);
+        const selection = applyTo ?? (sameSourceFields(before, after) ? "none" : "all");
+        const switchResult = selection === "none" ? undefined
+          : await this.applySourceToSessions(p.name, after, selection);
+        return { ...result, readiness: this.readiness.status(p.name).readiness, ...(switchResult ? { switch: switchResult } : {}) };
       }
       case "agent_delete": return store.deletePreset(p.name, p.expected_rev);
       case "agent_test": return this.readiness.test(p.name, p.wait_ms);

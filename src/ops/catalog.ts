@@ -66,9 +66,13 @@ const defs: OperationDef[] = [
     source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), instructions: z.string().optional(),
     tools, thinking: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, session_switch, client_request_id: requestId,
   } },
-  { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision.", write: true, schema: {
+  { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision. apply_to_sessions pushes the revision's source (provider, model, thinking, connection) to the preset's live sessions; source_revision applies an existing revision's source without publishing.", write: true, schema: {
     name: z.string(), patch, description: z.string().optional(), connection: z.string().nullable().optional(), session_switch,
     from_revision: z.string().optional(), expected_rev: z.string().optional(), client_request_id: requestId,
+    apply_to_sessions: z.union([z.literal("all"), z.literal("none"), z.array(z.string())]).optional()
+      .describe("Which live sessions of this preset take the new source: all, none, or explicit session_ids. Defaults to all when the revision's source fields change, otherwise none."),
+    source_revision: z.string().optional()
+      .describe("Apply an existing revision's source to the selected sessions without publishing a revision. Cannot be combined with patch, description, connection, from_revision or session_switch."),
   } },
   { name: "agent_delete", description: "Delete a non-JaXon preset. Existing session snapshots keep working.", write: true, schema: {
     name: z.string(), expected_rev: z.string().optional(), client_request_id: requestId,
