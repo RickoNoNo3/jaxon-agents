@@ -14,8 +14,7 @@ try {
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 19)) throw new Error("Node.js 22.19.0 or newer is required.");
   assertSupportedPlatform();
-  // The source manifest remains Linux-only while the Darwin build is experimental.
-  run(platform.npmCommand, ["ci", "--include=dev", ...(platform.tag === "darwin" ? ["--force"] : [])]);
+  run(platform.npmCommand, ["ci", "--include=dev"]);
   platform.prepareNativeRuntime?.(root);
   run(platform.npmCommand, ["run", "build"]);
   run(process.execPath, ["dist/index.js", "console"]);

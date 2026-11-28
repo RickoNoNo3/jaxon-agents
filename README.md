@@ -72,7 +72,7 @@ To make that real, **JaXon** opens the full **Model — Prompt — Tools — Ski
 
 <h2 id="quick-start">⚡ Quick Start</h2>
 
-> **Requirements:** Linux (or Windows WSL2) and **Node.js `>= 22.19.0`**.
+> **Requirements:** Linux (including Windows WSL2) or macOS (Apple Silicon/arm64 or Intel/x64), on an OS release from **2022 or later**; 2021 and older system releases are unsupported. **Node.js `>= 22.19.0`** is required. macOS also needs **Xcode Command Line Tools** (`xcode-select --install`) for its process-identity helper. Native Windows is not supported yet; use WSL2.
 
 ### 1. Build & Start the Background Daemon
 
@@ -83,6 +83,8 @@ cd jaxon-agents
 ```
 
 `./init.sh` checks Node.js, installs dependencies (`npm ci --include=dev`), atomically builds `dist/`, starts the singleton background daemon (seeding the unconfigured built-in `JaXon` preset), and **prints the local Web Console URL** to your terminal (starting from `http://127.0.0.1:7391` and choosing the first available loopback port; it prints the URL without auto-opening a browser).
+
+On macOS, either `./init.sh` or `node scripts/init.mjs` performs the same ordinary `npm ci`, build, and daemon startup—no platform override is needed. Application data lives under `~/Library/Application Support/jaxon-agents`, and short IPC sockets under `~/Library/Caches/jaxon-agents/r`.
 
 Open that printed URL in your browser to inspect the console. *(On a remote Linux host, forward the printed port via `ssh -L 7391:127.0.0.1:7391 user@example-host`.)*
 
@@ -178,8 +180,12 @@ Act as the lead agent (master) and use the jaxon-agents MCP server to complete t
 | **Stations & Boards** | 9 | `station_search` · `station_get` · `station_create` · `station_duplicate` *(clone config, map roles & optional boards)* · `station_update` · `station_delete` · `board_read` · `board_write` · `board_clear` |
 
 ```bash
-node dist/index.js console   # Ensure the background daemon is running and print the Web Console URL
-node dist/index.js status    # Print daemon health, build fingerprint, and session counts as JSON
-npm run typecheck            # Typecheck src/ without touching dist/ or restarting the daemon
-npm run build                # Atomically build src/ -> dist/ (daemon hot-upgrades when quiet)
+node dist/index.js --help          # List commands and leave with exit code 0
+node dist/index.js console --help  # Explain --json, --open and --no-open
+node dist/index.js console         # Ensure the daemon is running and print the Web Console URL
+node dist/index.js status          # Print daemon health, build fingerprint, and session counts as JSON
+npm run typecheck                  # Typecheck src/ without touching dist/ or restarting the daemon
+npm run build                      # Atomically build src/ -> dist/ (daemon hot-upgrades when quiet)
 ```
+
+Not sure what to run next? Start with `node dist/index.js --help` (or `jaxon-agents --help` for a global npm installation).

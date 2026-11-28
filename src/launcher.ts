@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { Upgrade } from "./upgrade/graph.ts";
 import type { NativeBuild } from "./release/install-runtime.ts";
 import { assertSupportedPlatform, platform } from "./platform/index.ts";
+import { CLI_HELP, CONSOLE_HELP, isHelp } from "./cli-help.ts";
 
 export interface RuntimeMeta { pi: string; pty: string; protocol: number; state_schema: number; resumes_pi: string }
 export interface NodeStat { dev: string; ino: string; mtime: string; size: string }
@@ -428,10 +429,13 @@ export function isEntry(moduleUrl: string) {
 async function launch() {
   const context = codeContext(import.meta.url);
   if (context.mode !== "installed") { await import("./index.ts"); return; }
+  const args = process.argv.slice(2);
+  // Help is local and must not bootstrap a release, acquire a lease, or start a daemon.
+  if (isHelp(args)) { process.stdout.write(CLI_HELP); return; }
+  if (args[0] === "console" && isHelp(args.slice(1))) { process.stdout.write(CONSOLE_HELP); return; }
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 19))
     throw new Error("Node.js 22.19.0 or newer is required");
-  const args = process.argv.slice(2);
   if (args[0] === "upgrade") {
     if (args.includes("--restore-state")) throw new Error("STATE_RESTORE_UNAVAILABLE");
     if (args.includes("--allow-runtime-change")) throw new Error("RUNTIME_MAINTENANCE_UNAVAILABLE");

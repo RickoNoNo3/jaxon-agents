@@ -38,7 +38,9 @@ jobs:
           if-no-files-found: error
 
   platform-fixtures:
-    if: github.ref == 'refs/heads/feature/xplat-x1'
+    # Darwin is supported: keep its two architectures as a blocking mainline gate.
+    # This feature branch runs the same gate before merging; Windows remains report-only below.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/ux-and-darwin' || github.ref == 'refs/heads/feature/xplat-x1'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
