@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import * as net from "node:net";
+import type * as net from "node:net";
+import { platform } from "../platform/index.ts";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { checkStateSchema, DATA_ROOT, PACKAGE, RELEASE, STATE } from "../root.ts";
@@ -39,7 +40,7 @@ function spawnDaemon() {
 
 function connect(header: DaemonHeader): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection(daemonSocketPath());
+    const socket = platform.connectIpc(daemonSocketPath());
     const onError = (error: Error) => reject(error);
     socket.once("error", onError);
     socket.once("connect", () => {

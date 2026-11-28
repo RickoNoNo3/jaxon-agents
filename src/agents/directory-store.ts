@@ -2,9 +2,9 @@ import { copySkill, overlaySkills, skillEntries, skillsLocation, workingSkills }
 import { changeServer, serverChange } from "./mcp-server-config.ts";
 import { defaultSessionSwitch, isSessionSwitch, sessionSwitchKey, sessionSwitchValues, type SessionSwitch } from "./session-switch.ts";
 import * as fs from "node:fs";
-import * as net from "node:net";
+import { platform } from "../platform/index.ts";
 import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
@@ -18,7 +18,6 @@ const SESSIONS = path.join(STATE, "sessions");
 export type Patch = Record<string, string | null>;
 export interface RevisionInfo { presetId: string; rev: string; dir: string }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const read = (p: string) => fs.readFileSync(p, "utf8").trim();
 const readJson = (p: string, fallback: any = null) => {
   try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return fallback; }
@@ -36,17 +35,11 @@ const writeAtomic = (file: string, data: string, mode?: number) => {
 
 /** Kernel-held mutex: no stale lock files and no PID to trust. */
 export async function acquireLock(name: string, timeoutMs = 10_000): Promise<() => void> {
-  const addr = "\0jaxon-agents:" + createHash("sha256").update(`${DATA_ROOT}:${name}`).digest("hex");
-  for (const end = Date.now() + timeoutMs; ;) {
-    const server = net.createServer();
-    try {
-      await new Promise<void>((ok, err) => server.once("error", err).listen(addr, ok));
-      server.unref();
-      return () => server.close();
-    } catch (e: any) {
-      if (e.code !== "EADDRINUSE" || Date.now() >= end) fail("LOCK_BUSY", name);
-      await sleep(50);
-    }
+  try {
+    const server = await platform.instanceLock(DATA_ROOT, name, timeoutMs, { discardConnections: false });
+    return () => server.close();
+  } catch {
+    return fail("LOCK_BUSY", name);
   }
 }
 

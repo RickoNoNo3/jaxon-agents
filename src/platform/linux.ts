@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import * as net from "node:net";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -43,6 +45,55 @@ export const linux: Platform = {
       if (Number(uid) === process.getuid?.() || !home?.startsWith(systemRoot) || home === systemRoot) continue;
       yield home;
     }
+  },
+  async instanceLock(root, name, timeoutMs, { discardConnections, referenced = false }) {
+    const address = "\0jaxon-agents:" + createHash("sha256").update(`${root}:${name}`).digest("hex");
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const server = discardConnections ? net.createServer(connection => connection.destroy()) : net.createServer();
+      try {
+        await new Promise<void>((resolve, reject) => server.once("error", reject).listen(address, resolve));
+        if (!referenced) server.unref();
+        return server;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EADDRINUSE" || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    }
+  },
+  ipcEndpoint(dataRoot, state, release) {
+    const localSock = path.join(state, "daemon.sock");
+    if (Buffer.byteLength(localSock) <= 100) return localSock;
+    const id = createHash("sha256").update(dataRoot).digest("hex").slice(0, 16);
+    const runtimeDir = process.env.XDG_RUNTIME_DIR;
+    if (!release) return runtimeDir ? path.join(runtimeDir, "jaxon-agents", `${id}.sock`) : localSock;
+    if (runtimeDir && path.isAbsolute(runtimeDir)) {
+      const socket = path.join(runtimeDir, "jaxon-agents", `${id}.sock`);
+      const root = fs.lstatSync(runtimeDir, { throwIfNoEntry: false });
+      const parent = fs.lstatSync(path.dirname(socket), { throwIfNoEntry: false });
+      const isPrivate = (stat: fs.Stats | undefined) => stat?.isDirectory() && stat.uid === process.getuid?.() && !(stat.mode & 0o077);
+      if (Buffer.byteLength(socket) <= 100 && isPrivate(root) && (!parent || isPrivate(parent))) return socket;
+    }
+    throw new Error("DATA_ROOT_INVALID: socket path too long; use a shorter JAXON_HOME or a private XDG_RUNTIME_DIR");
+  },
+  prepareIpc(endpoint, secureParent) {
+    if (secureParent) {
+      linux.createPrivateDirectory(path.dirname(endpoint));
+      fs.chmodSync(path.dirname(endpoint), 0o700);
+    }
+    fs.rmSync(endpoint, { force: true });
+  },
+  createIpcServer: onConnection => net.createServer(onConnection),
+  connectIpc: endpoint => net.createConnection(endpoint),
+  listenIpc(server, socketPath) {
+    return new Promise((resolve, reject) => {
+      const onError = (error: Error) => reject(error);
+      server.once("error", onError);
+      server.listen(socketPath, () => {
+        server.off("error", onError);
+        resolve();
+      });
+    });
   },
   createPrivateDirectory(dir) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
-import * as net from "node:net";
+import type * as net from "node:net";
+import { platform } from "../platform/index.ts";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -30,17 +31,6 @@ interface ConnectionHeader extends MemberCredentials {
   identity?: string;
   relay_protocol?: number;
   offer?: { node?: string };
-}
-
-function listen(server: net.Server, socketPath: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onError = (error: Error) => reject(error);
-    server.once("error", onError);
-    server.listen(socketPath, () => {
-      server.off("error", onError);
-      resolve();
-    });
-  });
 }
 
 function readHeader(socket: net.Socket): Promise<ConnectionHeader> {
@@ -302,7 +292,7 @@ export async function main() {
       }
     };
 
-    socketServer = net.createServer((socket) => {
+    socketServer = platform.createIpcServer((socket) => {
       connections.add(socket);
       socket.once("close", () => connections.delete(socket));
       socket.on("error", () => {});
@@ -324,12 +314,8 @@ export async function main() {
       }).catch(() => socket.destroy());
     });
 
-    if (!handoff || path.dirname(socketPath) !== STATE) {
-      fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-      fs.chmodSync(path.dirname(socketPath), 0o700);
-    }
-    fs.rmSync(socketPath, { force: true });
-    if (!RELEASE || handoff) await listen(socketServer, socketPath);
+    platform.prepareIpc(socketPath, !handoff || path.dirname(socketPath) !== STATE);
+    if (!RELEASE || handoff) await platform.listenIpc(socketServer, socketPath);
 
     const port = await listenConsole(web);
     if (handoff) {
@@ -362,7 +348,7 @@ export async function main() {
       runtime: updater?.status() ?? { mode, version },
     });
     web.ops = ops!;
-    if (RELEASE && !handoff) await listen(socketServer, socketPath);
+    if (RELEASE && !handoff) await platform.listenIpc(socketServer, socketPath);
     ops!.connections.callbackLanding.listen();
 
     writeDaemonInfo({

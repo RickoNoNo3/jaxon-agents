@@ -2,7 +2,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -135,19 +134,12 @@ function validateDataRoot(dir: string, packageName: string, create: boolean) {
 }
 
 export async function acquireRootLock(root: string, name: string, timeoutMs: number) {
-  const address = "\0jaxon-agents:" + hash(`${root}:${name}`);
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const server = net.createServer((connection) => connection.destroy());
-    try {
-      await new Promise<void>((resolve, reject) => server.once("error", reject).listen(address, resolve));
-      server.unref();
-      return () => new Promise<void>((resolve) => server.close(() => resolve()));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EADDRINUSE") throw error;
-      if (Date.now() >= deadline) throw Object.assign(new Error(`LOCK_BUSY: ${name}`), { code: "LOCK_BUSY" });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+  try {
+    const server = await platform.instanceLock(root, name, timeoutMs, { discardConnections: true });
+    return () => new Promise<void>(resolve => server.close(() => resolve()));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EADDRINUSE") throw error;
+    throw Object.assign(new Error(`LOCK_BUSY: ${name}`), { code: "LOCK_BUSY" });
   }
 }
 

@@ -1,4 +1,5 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
+import type { Server, Socket } from "node:net";
 import { linux } from "./linux.ts";
 
 // The bootstrap launcher imports this before runtime dependencies exist.
@@ -14,6 +15,14 @@ export interface Platform {
   processArgs(pid: number): string[];
   dataRoot(): string;
   otherUserHomes(): Iterable<string>;
+  instanceLock(root: string, name: string, timeoutMs: number, options: {
+    discardConnections: boolean; referenced?: boolean;
+  }): Promise<Server>;
+  ipcEndpoint(root: string, state: string, release: boolean): string;
+  prepareIpc(endpoint: string, secureParent: boolean): void;
+  createIpcServer(onConnection: (socket: Socket) => void): Server;
+  connectIpc(endpoint: string): Socket;
+  listenIpc(server: Server, endpoint: string): Promise<void>;
   createPrivateDirectory(dir: string): void;
   assertPrivateDirectory(dir: string): void;
   spawnDetached(command: string, args: string[], options: Omit<SpawnOptions, "detached">): ChildProcess;

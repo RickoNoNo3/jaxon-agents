@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
-import * as net from "node:net";
+import { platform } from "../platform/index.ts";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
@@ -68,7 +68,7 @@ export async function checkReleaseRuntime(node: Pending["node"], nonce?: string)
 export async function checkCandidate(socketPath: string, expected: Pending) {
   await checkReleaseRuntime(expected.node, expected.handoff_id);
   await new Promise<void>((resolve, reject) => {
-    const socket = net.createConnection(socketPath);
+    const socket = platform.connectIpc(socketPath);
     const timer = setTimeout(() => socket.destroy(new Error("handoff probe timed out")), 3_000);
     let answer = "";
     socket.on("error", reject);
