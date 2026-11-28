@@ -7,11 +7,16 @@
   </p>
 </div>
 
-## Abstract
+## Abstract: What You Can Do with JaXon
 
-Single-agent coding sessions degrade quickly when one context window has to plan, edit dozens of files, and review its own work—yet most multi-agent frameworks overcorrect by forcing you to wire up static workflow graphs (DAGs) or rigid DSLs before a single line of code is inspected.
+One AI session trying to plan, edit dozens of files, and review its own work quickly loses focus—**JaXon Agents** turns that into a team you can watch live and steer at any moment, so you stop babysitting one overloaded conversation.
+You state a goal in the **Claude Code**, **Codex**, or **OpenCode** terminal you already use, and it leads dedicated roles—a planner, one or more coders working in parallel (even bringing in a temporary coding helper mid-run and letting them step out when done), and an independent reviewer—each using its own best-fit model and writing conclusions onto shared boards.
+You watch the team move forward live in a local browser console while your lead judges new findings as they emerge and decides every next step on the spot—without forcing you to pre-draw any workflow chart before a single line of code is inspected.
 
-**JaXon Agents** takes a fundamentally different approach: it turns the coding CLI you already use (**Claude Code**, **Codex**, or **OpenCode**) into the lead of a persistent agent crew backed by a local singleton daemon—hosting isolated `Pi` sessions (automatically stripping bulky `thinking` noise on `session_read`), serving a live `127.0.0.1` Web Console, and providing a built-in **`JaXon`** quartermaster (`ask_jaxon`) that scaffolds roles and stations from plain language. By design, a JaXon **Station** provides no executable graph and never compiles natural language into a hidden scheduler. Instead, roles establish clear boundaries up front (`STATION.md`), synchronize conclusions on auto-injected **Markdown Boards**, and operate with full-stack independence across **Model — Prompt — Tools — Skills — Memory** (freely mixing subscription OAuth, built-in APIs, OpenAI/Anthropic/Google-compatible custom endpoints, and zero-auth local models)—so your lead agent can judge new findings as they emerge and decide every next move live.
+- **Keep the coding tool you already use**: Command the team from **Claude Code**, **Codex**, or **OpenCode**; a local background service keeps every team member's workspace and working history alive even if you close or switch your terminal.
+- **Assemble or adjust your team in plain language**: Tell the built-in quartermaster what you want to build, and it scaffolds or updates the needed roles and team rules for you.
+- **Coordinate on shared boards, not pre-wired flowcharts**: Roles establish clear boundaries up front and post conclusions on shared boards (writing a board note never auto-triggers a rigid next step, while teammates can explicitly nudge an idle colleague to read new notes)—so your lead decides every move live.
+- **Give each role its own model, instructions, and tools**: Freely mix subscription accounts, cloud APIs, custom gateways, and zero-auth local models in the same team, with independent instructions, tool permissions, skills, and memory per role.
 
 <p align="center">
   <img src="docs/assets/jaxon-demo.gif" width="100%" alt="Illustrative demo: role-driven collaboration through the JaXon station hub — planner, coders (with a temporary helper joining mid-run and stepping out when done), and reviewer coordinate on boards while the lead agent decides each next step live." />
@@ -20,59 +25,21 @@ Single-agent coding sessions degrade quickly when one context window has to plan
   <sub><em><strong>Illustrative Demo</strong> (abstract animation, not a screen recording): Role-driven teamwork across the <strong>JaXon</strong> X-hub—<code>planner</code>, <code>coder</code>, a temporary coding helper joining mid-run and leaving cleanly when done, and <code>reviewer</code> hand off work on boards while your lead agent decides every move live. Shows one run's trajectory after the fact, not a user-definable workflow graph.</em></sub>
 </p>
 
-### Key Concepts in 30 Seconds
+### Already Using `pi-subagents`?
 
-- **Lead Agent / Master Agent (`master`)**: The coding CLI you already use (**Claude Code**, **Codex**, or **OpenCode**). *Lead Agent* and *Master Agent* refer to the same role: it posts goals on the `master` board, dispatches work to members, and decides every next step.
-- **Daemon & `Pi` Sessions**: A singleton local background service (`127.0.0.1` Web Console) that runs each sub-agent inside an isolated **`Pi`** coding-agent session (`session.jsonl`), keeping member workspaces and history alive even if your CLI terminal restarts.
-- **MCP (Model Context Protocol)**: The open protocol that connects your coding CLI to the JaXon daemon (and connects sub-agents to external tool servers).
-- **Station & Equal Member Sessions**: A **Station** pairs plain-language team rules (`STATION.md`) with a role roster (`station.json`). Each role can run one or more equal persistent sessions (`session_start` to open a fresh session, `session_send` to continue, or `session_duplicate` to fork context—all sharing the role's board), and live sessions can switch model/connection sources in place when their preset is updated (`agent_update`).
-- **Board vs. `cue`**: Each role (plus `master`) maintains a Markdown **Board** injected into `system` every turn—writing to a board passively records conclusions and never auto-triggers workflow steps. A **`cue`** is an explicit peer reminder a member sends after updating its board, waking an idle colleague to read and align on the new notes.
-- **`JaXon` (`ask_jaxon`)**: The built-in quartermaster preset that creates and updates role presets and Stations from plain-language requests.
-
----
-
-## Core Principles: Why JaXon Is Built This Way
-
-### 1. There Is No Eden in Real Work: New Knowledge Has the Right to Redraw Boundaries
-
-Real work never unfolds in a frictionless Eden: plans rarely survive contact with reality, work itself generates new knowledge, and **that new knowledge has every right to redefine the original boundaries of the job**. Pre-drawn workflow graphs—even cyclic ones—fail in practice because they lock down pipeline topologies and arrows before work begins. Chasing that kind of rigid SOP and KPI pipeline only produces a brittle pseudo-fluency that derails at the first real exception.
-
-Consider what happens when a **`reviewer`** raises an objection or a task uncovers an unexpected constraint. Only after reading what the work actually brought to light can the lead agent judge which next move holds:
-
-1. **A straightforward implementation slip** → send the session back to **`coder`** to patch the code in place.
-2. **A flawed design in `PLAN.md`** → bouncing back to `coder` would loop forever; route back to **`planner`** to revise the spec first.
-3. **A sudden parallel module or heavy lift** → update the station roster to bring in a **temporary `coder` helper** mid-run, then remove the helper cleanly once active turns finish.
-4. **An explainable convention or a newly exposed product ambiguity** → either clarify directly on the board and proceed, or pause and hand the decision to the **human**.
-
-**JaXon** refuses predetermined pipeline topologies and hardwired arrows: **writing to a Board only records conclusions and status without auto-triggering workflow steps**, while members can explicitly send a peer **`cue`** to wake an idle colleague to check updated board notes, and the lead agent stays focused on **understanding the goal, judging new developments, and adjusting course—which is what real intelligence is for**.
-
-![Live Station activity graph in the Web Console showing member nodes shaded by activity, one-line session topics, and time-decaying dispatch, report, and cue links](docs/assets/station-activity.png)
-
-Above is a **Station Activity Graph** running live in the Web Console: each member appears as a node whose brightness reflects current activity, listing one-line topics for its sessions (`-ing` while running, past tense once finished). Dispatch, report, and peer `cue` links between members fade over time, with the observation window switchable across `1m / 10m / 1h / 1d`.
-
-### 2. The Lead Is the Lead; The Crew Is the Crew: Seats Are Earned by Continuity
-
-In a real team, the lead can change while the crew keeps moving steadily forward. A member truly holds a **seat** at the station when they take on a clear responsibility, carry an unbroken working history, keep a record on their desk, and respond to teammates' expectations over time.
-
-**JaXon** uses a **lead-agnostic, always-on MCP architecture**: the background daemon keeps every station active so you can connect with whichever interactive coding client you prefer (**Claude Code**, **Codex**, or **OpenCode**) and even switch lead terminals mid-project. Any sub-agent workspace can pick up and continue at any time—each member retains its persistent `Pi` session transcript (`session.jsonl`), its desk record on `<your_board>`, and its own sub-workspace (such as a dedicated directory or `git worktree`) without losing context or momentum.
-
-### 3. Three Cobblers Outwit a Mastermind: Full-Stack Freedom Lets Intelligence Grow
-
-True collective intelligence is never created by pinning three different job titles onto the same brain. It requires giving every role room to grow independently—absorbing different knowledge, wielding fitting tools, and forming its own judgment.
-
-To make that real, **JaXon** opens the full **Model — Prompt — Tools — Skills — Memory** chain for every sub-agent:
-
-- **Model**: assign each role its best-fit model and billing path in the same Station—freely mixing **subscription OAuth** *(Anthropic, OpenAI, OpenAI Codex)*, **built-in provider APIs** *(Claude, GPT, Gemini, OpenRouter, DeepSeek, xAI, Groq, etc.)*, **any OpenAI-, Anthropic-, or Google-compatible custom endpoint** *(`baseUrl` + `modelId` for third-party relays, self-hosted routers, or enterprise gateways)*, and **zero-auth local `127.0.0.1` models** *(Ollama / vLLM)*. Credentials stay `0600`-isolated inside the local daemon (`NEEDS_HUMAN_AUTH` when missing) and never enter model context.
-- **Prompt & Tools**: give each preset its own versioned system instructions (`APPEND_SYSTEM.md`), default toolset (`settings.json`), and dedicated external MCP servers (`mcp.json`).
-- **Skills & Memory**: attach role-specific skill directories (`skills/`) while preserving long-lived session transcripts and self-maintained board conclusions (`<your_board>`) across turns.
-
-> 💡 **Author's Field Note**: From my own hands-on experience, exercise caution before using **GPT-6 and newer models** for work outside **code implementation and mathematical analysis**—and especially avoid putting them in the lead agent seat, where they tend to leave the workspace increasingly tangled.
+If your subtasks need to keep running across terminal restarts or lead-CLI switches—and you want to watch and steer them live in a browser console—`pi-subagents` does not cover that, and that is when moving to **JaXon Agents** is worth it.
+As a Pi extension, `tintinweb/pi-subagents` is much lighter—handling isolated sub-sessions, parallel runs (10 by default), mid-run `steer`, `resume`, and deterministic JavaScript workflows (`agent / parallel / pipeline`) all inside Pi, whereas JaXon runs an extra background daemon; reach for JaXon only when you need:
+- **Persistent members across terminals & restarts**: The background daemon lives outside your terminal, so member `session.jsonl` histories and workspaces keep running even if you close the window or switch your lead CLI between **Claude Code**, **Codex**, and **OpenCode**.
+- **Independent credentials & billing paths per role**: Bind different roles in the same Station to separate subscription OAuth accounts, cloud APIs, custom gateways, or zero-auth local endpoints (`0600`-isolated in the daemon, with live session source switching).
+- **Shared board handoffs + live Web Console observation & intervention**: Teammates coordinate through auto-injected Markdown boards and peer `cue` wakeups rather than pre-scripted `pipeline` code, while you watch the activity graph, boards, and transcripts—and intervene directly—in the `127.0.0.1` Web Console.
 
 ---
 
 <h2 id="quick-start">⚡ Quick Start</h2>
 
-> **Requirements:** Linux (including Windows WSL2) or macOS (Apple Silicon/arm64 or Intel/x64), on an OS release from **2022 or later**; 2021 and older system releases are unsupported. **Node.js `>= 22.19.0`** is required. macOS also needs **Xcode Command Line Tools** (`xcode-select --install`) for its process-identity helper. Native Windows is not supported yet; use WSL2.
+> **Requirements:**
+> - **OS:** Linux (including Windows WSL2) or macOS (Apple Silicon/arm64 or Intel/x64), on an OS release from **2022 or later** (2021 and older system releases are unsupported).
+> - **Runtime:** **Node.js `>= 22.19.0`** (macOS also needs **Xcode Command Line Tools** via `xcode-select --install` for its process-identity helper). *Native Windows is not supported yet; use WSL2.*
 
 ### 1. Build & Start the Background Daemon
 
@@ -160,6 +127,75 @@ Act as the lead agent (master) and use the jaxon-agents MCP server to complete t
 2. Set the master board and delegate: Write the task goal, workspace path, hard boundaries, and current plan onto the Station's `master` board (`board_write`). Delegate with full autonomy—pass goals, boundaries, and board references rather than micromanaging implementation details, dispatch independent tracks in parallel (`session_start` / `session_send`), inspect overall status with `session_list`, and wait on a specific member turn via `session_read(after=cursor, wait_ms)`.
 3. Coordinate via boards and adapt live: Track progress through member boards (`board_read`) and session outputs (`session_read`), decide every next move from the new findings that emerge during execution (routing back for fixes, revising plans, or calling `ask_jaxon` mid-run to adjust the Station roster when extra hands are needed), and report back once acceptance criteria are verified.
 ```
+
+---
+
+### Key Concepts in 30 Seconds
+
+<details>
+<summary><strong>📖 Expand Key Concepts &amp; Terminology (how the background service, stations, boards, and roles work under the hood)</strong></summary>
+
+| Concept | First-Time Explanation & Mechanism |
+|---|---|
+| **Lead Agent / Master Agent (`master`)** | The coding CLI you already use (**Claude Code**, **Codex**, or **OpenCode**). *Lead Agent* and *Master Agent* refer to the same role: it posts goals on the `master` board, dispatches work to members, and decides every next step. |
+| **Daemon & `Pi` Sessions** | **Daemon** is the singleton local background service (serving the live `127.0.0.1` Web Console); **`Pi`** is the underlying coding-agent runtime. The daemon hosts each sub-agent inside an isolated `Pi` session (`session.jsonl`, automatically stripping bulky `thinking` noise on `session_read`), keeping member workspaces and history alive even if your CLI terminal restarts. |
+| **MCP (Model Context Protocol)** | The open protocol that connects your coding CLI to the JaXon daemon (and connects sub-agents to external tool servers). |
+| **Station & Equal Member Sessions (No `DAG` / `DSL`)** | Most multi-agent frameworks overcorrect by forcing you to wire up static workflow graphs (**DAGs**, directed acyclic graphs) or rigid workflow languages (**DSLs**) before inspecting code. By design, a JaXon **Station** pairs plain-language team rules (`STATION.md`) with a role roster (`station.json`), **provides no executable graph, and never compiles natural language into a hidden scheduler**. Each role can run one or more equal persistent sessions (`session_start` to open a fresh session, `session_send` to continue, or `session_duplicate` to fork context—all sharing the role's board), and live sessions can switch model/connection sources in place when their preset is updated (`agent_update`). |
+| **Board vs. `cue`** | Each role (plus `master`) maintains an auto-injected **Markdown Board** in `system` every turn—writing to a board passively records conclusions and never auto-triggers workflow steps. A **`cue`** is an explicit peer reminder a member sends after updating its board, waking an idle colleague to read and align on the new notes. |
+| **`JaXon` (`ask_jaxon`) & Full-Stack Role Presets** | **`JaXon`** (`ask_jaxon`) is the built-in quartermaster preset that creates and updates role presets and Stations from plain-language requests. Each role operates with full-stack independence across **Model — Prompt — Tools — Skills — Memory** (freely mixing subscription OAuth, built-in APIs, OpenAI/Anthropic/Google-compatible custom endpoints, and zero-auth local models). |
+
+</details>
+
+---
+
+## Core Principles: Why JaXon Is Built This Way
+
+### 1. There Is No Eden in Real Work: New Knowledge Has the Right to Redraw Boundaries
+
+Real work never unfolds in a frictionless Eden: plans rarely survive contact with reality, work itself generates new knowledge, and **that new knowledge has every right to redefine the original boundaries of the job**. Pre-drawn workflow graphs—even cyclic ones—fail in practice because they lock down pipeline topologies and arrows before work begins; chasing that kind of rigid SOP and KPI pipeline only produces a brittle pseudo-fluency that derails at the first real exception.
+
+**JaXon** refuses predetermined pipeline topologies and hardwired arrows:
+- **Passive Boards**: **Writing to a Board only records conclusions and status without auto-triggering workflow steps**.
+- **Explicit Peer `cue` Wakeups**: Members can explicitly send a peer **`cue`** to wake an idle colleague to check updated board notes.
+- **Live Course Correction**: The lead agent stays focused on **understanding the goal, judging new developments, and adjusting course—which is what real intelligence is for**.
+
+When a **`reviewer`** raises an objection or a task uncovers an unexpected constraint, only after reading what the work actually brought to light can the lead agent judge which next move holds:
+
+| What Work Brings to Light | Next Move Decided Live by the Lead Agent |
+|---|---|
+| **1. A straightforward implementation slip** | Send the session back to **`coder`** to patch the code in place. |
+| **2. A flawed design in `PLAN.md`** | Bouncing back to `coder` would loop forever; route back to **`planner`** to revise the spec first. |
+| **3. A sudden parallel module or heavy lift** | Update the station roster to bring in a **temporary `coder` helper** mid-run, then remove the helper cleanly once active turns finish. |
+| **4. An explainable convention or a newly exposed product ambiguity** | Either clarify directly on the board and proceed, or pause and hand the decision to the **human**. |
+
+![Live Station activity graph in the Web Console showing member nodes shaded by activity, one-line session topics, and time-decaying dispatch, report, and cue links](docs/assets/station-activity.png)
+
+Above is a **Station Activity Graph** running live in the Web Console: each member appears as a node whose brightness reflects current activity, listing one-line topics for its sessions (`-ing` while running, past tense once finished). Dispatch, report, and peer `cue` links between members fade over time, with the observation window switchable across `1m / 10m / 1h / 1d`.
+
+### 2. The Lead Is the Lead; The Crew Is the Crew: Seats Are Earned by Continuity
+
+In a real team, the lead can change while the crew keeps moving steadily forward. A member truly holds a **seat** at the station when they take on a clear responsibility, carry an unbroken working history, keep a record on their desk, and respond to teammates' expectations over time.
+
+**JaXon** uses a **lead-agnostic, always-on MCP architecture**:
+- **Switch or Restart Lead Terminals Anytime**: The background daemon keeps every station active so you can connect with whichever interactive coding client you prefer (**Claude Code**, **Codex**, or **OpenCode**) and even switch lead terminals mid-project.
+- **Unbroken Member Continuity**: Any sub-agent workspace can pick up and continue at any time—each member retains its persistent `Pi` session transcript (`session.jsonl`), its desk record on `<your_board>`, and its own sub-workspace (such as a dedicated directory or `git worktree`) without losing context or momentum.
+
+### 3. Three Cobblers Outwit a Mastermind: Full-Stack Freedom Lets Intelligence Grow
+
+True collective intelligence is never created by pinning three different job titles onto the same brain. It requires giving every role room to grow independently—absorbing different knowledge, wielding fitting tools, and forming its own judgment.
+
+To make that real, **JaXon** opens the full **Model — Prompt — Tools — Skills — Memory** chain for every sub-agent:
+
+- **Model (Heterogeneous Routing & Credential Isolation)**: Assign each role its best-fit model and billing path in the same Station, freely mixing:
+  - **Subscription OAuth** *(Anthropic, OpenAI, OpenAI Codex)*
+  - **Built-in provider APIs** *(Claude, GPT, Gemini, OpenRouter, DeepSeek, xAI, Groq, etc.)*
+  - **Any OpenAI-, Anthropic-, or Google-compatible custom endpoint** *(`baseUrl` + `modelId` for third-party relays, self-hosted routers, or enterprise gateways)*
+  - **Zero-auth local `127.0.0.1` models** *(Ollama / vLLM)*
+  - **Daemon-Isolated Secrets**: Credentials stay `0600`-isolated inside the local daemon (`NEEDS_HUMAN_AUTH` when missing) and never enter model context.
+- **Prompt & Tools**: Give each preset its own versioned system instructions (`APPEND_SYSTEM.md`), default toolset (`settings.json`), and dedicated external MCP servers (`mcp.json`).
+- **Skills & Memory**: Attach role-specific skill directories (`skills/`) while preserving long-lived session transcripts and self-maintained board conclusions (`<your_board>`) across turns.
+
+> 💡 **Author's Field Note**: From my own hands-on experience, exercise caution before using **GPT-6 and newer models** for work outside **code implementation and mathematical analysis**—and especially avoid putting them in the lead agent seat, where they tend to leave the workspace increasingly tangled.
 
 ---
 
