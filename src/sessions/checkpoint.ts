@@ -109,8 +109,8 @@ export class SessionCheckpoints {
         if (call.tool === 'board_write') this.hasBoard = true;
         this.phase = 'communicating';
       }
-      // The first write has already supplied its own checkpoint. Start its next step budget after that call.
-      this.add({ completed: !call.phaseEntry });
+      // These calls have dedicated checkpoints and do not count toward the next step budget.
+      this.add({ completed: !call.phaseEntry && call.tool !== "board_write" && call.tool !== "cue" });
     }
   }
 

@@ -984,7 +984,7 @@ export class SessionSupervisor {
         screen: ["waiting_input", "failed"].includes(s.meta.status) ? s.lastScreen : undefined,
         cursor: Buffer.from(JSON.stringify({ view_leaf_id: v.viewLeaf, last_entry_id: v.br.at(-1)?.id ?? null, last_event_seq: s.meta.event_seq ?? 0,
           checkpoint_epoch: this.checkpointEpoch, checkpoint_session: p.session_id,
-          checkpoint_seq: wake?.localSeq ?? (wake?.stationSeq !== undefined ? localBase : s.checkpoints.cursor()),
+          checkpoint_seq: wake?.localSeq ?? (wake?.reason === "station_event" ? localBase : s.checkpoints.cursor()),
           station_seq: deliveredStation, station_digest_seq: visibleStationHead })).toString("base64url"),
       };
       return { result, images };
