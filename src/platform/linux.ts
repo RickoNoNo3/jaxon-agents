@@ -42,7 +42,7 @@ export function probePosixPty(root: string, command: string, args: string[], sys
   });
 }
 
-export const linux: Platform = {
+export const linux: Platform & Required<Pick<Platform, "processEnvironmentHas">> = {
   tag: "linux",
   systemPath: "/usr/bin:/bin",
   npmCommand: "npm",
@@ -81,6 +81,18 @@ export const linux: Platform = {
   },
   processEnvironmentHas(pid, entry) {
     return fs.readFileSync(`${pidDirectory(pid)}/environ`, "utf8").split("\0").includes(entry);
+  },
+  // For abort diagnostics only: inspect an exact marker on live, same-user processes.
+  processesWithEnvironmentEntry(entry) {
+    return fs.readdirSync("/proc").flatMap(name => {
+      if (!/^\d+$/.test(name)) return [];
+      const identity = linux.processIdentity(Number(name));
+      if (!identity) return [];
+      try {
+        return linux.processEnvironmentHas(identity.pid, entry) &&
+          linux.processIdentity(identity.pid)?.starttime === identity.starttime ? [identity] : [];
+      } catch { return []; }
+    });
   },
   processArgs(pid) {
     return fs.readFileSync(`${pidDirectory(pid)}/cmdline`, "utf8").split("\0");

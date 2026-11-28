@@ -14,6 +14,7 @@ export interface Platform {
   launcherStarttime(): string;
   processEnvironmentHas?(pid: number, entry: string): boolean;
   signalIdentifiedProcess?(identity: ProcessIdentity, signal: "SIGTERM" | "SIGKILL"): boolean;
+  processesWithEnvironmentEntry?(entry: string): ProcessIdentity[];
   processArgs(pid: number): string[];
   dataRoot(): string;
   otherUserHomes(): Iterable<string>;
