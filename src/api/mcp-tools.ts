@@ -1,6 +1,7 @@
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, SubscribeRequestSchema, UnsubscribeRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import { fail, errorData } from "../ops/errors.ts";
 import { operationSchema } from "../ops/catalog.ts";
 import { APP_VERSION } from "../root.ts";
@@ -10,10 +11,10 @@ import type { OperationsCore } from "../ops/core.ts";
 export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start,
 follow up with session_send, answer blocking prompts with session_reply, and close
 sessions you no longer need.
-Dispatch goals, not methods: a prompt to a Station member states the goal, refs, done_when and independently sourced limits, and the member decides how. The daemon rejects dispatches that prescribe where to edit, wording, structure, size or another member's text (DISPATCH_PRESCRIPTIVE).
+Dispatch goals, not methods: a prompt to a Station member states the goal (\`text\`), \`refs\`, \`done_when\` and independently sourced \`limits\`, and the member decides how. If the human user explicitly mandates specific wording, locations, or commands, pass them verbatim in \`user_mandates\` (visibly audited in the console); the daemon rejects master-authored prescriptions of edit locations, wording, structure, size, or another member's text (\`DISPATCH_PRESCRIPTIVE\`).
 
 Waiting policy
-- Supervise with checkpointed waits, never blind long waits: call \`session_read(session_id, after=cursor, wait_ms=15000)\` (capped at 30000ms, default \`wait_until="checkpoint"\`). Inspect each checkpoint (\`wake_detail\`, \`turn_progress.recent_actions\`, \`station_digest\`) and \`steer\` or \`session_interrupt\` immediately if a member drifts or conflicts.
+- Supervise with event-driven checkpoints (\`session_read(session_id, after=cursor, wait_ms=...)\`, default \`wait_until="checkpoint"\`, capped at \`240000ms\`): checkpoints wake immediately on board/cue updates, write-phase entry, every 3 tool steps, drift/tool errors, or same-station events. Start with \`wait_ms=20000–30000\` for the initial probe; once direction is confirmed or if a slice returns \`timeout\` during a healthy long generation or command, progressively lengthen \`wait_ms\` (\`60000 -> 120000 -> 240000\`) instead of polling at a fixed short interval.
 
 What you see
 - History omits thinking by default and counts it in thinking_omitted. include_thinking
@@ -64,6 +65,7 @@ const err = (e: unknown) => {
 
 /** The agent front door: only operations marked public in the shared catalog. */
 export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal) {
+  const callerId = randomUUID();
   const server = new McpServer({ name: "jaxon-agents", version: APP_VERSION }, {
     instructions: SERVER_INSTRUCTIONS,
     capabilities: { tools: { listChanged: true }, resources: { listChanged: true, subscribe: true } },
@@ -82,6 +84,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const client = server.server.getClientVersion();
       const options = {
         dispatchClient: client ? { name: client.name, version: client.version } : undefined,
+        callerId,
         signal: connectionSignal ? AbortSignal.any([connectionSignal, extra.signal]) : extra.signal,
         progress: token === undefined ? undefined : (progress: number, summary: unknown) => {
           void extra.sendNotification({ method: "notifications/progress", params: {

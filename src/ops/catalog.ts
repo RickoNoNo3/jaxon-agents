@@ -34,15 +34,16 @@ const defs: OperationDef[] = [
     source: z.string(), at_leaf: z.string().optional(), prompt: goal.optional().describe(goal.description!), ...dispatchFields, workspace: z.string().optional(), task_id: z.string().optional(),
     preset_revision: z.enum(["same", "latest"]).optional(), client_request_id: requestId,
   } },
-  { name: "session_read", description: "Read a session after cursor and wait in short slices (wait_ms: 10000–20000, capped at 30000; default wait_until=\"checkpoint\"). Wakes early on board/cue updates, write-phase entry, step budget, tool/drift warnings, or same-station events so you can steer or interrupt mid-turn.", write: false, schema: {
-    session_id: z.string(), after: z.string().optional(), wait_ms: wait.describe("Max wait in ms for this slice (recommended 10000–20000; values > 30000 are clamped to 30000). Use short slices to supervise progress rather than waiting blindly to turn end."),
-    wait_until: z.enum(["checkpoint", "change", "turn_end"]).optional().describe("\"checkpoint\" (default: wake on board/cue, first write/exec tool, every 3 tool steps, drift/error, station event, or turn end) | \"change\" (any new entry/event) | \"turn_end\" (until turn end, still capped at 30s and woken on drift/error or station failure)."),
+  { name: "session_read", description: "Read a session after cursor (with interval activity_summary) and wait with event-driven checkpoints (default wait_until=\"checkpoint\", wait_ms capped at 240000). Wakes immediately on board/cue updates, write-phase entry, 3-step budget, drift/tool errors, or same-station events; start with wait_ms 20000–30000 and progressively lengthen (60000 -> 120000 -> 240000) during healthy long steps.", write: false, schema: {
+    session_id: z.string(), after: z.string().optional(), wait_ms: wait.describe("Max wait in ms for this slice (capped at 240000; values > 240000 are clamped). Start with 20000–30000 for initial probe, then lengthen progressively (60000 -> 120000 -> 240000) after confirming direction or on healthy timeout, relying on checkpoint events for immediate early wake-up."),
+    wait_until: z.enum(["checkpoint", "change", "turn_end"]).optional().describe("\"checkpoint\" (default: wake immediately on board/cue, first write/exec tool, every 3 tool steps, drift/error, station event, or turn end) | \"change\" (any new entry/event) | \"turn_end\" (until turn end, capped at 240s and still woken on drift/error or station failure)."),
     watch_station: z.boolean().optional().describe("Wake early and include station_digest when another session or board in the same Station changes (default true for Station sessions)."),
     at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
   { name: "session_send", description: "Continue a session; it adapts to the session state. idle/dormant start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed session recovers first (recovered: true).", write: true, schema: {
-    session_id: z.string(), prompt: goal, ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
+    session_id: z.string(), prompt: goal.optional(), ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
+    promote_turn_id: z.string().min(1).optional(), promote: z.string().min(1).optional(),
     resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
     follows: z.string().optional()
       .describe("The turn of this session that this dispatch continues (a follow-up, rework or ruling on it). Leave it out when the goal is new."),
@@ -55,13 +56,13 @@ const defs: OperationDef[] = [
     session_id: z.string(), request_id: z.string(),
     answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }), client_request_id: requestId,
   } },
-  { name: "session_interrupt", description: "Stop the session's live turn and clear its queue. Use session_send delivery=steer to redirect instead.", write: true, schema: {
-    session_id: z.string(), client_request_id: requestId,
+  { name: "session_interrupt", description: "Stop the session's live turn and clear its queue, or cancel only the queued turns named by turn_ids without affecting the live turn. Use session_send delivery=steer to redirect instead.", write: true, schema: {
+    session_id: z.string(), turn_ids: z.array(z.string().min(1)).min(1).max(8).optional(), client_request_id: requestId,
   } },
   { name: "session_close", description: "Close a session and terminate its processes; history and usage remain readable.", write: true, schema: {
     session_id: z.string(), client_request_id: requestId,
   } },
-  { name: "session_list", description: "Read-only collective snapshot; returns immediately and never waits. To wait and supervise a session, use session_read.", write: false, schema: {
+  { name: "session_list", description: "Read-only collective snapshot with interval activity_summary; returns immediately and never waits. To wait and supervise a session, use session_read.", write: false, schema: {
     agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(),
     station: station.optional(),
   } },
