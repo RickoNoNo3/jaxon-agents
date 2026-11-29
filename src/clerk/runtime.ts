@@ -11,13 +11,46 @@ import { platform } from "../platform/index.ts";
 import { scratchDirectory } from "../platform/temporary.ts";
 import { fail } from "../ops/errors.ts";
 import { atomic, json } from "../stations/station-store.ts";
-import { configFile, readConfig } from "../dispatch/settings.ts";
+import { configFile, dispatchDirectory, readConfig } from "../dispatch/settings.ts";
 
 export type ClerkConfig = { same_as_jaxon: boolean; connection: string | null; model: string | null };
 const field = (value: unknown) => typeof value === "string" && value.trim() ? value : null;
-export function clerkConfig(): ClerkConfig {
-  const value = readConfig().clerk;
+const policyLog = path.join(dispatchDirectory, "clerk-policy.jsonl");
+
+function normalizeClerk(value?: Partial<ClerkConfig>): ClerkConfig {
   return { same_as_jaxon: value?.same_as_jaxon !== false, connection: field(value?.connection), model: field(value?.model) };
+}
+
+function lastObservedClerk(): ClerkConfig {
+  try {
+    const rows = fs.readFileSync(policyLog, "utf8").trimEnd().split("\n");
+    for (const row of rows.reverse()) {
+      try {
+        const { clerk } = JSON.parse(row);
+        if (typeof clerk?.same_as_jaxon === "boolean") return normalizeClerk(clerk);
+      } catch { /* Ignore incomplete records. */ }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return normalizeClerk();
+}
+
+let observedClerk: ClerkConfig | undefined;
+const equalClerk = (a: ClerkConfig, b: ClerkConfig) => a.same_as_jaxon === b.same_as_jaxon && a.connection === b.connection && a.model === b.model;
+
+function observeClerk(clerk: ClerkConfig, origin: "local_config" | "console") {
+  const previous = observedClerk ??= lastObservedClerk();
+  if (!equalClerk(previous, clerk)) {
+    platform.createPrivateDirectory(dispatchDirectory);
+    fs.appendFileSync(policyLog, JSON.stringify({ at: Date.now(), previous, clerk, origin }) + "\n", { mode: platform.privateFileMode });
+    observedClerk = clerk;
+  }
+  return clerk;
+}
+
+export function clerkConfig(): ClerkConfig {
+  return observeClerk(normalizeClerk(readConfig().clerk), "local_config");
 }
 
 export function inheritedBinding() {
@@ -29,13 +62,15 @@ export function inheritedBinding() {
 export function setClerkConfig(value: unknown) {
   const next = value as Partial<ClerkConfig> | undefined;
   if (typeof next?.same_as_jaxon !== "boolean") return fail("INVALID_ARGUMENT", "same_as_jaxon");
-  const old = clerkConfig();
+  const config = readConfig();
+  const old = normalizeClerk(config.clerk);
   const clerk: ClerkConfig = next.same_as_jaxon ? { ...old, same_as_jaxon: true }
     : { same_as_jaxon: false, connection: field(next.connection), model: field(next.model) };
   if (!clerk.same_as_jaxon && (!clerk.connection || !connectionMeta(clerk.connection) || !clerk.model || clerk.model.length > 300))
     fail("INVALID_ARGUMENT", "Connection / Model");
-  atomic(configFile, json({ ...readConfig(), clerk }));
-  return clerk;
+  observeClerk(old, "local_config");
+  if (!equalClerk(old, clerk)) atomic(configFile, json({ ...config, clerk }));
+  return observeClerk(clerk, "console");
 }
 
 function readModels(dir: string) {
