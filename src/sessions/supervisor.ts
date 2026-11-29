@@ -292,6 +292,28 @@ function killOwned(instanceId: unknown, children: ChildRegistration[], recordedP
   }
 }
 
+interface UserSegment {
+  at: string;
+  turn_id: string;
+  source: "human" | "master";
+  caller_id?: string;
+  text: string;
+}
+
+function readUserSegments(file: string): UserSegment[] {
+  let content: string;
+  try { content = fs.readFileSync(file, "utf8"); }
+  catch { return []; }
+  return content.split("\n").flatMap(line => {
+    if (!line) return [];
+    try {
+      const row = JSON.parse(line);
+      return typeof row?.at === "string" && typeof row?.turn_id === "string" &&
+        (row?.source === "human" || row?.source === "master") && typeof row?.text === "string" ? [row as UserSegment] : [];
+    } catch { return []; }
+  });
+}
+
 class ManagedSession {
   dir: string;
   meta: any;
@@ -329,7 +351,9 @@ class ManagedSession {
   turnState = (turnId: string) => path.join(this.dir, "inbox", `${turnId}.state.json`);
   entries = () => readEntries(this.file("session.jsonl"), this.meta.session_id);
   private assistantUsageLog = new AssistantUsageLog();
+  private activitySegments?: UserSegment[];
   assistantUsage = (start = 0) => this.assistantUsageLog.read(this.file("session.jsonl"), start);
+  userSegments() { return this.activitySegments ??= readUserSegments(this.file("activity.jsonl")); }
   save() {
     this.meta.updated_at = Date.now();
     writeJson(this.file("meta.json"), this.meta);
@@ -693,6 +717,21 @@ export class SessionSupervisor {
   async sendToSession(p: any, rec: Rec, started?: () => void, options: { master?: boolean; accepted?: () => void; renderedPrompt?: string } = {}) {
     const s = this.get(p.session_id);
     if (s.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
+    const promoteId = p.promote_turn_id ?? p.promote;
+    if (promoteId !== undefined) {
+      if (p.promote_turn_id !== undefined && p.promote !== undefined && p.promote_turn_id !== p.promote)
+        fail("INVALID_ARGUMENT", "promote_turn_id and promote must identify the same turn", { reason: "conflicting_promote_targets" });
+      if (p.delivery === "queued") fail("INVALID_ARGUMENT", "A queued turn can only be promoted with delivery=steer", { reason: "invalid_promote_delivery" });
+      for (const field of ["prompt", "text", "refs", "done_when", "limits", "user_mandates", "attachments"])
+        if (p[field] !== undefined) fail("INVALID_ARGUMENT", `promote_turn_id cannot be combined with ${field}`, { field, reason: "promote_with_new_content" });
+      s.cueSteer?.abort();
+      return s.run(async () => {
+        await this.refresh(s);
+        if (s.meta.status === "closed") fail("SESSION_CLOSED");
+        return this.promoteTurn(s, promoteId, rec, options);
+      });
+    }
+    if (p.prompt === undefined) fail("INVALID_ARGUMENT", "session_send requires prompt unless promote_turn_id is provided");
     const content = this.buildContent(options.renderedPrompt ?? p.prompt, p.attachments, s.meta.workspace);
     if (p.delivery === "steer") s.cueSteer?.abort();
     return s.run(async () => {
@@ -748,20 +787,51 @@ export class SessionSupervisor {
     });
   }
 
-  /** No turn_id: a session is single-threaded, so the live turn is the interrupt target (§16.9.4). */
+  /** Without turn_ids, interrupt the live turn and cancel the whole queue (§16.9.4). */
   interruptSession(p: any, accepted?: () => void) {
     const s = this.get(p.session_id);
-    s.cueSteer?.abort();
+    if (p.turn_ids === undefined) s.cueSteer?.abort();
     return s.run(async () => {
       await this.refresh(s);
+      if (p.turn_ids !== undefined) {
+        const queue = (s.meta.queue ?? []) as any[];
+        const cancelled = new Set<string>();
+        const results = (p.turn_ids as string[]).map(turnId => {
+          if (queue.some(item => item.turn_id === turnId) && !cancelled.has(turnId)) {
+            cancelled.add(turnId);
+            this.recordOutcome(s, turnId, "cancelled", null, "interrupt");
+            return { turn_id: turnId, result: "cancelled" };
+          }
+          if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) return { turn_id: turnId, result: "running" };
+          const state = readJson(s.turnState(turnId));
+          if (s.meta.turn_outcomes?.[turnId] || state?.state === "finished") return { turn_id: turnId, result: "finished" };
+          return { turn_id: turnId, result: "not_found" };
+        });
+        if (cancelled.size) s.set({ queue: queue.filter(item => !cancelled.has(item.turn_id)) });
+        accepted?.();
+        return { interrupted: false, results,
+          queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })) };
+      }
       const turnId = s.meta.active_turn_id;
       if (!turnId || !BUSY.includes(s.meta.status)) return { interrupted: false, status: s.meta.status };
       accepted?.();
-      this.cancelQueued(s);
+      this.cancelQueued(s, "interrupt");
       await this.requestInterrupt(s, turnId, "interrupt");
       return { interrupted: true, turn_id: turnId, outcome: s.meta.turn_outcomes?.[turnId]?.outcome ?? null,
         status: s.meta.status, abort_reason: s.meta.abort_reason ?? null };
     });
+  }
+
+  recordUserSegment(sessionId: string, segment: UserSegment) {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.userSegments().some(item => item.turn_id === segment.turn_id)) return;
+    s.userSegments().push(segment);
+    try { fs.appendFileSync(s.file("activity.jsonl"), JSON.stringify(segment) + "\n", { mode: platform.privateFileMode }); }
+    catch (error) { console.error("Writing session activity", sessionId, error); }
+  }
+
+  userSegments(sessionId: string): readonly UserSegment[] {
+    return this.sessions.get(sessionId)?.userSegments() ?? [];
   }
 
   closeSession(sessionId: string, onClosed?: () => void) {
@@ -856,7 +926,8 @@ export class SessionSupervisor {
       ...(live ? { ...live, turn_id: s.meta.active_turn_id, tool_calls_count: Math.max(tool_calls, live.tool_calls_count),
         last_tool: live.recent_actions.at(-1)?.tool ?? last_tool,
         ...(streaming ? { current_text_preview: Array.from(preview.text as string).slice(-160).join("") } : {}) } : {}),
-      last_activity_ago_ms: Math.max(0, now - activity), queued_turns: s.meta.queue?.length ?? 0,
+      last_activity_ago_ms: Math.max(0, now - activity), last_output_age_ms: Math.max(0, now - activity),
+      queued_turns: s.meta.queue?.length ?? 0,
       ...(s.meta.turn_origin === "cue" && !s.meta.last_turn_outcome ? { origin: "cue" as const } : {}) };
   }
 
@@ -1135,10 +1206,10 @@ export class SessionSupervisor {
     return visible;
   }
 
-  private cancelQueued(s: ManagedSession) {
+  private cancelQueued(s: ManagedSession, abortReason: "interrupt" | null = null) {
     const queue = s.meta.queue ?? [];
     if (!queue.length) return 0;
-    for (const item of queue) this.recordOutcome(s, item.turn_id, "cancelled", null, null);
+    for (const item of queue) this.recordOutcome(s, item.turn_id, "cancelled", null, abortReason);
     s.set({ queue: [], ...(!BUSY.includes(s.meta.status) ? { last_turn_outcome: "cancelled" } : {}) });
     return queue.length;
   }
@@ -1211,11 +1282,7 @@ export class SessionSupervisor {
     s.set({ status: "stopping", pending_request: null, stop_deadline: Date.now() + STOP_TIMEOUT_MS });
   }
 
-  private async steer(s: ManagedSession, params: any, content: Content, rec: Rec, options: { master?: boolean; accepted?: () => void } = {}) {
-    const steeredTurnId = s.meta.active_turn_id;
-    const queued = this.enqueueTurn(s, params, content, true, options);
-    options.accepted?.();
-    rec({ turn_id: queued.turn_id });
+  private async settleSteer(s: ManagedSession, steeredTurnId: string) {
     await this.requestInterrupt(s, steeredTurnId, "steer");
     const settled = await this.waitFor(s, () => s.meta.active_turn_id !== steeredTurnId || !BUSY.includes(s.meta.status), STEER_TIMEOUT_MS);
     let forced = false;
@@ -1227,10 +1294,50 @@ export class SessionSupervisor {
       this.recordOutcome(s, steeredTurnId, "aborted", "STOP_TIMEOUT", "steer");
       s.set({ status: "idle", last_turn_outcome: "aborted", abort_reason: "steer", error_code: "STOP_TIMEOUT", pending_request: null });
     }
-    const outcome = s.meta.turn_outcomes?.[steeredTurnId]?.outcome ?? s.meta.last_turn_outcome;
+    return { outcome: s.meta.turn_outcomes?.[steeredTurnId]?.outcome ?? s.meta.last_turn_outcome, forced };
+  }
+
+  private async steer(s: ManagedSession, params: any, content: Content, rec: Rec, options: { master?: boolean; accepted?: () => void } = {}) {
+    const steeredTurnId = s.meta.active_turn_id;
+    const queued = this.enqueueTurn(s, params, content, true, options);
+    options.accepted?.();
+    rec({ turn_id: queued.turn_id });
+    const { outcome, forced } = await this.settleSteer(s, steeredTurnId);
     await this.drainNext(s);
     return { turn_id: queued.turn_id, status: s.meta.status, leaf_id: s.meta.leaf_id, delivery: "steered",
       steered_turn_id: steeredTurnId, steered_turn_outcome: outcome, ...(forced ? { steer_forced: true } : {}) };
+  }
+
+  private async promoteTurn(s: ManagedSession, turnId: string, rec: Rec,
+    options: { accepted?: () => void }) {
+    if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) {
+      rec({ turn_id: turnId });
+      return { session_id: s.meta.session_id, turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id,
+        delivery: "started", promoted: false };
+    }
+    const queue = (s.meta.queue ?? []) as any[];
+    const index = queue.findIndex(item => item.turn_id === turnId);
+    if (index < 0) {
+      const state = readJson(s.turnState(turnId));
+      const finished = Boolean(s.meta.turn_outcomes?.[turnId] || state?.state === "finished");
+      fail("INVALID_ARGUMENT", finished ? "The turn has already finished" : "The queued turn was not found",
+        { turn_id: turnId, reason: finished ? "turn_already_finished" : "turn_not_found" });
+    }
+    const [promoted] = queue.splice(index, 1);
+    s.set({ queue: [promoted, ...queue] });
+    options.accepted?.();
+    rec({ turn_id: turnId });
+    if (!BUSY.includes(s.meta.status)) {
+      await this.drainNext(s);
+      return { session_id: s.meta.session_id, turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id,
+        delivery: "started", promoted: true };
+    }
+    const steeredTurnId = s.meta.active_turn_id;
+    const { outcome, forced } = await this.settleSteer(s, steeredTurnId);
+    await this.drainNext(s);
+    return { session_id: s.meta.session_id, turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id,
+      delivery: "steered", promoted: true, steered_turn_id: steeredTurnId, steered_turn_outcome: outcome,
+      ...(forced ? { steer_forced: true } : {}) };
   }
 
   private cueConfigEnabled() {

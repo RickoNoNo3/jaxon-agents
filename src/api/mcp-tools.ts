@@ -1,6 +1,7 @@
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, SubscribeRequestSchema, UnsubscribeRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import { fail, errorData } from "../ops/errors.ts";
 import { operationSchema } from "../ops/catalog.ts";
 import { APP_VERSION } from "../root.ts";
@@ -64,6 +65,7 @@ const err = (e: unknown) => {
 
 /** The agent front door: only operations marked public in the shared catalog. */
 export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal) {
+  const callerId = randomUUID();
   const server = new McpServer({ name: "jaxon-agents", version: APP_VERSION }, {
     instructions: SERVER_INSTRUCTIONS,
     capabilities: { tools: { listChanged: true }, resources: { listChanged: true, subscribe: true } },
@@ -82,6 +84,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const client = server.server.getClientVersion();
       const options = {
         dispatchClient: client ? { name: client.name, version: client.version } : undefined,
+        callerId,
         signal: connectionSignal ? AbortSignal.any([connectionSignal, extra.signal]) : extra.signal,
         progress: token === undefined ? undefined : (progress: number, summary: unknown) => {
           void extra.sendNotification({ method: "notifications/progress", params: {

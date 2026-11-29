@@ -14,7 +14,7 @@ import { StationStore, lint, type StationRef } from "../stations/station-store.t
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
 import { stationMemberInstructions } from "../stations/member-instructions.ts";
-import { StationCueStore, type Cue, type CueDelivery, type CueResult, type CueSkip } from "../stations/cues.ts";
+import { StationCueStore, type Cue, type CueDelivery, type CueLog, type CueResult, type CueSkip } from "../stations/cues.ts";
 import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
@@ -73,6 +73,7 @@ export class OperationsCore {
   private memberBoardVersions = new Map<string, number>();
   private checkpointFeeds = new Map<string, CheckpointFeed>();
   private cueWaits = new Map<string, Map<string, number>>();
+  private activityWatermarks = new Map<string, number>();
 
   private cueWaitCycle(from: string, target: string) {
     const seen = new Set<string>();
@@ -183,7 +184,7 @@ export class OperationsCore {
     const def = operationDefs.find((d) => d.name === name);
     if (!def) return params;
     const parsed = operationSchema(def).safeParse(params);
-    if (!parsed.success) fail(dispatchOperation(name) || parsed.error.issues.some(issue => issue.path[0] === "session_switch") ? "INVALID_ARGUMENT"
+    if (!parsed.success) fail(dispatchOperation(name) || parsed.error.issues.some(issue => ["session_switch", "turn_ids"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
       : stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
       parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
     return parsed.data;
@@ -258,6 +259,72 @@ export class OperationsCore {
       ...(pending ? { station_pending: pending } : {}) };
   }
 
+  private activitySummary(meta: any, callerId: string, until: number, cueRows: readonly CueLog[]) {
+    const key = `${callerId}\0${meta.session_id}`;
+    const previous = this.activityWatermarks.get(key);
+    const created = typeof meta.created_at === "number" ? meta.created_at : Date.parse(meta.created_at) || 0;
+    const since = previous ?? created;
+    const sent = new Map<string, number>();
+    const received = new Map<string, number>();
+    const sentCues = new Set<string>();
+    const inWindow = (at: number) => (previous === undefined ? at >= since : at > since) && at <= until;
+    const increment = (counts: Map<string, number>, role: string) => counts.set(role, (counts.get(role) ?? 0) + 1);
+    for (const row of cueRows) {
+      if (row.delivery === "undelivered" || !inWindow(row.at)) continue;
+      if (row.from.session_id === meta.session_id) {
+        const targetRole = this.supervisor.sessions.get(row.to.target)?.meta.agent ?? row.to.target;
+        const cueKey = `${row.cue_id}\0${targetRole}`;
+        if (!sentCues.has(cueKey)) {
+          sentCues.add(cueKey);
+          increment(sent, targetRole);
+        }
+      }
+      if (row.to.session_id === meta.session_id) increment(received, row.from.agent);
+    }
+    const segments = this.supervisor.userSegments(meta.session_id).filter(row => {
+      const at = Date.parse(row.at);
+      if (!inWindow(at)) return false;
+      return row.source === "human" ||
+        row.source === "master" && typeof row.caller_id === "string" && row.caller_id !== callerId;
+    });
+    this.activityWatermarks.set(key, until);
+    return {
+      since: new Date(since).toISOString(), since_kind: previous === undefined ? "start" : "last_poll",
+      until: new Date(until).toISOString(),
+      cues: {
+        sent: [...sent].map(([to, count]) => ({ to, count })),
+        received: [...received].map(([from, count]) => ({ from, count })),
+      },
+      user_segments: {
+        count: segments.length, omitted: Math.max(0, segments.length - 20),
+        items: segments.slice(-20).map(row => {
+          const points = Array.from(row.text);
+          return { at: row.at, turn_id: row.turn_id, source: row.source === "human" ? "human" : "other_master",
+            text: points.length > 100 ? points.slice(0, 100).join("") + " (truncated to 100)" : row.text };
+        }),
+      },
+    };
+  }
+
+  private withActivitySummary(result: any, sessions: any[], callerId: string, until: number) {
+    const cueCache = new Map<string, readonly CueLog[]>();
+    const summary = (meta: any) => {
+      const stationId = meta.station?.station_id;
+      if (stationId && !cueCache.has(stationId))
+        cueCache.set(stationId, this.cues.list(stationRef(meta.station), Number.MAX_SAFE_INTEGER));
+      return this.activitySummary(meta, callerId, until, stationId ? cueCache.get(stationId)! : []);
+    };
+    if (!Array.isArray(result.sessions)) {
+      const meta = sessions[0];
+      return meta ? { ...result, activity_summary: summary(meta) } : result;
+    }
+    const byId = new Map(sessions.map(meta => [meta.session_id, meta]));
+    return { ...result, sessions: result.sessions.map((row: any) => {
+      const meta = byId.get(row.session_id);
+      return meta ? { ...row, activity_summary: summary(meta) } : row;
+    }) };
+  }
+
   private async poll(name: "session_read" | "session_list", params: any, front: Front, options: WaitOptions) {
     const start = performance.now();
     const wait = { ...options, counted: this.counted,
@@ -267,8 +334,13 @@ export class OperationsCore {
         ? this.stations.resolve(params.station) : this.stationFor(name, params));
       const reply = name === "session_read" ? await this.supervisor.readSession(params, wait)
         : { result: await this.supervisor.listSessions(ref ? { ...params, station: ref.station_id } : params, wait), images: [] };
-      if (ref && name === "session_read" && front === "master") this.activityGraph.recordReports(ref, params.session_id, reply.result);
       const outcome: any = reply.result;
+      const observed = name === "session_read"
+        ? [this.supervisor.sessions.get(params.session_id)?.meta].filter(Boolean)
+        : outcome.sessions.map((row: any) => this.supervisor.sessions.get(row.session_id)?.meta).filter(Boolean);
+      reply.result = this.counted(() => this.withActivitySummary(outcome, observed,
+        options.callerId ?? front, name === "session_list" ? outcome.snapshot_at : Date.now()));
+      if (ref && name === "session_read" && front === "master") this.activityGraph.recordReports(ref, params.session_id, reply.result);
       if (name === "session_read" && params.wait_ms !== undefined && "waited_ms" in outcome) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
         waited_ms: outcome.waited_ms, return_reason: outcome.return_reason }));
       if (!ref) return reply;
@@ -310,6 +382,8 @@ export class OperationsCore {
           throw new OpError("INVALID_ARGUMENT",
             "`session_list` returns a snapshot and never waits; wait with `session_read(session_id, after, wait_ms)`",
             { parameter: retired });
+    if (name === "session_interrupt" && Array.isArray(params?.turn_ids) && params.turn_ids.length === 0)
+      fail("INVALID_ARGUMENT", "turn_ids must contain at least one turn_id", { field: "turn_ids" });
     // Continuity and dispatch checks have no bypass switch (0.3 I13): refuse them before parsing strips them.
     if (name === "session_send" || name === "session_start" || name === "session_duplicate")
       for (const forbidden of ["force", "bypass", "skip_check"])
@@ -318,6 +392,9 @@ export class OperationsCore {
     if (name === "session_duplicate" && params.prompt === undefined &&
         (params.refs !== undefined || params.done_when !== undefined || params.limits !== undefined || params.user_mandates !== undefined))
       fail("INVALID_ARGUMENT", "A dispatch envelope requires a prompt");
+    if (name === "session_send" && params.prompt === undefined &&
+        params.promote_turn_id === undefined && params.promote === undefined)
+      fail("INVALID_ARGUMENT", "session_send requires prompt unless promote_turn_id is provided");
     if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
     if (front === "master" && name === "board_write" && params.owner !== undefined && params.owner !== "master")
       fail("BOARD_FORBIDDEN", params.owner, { owner: params.owner });
@@ -332,7 +409,8 @@ export class OperationsCore {
       const execute = async (rec: Rec) => {
         const send = (rendered?: string) => this.dispatch(name, params, rec, front, claim, rendered);
         let target: DispatchTarget | undefined;
-        if (front === "master" && dispatchOperation(name) && params.prompt !== undefined) {
+        const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
+        if (front === "master" && dispatchOperation(name) && params.prompt !== undefined && !promoting) {
           if (name === "session_start") {
             target = { agent: params.agent, description: "", workspace: params.workspace,
               station: params.station === undefined ? undefined : ref ?? this.stations.resolve(params.station) };
@@ -351,6 +429,13 @@ export class OperationsCore {
         }
         const result = await (target ? this.dispatchChecks.apply(params, target, name, options.dispatchClient, send) : send());
         const sessionId = result.session_id ?? params.session_id;
+        if (!promoting && ["session_start", "session_send", "session_duplicate"].includes(name) && typeof params.prompt === "string" &&
+            typeof result.turn_id === "string" && result.delivery !== "not_delivered") {
+          if (typeof sessionId === "string") this.supervisor.recordUserSegment(sessionId, {
+            at: new Date().toISOString(), turn_id: result.turn_id, source: front === "human" ? "human" : "master",
+            caller_id: options.callerId ?? front, text: params.prompt,
+          });
+        }
         const meta = this.supervisor.sessions.get(sessionId)?.meta;
         if (ref && meta && result.delivery !== "not_delivered" &&
             ["session_start", "session_duplicate", "session_send", "session_reply", "session_interrupt", "session_close"].includes(name)) {
@@ -604,7 +689,7 @@ export class OperationsCore {
     if (!session) return fail("SESSION_NOT_FOUND", p.session_id);
     const meta = session.meta;
     const ref = meta.station ? this.stations.resolve(meta.station.station_id) : undefined;
-    if (front !== "master" || meta.agent === store.JAXON) {
+    if (p.promote_turn_id !== undefined || p.promote !== undefined || front !== "master" || meta.agent === store.JAXON) {
       const release = ref && meta.status !== "closed" ? this.activity.admit(ref, meta.agent, meta.session_id) : undefined;
       const accepted = () => this.publishIntervention(meta, front === "human", previewLine(p.prompt));
       try { return await this.supervisor.sendToSession(p, rec, release, { master: front === "master", accepted, renderedPrompt }); }
