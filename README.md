@@ -43,15 +43,15 @@
 - **Switch Master Clients Anytime**: A local background **Daemon** *(resident background service)* hosts your team **Station** *(a team workspace pairing plain-language team rules with a role roster)* over **MCP** *(Model Context Protocol, the standard protocol connecting AI coding CLIs to local tools)*. You can use **Claude Code**, **Codex**, or **OpenCode** as Master and switch clients mid-project.
 - **Persistent Sessions & Shared Boards**: Closing your terminal never wipes the team—idle role sessions hibernate on local disk with their full conversation history, ready to wake or rotate to a clean session with board handoff.
 
-### 3. Real Teamwork Takes Different Minds — Freely Configure Each Role's Model, Prompt, Tools & Memory
+### 3. Real Teamwork Takes Different Minds — Per-Role Models, Tools & Memory
 
-> **Real teamwork takes different minds, not three hats on the same brain**: collective intelligence comes from giving every role room to grow with different knowledge, fitting tools, and independent judgment. JaXon opens the full "Model — Prompt — Tools — Skills — Memory" chain for recursive self-improvement (RSI) on every sub-agent.
+> **Real teamwork takes different minds, not three hats on the same brain**: collective intelligence comes from giving every role room to grow with different knowledge, fitting tools, and independent judgment. JaXon opens the full "Model — Prompt — Tools — Skills — Memory" chain for recursive self-improvement (RSI) on every role.
 
 - **What You Can Freely Configure**: Bind each role preset in the same Station to a fitting model—mixing **subscription OAuth** *(Anthropic, OpenAI, Codex)*, **built-in APIs** *(Claude, GPT, Gemini, OpenRouter, DeepSeek, xAI, Groq, etc.)*, **compatible custom gateways**, and **zero-auth local `127.0.0.1` models** *(Ollama / vLLM)*—and customize each role's instructions, tool permissions, external MCP services, and skills.
 - **How Roles Accumulate Experience Within Hard Boundaries**: You can switch an existing role session's model in place while keeping its history, and across iterations each role accumulates versioned configuration snapshots and shared board memory—while hard permission boundaries (such as locking a reviewer role to read-only tools) always remain enforced.
 
-- **Switch *(from single-session sub-agents)***: When you need a dynamic self-organizing team without static flowcharts—and want to switch coding clients or return days later to direct the exact same crew—put your team on JaXon, where roles, sessions, and boards stay resident in the background service.
-- **Add *(alongside single-session sub-agents)***: Keep your existing in-session sub-agent tool for quick parallel subtasks inside a single terminal window, and put cross-session, cross-client, multi-role teams on JaXon—each handling its own layer.
+- **Switch *(when your work spans multiple days or coding clients)***: When you need a dynamic self-organizing team without static flowcharts—and want to switch coding clients or return days later to direct the exact same crew—put your team on JaXon, where roles, sessions, and boards stay resident in the background service.
+- **Add *(keep quick one-window tasks as is; put multi-role projects on JaXon)***: Keep using your coding client's built-in helper for quick parallel subtasks inside a single terminal window, and put cross-window, cross-client, multi-role projects on JaXon—each handling its own layer.
 
 ---
 
