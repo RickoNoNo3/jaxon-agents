@@ -1,5 +1,6 @@
 {
   "defaultThinkingLevel": "high",
   "defaultTools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
+  "jaxonSessionSwitch": "balanced",
   "quietStartup": true
 }
