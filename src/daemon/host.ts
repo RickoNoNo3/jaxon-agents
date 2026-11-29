@@ -155,7 +155,6 @@ export async function main() {
     const activeMcp = new Set<ReturnType<typeof createMcpServer>>();
     let updater: UpdateService | undefined;
     const socketPath = daemonSocketPath();
-    let outdated = false;
     let startupComplete = false;
     let restarting = false;
     let restartTimer: NodeJS.Timeout | null = null;
@@ -166,9 +165,7 @@ export async function main() {
 
     const checkDiskFingerprint = (checkMtime: boolean) => {
       const current = computeFingerprint({ checkMtime });
-      if (!current) return false;
-      outdated = current !== fingerprint;
-      return outdated;
+      return Boolean(current && current !== fingerprint);
     };
 
     const spawnReplacement = () => {
@@ -274,7 +271,7 @@ export async function main() {
       if (!RELEASE && checkDiskFingerprint(header.fingerprint === fingerprint)) scheduleRestartCheck();
 
       const connection = new AbortController();
-      const server = createMcpServer(ops, connection.signal);
+      const server = createMcpServer(ops, connection.signal, updater ? () => updater?.availableUpdate() : undefined);
       // oninitialized (including a relay replay) refreshes tools and resources; it is set by createMcpServer.
       activeMcp.add(server);
       socket.once("close", () => {
@@ -351,7 +348,7 @@ export async function main() {
       version,
       fingerprint,
       mode,
-      outdated: updater?.outdated ?? outdated,
+      outdated: updater?.outdated ?? false,
       console_url: web.url,
       port,
       bind: "127.0.0.1",

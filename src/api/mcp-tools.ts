@@ -63,9 +63,18 @@ const err = (e: unknown) => {
   return { content: [{ type: "text" as const, text: JSON.stringify({ error }, null, 2) }], structuredContent: { error }, isError: true };
 };
 
+type UpdateNotice = { current_version: string; latest_version: string };
+
 /** The agent front door: only operations marked public in the shared catalog. */
-export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal) {
+export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal, availableUpdate?: () => UpdateNotice | undefined) {
   const callerId = randomUUID();
+  let notifiedVersion: string | undefined;
+  const withUpdateNotice = (result: Record<string, unknown>) => {
+    const notice = availableUpdate?.();
+    if (!notice || notice.latest_version === notifiedVersion) return result;
+    notifiedVersion = notice.latest_version;
+    return { ...result, update_available: notice };
+  };
   const server = new McpServer({ name: "jaxon-agents", version: APP_VERSION }, {
     instructions: SERVER_INSTRUCTIONS,
     capabilities: { tools: { listChanged: true }, resources: { listChanged: true, subscribe: true } },
@@ -94,9 +103,9 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       };
       if (name === "session_read") {
         const { result, images } = await ops.readSession(params, options);
-        return ok(result, images);
+        return ok(withUpdateNotice(result), images);
       }
-      return ok(await ops.execute("agent", name, params, "master", options));
+      return ok(withUpdateNotice(await ops.execute("agent", name, params, "master", options)));
     } catch (e) { return err(e); }
   });
 

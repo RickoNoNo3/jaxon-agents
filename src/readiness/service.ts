@@ -1,5 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { platform } from "../platform/index.ts";
+import { scratchDirectory } from "../platform/temporary.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -21,7 +22,6 @@ import { deadline } from "../ops/wait.ts";
 
 const READINESS = path.join(STATE, "readiness");
 const RESULTS = path.join(READINESS, "results.json");
-const TEMP = path.join(READINESS, "temp");
 
 export interface ReadinessResult {
   passed: boolean;
@@ -63,7 +63,6 @@ export class ReadinessService {
     this.admission = admission;
     this.connections = connections;
     platform.createPrivateDirectory(READINESS);
-    platform.createPrivateDirectory(TEMP);
   }
 
   private detectionKey(dir: string, connectionOverride?: string | null): string {
@@ -174,12 +173,13 @@ export class ReadinessService {
   }
 
   private async execute(name: string, key: string): Promise<void> {
-    const runDir = path.join(TEMP, randomUUID().replace(/-/g, ""));
-    const snapshot = path.join(runDir, "preset-snapshot");
-    const home = path.join(runDir, "home");
-    const workspace = path.join(runDir, "workspace");
+    let runDir: string | undefined;
     let generation = 0;
     try {
+      runDir = scratchDirectory("readiness");
+      const snapshot = path.join(runDir, "preset-snapshot");
+      const home = path.join(runDir, "home");
+      const workspace = path.join(runDir, "workspace");
       platform.createPrivateDirectory(home);
       platform.createPrivateDirectory(workspace);
       const frozen = await snapshotRevision(name, snapshot);
@@ -223,7 +223,7 @@ export class ReadinessService {
         generation,
       });
     } finally {
-      fs.rmSync(runDir, { recursive: true, force: true });
+      if (runDir) fs.rmSync(runDir, { recursive: true, force: true });
     }
   }
 

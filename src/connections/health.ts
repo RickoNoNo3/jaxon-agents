@@ -1,10 +1,9 @@
 import { spawn } from "node:child_process";
 import { platform } from "../platform/index.ts";
-import { randomUUID } from "node:crypto";
+import { scratchDirectory } from "../platform/temporary.ts";
 import { createInterface } from "node:readline";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { STATE } from "../root.ts";
 import { piEnvironment } from "../environment/pi-launch-spec.ts";
 import { piExec } from "../environment/runtime-binaries.ts";
 const OUTPUT_LIMIT = 64 * 1024;
@@ -128,11 +127,12 @@ export async function healthCheckProvider(
       return { result: "invalid", detail: (e instanceof Error ? e.message : String(e)).slice(0, 4096) };
     }
   }
-  const root = path.join(STATE, "health-checks", randomUUID().replace(/-/g, ""));
-  const agentDir = path.join(root, "agent");
-  const home = workDir ?? path.join(root, "home");
-  const cwd = path.join(root, "workspace");
+  let root: string | undefined;
   try {
+    root = scratchDirectory("health-check");
+    const agentDir = path.join(root, "agent");
+    const home = workDir ?? path.join(root, "home");
+    const cwd = path.join(root, "workspace");
     platform.createPrivateDirectory(agentDir);
     platform.createPrivateDirectory(home);
     platform.createPrivateDirectory(cwd);
@@ -154,6 +154,6 @@ export async function healthCheckProvider(
   } catch (e) {
     return { result: "inconclusive", detail: (e instanceof Error ? e.message : String(e)).slice(0, 4096) };
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    if (root) fs.rmSync(root, { recursive: true, force: true });
   }
 }

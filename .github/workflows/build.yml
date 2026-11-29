@@ -10,6 +10,8 @@ permissions: {}
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      TMPDIR: /tmp
     permissions:
       contents: read
     steps:
@@ -26,14 +28,17 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: node scripts/release.mjs check --strict
-      - run: node scripts/release.mjs pack --out "$RUNNER_TEMP/candidate" --ref HEAD
-      - run: node scripts/release.mjs verify "$RUNNER_TEMP"/candidate/*.tgz --kind candidate --ref HEAD
+      - run: |
+          out=$(mktemp -d /tmp/jaxon-candidate.XXXXXXXX)
+          echo "CANDIDATE_DIR=$out" >> "$GITHUB_ENV"
+      - run: node scripts/release.mjs pack --out "$CANDIDATE_DIR" --ref HEAD
+      - run: node scripts/release.mjs verify "$CANDIDATE_DIR"/*.tgz --kind candidate --ref HEAD
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-candidate
           path: |
-            ${{ runner.temp }}/candidate/*.tgz
-            ${{ runner.temp }}/candidate/pack-report.json
+            ${{ env.CANDIDATE_DIR }}/*.tgz
+            ${{ env.CANDIDATE_DIR }}/pack-report.json
           retention-days: 7
           if-no-files-found: error
 
@@ -61,7 +66,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out=$(mktemp -d "$RUNNER_TEMP/xp7.XXXXXX")
+          out=$(mktemp -d /tmp/jaxon-xp7.XXXXXXXX)
           XP_PREFETCH=yes bash .github/platform-probes/build-xp7.sh "$GITHUB_WORKSPACE/candidate-source" "$out"
           printf 'XP7_ARTIFACT_DIR=%s\n' "$out/artifacts" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -99,24 +104,33 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ matrix.node }}
+      - name: Allocate platform probe directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent=/tmp
+          if [[ "$RUNNER_OS" == Windows ]]; then parent="$(cygpath -u "$RUNNER_TEMP")"; fi
+          out=$(mktemp -d "$parent/jaxon-verify.XXXXXXXX")
+          if [[ "$RUNNER_OS" == Windows ]]; then out="$(cygpath -m "$out")"; fi
+          echo "XP_DIR=$out" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: npm-candidate
-          path: ${{ runner.temp }}/xp-candidate
+          path: ${{ env.XP_DIR }}/xp-candidate
           run-id: 46142650047
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: runner.os != 'Windows'
         with:
           name: private-xp7-fixtures
-          path: ${{ runner.temp }}/xp-fixtures
+          path: ${{ env.XP_DIR }}/xp-fixtures
       - name: Run XP probes against the fixed candidate
         shell: bash
         env:
-          CANDIDATE: ${{ runner.temp }}/xp-candidate/jaxon-agents-0.3.0.tgz
+          CANDIDATE: ${{ env.XP_DIR }}/xp-candidate/jaxon-agents-0.3.0.tgz
           CANDIDATE_SHA256: 95d8eaebbb5324b4abb2f0ed69f080452b7951085c4a85312aa7d9475f932c61
-          XP7: ${{ runner.temp }}/xp-fixtures
-          XP_REPORT: ${{ runner.temp }}/xp-report
+          XP7: ${{ env.XP_DIR }}/xp-fixtures
+          XP_REPORT: ${{ env.XP_DIR }}/xp-report
         run: |
           set -euo pipefail
           umask 077
@@ -156,6 +170,6 @@ jobs:
         if: always()
         with:
           name: xp-report-${{ matrix.os }}-${{ matrix.node }}
-          path: ${{ runner.temp }}/xp-report
+          path: ${{ env.XP_DIR }}/xp-report
           retention-days: 7
           if-no-files-found: warn

@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { JAXON, connectionAuthFile, connectionMeta, current, harnessOf, listPresets, revisionForConnection, settingsOf } from "../agents/directory-store.ts";
 import { runPi } from "../connections/health.ts";
 import { hasLocalModelEndpoint, isLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -8,7 +8,7 @@ import { HARNESS_EXTENSION } from "../environment/pi-launch-spec.ts";
 import { piExec } from "../environment/runtime-binaries.ts";
 import { assistantText } from "../pi-host/history-reader.ts";
 import { platform } from "../platform/index.ts";
-import { STATE } from "../root.ts";
+import { scratchDirectory } from "../platform/temporary.ts";
 import { fail } from "../ops/errors.ts";
 import { atomic, json } from "../stations/station-store.ts";
 import { configFile, readConfig } from "../dispatch/settings.ts";
@@ -136,7 +136,7 @@ export class ClerkRuntime {
 
   async run(binding: ClerkBinding, system: string, input: string, maxTokens: number, timeout: number,
     onUsage: (model: string, usage: Record<string, any>) => void) {
-    const root = path.join(STATE, "clerk", randomUUID());
+    const root = scratchDirectory("clerk");
     const agentDir = path.join(root, "agent");
     const { connection, provider, model } = binding;
     try {

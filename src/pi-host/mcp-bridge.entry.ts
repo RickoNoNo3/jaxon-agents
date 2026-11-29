@@ -334,15 +334,18 @@ export default function mcpBridge(pi: ExtensionAPI) {
   pi.on("message_update", (e, ctx) => {
     // Lifecycle events remain text-free. The optional activity projection has its own bounded preview.
     if (!turnId || e.message.role !== "assistant") return;
-    writePreview(e.message);
+    const update = e.assistantMessageEvent;
     const now = Date.now();
-    if (now - lastCheckpointPreview >= 250) {
-      const text = Array.from(assistantText(e.message).trim()).slice(-160).join('');
-      if (text) {
-        lastCheckpointPreview = now;
-        try { writeState(checkpointPreview, { turn_id: turnId, text }); } catch {}
+    if (update.type !== "thinking_start" && update.type !== "thinking_delta" && update.type !== "thinking_end") {
+      writePreview(e.message);
+      if (now - lastCheckpointPreview >= 250) {
+        const text = Array.from(assistantText(e.message).trim()).slice(-160).join('');
+        if (text) {
+          lastCheckpointPreview = now;
+          try { writeState(checkpointPreview, { turn_id: turnId, text }); } catch {}
+        }
       }
-    }
+    } else if (update.type !== "thinking_delta" || !update.delta) return;
     if (now - lastStreamActivity < 1_000) return;
     lastStreamActivity = now;
     emit("stream_activity", {}, ctx);

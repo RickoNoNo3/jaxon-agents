@@ -1808,8 +1808,10 @@ export class SessionSupervisor {
       if (ev.instance_id !== m.instance_id) continue;
       // The heartbeat updates progress without advancing the history cursor or ending a change wait.
       if (ev.type === "stream_activity") {
-        if (ev.turn_id === m.active_turn_id && pollBusy(m.status))
-          m.turn_event_at = Math.max(m.turn_event_at ?? 0, ev.ts ?? 0);
+        if (ev.turn_id && ev.turn_id === m.active_turn_id && pollBusy(m.status) && Number.isFinite(ev.ts)) {
+          m.turn_event_at = Math.max(m.turn_event_at ?? 0, ev.ts);
+          m.last_activity = Math.max(m.last_activity ?? 0, ev.ts);
+        }
         continue;
       }
       m.event_seq = (m.event_seq ?? 0) + 1;

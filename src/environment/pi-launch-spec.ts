@@ -8,6 +8,7 @@ import { stationMemberLanguage } from "../stations/member-instructions.ts";
 import { piExec } from "./runtime-binaries.ts";
 
 import { platform } from "../platform/index.ts";
+import { temporaryEnvironment } from "../platform/temporary.ts";
 export const HARNESS_EXTENSION = path.join(CODE_ROOT, "dist/pi-host/mcp-bridge.entry.js");
 const JAXON_EXTENSION = path.join(CODE_ROOT, "dist/agents/jaxon-admin.entry.js");
 const MEMBER_EXTENSION = path.join(CODE_ROOT, "dist/stations/station-member.entry.js");
@@ -26,6 +27,7 @@ export function piEnvironment(agentDir: string, _home?: string, extra: Record<st
   const shell = platform.piShellEnvironment(userHome);
   return {
     ...platform.runtimeEnv?.(),
+    ...temporaryEnvironment(),
     PATH: shell.PATH,
     LANG: process.env.LANG ?? "C.UTF-8",
     TERM: "xterm-256color",

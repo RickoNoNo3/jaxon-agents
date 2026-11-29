@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import { platform } from "../src/platform/index.ts";
-import * as os from "node:os";
+import { scratchDirectory } from "../src/platform/temporary.ts";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -171,7 +171,7 @@ function abort() {
 }
 async function verify(input, ref, kind = "release") {
   const archive = path.resolve(input);
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), "jaxon-release-verify-"));
+  const work = scratchDirectory("release-verify");
   try {
     if (!fs.statSync(archive).isFile()) throw new Error("Expected a tarball file");
     const copy = path.join(work, "candidate.tgz");

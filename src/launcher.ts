@@ -10,6 +10,7 @@ import type { Upgrade } from "./upgrade/graph.ts";
 import type { NativeBuild } from "./release/install-runtime.ts";
 import { npmInvocation } from "./platform/commands.ts";
 import { assertSupportedPlatform, platform } from "./platform/index.ts";
+import { temporaryEnvironment } from "./platform/temporary.ts";
 import { CLI_HELP, CONSOLE_HELP, isHelp } from "./cli-help.ts";
 
 export interface RuntimeMeta { pi: string; pty: string; protocol: number; state_schema: number; resumes_pi: string }
@@ -332,7 +333,7 @@ export async function installSelf(root: string, source: string, packageName: str
     fs.copyFileSync(path.join(pkg, "runtime/runtime-package.json"), path.join(deps, "package.json"));
     fs.copyFileSync(path.join(pkg, "runtime/runtime-lock.json"), path.join(deps, "package-lock.json"));
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(JAXON_|NODE_OPTIONS$|NODE_PATH$)/.test(key)));
-    Object.assign(env, { PATH: `${path.dirname(executable)}${path.delimiter}${env.PATH ?? platform.systemPath}`, npm_config_global: "false" });
+    Object.assign(env, temporaryEnvironment(), { PATH: `${path.dirname(executable)}${path.delimiter}${env.PATH ?? platform.systemPath}`, npm_config_global: "false" });
     let config;
     try { config = readJson(path.join(root, "config.json"))?.update; }
     catch { /* configuration validation belongs to discovery */ }
@@ -382,7 +383,7 @@ export async function installSelf(root: string, source: string, packageName: str
     } catch (error) { return verificationFailure(error); }
     try {
       await runChild(executable, [path.join(pkg, "dist/index.js"), "--self-test"], pkg,
-        { ...platform.runtimeEnv?.(), PATH: `${path.dirname(executable)}${path.delimiter}${platform.systemPath}`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);
+        { ...platform.runtimeEnv?.(), ...temporaryEnvironment(), PATH: `${path.dirname(executable)}${path.delimiter}${platform.systemPath}`, HOME: stage, JAXON_PREFLIGHT: "1" }, log, 60_000);
     } catch { throw new Error(`RELEASE_VERIFY_FAILED: preflight_failed (see ${logPath})`); }
     phase("preflight_verified");
     if (!sameStat(stat, nodeStat(executable))) throw new Error("NODE_RUNTIME_CHANGED: Node changed during installation");

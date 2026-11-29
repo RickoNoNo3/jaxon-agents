@@ -124,6 +124,16 @@ export class UpdateService {
 
   get staged() { return this.choice?.id; }
   get outdated() { return this.choice !== null; }
+  availableUpdate() {
+    const current_version = this.from.version;
+    const latest_version = this.state.latest;
+    if (this.mode !== "off" && latest_version) {
+      try {
+        if (versionOrder(latest_version, current_version) > 0) return { current_version, latest_version };
+      } catch { /* Stale or invalid persisted discovery data is not a notice. */ }
+    }
+    return undefined;
+  }
   private blockers() { return [...this.ops.admission.waiting, ...(this.state.hold ? ["hold"] : [])]; }
 
   private update(patch: Partial<UpdateState>) {

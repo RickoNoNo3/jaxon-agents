@@ -18,6 +18,7 @@ permissions: {}
 
 env:
   NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+  TMPDIR: /tmp
 
 jobs:
   build:
@@ -42,7 +43,9 @@ jobs:
         env:
           JAXON_CI_REF: ${{ inputs.ref }}
           JAXON_CI_DRY_RUN: ${{ inputs.dry_run }}
-        run: node scripts/release.mjs ci-build --out "$RUNNER_TEMP/release"
+        run: |
+          out=$(mktemp -d /tmp/jaxon-release.XXXXXXXX)
+          node scripts/release.mjs ci-build --out "$out/out"
       - if: steps.prepare.outputs.dry_run == 'true'
         env:
           TARBALL: ${{ steps.prepare.outputs.tgz }}
@@ -72,16 +75,19 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - run: |
+          out=$(mktemp -d /tmp/jaxon-publish.XXXXXXXX)
+          echo "PUBLISH_DIR=$out" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: npm-release
-          path: ${{ runner.temp }}/publish
+          path: ${{ env.PUBLISH_DIR }}
       - id: gate
         env:
           JAXON_NPM_TRUSTED_PUBLISHING: ${{ vars.JAXON_NPM_TRUSTED_PUBLISHING }}
         run: |
           status=0
-          node "$RUNNER_TEMP/publish/ci-publish-check.mjs" --artifact "$RUNNER_TEMP/publish" || status=$?
+          node "$PUBLISH_DIR/ci-publish-check.mjs" --artifact "$PUBLISH_DIR" || status=$?
           case "$status" in 0|10|11|12) exit 0;; *) exit "$status";; esac
       - id: published
         if: steps.gate.outputs.verdict == 'publish'
@@ -90,7 +96,7 @@ jobs:
           DIST_TAG: ${{ steps.gate.outputs.dist_tag }}
         run: |
           npm publish "$TARBALL" --tag "$DIST_TAG" --access public --ignore-scripts
-          node "$RUNNER_TEMP/publish/ci-publish-check.mjs" --artifact "$RUNNER_TEMP/publish" --expect-published
+          node "$PUBLISH_DIR/ci-publish-check.mjs" --artifact "$PUBLISH_DIR" --expect-published
           echo 'verdict=published' >> "$GITHUB_OUTPUT"
 
   mirror:
@@ -110,15 +116,20 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - run: |
+          out=$(mktemp -d /tmp/jaxon-verified.XXXXXXXX)
+          echo "VERIFIED_BUILD=$out" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: npm-release
-          path: ${{ runner.temp }}/verified-build
+          path: ${{ env.VERIFIED_BUILD }}
       - run: git remote set-head origin --auto
       - id: mirror
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
-        run: node scripts/release.mjs ci-mirror --tag "$RELEASE_TAG" --out "$RUNNER_TEMP/mirror" --artifact "$RUNNER_TEMP/verified-build"
+        run: |
+          out=$(mktemp -d /tmp/jaxon-mirror.XXXXXXXX)
+          node scripts/release.mjs ci-mirror --tag "$RELEASE_TAG" --out "$out/out" --artifact "$VERIFIED_BUILD"
       - if: steps.mirror.outputs.mirrored == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -160,9 +171,12 @@ jobs:
           node-version: '24'
           cache: npm
       - run: git remote set-head origin --auto
-      - run: node scripts/release.mjs catalog --from-registry --out site/upgrade/v1/catalog.json
+      - run: |
+          out=$(mktemp -d /tmp/jaxon-catalog.XXXXXXXX)
+          echo "CATALOG_SITE=$out" >> "$GITHUB_ENV"
+      - run: node scripts/release.mjs catalog --from-registry --out "$CATALOG_SITE/upgrade/v1/catalog.json"
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
-          path: site
+          path: ${{ env.CATALOG_SITE }}
       - id: deploy
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

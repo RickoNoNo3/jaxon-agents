@@ -68,7 +68,6 @@ export class DispatchGateService {
   private readonly cache = new Map<string, DispatchFinding[]>();
   private readonly deciding = new Map<string, Promise<DispatchFinding[]>>();
   private readonly locks = new Map<string, Promise<unknown>>();
-  private readonly rejectionStreak = new Map<string, number[]>();
   private accepted?: WindowItem[];
   private lastSweep = -Infinity;
 
@@ -115,7 +114,6 @@ export class DispatchGateService {
     const old = this.window();
     const next = old.filter(item => this.keepWindowItem(item, now));
     if (next.length !== old.length) this.saveWindow(next);
-    for (const [key, attempts] of this.rejectionStreak) if (attempts.at(-1)! <= now - WINDOW) this.rejectionStreak.delete(key);
     this.lastSweep = now;
   }
 
@@ -178,7 +176,6 @@ export class DispatchGateService {
     const base = { at: now, source: "master", ...(client ? { client } : {}), op, ruleset_version: DISPATCH_RULESET_VERSION,
       target: { agent: target.agent, station_id: target.station?.station_id, session_id: target.sessionId } };
     const summary = () => ({ ...base, check_ms: performance.now() - started });
-    const streakKey = JSON.stringify([target.station?.station_id, target.agent, target.sessionId]);
     const prior = this.prior(target, now);
     const priorTexts = prior.map(row => row.text);
     const mandates = input.user_mandates ?? [];
@@ -215,19 +212,13 @@ export class DispatchGateService {
     const advice = { findings, allowed: ALLOWED, fix: FIX };
     if (findings.length && mode === "enforce" && target.station) {
       append(files.rejected, { ...summary(), findings, original, clerk_cached: clerkCached });
-      const attempts = (this.rejectionStreak.get(streakKey) ?? []).filter(at => at > now - WINDOW);
-      attempts.push(now);
-      this.rejectionStreak.set(streakKey, attempts.slice(-3));
-      fail("DISPATCH_PRESCRIPTIVE", MESSAGE, { ...advice, ...(attempts.length >= 3 ? {
-        human_release_url: `/stations/${encodeURIComponent(target.station.station_id)}?view=topology#dispatch-rejections`,
-      } : {}) });
+      fail("DISPATCH_PRESCRIPTIVE", MESSAGE, advice);
     }
     const advisory = degraded ? { clerk_degraded: true, reason: degraded } : findings.length ? { code: "DISPATCH_PRESCRIPTIVE", ...advice } : undefined;
     const checked = summary();
     const result = await call(prompt);
     if (result.delivery === "not_delivered") return advisory ? { ...result, advisory } : result;
     const sessionId = result.session_id ?? target.sessionId;
-    this.rejectionStreak.delete(streakKey);
     try {
       append(files.passed, { ...checked, target: { ...base.target, session_id: sessionId }, turn_id: result.turn_id,
         text_chars: Array.from(input.prompt).length, ref_count: input.refs?.length ?? 0,

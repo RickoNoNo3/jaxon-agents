@@ -6,6 +6,7 @@ umask 077
 [[ $# -ge 2 && $# -le 3 ]] || { echo 'Usage: build-xp7.sh READ_ONLY_CHECKOUT EXISTING_EMPTY_PRIVATE_DEST [PRESEEDED_NPM_CACHE]' >&2; exit 2; }
 checkout=$(cd "$1" && pwd -P)
 out=$(cd "$2" && pwd -P)
+case "$out" in /tmp/*) ;; *) exit 2 ;; esac
 cache=${3:-}
 if [[ -n $cache ]]; then cache=$(cd "$cache" && pwd -P); fi
 p="$out"; while :; do [[ ! -e "$p/.git" && ! -L "$p/.git" ]] || { echo "Git ancestor $p" >&2; exit 2; }; [[ $p != / ]] || break; p=$(dirname "$p"); done

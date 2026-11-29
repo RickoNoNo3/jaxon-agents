@@ -57,17 +57,6 @@ const empty = (text: string) => `<p class="empty">${esc(text)}</p>`;
 const hidden = (name: string, value: unknown) => `<input type="hidden" name="${esc(name)}" value="${esc(value ?? "")}">`;
 const submit = (label: string, className = "") => `<button class="${esc(className)}" type="submit">${esc(label)}</button>`;
 
-function serviceBanner(service: any) {
-  const update = service?.runtime?.update;
-  if (update && ["staged", "waiting_quiet", "handing_off", "maintenance", "blocked", "failed"].includes(update.state)) {
-    const waiting = Array.isArray(update.waiting_on) ? update.waiting_on.join(", ") : "";
-    const hint = update.blocked_reason === "NODE_RUNTIME_CHANGED" ? "jaxon-agents upgrade --repair-node --accept-no-rollback"
-      : update.hold ? "jaxon-agents upgrade --resume" : "jaxon-agents upgrade --check";
-    return `<section class="banner warning"><strong>JaXon update: ${esc(update.state)}</strong>${update.target ? ` · ${esc(update.target)}` : ""}${update.blocked_reason ? ` · ${esc(update.blocked_reason)}` : ""}${waiting ? ` · waiting on ${esc(waiting)}` : ""}. <code>${esc(hint)}</code></section>`;
-  }
-  return service?.outdated ? `<section class="banner warning"><strong>Daemon code is outdated.</strong> The running service will upgrade when all sessions and login flows are quiet.</section>` : "";
-}
-
 function agentActions(agent: any) {
   const name = esc(agent.name);
   const removal = agent.name === "JaXon"
@@ -120,8 +109,7 @@ function sessionRows(sessions: any[]) {
 export function dashboardContent(data: { service: any; agents: any[]; sessions: any[] }, pages: PageQuery) {
   const active = data.sessions.filter((s) => !["closed", "dormant"].includes(s.status));
   const needsInput = active.filter((s) => s.status === "waiting_input");
-  return `${serviceBanner(data.service)}
-<div class="stats">
+  return `<div class="stats">
   <a href="/sessions"><strong>${active.length}</strong><span>Active sessions</span></a>
   <a href="/agents"><strong>${data.agents.length}</strong><span>Installed agents</span></a>
   <a href="/sessions?status=waiting_input"><strong>${needsInput.length}</strong><span>Awaiting input</span></a>

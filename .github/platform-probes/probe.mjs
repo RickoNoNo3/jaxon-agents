@@ -35,7 +35,9 @@ assert(['linux','darwin'].includes(process.platform));
 assert(process.getuid() !== 0, 'Run as a normal runner user');
 process.umask(0o077);
 // Darwin needs a physically short HOME for sockaddr_un. Never create a sandbox in the checkout.
-const parent = await fs.realpath(args['temp-parent'] ?? '/tmp');
+const temporaryRoot = await fs.realpath('/tmp');
+const parent = await fs.realpath(args['temp-parent'] ?? temporaryRoot);
+assert(parent === temporaryRoot || parent.startsWith(temporaryRoot + path.sep));
 for (let p=parent;;p=path.dirname(p)) {
   await fs.lstat(path.join(p,'.git')).then(() => { throw Error(`Sandbox ancestor contains .git: ${p}`); }, e => { if(e.code!=='ENOENT') throw e; });
   if (path.dirname(p)===p) break;

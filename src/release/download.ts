@@ -4,10 +4,9 @@ import { npmInvocation } from "../platform/commands.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { scratchDirectory, temporaryEnvironment } from "../platform/temporary.ts";
 import { promisify } from "node:util";
 import { copyAndVerify, installSelf } from "../launcher.ts";
-import { file } from "./store.ts";
 
 const run = promisify(execFile);
 const selector = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,127}$/;
@@ -17,7 +16,7 @@ export function npmSelector(input: string) {
 }
 
 export async function npmQuery(args: string[], cwd: string, timeout = 25_000) {
-  const env = { ...process.env };
+  const env = { ...process.env, ...temporaryEnvironment() };
   for (const key of Object.keys(env)) if (/^(JAXON_|NODE_PATH$|NODE_OPTIONS$)/.test(key)) delete env[key];
   const { stdout } = await run(...npmInvocation(["--global=false", "--workspaces=false", "--ignore-scripts", "--no-update-notifier", "--fetch-retries=0", ...args], env),
     { cwd, env, timeout, maxBuffer: 8 * 1024 * 1024 });
@@ -32,7 +31,7 @@ export async function integrityOf(name: string) {
 
 export async function extractArchive(archive: string, dir: string) {
     const tar = (args: string[]) => run(platform.tarCommand, args, { cwd: dir, timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
-      env: { ...platform.runtimeEnv?.(), PATH: platform.systemPath, LANG: "C", LC_ALL: "C" } });
+      env: { ...platform.runtimeEnv?.(), ...temporaryEnvironment(), PATH: platform.systemPath, LANG: "C", LC_ALL: "C" } });
     const list = async (option: string) => (await tar([option, archive, ...platform.tarListOptions])).stdout.trimEnd().split(/\r?\n/);
     const names = await list("-tzf");
     const entries = await list("-tvzf");
@@ -45,7 +44,7 @@ export async function extractArchive(archive: string, dir: string) {
 }
 
 export async function inspectPackage(name: string, source: { self: string } | { tarball: string }) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jaxon-package-"));
+  const dir = scratchDirectory("package");
   try {
     const dest = path.join(dir, "verified");
     fs.mkdirSync(dest, { mode: platform.privateDirectoryMode });
@@ -64,9 +63,7 @@ export async function inspectPackage(name: string, source: { self: string } | { 
 
 export async function installArchive(root: string, packageName: string, source: ({ tarball: string } | { version: string }) & { integrity?: string },
   options: Parameters<typeof installSelf>[3]) {
-  const staging = file(root, "staging");
-  platform.createPrivateDirectory(staging);
-  const dir = fs.mkdtempSync(path.join(staging, "archive-"));
+  const dir = scratchDirectory("archive");
   const archive = path.join(dir, "candidate.tgz");
   try {
     if ("tarball" in source) {

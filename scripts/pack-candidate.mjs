@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { platform } from "../src/platform/index.ts";
+import { scratchDirectory, temporaryEnvironment } from "../src/platform/temporary.ts";
 import { npmInvocation } from "../src/platform/commands.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -16,7 +17,7 @@ const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value, 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 function run(bin, args, cwd, capture = false, env = process.env) {
-  const proc = spawnSync(bin, args, { cwd, env, stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit", maxBuffer: 16 * 1024 * 1024 });
+  const proc = spawnSync(bin, args, { cwd, env: { ...env, ...temporaryEnvironment() }, stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit", maxBuffer: 16 * 1024 * 1024 });
   if (proc.error || proc.status !== 0) throw new Error(`${bin} ${args[0]} failed`, { cause: proc.error });
   return proc.stdout;
 }
@@ -119,8 +120,12 @@ function audit(dir, names, originalLockHash) {
 function pack() {
   const flags = args(process.argv.slice(2));
   const out = outputDirectory(flags.get("--out"));
-  const dir = path.join(out, "export");
-  fs.mkdirSync(dir, { mode: platform.privateDirectoryMode }); // Never reuse previous export contents.
+  const dir = scratchDirectory("pack");
+  try { packExport(flags, out, dir); }
+  finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+function packExport(flags, out, dir) {
   const source = provenance(flags);
   const epoch = process.env.SOURCE_DATE_EPOCH;
   if (epoch !== undefined && !/^\d+$/.test(epoch)) throw new Error("Invalid SOURCE_DATE_EPOCH");

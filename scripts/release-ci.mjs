@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { platform } from "../src/platform/index.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import * as os from "node:os";
+import { scratchDirectory, temporaryEnvironment } from "../src/platform/temporary.ts";
 import * as path from "node:path";
 import { appVersion, compare, isPre } from "../src/upgrade/semver.ts";
 import { root, git, json, commitOf, tagInfo, tagRef } from "./release-version.mjs";
@@ -27,7 +27,7 @@ export function ciGate(check, tag, requestedDistTag) {
 }
 
 function run(bin, argv, cwd, inherit = false) {
-  const proc = spawnSync(bin, argv, { cwd, encoding: "utf8", stdio: inherit ? "inherit" : ["ignore", "pipe", "inherit"],
+  const proc = spawnSync(bin, argv, { cwd, env: { ...process.env, ...temporaryEnvironment() }, encoding: "utf8", stdio: inherit ? "inherit" : ["ignore", "pipe", "inherit"],
     maxBuffer: 4 * 1024 * 1024, timeout: 30 * 60_000 });
   if (proc.error || proc.status !== 0) throw new Error(`${bin} ${argv[0]} failed`, { cause: proc.error });
   return proc.stdout;
@@ -105,7 +105,7 @@ export async function registryCatalog(check, verify, out) {
   const releases = [];
   for (const tag of git(["for-each-ref", "--format=%(objecttype) %(refname:strip=2)", "refs/tags/v*"]).trim().split("\n")
     .filter(line => line.startsWith("tag v")).map(line => line.slice(4))) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jaxon-registry-catalog-"));
+    const dir = scratchDirectory("registry-catalog");
     try {
       const version = appVersion(tag.slice(1));
       tagInfo(tag, version);

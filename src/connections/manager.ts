@@ -1,5 +1,6 @@
 import { CallbackLanding } from "./callback-landing.ts";
 import { platform } from "../platform/index.ts";
+import { scratchDirectory } from "../platform/temporary.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -25,7 +26,6 @@ import type {
 } from "./types.ts";
 
 const CONNECTIONS = path.join(STATE, "connections");
-const LOGIN_FLOWS = path.join(STATE, "login-flows");
 const LOGIN_TIMEOUT = 10 * 60 * 1000;
 const HEALTH_INTERVAL = 30 * 60 * 1000;
 const MAX_RETRY_DELAY = 30 * 60 * 1000;
@@ -130,8 +130,7 @@ export class ConnectionManager {
 
   constructor(admission: ActivityRegistry) {
     this.admission = admission;
-    for (const dir of [CONNECTIONS, LOGIN_FLOWS, path.join(STATE, "health-checks")])
-      platform.createPrivateDirectory(dir);
+    platform.createPrivateDirectory(CONNECTIONS);
     this.healthTimer = setInterval(() => {
       try {
         for (const meta of this.list()) {
@@ -242,7 +241,7 @@ export class ConnectionManager {
     endpoint?: EndpointMetadata,
   ): LoginFlow {
     const flowId = id("flow");
-    const tempDir = path.join(LOGIN_FLOWS, flowId);
+    const tempDir = scratchDirectory("login");
     const flow: LoginFlow = {
       flow_id: flowId,
       kind,
@@ -262,8 +261,13 @@ export class ConnectionManager {
       tempDir,
       home: path.join(tempDir, "home"),
     };
-    platform.createPrivateDirectory(path.join(tempDir, "agent"));
-    platform.createPrivateDirectory(flow.home);
+    try {
+      platform.createPrivateDirectory(path.join(tempDir, "agent"));
+      platform.createPrivateDirectory(flow.home);
+    } catch (error) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      throw error;
+    }
     this.flows.set(flowId, flow);
     this.resetFlowTimer(flow);
     return flow;
