@@ -36,7 +36,7 @@
 ### ④ 落地步骤与实战纪律
 - **在 `master` 看板锁定定稿路径**：`planner` 完成起草后，`master` 应在 `master` 看板明确写下定稿 `PLAN.md` 的路径（可附 `sha256`），作为后续 `coder` 实现与 `reviewer` 审校的共同基准。
 - **设置回环熔断上限**：在 `STATION.md` 的「异常处理与回环准则」中明确规定**同一问题回环两轮仍未收敛即停手交人类拍板**，防止编码与评审在边缘问题上无限拉锯。
-- **事件级检查点等待与按阶段拉长（`25s → 60s → 120s → 240s`）**：主控调用 `session_read(session_id, after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`，单次上限 `240000` ms）首探；确认成员已更新看板且方向无误，或长步骤 `timeout` 返回且 `turn_progress.last_output_age_ms`（含 `thinking` 流式心跳）正常推进时，按阶段果断拉长 `wait_ms`（`60000 → 120000 → 240000` ms），依靠 `checkpoint` 事件在 `< 1 s` 内即时提前唤醒。
+- **事件级检查点等待与按阶段拉长（首探 `20–30s` 如 `25s` → `60s → 120s → 240s`）**：主控调用 `session_read(session_id, after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`，单次上限 `240000` ms）首探；确认成员已更新看板且方向无误，或长步骤 `timeout` 返回且 `turn_progress.last_output_age_ms`（含 `thinking` 流式心跳）正常推进时，按阶段果断拉长 `wait_ms`（`60000 → 120000 → 240000` ms），依靠 `checkpoint` 事件在 `< 1 s` 内即时提前唤醒。
 
 ---
 

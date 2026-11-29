@@ -21,29 +21,29 @@
 
 ---
 
-## 阅读与设计方法：从任务需求到团队落地的四层逻辑
-
-本目录下的每个示例均按以下四个层级展开设计脉络：
-
-1. **① 任务需求决定团队拓扑（需求 → 角色拆分与回环结构）**
-   分析任务本身的工程特征（是否存在串行契约依赖、可否正交并行、是否需要跨视角独立挑刺或事实核查），确定需要拆出哪些专业角色、由谁把关回环。
-2. **② JaXon 核心机制支撑动态运转（团队拓扑 → 运行时协议）**
-   - **无预画 DAG / DSL + 成员内置三项不可变协作本能**：所有 Station 成员会话由守护进程写死注入三项协作本能——**① 开工首步先调用 `board_write` 更新当前目标与做法**（确保 `JaXon's clerk` 生成活动图单行 `topic` 时读到最新看板）；**② 先写看板再主动用 `cue` 横向唤醒或切入（`steer`）同事会话**，无需事事绕经 `master` 中转；**③ 在专业职责范围内对 `master` 的事实错误、契约冲突或越界微操在看板显著位置直接指出**。
-   - **目标级派单门控与纯聊天人机交互（`user_mandates` + `JaXon's clerk`）**：`master` 派单只传目标（`prompt`）、引用（`refs`）与可观察验收条件（`done_when`）；凡属人类用户亲口指定的具体做法、字句、位置或命令，单独放入 `user_mandates` 原样传达（或由人类在控制台聊天框直接 `steer` 成员会话）。
-   - **无席位平等会话与三类克隆（`*_duplicate`）**：同一角色可直接通过 `session_start` 多开并行会话或通过 `session_duplicate` 分叉历史上下文（共享同一块角色看板 `<your_board>`）；需要不同模型连接、不同指令或不同工具集的角色变体时，用 `agent_duplicate` / `station_duplicate` 秒级派生。
-   - **事件级 `checkpoint` 检查点等待与按阶段拉长（`25s → 60s → 120s → 240s`）**：`session_list` 提供带区间互动摘要（`activity_summary`）的瞬时快照；`session_read` 默认 `wait_until="checkpoint"`（写看板、发 `cue`、首次写文件、每 3 步工具、报错偏航或同站异动 `< 1 s` 即时唤醒），首探 `20000–30000` ms，确认方向或长步骤 `timeout`（参考含 `thinking` 流式心跳的 `turn_progress.last_output_age_ms`）后按阶段拉长至 `60000 → 120000 → 240000` ms（单次上限 `MAX_WAIT_MS = 240000` ms）。
-3. **③ 角色配置覆盖「模型 — 提示 — 工具 — 技能 — 记忆」全链路（角色身份 → 预设配置）**
-   拆解每个角色在模型连接（云端 OAuth/API、企业 Custom 网关、本机 `127.0.0.1` 免凭据端点及已有会话原地换源）、系统指令（`APPEND_SYSTEM.md`）、工具权限边界（如 `reviewer` 物理锁死纯只读）、会话换用档位（`session_switch`）与看板记忆上的具体取舍。
-4. **④ 落地步骤、回环熔断与实战纪律（配置要点与避坑指南）**
-   给出可直接复用的配置要点、文件边界锁定纪律与回环熔断条件。
-
----
-
 ## 目录导航
 
 | 目录 | 包含示例 | 解决的核心问题 |
 |---|---|---|
-| [`stations/`](./stations/) | • [`dev-loop/`](./stations/dev-loop/)（规划 ⇄ 编码 ⇄ 交叉评审有环闭环）<br>• [`parallel-coders/`](./stations/parallel-coders/)（契约先行 + 正交模块双路并行编码 + 汇合评审）<br>• [`research-writer/`](./stations/research-writer/)（源码契约调研 → 技术主笔 → 事实与脱敏独立审校） | 针对不同任务形态划分角色编制，利用 `STATION.md`、共享看板与同级 `cue` 驾驭动态回环与并行协同 |
-| [`agents/`](./agents/) | • [`planner/`](./agents/planner/)（架构规划与定稿，`balanced`）<br>• [`coder/`](./agents/coder/)（生产编码实现，`eager`）<br>• [`reviewer/`](./agents/reviewer/)（纯只读独立交叉评审，`strictly_eager`）<br>• [`local-qwen/`](./agents/local-qwen/)（`127.0.0.1` 免凭据本地 Ollama / vLLM 端点）<br>• [`custom-gateway/`](./agents/custom-gateway/)（OpenAI / Anthropic / Google 兼容自定义网关） | 为每个角色定制「模型 — 提示 — 工具 — 技能 — 记忆」全自由链路，配置 `session_switch` 换会话策略，并实现连接凭据与预设配置的安全解耦 |
-| [`workflows/`](./workflows/) | • [`01-dev-loop-e2e.md`](./workflows/01-dev-loop-e2e.md)（冷启动、内置本能首步写看板与 `cue` 直连、编码阻塞退回规划、按阶段拉长 `checkpoint` 等待、评审返工全轨迹）<br>• [`02-human-auth-and-roster-switch.md`](./workflows/02-human-auth-and-roster-switch.md)（`NEEDS_HUMAN_AUTH` 原参续做、`agent_duplicate` 克隆与激活期 `station_pending` 排队一波切入） | 主控 Agent 在实战中如何通过结构化派单（`prompt / refs / done_when / user_mandates`）、看板与会话工具实现零上下文搬运与动态换阵 |
+| [`stations/`](./stations/) | • [`dev-loop/`](./stations/dev-loop/)（规划 ⇄ 编码 ⇄ 交叉评审有环闭环）<br>• [`parallel-coders/`](./stations/parallel-coders/)（契约先行 + 正交模块双路并行编码 + 汇合评审）<br>• [`research-writer/`](./stations/research-writer/)（源码契约调研 → 技术主笔 → 事实与脱敏独立审校） | 针对不同任务形态划分角色编制，利用自然语言协作规则、共享看板与同事间同级提醒驾驭动态回环与并行协同 |
+| [`agents/`](./agents/) | • [`planner/`](./agents/planner/)（架构规划与定稿）<br>• [`coder/`](./agents/coder/)（生产编码实现）<br>• [`reviewer/`](./agents/reviewer/)（纯只读独立交叉评审）<br>• [`local-qwen/`](./agents/local-qwen/)（`127.0.0.1` 免凭据本地 Ollama / vLLM 端点）<br>• [`custom-gateway/`](./agents/custom-gateway/)（OpenAI / Anthropic / Google 兼容自定义网关） | 为每个角色定制「模型 — 提示 — 工具 — 技能 — 记忆」配置，按角色设定会话换用策略，并实现连接凭据与预设配置的安全解耦 |
+| [`workflows/`](./workflows/) | • [`01-dev-loop-e2e.md`](./workflows/01-dev-loop-e2e.md)（冷启动、开工首步写看板与同级直连、编码阻塞退回规划、按阶段拉长检查点等待、评审返工全轨迹）<br>• [`02-human-auth-and-roster-switch.md`](./workflows/02-human-auth-and-roster-switch.md)（凭据门禁恢复、角色克隆与运行中动态换阵） | 主控 Agent 在实战中如何通过目标级派单、共享看板与会话管理实现零上下文搬运与动态换阵（含完整底层 MCP 请求/响应 JSON） |
 | [`mcp-clients/`](./mcp-clients/) | • [`claude-code.json`](./mcp-clients/claude-code.json)（Claude Code）<br>• [`codex.toml`](./mcp-clients/codex.toml)（Codex CLI）<br>• [`opencode.json`](./mcp-clients/opencode.json)（OpenCode V2） | 将你顺手的编码 CLI 挂载为主控 `master`，配置长轮询超时并与后台常驻守护进程保持稳定连接 |
+
+---
+
+## 阅读与设计方法：从任务需求到团队落地的四层逻辑
+
+本目录下的每个示例均按以下四个层级展开设计脉络（底层 MCP 协议与工具参数契约详见 [`README.agent.md`](../README.agent.md) 与 [`workflows/`](./workflows/)）：
+
+1. **① 任务需求决定团队拓扑（需求 → 角色拆分与回环结构）**
+   分析任务本身的工程特征（是否存在串行契约依赖、可否正交并行、是否需要跨视角独立挑刺或事实核查），确定需要拆出哪些专业角色、由谁把关回环。
+2. **② JaXon 核心机制支撑动态运转（团队拓扑 → 运行时协同机制）**
+   - **无预画死流程图 + 角色内置三项协作本能**：所有协作站角色均内置三项协作习惯——**① 开工首步先更新自己的角色看板**写明当前目标与做法；**② 先写看板再发同级提醒直接唤醒或引导同事会话**，无需事事绕经主控传话；**③ 在自身专业职责范围内对主控的事实错误、契约冲突或越界微操在看板显著位置直接指出**。
+   - **目标级派单把关与纯聊天人机交互**：主控派单只下达目标、参考资料与可观察验收条件（替下级规定具体步骤的微操会被守护进程拦截）；凡属人类用户在聊天中亲口指定的具体做法、字句、位置或命令，均会原样直达角色执行（或由人类在控制台聊天框直接引导角色会话）。
+   - **同角色多会话并行与一键克隆**：同一角色可直接多开并行会话或从已有历史分叉探索（共享同一块角色看板）；需要不同模型连接、不同指令或不同工具集的角色变体时，可基于现有角色一键克隆派生。
+   - **事件级检查点等待与按阶段拉长**：主控在派单后先用 **20–30 秒（如 25 秒）** 做首探把控；角色一旦更新看板、发同级提醒、进入写文件阶段或报错，均会在 1 秒内立即唤醒主控；确认方向无误或处于健康长耗时推理/编码阶段（流式输出与思考流持续刷新活跃心跳）后，主控按阶段将单次等待拉长至 **60 秒 → 120 秒 → 240 秒**。
+3. **③ 角色配置覆盖「模型 — 提示 — 工具 — 技能 — 记忆」全链路（角色身份 → 预设配置）**
+   拆解每个角色在模型连接（云端 OAuth/API、企业 Custom 网关、本机 `127.0.0.1` 免凭据端点及已有会话原地换模型）、系统指令、工具权限边界（如评审角色物理锁死纯只读）、会话换用策略与看板记忆上的具体取舍。
+4. **④ 落地步骤、回环熔断与实战纪律（配置要点与避坑指南）**
+   给出可直接复用的配置要点、文件边界锁定纪律与回环熔断条件。

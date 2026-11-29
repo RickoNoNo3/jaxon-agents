@@ -16,7 +16,7 @@
 ### ② JaXon 核心机制支撑零上下文搬运与事件级等待
 1. **结构化目标派单（`prompt / refs / done_when / user_mandates`）+ 自动看板注入**：主控在整个轨迹中从不在 `prompt` 里粘贴 `PLAN.md` 全文或评审意见，而是通过 `refs` 指向看板或文件、通过 `done_when` 声明可观察验收条件，并将人类用户亲口指定的约束原样放入 `user_mandates`。
 2. **成员内置三项协作本能（首步 `board_write` + 同级 `cue` 直连）**：每个成员收到任务后第一步先调用 `board_write` 更新当前目标与做法（确保 `JaXon's clerk` 生成活动图 `topic` 时读到最新看板）；`coder` 完工后直接调用 `cue(to=["reviewer"])` 唤醒评审，无需主控居中传话。
-3. **事件级 `checkpoint` 检查点等待与按阶段拉长（`25s → 60s → 120s → 240s`）**：`session_read` 默认 `wait_until="checkpoint"`（单次上限 `MAX_WAIT_MS = 240000` ms），在成员写看板、发 `cue`、首次写文件、每 3 步工具、报错偏航或同站异动时 `< 1 s` 即时提前返回，并附带监控区间活动摘要 `activity_summary`；长思考或长编码期间，流式输出与 `thinking` 流式增量实时刷新 `turn_progress.last_output_age_ms`，主控确认方向后按阶段拉长 `wait_ms`。
+3. **事件级 `checkpoint` 检查点等待与按阶段拉长（首探 `20–30s` 如 `25s` → `60s → 120s → 240s`）**：`session_read` 默认 `wait_until="checkpoint"`（单次上限 `MAX_WAIT_MS = 240000` ms），在成员写看板、发 `cue`、首次写文件、每 3 步工具、报错偏航或同站异动时 `< 1 s` 即时提前返回，并附带监控区间活动摘要 `activity_summary`；长思考或长编码期间，流式输出与 `thinking` 流式增量实时刷新 `turn_progress.last_output_age_ms`，主控确认方向后按阶段拉长 `wait_ms`。
 4. **持久会话复用与 `thinking` 默认剥离**：回环时通过 `session_send` 直接复用原有的 `ses_01plan` 和 `ses_example_coder` 会话（命中热缓存）；`session_read` 默认剔除庞大的 `thinking` 正文（计入 `thinking_omitted`），保护主控上下文。
 
 ### ③ 角色身份与权限边界在轨迹中的体现

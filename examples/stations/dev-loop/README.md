@@ -36,5 +36,5 @@
 
 1. **在 `master` 看板锁定定稿路径与摘要**：`planner` 交稿后，主控应先核对方案并在 `master` 看板写明定稿 `PLAN.md` 的路径（及 `sha256`），作为编码与评审共同对齐的基准。
 2. **明确区分「方案问题」与「实现问题」**：在 [`STATION.md`](./STATION.md) 的「异常处理与回环准则」中，凡属 `PLAN.md` 本身的设计缺陷必须退回 `planner`，切勿直接打回给 `coder` 导致死循环；同时设置**同一问题最多回环两轮**的熔断上限。
-3. **事件级检查点等待与按阶段拉长（`25s → 60s → 120s → 240s`）**：主控用 `session_read(session_id, after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`，单次上限 `240000` ms）做首探把控；一旦成员已更新看板且方向确认，或长步骤 `timeout` 返回且 `turn_progress.last_output_age_ms`（含 `thinking` 流式心跳）显示仍在健康推进，下一次 `wait_ms` 应按阶段果断拉长（`60000 → 120000 → 240000` ms），依靠 `checkpoint` 事件在 `< 1 s` 内即时提前唤醒。
+3. **事件级检查点等待与按阶段拉长（首探 `20–30s` 如 `25s` → `60s → 120s → 240s`）**：主控用 `session_read(session_id, after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`，单次上限 `240000` ms）做首探把控；一旦成员已更新看板且方向确认，或长步骤 `timeout` 返回且 `turn_progress.last_output_age_ms`（含 `thinking` 流式心跳）显示仍在健康推进，下一次 `wait_ms` 应按阶段果断拉长（`60000 → 120000 → 240000` ms），依靠 `checkpoint` 事件在 `< 1 s` 内即时提前唤醒。
 4. **完整实战调用轨迹**：参见 [`examples/workflows/01-dev-loop-e2e.md`](../../workflows/01-dev-loop-e2e.md)。
