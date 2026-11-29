@@ -149,10 +149,13 @@ export function stationWake(event: CheckpointEvent, target: string, watch: boole
   if (event.kind === 'external_intervention' && own) return selected('external_intervention', 'external_intervention');
   if (own && mode !== 'turn_end') {
     if (event.kind === 'board_update') return selected('checkpoint', 'board_update');
-    if (event.kind === 'cue' && event.cue.reason !== 'no_session') return selected('checkpoint', 'cue_sent');
+    // An undelivered cue (no_session / context_exhausted) is a station alert, not a cue the sender must handle.
+    if (event.kind === 'cue' && !['no_session', 'context_exhausted'].includes(event.cue.reason ?? ''))
+      return selected('checkpoint', 'cue_sent');
   }
   if (!watch) return;
-  const high = event.kind === 'external_intervention' && event.human || event.kind === 'cue' && event.cue.reason === 'no_session' ||
+  const high = event.kind === 'external_intervention' && event.human ||
+    event.kind === 'cue' && ['no_session', 'context_exhausted'].includes(event.cue.reason ?? '') ||
     event.kind === 'session_change' && !own && ['failed', 'waiting_input'].includes(event.status);
   const regular = event.kind === 'board_update' || event.kind === 'cue' || event.kind === 'session_change' && !own && event.turnEnd;
   if (high || mode !== 'turn_end' && regular) return selected('station_event', 'station_event');

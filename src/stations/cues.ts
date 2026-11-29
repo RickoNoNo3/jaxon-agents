@@ -17,10 +17,82 @@ export type CueDelivery = { delivery: 'pending' } | { delivery: 'woken'; turn_id
 export interface PendingCues { count: number; senders: string[] }
 type CueEventState = { woken_turn_id?: string; steered_turn_id?: string; delivered_at?: number; wake?: CueWake; error_code?: string };
 type DeliveredCueLog = Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] };
-type UndeliveredCueLog = Omit<Cue, 'cue_id'> & { to: { target: string; session_id?: string }; delivery: 'undelivered'; reason: string; error_code?: string };
-export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'hop_limit' | 'not_runnable';
-export type CueSkip = { target: string; session_id?: string; reason: CueSkipReason; error_code?: string };
+type UndeliveredCueLog = Omit<Cue, 'cue_id'> & { to: { target: string; session_id?: string }; delivery: 'undelivered';
+  reason: string; error_code?: string; detail?: CueSkipDetail };
+export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'hop_limit' | 'not_runnable' | 'context_exhausted';
+/** Why a target was refused (§16.10.1): the measured facts, never a resurrected older session. */
+export type CueSkipDetail = { session_id?: string; window_pct?: number; compactions?: number; stale_only?: boolean; idle_ms?: number };
+export type CueSkip = { target: string; session_id?: string; reason: CueSkipReason; error_code?: string; detail?: CueSkipDetail };
 export type CueResult = CueDelivery | Omit<CueSkip, 'target' | 'session_id'>;
+
+/** §16.10.1: a target is refused once its context window is this full. */
+export const CUE_CONTEXT_EXHAUSTED_PCT = 90;
+/** §16.10.1: an idle session older than this, or superseded by a newer live one, is history. */
+export const CUE_ACTIVE_RECENCY_MS = 1_800_000;
+/** Test benches override the recency window; anything that is not a finite non-negative number is ignored. */
+export function cueActiveRecencyMs(env: { JAXON_CUE_ACTIVE_RECENCY_MS?: string } = process.env) {
+  const override = Number(env.JAXON_CUE_ACTIVE_RECENCY_MS);
+  return env.JAXON_CUE_ACTIVE_RECENCY_MS !== undefined && Number.isFinite(override) && override >= 0
+    ? override : CUE_ACTIVE_RECENCY_MS;
+}
+
+/** What the daemon knows about one unclosed session when resolving `cue` targets (§16.10.1). */
+export interface CueSessionFacts {
+  session_id: string;
+  status: string;
+  created_at: number;
+  queued_turns: number;
+  /** The session already ran a turn, so it carries live work rather than being a fresh placeholder. */
+  started: boolean;
+  idle_ms: number;
+  window_pct?: number;
+  compactions: number;
+  /** §22.9.2 `exhausted` signal (window 95, post-compaction 80, two failed recoveries). */
+  exhausted_signal: boolean;
+}
+
+export interface CueSelection {
+  /** Recently active sessions below the upper bound: the only legal recipients. */
+  deliverable: CueSessionFacts[];
+  /** Recently active sessions already at the upper bound. */
+  exhausted: CueSessionFacts[];
+  /** Unclosed sessions excluded as stale history; they are never woken or steered. */
+  stale: CueSessionFacts[];
+}
+
+const BUSY_OR_PENDING = ['starting', 'running', 'stopping', 'waiting_input'];
+const QUIET = ['idle', 'dormant', 'failed'];
+const busyOrPending = (facts: CueSessionFacts) => BUSY_OR_PENDING.includes(facts.status) || facts.queued_turns > 0;
+
+export function cueContextExhausted(facts: CueSessionFacts) {
+  return (facts.window_pct !== undefined && facts.window_pct >= CUE_CONTEXT_EXHAUSTED_PCT) || facts.exhausted_signal;
+}
+
+export function cueExhaustedDetail(facts: CueSessionFacts): CueSkipDetail {
+  return { session_id: facts.session_id,
+    ...(facts.window_pct !== undefined ? { window_pct: Math.round(facts.window_pct) } : {}),
+    compactions: facts.compactions };
+}
+
+/**
+ * Two-step target resolution (§16.10.1): filter the recently active candidate set first, then apply the
+ * upper bound inside it. A stale session never re-enters as a fallback when the live ones are spent.
+ */
+export function selectCueSessions(facts: readonly CueSessionFacts[], recencyMs = cueActiveRecencyMs()): CueSelection {
+  const live = new Set(facts.filter((item) => item.started && (busyOrPending(item) || item.idle_ms <= recencyMs))
+    .map((item) => item.session_id));
+  const active: CueSessionFacts[] = [];
+  const stale: CueSessionFacts[] = [];
+  for (const item of facts) {
+    const superseded = facts.some((newer) => newer.session_id !== item.session_id &&
+      newer.created_at > item.created_at && live.has(newer.session_id));
+    const recent = busyOrPending(item) ||
+      (QUIET.includes(item.status) && item.idle_ms <= recencyMs && !superseded);
+    (recent ? active : stale).push(item);
+  }
+  return { deliverable: active.filter((item) => !cueContextExhausted(item)),
+    exhausted: active.filter(cueContextExhausted), stale };
+}
 
 export function cueWakeContent(cues: Cue[]) {
   return cues.map(cue => `[cue] 来自 ${cue.from.agent}（${cue.from.session_id}，看板 v${cue.board.version}）：${cue.message || '（无文字）'}`)

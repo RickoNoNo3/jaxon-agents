@@ -16,7 +16,7 @@ import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
-import { cueWakeContent, type Cue, type CueDelivery, type CueResult, type CueSkipReason, type PendingCues } from "../stations/cues.ts";
+import { cueWakeContent, type Cue, type CueDelivery, type CueResult, type CueSessionFacts, type CueSkipReason, type PendingCues } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { PiTerminalHost } from "../pi-host/interactive-client.ts";
@@ -1915,6 +1915,26 @@ export class SessionSupervisor {
     const evaluation = this.adviceOf(s);
     return { load: this.factsOf(s).load, advice: evaluation.advice,
       signals: evaluation.signals.map(({ code, fact }) => ({ code, fact })) };
+  }
+
+  /**
+   * Target facts for `cue` (§16.10.1): recency, staleness and window usage of one unclosed session.
+   * A session that never ran has no `last_activity`, so its age is measured from creation.
+   */
+  cueFacts(sessionId: string): CueSessionFacts {
+    const s = this.get(sessionId);
+    const { load } = this.factsOf(s);
+    return {
+      session_id: s.meta.session_id,
+      status: this.effectiveStatus(s.meta),
+      created_at: s.meta.created_at ?? 0,
+      queued_turns: s.meta.queue?.length ?? 0,
+      started: (s.meta.turn_seq ?? 0) > 0,
+      idle_ms: load.idle_ms ?? Math.max(0, Date.now() - (s.meta.last_activity ?? s.meta.created_at ?? Date.now())),
+      ...(load.window_pct !== undefined ? { window_pct: load.window_pct } : {}),
+      compactions: load.compactions,
+      exhausted_signal: this.adviceOf(s).signals.some((signal) => signal.code === "exhausted"),
+    };
   }
 
   /** The compact `session_list` shape: advice always, signals and window only when not `continue`. */

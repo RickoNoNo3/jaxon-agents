@@ -14,7 +14,8 @@ import { StationStore, lint, type StationRef } from "../stations/station-store.t
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
 import { stationMemberInstructions } from "../stations/member-instructions.ts";
-import { StationCueStore, type Cue, type CueDelivery, type CueResult, type CueSkip } from "../stations/cues.ts";
+import { StationCueStore, cueContextExhausted, cueExhaustedDetail, selectCueSessions,
+  type Cue, type CueDelivery, type CueResult, type CueSkip } from "../stations/cues.ts";
 import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
@@ -436,14 +437,31 @@ export class OperationsCore {
     if (targets.every((target) => target === member.session_id)) fail("CUE_SELF", "A cue must reach another member session");
     for (const target of targets) {
       if (roster.has(target)) {
-        const sessions = metadata.filter((m) => m.agent === target && m.session_id !== member.session_id).map((m) => m.session_id);
-        if (sessions.length) plans.push({ target, sessions });
-        else skipped.push({ target, reason: "no_session" });
+        const siblings = metadata.filter((m) => m.agent === target && m.session_id !== member.session_id).map((m) => m.session_id);
+        if (!siblings.length) { skipped.push({ target, reason: "no_session" }); continue; }
+        // §16.10.1: the recency gate runs first, then the upper bound inside the surviving candidate set.
+        const selection = selectCueSessions(siblings.map((session_id) => this.supervisor.cueFacts(session_id)));
+        for (const facts of selection.exhausted)
+          skipped.push({ target, session_id: facts.session_id, reason: "context_exhausted", detail: cueExhaustedDetail(facts) });
+        if (!selection.deliverable.length && !selection.exhausted.length) {
+          // Every unclosed session of this role is stale history; a spent context never falls back to it.
+          const recent = [...selection.stale].sort((a, b) => b.created_at - a.created_at)[0]!;
+          skipped.push({ target, session_id: recent.session_id, reason: "context_exhausted",
+            detail: { stale_only: true, session_id: recent.session_id, idle_ms: recent.idle_ms } });
+          continue;
+        }
+        if (selection.deliverable.length)
+          plans.push({ target, sessions: selection.deliverable.map((facts) => facts.session_id) });
         continue;
       }
       if (knownRoles.has(target)) { skipped.push({ target, reason: "not_in_roster" }); continue; }
       if (metadata.some((m) => m.session_id === target)) {
-        if (target !== member.session_id) plans.push({ target, sessions: [target] });
+        if (target !== member.session_id) {
+          const facts = this.supervisor.cueFacts(target);
+          if (cueContextExhausted(facts))
+            skipped.push({ target, session_id: target, reason: "context_exhausted", detail: cueExhaustedDetail(facts) });
+          else plans.push({ target, sessions: [target] });
+        }
         continue;
       }
       const existing = this.supervisor.sessions.get(target);
@@ -457,9 +475,10 @@ export class OperationsCore {
     const base = { hop: this.supervisor.cueHop(member.session_id), from, at: Date.now(),
       ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
     const cueFeed = this.stationFeed(ref.station_id);
-    const publishSkipped = ({ target, session_id, reason, error_code }: CueSkip) => {
+    const publishSkipped = ({ target, session_id, reason, error_code, detail }: CueSkip) => {
       const to = { target, ...(session_id ? { session_id } : {}) };
-      this.cues.append(ref, { ...base, to, delivery: "undelivered", reason, ...(error_code ? { error_code } : {}) });
+      this.cues.append(ref, { ...base, to, delivery: "undelivered", reason, ...(error_code ? { error_code } : {}),
+        ...(detail ? { detail } : {}) });
       cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
         cue: { from, to: { agent: target, ...(session_id ? { session_id } : {}) },
           delivery: "undelivered", reason, ...(message ? { message } : {}) } });
@@ -505,12 +524,14 @@ export class OperationsCore {
       return accepted.length ? [{ target, sessions: accepted }] : [];
     });
     skipped.push(...failed);
-    const hint = skipped.some(({ reason }) => reason === "no_session")
-      ? "Write the conclusion on your board so the master can open a session." : undefined;
+    const hint = skipped.some(({ reason }) => reason === "context_exhausted")
+      ? "Target session context is exhausted; keep your request on your board and let master start a replacement session."
+      : skipped.some(({ reason }) => reason === "no_session")
+        ? "Write the conclusion on your board so the master can open a session." : undefined;
     if (!delivered_to.length) {
       const reasons = [...new Set(skipped.map(({ reason }) => reason))];
       fail("CUE_NOT_DELIVERED", hint ?? "No target received the cue",
-        { skipped, reason: reasons.length === 1 ? reasons[0] : "mixed" });
+        { skipped, reason: reasons.length === 1 ? reasons[0] : "mixed", ...(hint ? { hint } : {}) });
     }
     return { cue_ids: [cueId], delivered_to, skipped, ...(hint ? { hint } : {}) };
   }
