@@ -15,7 +15,7 @@ export function deadline(ms: number, done: () => void) {
 
 export type CheckpointEvent = { seq: number; sessionId?: string; agent?: string } & (
   | { kind: 'board_update'; board: { owner: string; version: number; updated_by: unknown } }
-  | { kind: 'cue'; cue: { from: unknown; to: unknown; delivery: string; reason?: string; message?: string } }
+  | { kind: 'cue'; cue: { from: unknown; to: unknown; session_id?: string; delivery: string; reason?: string; message?: string } }
   | { kind: 'session_change'; sessionId: string; agent: string; status: string; last_turn_outcome?: string; turnEnd?: boolean }
   | { kind: 'external_intervention'; sessionId: string; agent: string; human: boolean; preview?: string }
 );
