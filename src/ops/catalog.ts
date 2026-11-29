@@ -42,7 +42,7 @@ const defs: OperationDef[] = [
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
   { name: "session_send", description: "Continue a session; it adapts to the session state. idle/dormant start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed session recovers first (recovered: true).", write: true, schema: {
-    session_id: z.string(), prompt: goal.optional(), ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
+    session_id: z.string(), prompt: goal.optional().describe(goal.description!), ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
     promote_turn_id: z.string().min(1).optional(), promote: z.string().min(1).optional(),
     resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
     follows: z.string().optional()

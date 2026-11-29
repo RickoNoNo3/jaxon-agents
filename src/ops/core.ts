@@ -182,7 +182,7 @@ export class OperationsCore {
     const def = operationDefs.find((d) => d.name === name);
     if (!def) return params;
     const parsed = operationSchema(def).safeParse(params);
-    if (!parsed.success) fail(dispatchOperation(name) || parsed.error.issues.some(issue => issue.path[0] === "session_switch") ? "INVALID_ARGUMENT"
+    if (!parsed.success) fail(dispatchOperation(name) || parsed.error.issues.some(issue => ["session_switch", "turn_ids"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
       : stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
       parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
     return parsed.data;
@@ -264,15 +264,24 @@ export class OperationsCore {
     const since = previous ?? created;
     const sent = new Map<string, number>();
     const received = new Map<string, number>();
+    const sentCues = new Set<string>();
+    const inWindow = (at: number) => (previous === undefined ? at >= since : at > since) && at <= until;
     const increment = (counts: Map<string, number>, role: string) => counts.set(role, (counts.get(role) ?? 0) + 1);
     for (const row of cueRows) {
-      if (!(row.at > since && row.at <= until)) continue;
-      if (row.from.session_id === meta.session_id) increment(sent, row.to.target);
+      if (row.delivery === "undelivered" || !inWindow(row.at)) continue;
+      if (row.from.session_id === meta.session_id) {
+        const targetRole = this.supervisor.sessions.get(row.to.target)?.meta.agent ?? row.to.target;
+        const cueKey = `${row.cue_id}\0${targetRole}`;
+        if (!sentCues.has(cueKey)) {
+          sentCues.add(cueKey);
+          increment(sent, targetRole);
+        }
+      }
       if (row.to.session_id === meta.session_id) increment(received, row.from.agent);
     }
     const segments = this.supervisor.userSegments(meta.session_id).filter(row => {
       const at = Date.parse(row.at);
-      if (!(at > since && at <= until)) return false;
+      if (!inWindow(at)) return false;
       return row.source === "human" ||
         row.source === "master" && typeof row.caller_id === "string" && row.caller_id !== callerId;
     });
@@ -416,14 +425,13 @@ export class OperationsCore {
         : await execute(() => {});
       if (["session_start", "session_send", "session_duplicate"].includes(name) && typeof params.prompt === "string" &&
           typeof result.turn_id === "string" && result.delivery !== "not_delivered") {
-        const sessionId = name === "session_send" ? params.session_id : result.session_id;
+        const sessionId = result.session_id ?? params.session_id;
         if (typeof sessionId === "string") this.supervisor.recordUserSegment(sessionId, {
           at: new Date().toISOString(), turn_id: result.turn_id, source: front === "human" ? "human" : "master",
           caller_id: options.callerId ?? front, text: params.prompt,
         });
       }
-      if (ref && ["session_start", "session_send", "session_reply", "session_interrupt", "session_close"].includes(name) &&
-          !(name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined))) {
+      if (ref && ["session_start", "session_send", "session_reply", "session_interrupt", "session_close"].includes(name)) {
         const meta = name === "session_start" ? undefined : this.supervisor.sessions.get(params.session_id)?.meta;
         const sessionId = name === "session_start" ? result.session_id : params.session_id;
         this.activityGraph.recordDispatch(ref, { op: name as any, agent: name === "session_start" ? params.agent : meta.agent,
