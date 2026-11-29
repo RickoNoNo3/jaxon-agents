@@ -12,7 +12,7 @@ import { dispatchGate } from "../dispatch/settings.ts";
 import { continuityGate } from "../sessions/continuity.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const CONSOLE_UI_VERSION = "station-ui-7";
+const CONSOLE_UI_VERSION = "station-ui-8";
 const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {

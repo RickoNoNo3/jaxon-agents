@@ -345,7 +345,9 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 #flow-events { list-style:none; padding:0; }
 #flow-events:empty { display:none; }
 
-.jaxon-dock { position:fixed; bottom:max(32px,env(safe-area-inset-bottom)); right:max(32px,env(safe-area-inset-right)); z-index:8; }
+/* Fixed insets exclude the classic scrollbar; viewport units include it. */
+.jaxon-dock { position:fixed; bottom:max(32px,env(safe-area-inset-bottom));
+  right:calc(max(32px,env(safe-area-inset-right)) - (100vw - 100%)); z-index:8; }
 @keyframes jaxon-attention { 0%, 60%, 100% { transform:translateY(0); } 80% { transform:translateY(-4px); } }
 @media (prefers-reduced-motion: no-preference) {
   #jaxon-launch[aria-expanded="false"]:not(:hover,:focus) { animation:jaxon-attention 3s ease-in-out infinite; }
