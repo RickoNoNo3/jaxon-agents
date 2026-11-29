@@ -932,7 +932,7 @@ export class SessionSupervisor {
     return { started_at, elapsed_ms: Math.max(0, now - started_at), assistant_messages, tool_calls, last_tool,
       ...(live ? { ...live, turn_id: s.meta.active_turn_id, tool_calls_count: Math.max(tool_calls, live.tool_calls_count),
         last_tool: live.recent_actions.at(-1)?.tool ?? last_tool,
-        ...(streaming ? { current_text_preview: Array.from(preview.text as string).slice(-160).join("") } : {}) } : {}),
+        current_text_preview: streaming ? Array.from(preview.text as string).slice(-160).join("") : "" } : {}),
       last_activity_ago_ms: Math.max(0, now - activity), last_output_age_ms: Math.max(0, now - activity),
       queued_turns: s.meta.queue?.length ?? 0,
       ...(s.meta.turn_origin === "cue" && !s.meta.last_turn_outcome ? { origin: "cue" as const } : {}) };
