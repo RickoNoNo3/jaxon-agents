@@ -1,5 +1,6 @@
 import { adminScope } from "../agents/admin-scope.ts";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { clerkSettingsCard } from "./clerk-settings.ts";
 import { JAXON_LOGO_URL } from "./assets.ts";
 import { consoleIcon } from "./icons.ts";
 import { attrJson, esc, formatTime, readinessOf } from "./util.ts";
@@ -11,7 +12,7 @@ import { dispatchGate } from "../dispatch/settings.ts";
 import { continuityGate } from "../sessions/continuity.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const CONSOLE_UI_VERSION = "station-ui-6";
+const CONSOLE_UI_VERSION = "station-ui-7";
 const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {
@@ -548,7 +549,7 @@ ${duplicateDialog({ kind: "agent", operation: "agent_duplicate", source: agent.n
   const body = `<a class="back" href="/agents">← Agents</a>
 <header class="page-heading"><div><div class="title-row"><h1>${esc(agent.name)}</h1>${badge(readinessOf(agent))}</div>
 <p>${esc(agent.description)}</p></div>${agent.name === "JaXon" ? '<button type="button" data-ask-jaxon>Ask JaXon</button>' : `<a class="primary-link" href="${startUrl}">Start session</a>`}</header>
-${viewNav("Agent sections", sections, selected)}<div class="resource-content">${content}</div>`;
+${viewNav("Agent sections", sections, selected)}<div class="resource-content">${agent.name === "JaXon" && (selected === "" || selected === "overview" || selected === "settings") ? clerkSettingsCard(connections) : ""}${content}</div>`;
   return layout(`Agent ${agent.name}`, body, "agent");
 }
 
@@ -639,13 +640,17 @@ function toolResultHtml(sessionId: string, entry: any, language: SessionLanguage
   return `<details class="tool-result${failed ? " failed" : ""}"><summary><span class="tool-heading"><code>${esc(entry.tool_name || "tool")}</code><span class="tool-status ${failed ? "failed" : "completed"}">${failed ? "Failed" : "Completed"}</span></span><span class="tool-summary">${esc(summary)}</span></summary><div class="tool-detail">${historyContentHtml(sessionId, entry.content, language, true) || '<pre class="tool-output">(empty result)</pre>'}</div></details>`;
 }
 
+export function humanMandateHtml(items?: string[]) {
+  return items?.length ? `<div class="human-mandates"><span class="badge warning">Human mandate · ${items.length}</span><ul>${items.map(item => `<li><pre>${esc(item)}</pre></li>`).join("")}</ul></div>` : "";
+}
+
 export function sessionHistoryContent(sessionId: string, history: any[], language: SessionLanguage) {
   return history.map((entry) => {
     const role = entry.role ?? entry.type ?? "event";
     let body = role === "toolResult" ? toolResultHtml(sessionId, entry, language) : historyContentHtml(sessionId, entry.content, language);
     if (!body && entry.summary) body = `<pre class="message-text">${esc(entry.summary)}</pre>`;
     const speaker = role === "user" ? entry.origin === "cue" ? "Cue" : "You" : role === "assistant" ? "Agent" : role === "toolResult" ? "Tool result" : role;
-    return `<article class="message" data-entry-id="${esc(entry.id)}" data-role="${esc(role)}"><header><strong>${esc(speaker)}</strong><small>${esc(entry.id ?? "")} · ${esc(formatTime(entry.timestamp))}</small></header>${body}</article>`;
+    return `<article class="message" data-entry-id="${esc(entry.id)}" data-role="${esc(role)}"><header><strong>${esc(speaker)}</strong><small>${esc(entry.id ?? "")} · ${esc(formatTime(entry.timestamp))}</small></header>${humanMandateHtml(entry.user_mandates)}${body}</article>`;
   }).join("");
 }
 
@@ -683,9 +688,15 @@ ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href=
   </div>
 </section>
 ${isJaXon ? `<button type="button" data-ask-jaxon="${esc(sessionId)}">Open in Ask JaXon</button>` : `<section class="card" id="pending-prompt"${read.pending_request ? "" : " hidden"}><h2>Pending prompt</h2><div id="pending-body" data-signature="${esc(JSON.stringify(read.pending_request || null))}">${pendingPromptHtml(read.pending_request, sessionId)}</div></section>
-<div class="session-bar"><a href="#compose">Write a follow-up ↓</a><form method="post" action="/api/op" data-op="session_interrupt" data-success="none" id="interrupt-form">${hidden("session_id", sessionId)}<input type="hidden" name="turn_id" id="interrupt-turn" value="${esc(read.turn_id ?? "")}">${submit("Interrupt current turn", "secondary")}</form></div>`}
+<div class="session-bar"><a href="#compose">Write a follow-up ↓</a></div>`}
 ${isJaXon ? "" : duplicateForm}
-${isJaXon ? "" : `<section id="compose" class="card editor"><h2>Send a follow-up</h2><form method="post" action="/api/op" data-op="session_send" data-success="none" data-reset="prompt attachments">${hidden("session_id", sessionId)}<label>Prompt<textarea name="prompt" required rows="3"></textarea></label><small class="key-hint">Enter to send · Shift/Ctrl + Enter for a new line</small><details class="form-advanced"><summary>Attachments and recovery</summary><label>Attachments (optional JSON array)<textarea name="attachments" data-json></textarea></label><label><input type="checkbox" name="resolve_unknown" data-checkbox> Resolve the unknown turn by retrying it</label>${hidden("unknown_turn_id", read.unknown_turn?.turn_id ?? "")}</details><div class="actions">${submit("Send prompt")}</div></form></section>`}
+${isJaXon || cueTurn ? "" : `<section id="compose" class="card editor"><h2>Send a follow-up</h2>
+<div data-session-queue data-items="${attrJson(read.queue ?? [])}" hidden></div>
+<form method="post" action="/api/op" data-op="session_send" data-session-chat data-success="none" data-reset="prompt attachments">${hidden("session_id", sessionId)}${hidden("delivery", "steer")}
+<div class="jaxon-chat-composer"><textarea name="prompt" aria-label="Prompt" placeholder="Send a message (will steer if running)..." required rows="1"></textarea>
+<button type="button" class="secondary jaxon-chat-stop" data-session-stop data-queued="${read.queue?.length ?? 0}"${["starting", "running", "stopping", "waiting_input"].includes(read.status) ? "" : " disabled"}>Interrupt</button>${submit("Send")}</div>
+<small class="key-hint">Enter to send · Shift/Ctrl + Enter for a new line</small><details class="form-advanced"><summary>Attachments and recovery</summary><label>Attachments (optional JSON array)<textarea name="attachments" data-json></textarea></label><label><input type="checkbox" name="resolve_unknown" data-checkbox> Resolve the unknown turn by retrying it</label>${hidden("unknown_turn_id", read.unknown_turn?.turn_id ?? "")}</details>
+</form></section>`}
 <details class="drawer"><summary>Session diagnostics</summary><section class="card"><dl class="details">${read.source ? `<dt>Source</dt><dd id="session-source"><code>${esc(`${read.source.provider}/${read.source.model}`)}</code><small>${esc(read.source.connection ?? "No bound connection")} · ${esc(read.source.preset_revision)} · CURRENT ${esc(read.source.current_revision ?? "—")}</small>${read.source.source_differs ? ` ${badge("Source differs")}` : ""}${read.source.confirmed === false ? ` ${badge("Unconfirmed")}` : ""}${read.source.switch ? `<small>Switch: ${esc(read.source.switch.state)}${read.source.switch.reason ? ` · ${esc(read.source.switch.reason)}` : ""}</small>` : ""}</dd>` : ""}<dt>Turn</dt><dd id="session-turn"><code>${esc(read.turn_id ?? "—")}</code></dd><dt>Outcome</dt><dd id="session-outcome">${esc(read.last_turn_outcome ?? "—")}</dd><dt>Leaf</dt><dd id="session-leaf"><code>${esc(read.leaf_id ?? "—")}</code></dd><dt>Error</dt><dd id="session-error">${esc(read.error_code ?? read.last_error ?? "—")}</dd></dl></section>
 <section class="card"><h2>Live terminal</h2><p id="terminal-alive">${screen?.alive ? "Process alive" : "No live process"}</p><pre id="terminal-screen" class="terminal">${esc(screen?.screen ?? read.screen ?? "")}</pre></section>
 </details>

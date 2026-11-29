@@ -13,7 +13,7 @@ export const CHAT_JS = String.raw`
   var POLL_MS = 5000;
   var PREFIX = "jaxon-chat:";
   var GEOM = "jaxon-chat:geom";
-  var NOTE = "Text only. To share a file, give its workspace path.";
+  var NOTE = "Images and attachments are not supported yet. Put files in the workspace and tell it the path.";
   var BUSY = ["starting", "running", "stopping", "waiting_input"];
   var STATUS = { unknown: "Connecting…", starting: "Starting", running: "Running", stopping: "Stopping",
     waiting_input: "Waiting for input", idle: "Idle", dormant: "Dormant", closed: "Closed", failed: "Failed", open: "Open" };
@@ -153,9 +153,7 @@ export const CHAT_JS = String.raw`
     if (rec.newChat) rec.newChat.disabled = rec.sending || rec.interrupting;
     rec.el.classList.toggle("closed", rec.closed);
     rec.note.textContent = rec.closed ? "This session is closed; the conversation is read-only." : NOTE;
-    rec.queueEl.hidden = !rec.queued;
-    var queueLabel = "Queued · position " + rec.queuePosition;
-    if (rec.queued && rec.queueEl.textContent !== queueLabel) rec.queueEl.textContent = queueLabel;
+    renderQueue(rec.queueEl, rec.id, rec.queue || [], function (error) { showError(rec, error); });
   }
 
   function applyInitial(rec, read, html) {
@@ -181,9 +179,8 @@ export const CHAT_JS = String.raw`
     rec.turnId = read.turn_id || null;
     rec.busy = BUSY.indexOf(rec.status) >= 0;
     rec.closed = rec.status === "closed";
-    rec.queued = read.queued_turns || 0;
-    var positions = (read.queue || []).map(function (item) { return item.position || 0; });
-    rec.queuePosition = positions.length ? Math.max.apply(null, positions) : rec.queued;
+    rec.queue = read.queue || [];
+    rec.queued = rec.queue.length;
     if (initial || read.history_reset) applyInitial(rec, read, html);
     else if (html) {
       var atBottom = rec.scroll.scrollHeight - rec.scroll.scrollTop - rec.scroll.clientHeight <= 48;
@@ -302,8 +299,8 @@ export const CHAT_JS = String.raw`
         sizeDraft(rec.input);
         rec.retry = undefined;
         rec.save({ draft: "", retry: undefined });
-        if (channel && rec.id) channel.postMessage({ session_id: rec.id });
-        refresh(rec, false);
+        notify(rec.transport === jaxonTransport ? "ask_jaxon" : "session_send", rec.id, result);
+        if (rec.transport === jaxonTransport) refresh(rec, false);
       })
       .catch(function () { showError(rec, "CONSOLE_NOT_AVAILABLE"); })
       .then(function () { rec.sending = false; updateControls(rec); });
@@ -316,12 +313,11 @@ export const CHAT_JS = String.raw`
     rec.error.hidden = true;
     rec.interrupting = true;
     updateControls(rec);
-    request("session_interrupt", { session_id: rec.id, turn_id: rec.turnId })
+    request("session_interrupt", { session_id: rec.id, client_request_id: requestId() })
       .then(function (body) {
         if (!body || body.ok !== true) showError(rec, body && body.error && body.error.code);
         else {
-          if (channel) channel.postMessage({ session_id: rec.id });
-          refresh(rec, false);
+          notify("session_interrupt", rec.id, body.result);
         }
       })
       .catch(function () { showError(rec, "CONSOLE_NOT_AVAILABLE"); })
@@ -387,9 +383,9 @@ export const CHAT_JS = String.raw`
     var question = h("div", { class: "jaxon-chat-question", attrs: { hidden: "" } });
     var pending = h("div"); question.appendChild(pending);
     var scroll = h("div", { class: "jaxon-chat-scroll", attrs: { role: "region", tabindex: "0", "aria-label": "Conversation" } }, [older, empty, history, question]);
-    var queueEl = h("p", { class: "jaxon-chat-queue", attrs: { role: "status" } }); queueEl.hidden = true;
+    var queueEl = h("div", { class: "jaxon-chat-queue" }); queueEl.hidden = true;
     var error = h("p", { class: "jaxon-chat-error", attrs: { role: "alert" } }); error.hidden = true;
-    var input = h("textarea", { class: "jaxon-chat-input", attrs: { rows: "1", placeholder: "Message " + agentName, "aria-label": "Message " + agentName } });
+    var input = h("textarea", { class: "jaxon-chat-input", attrs: { rows: "1", placeholder: "Send a message (will steer if running)...", "aria-label": "Message " + agentName } });
     var stop = h("button", { class: "secondary jaxon-chat-stop", text: "Interrupt", attrs: { type: "button" } });
     var sendBtn = h("button", { class: "jaxon-chat-send", text: "Send", attrs: { type: "button" } });
     var composer = h("div", { class: "jaxon-chat-composer" }, [input, stop, sendBtn]);
@@ -401,7 +397,7 @@ export const CHAT_JS = String.raw`
       history: history, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
       queueEl: queueEl, error: error, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
       cursor: null, before: null, status: options.id ? "unknown" : "idle",
-      turnId: null, busy: false, closed: false, queued: 0, queuePosition: 0, minimized: false, open: true, loading: false,
+      turnId: null, busy: false, closed: false, queued: 0, queue: [], minimized: false, open: true, loading: false,
       loadingOlder: false, sending: false, lastPoll: 0 };
 
     input.addEventListener("input", function () {
@@ -432,14 +428,13 @@ export const CHAT_JS = String.raw`
 
   var memberTransport = {
     send: function (rec, text, clientId) {
-      return request("session_send", { session_id: rec.id, prompt: text, delivery: "queued", client_request_id: clientId });
+      return request("session_send", { session_id: rec.id, prompt: text, delivery: "steer", client_request_id: clientId });
     }
   };
   var jaxonTransport = {
-    // ask_jaxon starts or continues a management session; the operation has no queued mode.
-    canSend: function (rec) { return !rec.id || (rec.status !== "unknown" && !rec.busy); },
+    canSend: function (rec) { return !rec.id || rec.status !== "unknown"; },
     send: function (rec, text, clientId) {
-      return request("ask_jaxon", { text: text, session_id: rec.id || undefined, client_request_id: clientId });
+      return request("ask_jaxon", { text: text, session_id: rec.id || undefined, delivery: "steer", client_request_id: clientId });
     }
   };
 
@@ -550,6 +545,7 @@ export const CHAT_JS = String.raw`
 
   function open(id, opts) {
     opts = opts || {};
+    document.dispatchEvent(new CustomEvent("jaxon-chat-open", { detail: { sessionId: id, trigger: opts.trigger } }));
     var existing = wins[id];
     if (existing) {
       if (opts.trigger) existing.trigger = opts.trigger;
@@ -648,7 +644,7 @@ export const CHAT_JS = String.raw`
   }
   if (channel) channel.onmessage = function (event) { refreshSession(event.data && event.data.session_id); };
   document.addEventListener("console-operation", function (event) {
-    if (event.detail.operation === "session_reply") refreshSession(event.detail.sessionId);
+    if (["session_reply", "session_send", "session_interrupt"].includes(event.detail.operation)) refreshSession(event.detail.sessionId);
   });
 
   function pollAll() {
@@ -660,7 +656,57 @@ export const CHAT_JS = String.raw`
   // Capture the live frame even if navigation beats the last resize or drag callback.
   window.addEventListener("pagehide", function () { openIds().forEach(function (id) { saveFrame(wins[id], true); }); });
 
-  window.JaxonChat = { open: open, closeAll: closeAll, close: closeWindow };
+  function notify(operation, id, result) {
+    if (channel) channel.postMessage({ session_id: id });
+    document.dispatchEvent(new CustomEvent("console-operation", { detail: { operation: operation, sessionId: id, result: result } }));
+  }
+
+  function renderQueue(target, id, items, onError) {
+    var key = JSON.stringify([id, items]);
+    if (target._queueKey === key) return;
+    target._queueKey = key;
+    target.hidden = !items.length;
+    if (!items.length) { target.replaceChildren(); return; }
+    var signature = target._queueKey;
+    var pageSize = 3, page = Math.min(target._queuePage || 0, Math.ceil(items.length / pageSize) - 1);
+    function paint() {
+      target._queuePage = page;
+      var rows = h("ul", { class: "session-queue-rows" });
+      items.slice(page * pageSize, (page + 1) * pageSize).forEach(function (item) {
+        var steer = h("button", { class: "secondary", text: "Steer now", attrs: { type: "button" } });
+        var cancel = h("button", { class: "secondary", text: "Cancel", attrs: { type: "button" } });
+        function act(operation, fields) {
+          steer.disabled = cancel.disabled = true;
+          request(operation, Object.assign({ session_id: id, client_request_id: requestId() }, fields))
+            .then(function (body) {
+              if (body?.ok !== true) throw new Error(body?.error?.code || "CONSOLE_NOT_AVAILABLE");
+              if (target._queueKey === signature) renderQueue(target, id, body.result?.queue || items.filter(function (row) { return row.turn_id !== item.turn_id; }), onError);
+              notify(operation, id, body.result);
+            })
+            .catch(function (error) { if (onError) onError(error.message); else toast(errorLine(error.message), true); })
+            .finally(function () { steer.disabled = cancel.disabled = false; });
+        }
+        steer.onclick = function () { act("session_send", { delivery: "steer", promote_turn_id: item.turn_id }); };
+        cancel.onclick = function () { act("session_interrupt", { turn_ids: [item.turn_id] }); };
+        rows.append(h("li", { class: "session-queue-row" }, [h("code", { text: item.position + " · " + item.turn_id }), steer, cancel]));
+      });
+      var heading = h("strong", { text: "Queued · " + items.length });
+      target.replaceChildren(heading, rows);
+      if (items.length > pageSize) {
+        var prev = h("button", { class: "secondary", text: "Previous", attrs: { type: "button" } });
+        var next = h("button", { class: "secondary", text: "Next", attrs: { type: "button" } });
+        prev.disabled = page <= 0; next.disabled = (page + 1) * pageSize >= items.length;
+        prev.onclick = function () { page--; paint(); };
+        next.onclick = function () { page++; paint(); };
+        target.append(h("div", { class: "actions" }, [prev, next]));
+      }
+    }
+    paint();
+  }
+
+  var initialQueue = document.querySelector("[data-session-queue]");
+  if (initialQueue) renderQueue(initialQueue, initialQueue.closest("[data-session-id]").dataset.sessionId, JSON.parse(initialQueue.dataset.items));
+  window.JaxonChat = { open: open, closeAll: closeAll, close: closeWindow, renderQueue: renderQueue, notify: notify };
 
   function restoreWindows() {
     try {

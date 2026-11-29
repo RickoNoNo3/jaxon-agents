@@ -20,7 +20,10 @@ import {
 } from "./station-pages.ts";
 import { PageQuery } from "./pagination.ts";
 import { dispatchGate, dispatchDirectory, setDispatchGate } from "../dispatch/settings.ts";
-import { dispatchSettingsPage, type DispatchPolicyEntry } from "./dispatch-settings.ts";
+import { dispatchSettingsPage, setActivitySettings, setConsoleSettings, type DispatchPolicyEntry } from "./dispatch-settings.ts";
+import { clerkSettingsCard } from "./clerk-settings.ts";
+import { setClerkConfig } from "../clerk/runtime.ts";
+import { dispatchAudit } from "../dispatch/gate.ts";
 import { continuityGate, continuityLedger, setContinuityGate } from "../sessions/continuity.ts";
 
 const JSON_LIMIT = 2 * 1024 * 1024;
@@ -45,7 +48,7 @@ const MIME: Record<string, string> = {
 const ALLOWED_OPERATIONS = new Set([
   "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
-  "connection_list", "service_status", "dispatch_settings", "continuity_settings", "continuity_release", "connection_create", "connection_relogin", "connection_test", "connection_delete",
+  "connection_list", "service_status", "dispatch_settings", "clerk_settings", "activity_settings", "console_settings", "continuity_settings", "continuity_release", "connection_create", "connection_relogin", "connection_test", "connection_delete",
   "connection_rename", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
   "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
@@ -171,6 +174,9 @@ export class WebConsole {
   private async execute(name: string, params: any, signal?: AbortSignal) {
     // This operation exists only behind the loopback, same-origin human console.
     // It is deliberately absent from OperationsCore and every agent tool registry.
+    if (name === "clerk_settings") return sanitize({ clerk: setClerkConfig(params) });
+    if (name === "activity_settings") return setActivitySettings(params);
+    if (name === "console_settings") return setConsoleSettings(params);
     if (name === "dispatch_settings") return sanitize({ dispatch_gate: setDispatchGate(params?.gate) });
     if (name === "continuity_settings") return sanitize({ continuity_gate: setContinuityGate(params?.gate, "human_console") });
     if (name === "continuity_release") {
@@ -182,6 +188,16 @@ export class WebConsole {
     }
     const result = await this.ops.execute("human", name, params, "human", { signal });
     return sanitize(result, secretValues(name, params));
+  }
+
+  private markMandates(sessionId: string, history: any[]) {
+    const station = this.ops.supervisor.sessions.get(sessionId)?.meta.station;
+    if (!station || !history.some(entry => entry.role === "user" && entry.turn_id)) return history;
+    const byTurn = new Map(dispatchAudit(station.station_id).accepted
+      .filter(row => row.target.session_id === sessionId && row.turn_id && row.user_mandates?.length)
+      .map(row => [row.turn_id, row.user_mandates]));
+    return history.map(entry => entry.role === "user" && byTurn.has(entry.turn_id)
+      ? { ...entry, user_mandates: byTurn.get(entry.turn_id) } : entry);
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse) {
@@ -287,7 +303,7 @@ export class WebConsole {
           gate: continuityGate(),
           changes: events.filter(event => event.kind === "gate_change").slice(-200).reverse(),
           loosened: events.filter(event => event.kind === "tier_change" && event.loosened_after_block === true).slice(-200).reverse(),
-        }));
+        }, clerkSettingsCard(this.ops.connections.list())));
         return;
       }
       if (pathname === "/") {
@@ -391,7 +407,7 @@ export class WebConsole {
             return;
           }
           const { history, history_before, history_reset } = sanitize(this.ops.consoleSessionHistoryBefore(id, before, atLeaf));
-          sendJson(response, 200, { conversation: sessionHistoryContent(id, history, language), before: history_before, reset: history_reset });
+          sendJson(response, 200, { conversation: sessionHistoryContent(id, this.markMandates(id, history), language), before: history_before, reset: history_reset });
           return;
         }
         const after = view === "live" ? url.searchParams.get("after") ?? undefined : undefined;
@@ -399,6 +415,7 @@ export class WebConsole {
         const [read, screen] = await Promise.all([
           this.ops.consoleSessionRead(id, after, atLeaf).then(data => sanitize(data)), screenPromise,
         ]);
+        read.history = this.markMandates(id, read.history);
         if (view === "live") {
           const { history, ...state } = read;
           sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history, language) });

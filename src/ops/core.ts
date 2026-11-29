@@ -22,6 +22,7 @@ import { randomUUID } from "node:crypto";
 import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation } from "./catalog.ts";
 import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
 import { dispatchGate } from "../dispatch/settings.ts";
+import { ClerkRuntime } from "../clerk/runtime.ts";
 import { renderDispatch } from "../dispatch/envelope.ts";
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
@@ -54,7 +55,8 @@ export class OperationsCore {
   stations = new StationStore();
   activity = new StationActivity(this.stations, () => this.supervisor.allMetadata(), undefined, this.admission);
   boards = new BoardStore(this.activity);
-  private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions);
+  readonly clerk = new ClerkRuntime();
+  private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions, this.clerk);
   cues = new StationCueStore(this.activity.root);
   private stationListeners = new Set<(stationId: string) => void>();
   activityGraph = new StationActivityGraph(this);
@@ -314,7 +316,7 @@ export class OperationsCore {
         if (params && Object.hasOwn(params, forbidden)) fail("INVALID_ARGUMENT", `${forbidden} is not a dispatch parameter`, { field: forbidden });
     params = this.parse(name, params);
     if (name === "session_duplicate" && params.prompt === undefined &&
-        (params.refs !== undefined || params.done_when !== undefined || params.limits !== undefined))
+        (params.refs !== undefined || params.done_when !== undefined || params.limits !== undefined || params.user_mandates !== undefined))
       fail("INVALID_ARGUMENT", "A dispatch envelope requires a prompt");
     if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
     if (front === "master" && name === "board_write" && params.owner !== undefined && params.owner !== "master")
@@ -329,30 +331,40 @@ export class OperationsCore {
       const cold = ref && front === "master" && stationColdOps.has(name) ? this.activity.cold(ref) : undefined;
       const execute = async (rec: Rec) => {
         const send = (rendered?: string) => this.dispatch(name, params, rec, front, claim, rendered);
-        if (front !== "master" || !dispatchOperation(name) || params.prompt === undefined) return send();
-        let target: DispatchTarget;
-        if (name === "session_start") {
-          target = { agent: params.agent, workspace: params.workspace,
-            station: params.station === undefined ? undefined : ref ?? this.stations.resolve(params.station) };
-        } else {
-          const meta = this.supervisor.sessions.get(params.session_id ?? params.source)?.meta;
-          if (!meta || (name === "session_send" && meta.status === "closed")) return send();
-          target = { agent: meta.agent, workspace: params.workspace ?? meta.workspace, station: ref ?? meta.station,
-            sessionId: name === "session_send" ? params.session_id : undefined };
+        let target: DispatchTarget | undefined;
+        if (front === "master" && dispatchOperation(name) && params.prompt !== undefined) {
+          if (name === "session_start") {
+            target = { agent: params.agent, description: "", workspace: params.workspace,
+              station: params.station === undefined ? undefined : ref ?? this.stations.resolve(params.station) };
+          } else {
+            const meta = this.supervisor.sessions.get(params.session_id ?? params.source)?.meta;
+            if (meta && (name !== "session_send" || meta.status !== "closed")) {
+              target = { agent: meta.agent, description: "", workspace: params.workspace ?? meta.workspace, station: ref ?? meta.station,
+                sessionId: name === "session_send" ? params.session_id : undefined };
+            }
+          }
+          if (target?.agent === store.JAXON) target = undefined;
+          if (target) {
+            try { target.description = store.getPresetRedacted(target.agent, false).description; }
+            catch (error) { if (!(error instanceof OpError) || error.code !== "PRESET_NOT_FOUND") throw error; }
+          }
         }
-        return this.dispatchChecks.apply(params, target, name, options.dispatchClient, send);
+        const result = await (target ? this.dispatchChecks.apply(params, target, name, options.dispatchClient, send) : send());
+        const sessionId = result.session_id ?? params.session_id;
+        const meta = this.supervisor.sessions.get(sessionId)?.meta;
+        if (ref && meta && result.delivery !== "not_delivered" &&
+            ["session_start", "session_duplicate", "session_send", "session_reply", "session_interrupt", "session_close"].includes(name)) {
+          this.activityGraph.recordDispatch(ref, { op: name as any, agent: meta.agent, session_id: sessionId,
+            turn_id: result.turn_id ?? meta.active_turn_id ?? undefined,
+            delivery: result.delivery ?? (name === "session_start" || name === "session_duplicate" ? "started" : undefined),
+            source: front === "human" ? "human" : "master",
+            ...(target && params.user_mandates && result.turn_id ? { user_mandates: params.user_mandates, goal: params.prompt } : {}) });
+        }
+        return result;
       };
       const result: any = requestId
         ? await this.idempotency.execute(name, params, execute, front, ref?.station_id)
         : await execute(() => {});
-      if (ref && ["session_start", "session_send", "session_reply", "session_interrupt", "session_close"].includes(name)) {
-        const meta = name === "session_start" ? undefined : this.supervisor.sessions.get(params.session_id)?.meta;
-        const sessionId = name === "session_start" ? result.session_id : params.session_id;
-        this.activityGraph.recordDispatch(ref, { op: name as any, agent: name === "session_start" ? params.agent : meta.agent,
-          session_id: sessionId,
-          turn_id: result.turn_id ?? meta?.active_turn_id ?? undefined, delivery: result.delivery ?? (name === "session_start" ? "started" : undefined),
-          source: front === "human" ? "human" : "master" });
-      }
       if (!stationParamOps.has(name) && !stationSessionOps.has(name)) return result;
       const id = (requestId ? this.idempotency.stationFor(requestId) : undefined)
         ?? result.station?.station_id ?? result.station_id ?? ref?.station_id;
@@ -1027,7 +1039,7 @@ export class OperationsCore {
       }
       case "connection_list": return { connections: this.connections.list() };
       case "service_status": return { ...(this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() }),
-        dispatch_gate: dispatchGate(), continuity_gate: continuityGate() };
+        dispatch_gate: dispatchGate(), dispatch_gate_clerk: this.clerk.status(), continuity_gate: continuityGate() };
       case "connection_create": return this.connections.startCreate(p);
       case "connection_relogin": return this.connections.startRelogin(p.connection_id, p);
       case "connection_test": return this.connections.checkConnection(p.connection_id);
@@ -1050,6 +1062,8 @@ export class OperationsCore {
     const sessions = this.supervisor.allMetadata().map((m) => ({ session_id: m.session_id, agent: m.agent, task_id: m.task_id,
       ...(m.station ? { station: { station_id: m.station.station_id, name: m.station.name, revision: m.station.revision } } : {}),
       status: m.status, ...this.supervisor.usageFor(m.session_id) }));
+    const gateUsage = this.dispatchChecks.usage();
+    if (gateUsage.totalTokens > 0) sessions.push({ session_id: "dispatch-gate", agent: store.JAXON, task_id: "dispatch-gate", status: "closed", usage: gateUsage });
     const activityUsage = this.activityGraph.topicUsage();
     if (activityUsage.totalTokens > 0) sessions.push({ session_id: "activity-topic", agent: store.JAXON, task_id: "activity-topic", status: "closed", usage: activityUsage });
     const group = (key: (m: typeof sessions[number]) => string, rows = sessions) => {

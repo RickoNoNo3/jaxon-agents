@@ -345,7 +345,32 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 #flow-events { list-style:none; padding:0; }
 #flow-events:empty { display:none; }
 
-.jaxon-dock { position:fixed; bottom:max(1rem,env(safe-area-inset-bottom)); right:max(1rem,env(safe-area-inset-right)); z-index:8; }
+.jaxon-dock { position:fixed; bottom:max(32px,env(safe-area-inset-bottom)); right:max(32px,env(safe-area-inset-right)); z-index:8; }
+@keyframes jaxon-attention { 0%, 60%, 100% { transform:translateY(0); } 80% { transform:translateY(-4px); } }
+@media (prefers-reduced-motion: no-preference) {
+  #jaxon-launch[aria-expanded="false"]:not(:hover,:focus) { animation:jaxon-attention 3s ease-in-out infinite; }
+}
+.settings-page, .settings-grid { display:grid; gap:1rem; }
+.settings-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr)); }
+.settings-page > .card { margin-block:0; }
+.settings-page { margin-block-end:1rem; }
+.settings-group { border:1px solid var(--line); border-radius:.65rem; padding:.75rem; min-width:0; }
+.settings-row { display:flex; flex-wrap:wrap; align-items:flex-end; gap:.6rem; }
+.settings-row[hidden] { display:none; }
+.settings-row > label { flex:1 1 9rem; min-width:0; margin:0; }
+.settings-row .clerk-custom { flex:1 1 16rem; min-width:0; }
+.clerk-inherited .details { margin:0; }
+.settings-row :is(select, input:not([type=checkbox]), button) { box-sizing:border-box; height:2.5rem; min-height:2.5rem; margin:0; border-radius:.55rem; }
+label.settings-check { display:flex; align-items:center; gap:.55rem; }
+.settings-check input { width:auto; margin:0; }
+.human-mandates { margin-block:.25rem; }
+.human-mandates pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+.session-queue-row { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; }
+.session-queue-row > code { margin-inline-end:auto; }
+.session-queue-rows { padding:0; list-style:none; display:grid; gap:.3rem; margin:.25rem 0; }
+.jaxon-chat-queue .session-queue-row button { min-height:1.8rem; padding:.2rem .55rem; }
+#compose .jaxon-chat-composer textarea { resize:none; }
+#compose .jaxon-chat-composer > * { height:2.5rem; min-height:2.5rem; }
 #jaxon-launch { display:flex; align-items:center; gap:.5rem; border-radius:2rem; padding:.75rem 1.15rem; box-shadow:0 4px 18px #0005; }
 .jaxon-dock [hidden] { display:none !important; }
 
@@ -658,7 +683,24 @@ function redirectFor(form, result) {
   });
   return path.includes("//") || /\/$/.test(path) ? null : path;
 }
+for (const form of document.querySelectorAll("[data-clerk-config]")) {
+  const { same_as_jaxon: inherit, connection, model } = form.elements;
+  const catalog = JSON.parse(form.dataset.models);
+  const refresh = () => {
+    form.querySelector(".clerk-inherited").hidden = !inherit.checked;
+    form.querySelector(".clerk-custom").hidden = inherit.checked;
+    connection.disabled = model.disabled = inherit.checked;
+  };
+  inherit.addEventListener("change", refresh);
+  connection.addEventListener("change", () => {
+    const prior = model.value;
+    model.replaceChildren(new Option("—", ""), ...(catalog[connection.value] ?? []).map(id => new Option(id, id)));
+    if ((catalog[connection.value] ?? []).includes(prior)) model.value = prior;
+  });
+  refresh();
+}
 const agentSettingsDefaults = new WeakMap();
+const chatRequests = new WeakMap();
 function paramsFor(form) {
   const params = {};
   // Checkboxes that share a name form a multi-select group (e.g. the preset picker).
@@ -693,6 +735,7 @@ function paramsFor(form) {
     const extra = tools.querySelector("[data-extra-tools]").value.split(",").map(id => id.trim()).filter(Boolean);
     params.tools = [...new Set([...checked, ...extra])];
   }
+  if (form.matches("[data-clerk-config]")) params.same_as_jaxon = form.elements.same_as_jaxon.checked;
   if (form.dataset.kind === "mcp-server") {
     params.enabled = form.elements.enabled.checked;
     if (params.transport === "stdio") {
@@ -966,6 +1009,12 @@ document.addEventListener("submit", async event => {
     } else params.apply_to_sessions = "all";
     delete params.apply_scope;
   }
+  if (form.matches("[data-session-chat]")) {
+    const key = JSON.stringify(params);
+    let retry = chatRequests.get(form);
+    if (retry?.key !== key) { retry = { key, id: crypto.randomUUID() }; chatRequests.set(form, retry); }
+    params.client_request_id = retry.id;
+  }
   buttons.forEach(b => { b.disabled = true; });
   if (operation === "mcp_auth_set" || form.dataset.kind === "flow-response") {
     for (const el of form.elements) if (el.name === "answer" || el.name === "content" || el.name === "json") el.value = "";
@@ -997,6 +1046,7 @@ document.addEventListener("submit", async event => {
       if (publishMessage) try { sessionStorage.setItem(stationPublishNotice, publishMessage); } catch {}
       window.location.reload();
     }
+    chatRequests.delete(form);
     if (form.dataset.reset) {
       for (const name of form.dataset.reset.split(/\s+/)) {
         const el = form.elements[name];
@@ -1453,7 +1503,13 @@ if (document.body.dataset.page === "session") {
       const text = (elementId, value) => { const node = document.getElementById(elementId); if (node) node.textContent = value ?? "—"; };
       text("session-turn", read.turn_id); text("session-outcome", read.last_turn_outcome); text("session-leaf", read.leaf_id);
       text("session-error", read.error_code || read.last_error || "—");
-      const interrupt = document.getElementById("interrupt-turn"); if (interrupt) interrupt.value = read.turn_id || "";
+      const queue = document.querySelector("[data-session-queue]");
+      if (queue) window.JaxonChat?.renderQueue(queue, id, read.queue ?? []);
+      const stop = document.querySelector("[data-session-stop]");
+      if (stop) {
+        stop.dataset.queued = String(read.queue?.length ?? 0);
+        stop.disabled = !["starting", "running", "stopping", "waiting_input"].includes(read.status);
+      }
       const unknown = document.querySelector('[name="unknown_turn_id"]'); if (unknown && read.unknown_turn?.turn_id) unknown.value = read.unknown_turn.turn_id;
       const pendingPanel = document.getElementById("pending-prompt");
       if (pendingPanel) {
@@ -1469,8 +1525,23 @@ if (document.body.dataset.page === "session") {
       if (refreshQueued) { refreshQueued = false; void poll(); }
     }
   }
+  const stop = document.querySelector("[data-session-stop]");
+  if (stop) stop.addEventListener("click", async () => {
+    const queued = Number(stop.dataset.queued);
+    const extra = queued ? " This also cancels " + queued + " queued message" + (queued === 1 ? "" : "s") + "." : "";
+    if (stop.disabled || !window.confirm("Interrupt the current turn?" + extra)) return;
+    stop.disabled = true;
+    try {
+      const result = await api("session_interrupt", {session_id:id, client_request_id:crypto.randomUUID()});
+      window.JaxonChat?.notify("session_interrupt", id, result);
+    } catch (e) { stop.disabled = false; toast(e.message, true); }
+  });
   setInterval(poll, 2000);
-  document.addEventListener("console-operation", event => { if (["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation)) poll(); });
+  document.addEventListener("console-operation", event => {
+    if (!["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation) || event.detail.sessionId !== id) return;
+    if (running) refreshQueued = true;
+    else void poll();
+  });
 }
 function markdownHref(value) {
   try {

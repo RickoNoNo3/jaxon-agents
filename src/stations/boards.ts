@@ -144,14 +144,14 @@ export class BoardStore {
     for (const owner of owners) {
       if (owner === 'master' || owner === target) continue;
       const current = this.stored(ref, owner, false);
-      if (current.content) texts.push(current.content);
+      if (current.content && (current.updated_at ?? 0) >= since) texts.push(current.content);
       if (!fs.existsSync(versions) || !fs.existsSync(this.versions(ref, owner))) continue;
       const candidates = fs.readdirSync(this.versions(ref, owner)).filter(name => /^\d+\.json$/.test(name));
       for (const name of candidates) {
         const filename = path.join(this.versions(ref, owner), name);
         if ((fs.statSync(filename, { throwIfNoEntry: false })?.mtimeMs ?? -Infinity) < since) continue;
         const prior = this.archived(ref, owner, Number.parseInt(name, 10));
-        if (prior?.content) texts.push(prior.content);
+        if (prior?.content && (prior.updated_at ?? 0) >= since) texts.push(prior.content);
       }
     }
     return texts;

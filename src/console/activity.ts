@@ -256,10 +256,13 @@ export class StationActivityGraph {
       if (at >= edge.last_at) { edge.last_at = at; edge.last = last; }
       edgeMap.set(key, edge);
     };
+    const mandateDispatches: Interaction[] = [];
     for (const row of interactions) {
       const at = time(row.at);
+      if (row.user_mandates?.length && at > now - windowMs) mandateDispatches.push(row);
       if (row.kind === 'dispatch' && row.source === 'master') addEdge('master', row.agent, 'dispatch', at,
-        { op: row.op, session_id: row.session_id, delivery: row.delivery ?? null });
+        { op: row.op, session_id: row.session_id, delivery: row.delivery ?? null,
+          ...(row.user_mandates?.length ? { user_mandates: row.user_mandates, goal: row.goal } : {}) });
       else if (row.kind === 'report') addEdge(row.agent, 'master', 'report', at,
         { op: row.op, session_id: row.session_id, turn_id: row.turn_id ?? null });
     }
@@ -273,10 +276,10 @@ export class StationActivityGraph {
     const edges = [...edgeMap.values()].sort((a, b) => b.last_at - a.last_at).map(({ _ids, ...edge }) => ({ ...edge, last_at: iso(edge.last_at) }));
     const topicsBatch = this.topics.batchStatus(ref);
     const stationPending = this.ops.activity.pending(ref);
-    const fp = createHash('sha256').update(JSON.stringify({ name: ref.name, nodes, edges, stationPending, topics: { state: topicsBatch.state, pending: topicsBatch.pending }, language })).digest('hex');
+    const fp = createHash('sha256').update(JSON.stringify({ name: ref.name, nodes, edges, mandateDispatches, stationPending, topics: { state: topicsBatch.state, pending: topicsBatch.pending }, language })).digest('hex');
     return { station_id: ref.station_id, name: ref.name, now: new Date(now).toISOString(), window, window_ms: windowMs,
       min_interval_ms: intervalFor(window), not_before: new Date(issuedAt + intervalFor(window)).toISOString(), topic_language: language,
-      cursor: this.cursor(ref.station_id, window, fp, issuedAt), station_pending: stationPending, topics_batch: topicsBatch, nodes, edges, _fp: fp, _expiry: expiry };
+      cursor: this.cursor(ref.station_id, window, fp, issuedAt), station_pending: stationPending, topics_batch: topicsBatch, nodes, edges, mandate_dispatches: mandateDispatches.reverse(), _fp: fp, _expiry: expiry };
   }
 
   async overview(window = '10m', since?: string, waitMs = 0, signal?: AbortSignal) {

@@ -6,12 +6,14 @@ import { atomic, type StationRef } from './station-store.ts';
 export interface Interaction {
   at: string;
   kind: 'dispatch' | 'report';
-  op: 'session_start' | 'session_send' | 'session_reply' | 'session_interrupt' | 'session_close' | 'session_read';
+  op: 'session_start' | 'session_duplicate' | 'session_send' | 'session_reply' | 'session_interrupt' | 'session_close' | 'session_read';
   agent: string;
   session_id: string;
   turn_id?: string;
   delivery?: 'started' | 'queued' | 'steered';
   source: 'master' | 'human';
+  goal?: string;
+  user_mandates?: string[];
 }
 
 /** Small append-only master/member signal journal used only by the activity view. */

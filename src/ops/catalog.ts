@@ -66,7 +66,7 @@ const defs: OperationDef[] = [
     station: station.optional(),
   } },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
-    text: z.string(), attachments, session_id: z.string().optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
+    text: z.string(), attachments, session_id: z.string().optional(), delivery: z.literal("steer").optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
   } },
   { name: "agent_list", description: "List presets with descriptions, connections and derived readiness.", write: false, schema: {} },
   { name: "agent_get", description: "Get a preset's redacted files, revisions, connection and readiness.", write: false, schema: { name: z.string() } },

@@ -4,6 +4,7 @@ import { badge, layout, sessionSwitchTag, viewNav } from "./pages.ts";
 import { PageQuery } from "./pagination.ts";
 import { esc, formatTime } from "./util.ts";
 import { activityPanel } from "./activity-page.ts";
+import { topologyContent } from "./topology.ts";
 import { consoleIcon } from "./icons.ts";
 import type { CueLog, CueWake, PendingCues } from "../stations/cues.ts";
 import type { ContinuityEvent } from "../sessions/continuity.ts";
@@ -50,7 +51,7 @@ export interface StationDetails extends Omit<StationSummary, "agents"> {
 type Boards = ReturnType<BoardStore["snapshot"]>;
 export type StationFilters = { query: string; status: string; agent: string };
 export const stationViews: [string, string][] = [
-  ["overview", "Overview"], ["members", "Members"], ["boards", "Boards"], ["revisions", "Revisions"], ["settings", "Settings"],
+  ["overview", "Overview"], ["members", "Members"], ["boards", "Boards"], ["topology", "Topology"], ["revisions", "Revisions"], ["settings", "Settings"],
 ];
 export const stationView = (view: string) => stationViews.some(([key]) => key === view) ? view : "overview";
 
@@ -322,6 +323,7 @@ export function stationLiveRegions(station: StationDetails, members: MemberSessi
       regions["continuity-blocks-content"] = continuityBlocksContent(continuityBlocks, pages);
       regions["cue-activity-content"] = cueActivityContent(station, pages);
       break;
+    case "topology": regions["station-topology"] = topologyContent(station.station_id, pages); break;
     case "members": regions["station-members"] = memberPresetsContent(station, members, pages); break;
     case "boards": regions["station-board-content"] = boardsContent(station, boards, pages); break;
     case "revisions": regions["station-revisions-content"] = revisionsContent(station, pages); break;
@@ -337,6 +339,7 @@ export function stationDetailPage(station: StationDetails, members: MemberSessio
   const regions = stationLiveRegions(station, members, boards, pages, view, presetNames, continuityBlocks);
   let content;
   switch (view) {
+    case "topology": content = `<div id="station-topology">${regions["station-topology"]}</div>`; break;
     case "members": content = `<div id="station-members">${regions["station-members"]}</div>`; break;
     case "boards": content = `<section id="station-boards"><div class="section-heading resource-heading"><h2>Boards</h2>
       ${form("board_clear", 'data-success="none" data-confirm="Clear all Station boards?"')}${id}<button type="submit" class="secondary">Clear all boards</button></form></div>

@@ -11,7 +11,7 @@ import { referenceLabel } from "./envelope.ts";
 import type { DispatchFinding } from "./rules.ts";
 
 export type SessionSources = ReadonlyMap<string, {
-  meta: { agent: string; station?: { station_id: string } };
+  meta: { agent: string; station?: { station_id: string }; status?: string; active_turn_id?: string | null; queue?: { turn_id: string }[] };
   file(name: string): string;
 }>;
 
@@ -21,9 +21,13 @@ const inside = (root: string, child: string) => {
 };
 const missing = (error: unknown) => ["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "");
 
-function localReference(workspace: string, requested: string) {
+function localReference(workspace: string, requested: string, independent: boolean) {
   try {
     const base = fs.realpathSync(workspace);
+    const lexical = path.resolve(base, requested);
+    const filename = fs.realpathSync(lexical);
+    if (!fs.statSync(filename).isFile()) return;
+    if (!independent) return { filename, independent: false };
     let root = base;
     let repository = false;
     for (let dir = base;; dir = path.dirname(dir)) {
@@ -31,10 +35,7 @@ function localReference(workspace: string, requested: string) {
       if (marker?.isDirectory() || marker?.isFile()) { repository = true; root = dir; break; }
       if (dir === path.dirname(dir)) break;
     }
-    const lexical = path.resolve(base, requested);
-    const filename = fs.realpathSync(lexical);
-    if (!fs.statSync(filename).isFile()) return;
-    // Ordinary refs can point across worktrees. An independent size source must
+    // An independent size source must
     // be within the target repository, not its Git metadata or an escaping link.
     // Source installs share a checkout with data that master tools can generate.
     // Treat references into those data trees as data, not as independent repo files.
@@ -92,7 +93,7 @@ export async function checkReferences(input: DispatchInput, workspace: string, r
       if (independent && board.version === 0 && !board.content.trim()) return "size_source_not_independent";
       if (independent && board.updated_by?.kind === "master") return "size_source_not_independent";
     } else if ("file" in item) {
-      const local = localReference(workspace, item.file);
+      const local = localReference(workspace, item.file, independent);
       if (!local) return "reference_not_found";
       if (independent && !local.independent) return "size_source_not_independent";
       if (item.sha256 && await fileDigest(local.filename) !== item.sha256.toLowerCase()) return "sha256_mismatch";
@@ -105,7 +106,7 @@ export async function checkReferences(input: DispatchInput, workspace: string, r
     }
   }
   const findings: DispatchFinding[] = [];
-  const add = (span: string, reason: string) => findings.push({ rule: "R8", span, reason });
+  const add = (span: string, reason: string) => findings.push({ rule: "S4", span, reason });
   for (const item of input.refs ?? []) {
     const problem = await reason(item, false);
     if (problem) add(referenceLabel(item), problem);

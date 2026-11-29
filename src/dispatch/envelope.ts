@@ -20,8 +20,11 @@ const limits = z.strictObject({
   }).optional(),
 });
 
-export const goal = z.string().describe("State the goal: the outcome you want and why. The member decides how; put everything else in refs, done_when and limits.");
+export const goal = z.string().describe("State the goal: the outcome you want and why. The member decides how; put explicit human-user mandates in user_mandates, and everything else in refs, done_when and limits.");
 export const dispatchFields = {
+  user_mandates: z.array(z.string().refine(value => Boolean(folded(value)) && Array.from(value).length <= 240)).min(1).max(6)
+    .refine(items => items.reduce((sum, item) => sum + Array.from(item).length, 0) <= 800).optional()
+    .describe("Direct instructions, exact wording, locations, or commands explicitly mandated by the human user (1-6 items, <=240 chars each). Exempt from D1-D4 prescriptive checks and visibly audited in the console; NEVER put your own implementation ideas here."),
   refs: z.array(ref).max(12).optional().describe("Pointers the member should read: boards, files (with sha256), sessions. Reference, do not paste."),
   done_when: z.array(z.string().refine(value => Array.from(value).length <= 160, "Use at most 160 characters")).max(6)
     .optional().describe("Observable conditions that make the result acceptable. Describe the result, not the steps."),
@@ -39,12 +42,13 @@ export function referenceLabel(ref: DispatchReference) {
 }
 
 /** Canonical free text: the master controls meaning, not insignificant layout. */
-function folded(value: string) {
+export function folded(value: string) {
   return value.normalize("NFKC").replace(/[\p{Cf}\s]+/gu, " ").trim();
 }
 
 export function renderDispatch(input: DispatchInput) {
   const lines = ["[dispatch from master]", `Goal: ${folded(input.prompt)}`];
+  if (input.user_mandates?.length) lines.push("User mandates (explicitly specified by the human user):", ...input.user_mandates.map(item => `- ${item}`));
   if (input.refs?.length) lines.push("Read:", ...input.refs.map(item => `- ${referenceLabel(item)}`));
   if (input.done_when?.length) lines.push("Done when:", ...input.done_when.map(item => `- ${folded(item)}`));
   const values: string[] = [];

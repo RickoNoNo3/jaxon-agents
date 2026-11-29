@@ -675,8 +675,14 @@ export class SessionSupervisor {
       this.gatePreset(JAXON, "ask_jaxon", p);
       s = await this.createSession(JAXON, store.AGENTS, null, rec);
     }
-    const turnId = await s.run(() => this.deliver(s, content, p.resolve_unknown_turn, rec, "ask_jaxon", p));
-    return { session_id: s.meta.session_id, turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id };
+    return s.run(async () => {
+      await this.refresh(s);
+      if (p.delivery === "steer" && BUSY.includes(s.meta.status)) {
+        return { session_id: s.meta.session_id, ...await this.steer(s, p, content, rec, { master: false }) };
+      }
+      const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "ask_jaxon", p);
+      return { session_id: s.meta.session_id, turn_id: turnId, status: s.meta.status, leaf_id: s.meta.leaf_id };
+    });
   }
 
   checkpointBoardWritten(sessionId: string) {
@@ -872,6 +878,11 @@ export class SessionSupervisor {
     return end;
   }
 
+  private consoleTurnIntents(entries: any[]) {
+    return new Map(entries.filter(entry => entry.customType === "mcp_turn_intent").map(entry =>
+      [entry.id, { turn_id: entry.data?.turn_id, ...(entry.data?.origin === "cue" ? { origin: "cue" } : {}) }]));
+  }
+
   consoleHistoryBefore(sessionId: string, before: string, atLeaf?: string) {
     const s = this.get(sessionId);
     const entries = s.entries();
@@ -879,7 +890,10 @@ export class SessionSupervisor {
     const end = history.findIndex((e) => e.id === before);
     if (end < 0) return { history: [], history_before: null, history_reset: true };
     const start = Math.max(0, end - CONSOLE_HISTORY_SIZE);
-    const page = history.slice(start, end).map((e) => this.toHistory(s, e, false, [], "include"));
+    const intents = this.consoleTurnIntents(entries);
+    const page = history.slice(start, end).map((e) => ({
+      ...this.toHistory(s, e, false, [], "include"), ...(e.message?.role === "user" ? intents.get(e.parentId) : undefined),
+    }));
     limitThinking(page);
     return {
       history: page,
@@ -970,9 +984,12 @@ export class SessionSupervisor {
       const images: any[] = [];
       const thinking = p.include_thinking === true ? "include" : "omit";
       const cueIntents = new Set(v.entries.filter(entry => entry.customType === "mcp_turn_intent" && entry.data?.origin === "cue").map(entry => entry.id));
+      const consoleIntents = consoleHistory ? this.consoleTurnIntents(v.entries) : undefined;
       const history = window.map(e => {
         const entry = this.toHistory(s, e, p.include_inline_images !== false, images, thinking);
-        return e.message?.role === "user" && cueIntents.has(e.parentId) ? { ...entry, origin: "cue" } : entry;
+        if (e.message?.role !== "user") return entry;
+        if (consoleIntents?.has(e.parentId)) return { ...entry, ...consoleIntents.get(e.parentId) };
+        return cueIntents.has(e.parentId) ? { ...entry, origin: "cue" } : entry;
       });
       if (thinking === "include") limitThinking(history);
       const owned = this.ownEntries(s, v.entries);
@@ -1071,7 +1088,7 @@ export class SessionSupervisor {
 
   private enqueueTurn(s: ManagedSession, params: any, content: Content, front: boolean, options: { master?: boolean } = {}) {
     const queue = s.meta.queue ?? [];
-    if (queue.length >= MAX_QUEUED_TURNS) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
+    if (queue.length >= MAX_QUEUED_TURNS + Number(front)) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     const turnId = `turn_${++s.meta.turn_seq}`;
     writeJson(path.join(s.dir, "inbox", `${turnId}.json`), { turn_id: turnId, content });
     writeJson(s.turnState(turnId), { state: "queued", queued: true, updated_at: Date.now() });
