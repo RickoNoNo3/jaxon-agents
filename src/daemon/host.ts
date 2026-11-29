@@ -348,13 +348,12 @@ export async function main() {
       version,
       fingerprint,
       mode,
-      outdated: updater?.outdated ?? false,
       console_url: web.url,
       port,
       bind: "127.0.0.1",
       daemon_instance: daemonInstance,
       sessions: ops.supervisor.sessionCounts(),
-      runtime: updater?.status() ?? { mode, version },
+      ...(updater ? { outdated: updater.outdated, runtime: updater.status() } : {}),
     });
     web.ops = ops!;
     if (RELEASE && !handoff) await platform.listenIpc(socketServer, socketPath);

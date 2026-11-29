@@ -6,10 +6,7 @@ import { platform } from "./index.ts";
 const POSIX_TEMP = "/tmp";
 
 export function scratchDirectory(prefix: string) {
-  const root = platform.tag === "win32"
-    ? path.resolve(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Temp")
-    : POSIX_TEMP;
-  if (platform.tag === "win32") platform.createPrivateDirectory(root);
+  const root = platform.tag === "win32" ? process.env.TEMP || process.env.TMP || os.tmpdir() : POSIX_TEMP;
   return fs.mkdtempSync(path.join(root, `jaxon-${prefix}-`));
 }
 

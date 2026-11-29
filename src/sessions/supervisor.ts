@@ -870,19 +870,26 @@ export class SessionSupervisor {
       (!p.task_id || m.task_id === p.task_id) && (p.station === undefined || m.station?.station_id === p.station));
   }
 
+  private lastActivityAt(m: any, startedAt?: number) {
+    return Math.max(milliseconds(m.updated_at) || 0, startedAt ?? (milliseconds(m.turn_started_at) || 0),
+      m.turn_event_at ?? 0, m.last_activity ?? 0) || null;
+  }
+
   private sessionSummary(s: ManagedSession) {
     const m = s.meta;
     const source = this.sourceViewOf(m);
+    const turn_progress = this.turnProgress(s);
     return { session_id: m.session_id, agent: m.agent, workspace: m.workspace, task_id: m.task_id, status: this.effectiveStatus(m),
       ...(m.duplicated_from ? { duplicated_from: m.duplicated_from } : {}), preset_revision: m.preset_revision,
       leaf_id: m.leaf_id, has_pending_request: Boolean(m.pending_request), updated_at: m.updated_at,
+      last_activity_at: this.lastActivityAt(m, turn_progress?.started_at),
       ...(source ? { source } : {}),
       queue: (m.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
       queued_turns: m.queue?.length ?? 0, pending_cues: this.pendingCueSummary(m),
       last_turn_outcome: m.last_turn_outcome ?? null, abort_reason: m.abort_reason ?? null,
       ...(m.station ? { station: { ...stationRef(m.station), ...store.sessionSwitchFields(m.agent) } } : {}),
       ...this.continuitySummary(s),
-      turn_progress: this.turnProgress(s) };
+      turn_progress };
   }
 
   private subscribe(sessions: ManagedSession[], notify: () => void) {
@@ -1067,6 +1074,7 @@ export class SessionSupervisor {
       const intent = v.entries.findIndex((e) => e.customType === "mcp_turn_intent" && e.data?.turn_id === s.meta.active_turn_id);
       const task = s.meta.task_id ? [...this.sessions.values()].filter((o) => o.meta.task_id === s.meta.task_id).flatMap((o) => this.ownEntries(o)) : owned;
       const cueUsage = cueOriginEntries(owned);
+      const turn_progress = this.turnProgress(s, v.entries, !consoleHistory);
       const result = {
         status: this.effectiveStatus(s.meta), turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
         ...this.continuityRead(s),
@@ -1079,7 +1087,8 @@ export class SessionSupervisor {
         ...(s.meta.duplicated_from ? { duplicated_from: s.meta.duplicated_from } : {}), preset_revision: s.meta.preset_revision,
         history, ...(consoleHistory ? { history_before: bounded && entries.length > window.length ? window[0].id : null } : {}),
         history_reset: historyReset,
-        return_reason, waited_ms, effective_wait_ms, wait_clamped, turn_progress: this.turnProgress(s, v.entries, !consoleHistory),
+        return_reason, waited_ms, effective_wait_ms, wait_clamped, turn_progress,
+        last_activity_at: this.lastActivityAt(s.meta, turn_progress?.started_at),
         ...(wake?.detail ? { wake_detail: wake.detail } : {}), ...(digest ? { station_digest: digest } : {}),
         usage: { current_turn: sumUsage(intent >= 0 ? v.entries.slice(intent) : []), session_total: sumUsage(owned), task_total: sumUsage(task),
           ...(cueUsage.length ? { by_origin: { cue: { origin: "cue", ...sumUsage(cueUsage) } } } : {}) },
@@ -1802,18 +1811,21 @@ export class SessionSupervisor {
 
   private pump(s: ManagedSession) {
     const { events, offset } = readFromByteOffset(s.file("events.jsonl"), s.meta.event_offset);
-    if (!events.length) return;
     const m = s.meta;
+    if (offset === m.event_offset) return;
+    let changed = false;
     for (const ev of events) {
       if (ev.instance_id !== m.instance_id) continue;
       // The heartbeat updates progress without advancing the history cursor or ending a change wait.
       if (ev.type === "stream_activity") {
-        if (ev.turn_id && ev.turn_id === m.active_turn_id && pollBusy(m.status) && Number.isFinite(ev.ts)) {
-          m.turn_event_at = Math.max(m.turn_event_at ?? 0, ev.ts);
+        if (ev.turn_id && ev.turn_id === m.active_turn_id && pollBusy(m.status) && Number.isFinite(ev.ts) && ev.ts > (m.turn_event_at ?? 0)) {
+          m.turn_event_at = ev.ts;
           m.last_activity = Math.max(m.last_activity ?? 0, ev.ts);
+          changed = true;
         }
         continue;
       }
+      changed = true;
       m.event_seq = (m.event_seq ?? 0) + 1;
       const mine = !ev.turn_id || ev.turn_id === m.active_turn_id; // drop late events of earlier turns
       if (!mine) continue;
@@ -1872,7 +1884,7 @@ export class SessionSupervisor {
       }
     }
     m.event_offset = offset;
-    s.save();
+    if (changed) s.save();
   }
 
   /** Finalizes a model error only after its snapshot's connection has been checked. */

@@ -25,6 +25,13 @@ interface UpdateState {
   state: string; target: string | null; tier: string | null; waiting_on: string[]; blocked_reason: string | null;
   details?: unknown; plan?: Plan; hold: boolean; last_error: string | null; last_check_at: number | null; latest: string | null;
 }
+export interface UpdateNotice {
+  current: string;
+  latest: string;
+  state: string;
+  tier: "T1" | "T2" | "T3" | null;
+  blocked_reason: string | null;
+}
 interface Published { version: string; runtime: RuntimeMeta }
 const day = 24 * 60 * 60_000;
 
@@ -49,6 +56,7 @@ export class UpdateService {
   private readonly stop: () => never;
   private state: UpdateState;
   private choice: Choice | null;
+  private targetVersion: string | undefined;
   private offerNode: string | undefined;
   private work = false;
   private stopped = false;
@@ -91,6 +99,10 @@ export class UpdateService {
       !failures(root).some(({ value }) => value.release === saved.choice!.id) ? saved.choice : null;
     this.state = { state: this.choice ? "staged" : "idle", target: this.choice?.id ?? null, tier: null, waiting_on: [], blocked_reason: null,
       hold: saved?.hold === true, last_error: configError ?? null, last_check_at: saved?.last_check_at ?? null, latest: saved?.latest ?? null };
+    if (this.choice) {
+      try { this.targetVersion = releaseFor(root, this.choice.id).version; }
+      catch { /* The existing handoff path handles an invalid saved release. */ }
+    }
     const current = readCurrent(root)?.current;
     const advanced = saved?.choice?.id === from.id && current?.previous === saved?.owner && Boolean(saved?.choice?.hop);
     if (saved?.journey && (saved.owner === from.id || advanced)) {
@@ -99,7 +111,8 @@ export class UpdateService {
     }
     if (this.catalogError) this.update({ state: "blocked", blocked_reason: this.catalogError.message.split(":")[0] });
     const failure = saved?.choice && failures(root).find(({ value }) => value.release === saved.choice!.id);
-    if (failure && !this.choice && saved?.owner === from.id) this.update({ state: "failed", target: failure.value.release, last_error: failure.value.reason });
+    if (failure && !this.choice && saved?.owner === from.id)
+      this.update({ state: "failed", target: failure.value.release, last_error: failure.value.reason }, failure.value.version);
   }
 
   start() {
@@ -124,19 +137,19 @@ export class UpdateService {
 
   get staged() { return this.choice?.id; }
   get outdated() { return this.choice !== null; }
-  availableUpdate() {
-    const current_version = this.from.version;
-    const latest_version = this.state.latest;
-    if (this.mode !== "off" && latest_version) {
-      try {
-        if (versionOrder(latest_version, current_version) > 0) return { current_version, latest_version };
-      } catch { /* Stale or invalid persisted discovery data is not a notice. */ }
-    }
-    return undefined;
+  availableUpdate(): UpdateNotice | undefined {
+    const { target, latest: discovered, state, tier, blocked_reason } = this.state;
+    const current = this.from.version;
+    const latest = target === null ? discovered : this.targetVersion;
+    if (!latest) return;
+    try { if (versionOrder(latest, current) <= 0) return; }
+    catch { return; }
+    return { current, latest, state, tier: tier === "T1" || tier === "T2" || tier === "T3" ? tier : null, blocked_reason };
   }
   private blockers() { return [...this.ops.admission.waiting, ...(this.state.hold ? ["hold"] : [])]; }
 
-  private update(patch: Partial<UpdateState>) {
+  private update(patch: Partial<UpdateState>, targetVersion?: string) {
+    if ("target" in patch) this.targetVersion = targetVersion;
     this.state = { ...this.state, ...patch };
     this.dirty = true;
   }
@@ -275,7 +288,7 @@ export class UpdateService {
     this.choice = tier === "T0" ? null : { id: target.id, allowMajor, repair };
     this.retryAt = 0;
     this.update({ state: this.choice ? "staged" : "idle", target: this.choice?.id ?? null, tier,
-      blocked_reason: null, waiting_on: [], last_error: null, details: undefined });
+      blocked_reason: null, waiting_on: [], last_error: null, details: undefined }, this.choice ? target.version : undefined);
     return this.choice?.id ?? target.id;
   }
 

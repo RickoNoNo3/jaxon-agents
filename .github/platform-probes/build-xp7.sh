@@ -9,7 +9,7 @@ out=$(cd "$2" && pwd -P)
 case "$out" in /tmp/*) ;; *) exit 2 ;; esac
 cache=${3:-}
 if [[ -n $cache ]]; then cache=$(cd "$cache" && pwd -P); fi
-p="$out"; while :; do [[ ! -e "$p/.git" && ! -L "$p/.git" ]] || { echo "Git ancestor $p" >&2; exit 2; }; [[ $p != / ]] || break; p=$(dirname "$p"); done
+p="$out"; while [[ $p != /tmp ]]; do [[ ! -e "$p/.git" && ! -L "$p/.git" ]] || { echo "Git ancestor $p" >&2; exit 2; }; p=$(dirname "$p"); done
 [[ -z $(find "$out" -mindepth 1 -maxdepth 1 -print -quit) ]] || { echo 'DEST must be empty' >&2; exit 2; }
 chmod 700 "$out"
 cd "$out"
@@ -18,7 +18,7 @@ if [[ -n $cache ]]; then cp -R "$cache/_cacache" "$out/npm/"; fi
 : >user.npmrc; : >global.npmrc
 # Never inherit npm credentials or read runner/user configuration.
 exec env -i PATH="$PATH" LANG=C.UTF-8 HOME="$out/home" TMPDIR="$out/tmp" CI=1 \
-  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$out/user.npmrc" GIT_CONFIG_COUNT=0 GIT_OPTIONAL_LOCKS=0 \
+  GIT_CEILING_DIRECTORIES=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$out/user.npmrc" GIT_CONFIG_COUNT=0 GIT_OPTIONAL_LOCKS=0 \
   GIT_AUTHOR_NAME=XPFixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=XPFixture GIT_COMMITTER_EMAIL=fixture@example.invalid \
   npm_config_cache="$out/npm" npm_config_userconfig="$out/user.npmrc" npm_config_globalconfig="$out/global.npmrc" \
   npm_config_offline=true npm_config_update_notifier=false npm_config_audit=false npm_config_fund=false \

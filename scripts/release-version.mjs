@@ -3,12 +3,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appVersion } from "../src/upgrade/semver.ts";
+import { platform } from "../src/platform/index.ts";
 import { fields, readUpgrade } from "../src/upgrade/graph.ts";
 
 export const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 export const packageFiles = ["package.json", "package-lock.json"];
 export const json = filename => JSON.parse(fs.readFileSync(filename, "utf8"));
 export const gitEnv = { ...process.env };
+if (platform.tag !== "win32") {
+  gitEnv.GIT_CEILING_DIRECTORIES = [fs.realpathSync("/tmp"), gitEnv.GIT_CEILING_DIRECTORIES].filter(Boolean).join(path.delimiter);
+}
 for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) delete gitEnv[key];
 export function git(args, optional = false) {
   const result = spawnSync("git", args, { cwd: root, env: gitEnv, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });

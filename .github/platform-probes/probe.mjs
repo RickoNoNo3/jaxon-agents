@@ -38,9 +38,8 @@ process.umask(0o077);
 const temporaryRoot = await fs.realpath('/tmp');
 const parent = await fs.realpath(args['temp-parent'] ?? temporaryRoot);
 assert(parent === temporaryRoot || parent.startsWith(temporaryRoot + path.sep));
-for (let p=parent;;p=path.dirname(p)) {
+for (let p=parent;p!==temporaryRoot;p=path.dirname(p)) {
   await fs.lstat(path.join(p,'.git')).then(() => { throw Error(`Sandbox ancestor contains .git: ${p}`); }, e => { if(e.code!=='ENOENT') throw e; });
-  if (path.dirname(p)===p) break;
 }
 const root = await fs.mkdtemp(path.join(parent,'jxp.'));
 record.root=root;
@@ -51,7 +50,7 @@ const get = p => fs.readFile(p,'utf8').then(JSON.parse);
 const save = (p,o) => fs.writeFile(p,JSON.stringify(o,null,2)+'\n',{mode:0o600});
 const statMode = async p => (await fs.lstat(p)).mode & 0o777;
 const inherited = Object.fromEntries(['PATH','SYSTEMROOT','LANG','LC_ALL','CI'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
-const env = {...inherited, CI:'1', PATH:`${path.dirname(process.execPath)}${path.delimiter}${inherited.PATH ?? '/usr/bin:/bin'}`, HOME:file(root,'h'), USERPROFILE:file(root,'h'), XDG_RUNTIME_DIR:file(root,'r'), XDG_CACHE_HOME:file(root,'xc'), XDG_CONFIG_HOME:file(root,'xf'), XDG_DATA_HOME:file(root,'xd'), XDG_STATE_HOME:file(root,'xs'), TMPDIR:file(root,'tmp'), npm_config_cache:file(root,'npm'), npm_config_userconfig:file(root,'user.npmrc'), npm_config_globalconfig:file(root,'global.npmrc'), npm_config_update_notifier:'false', npm_config_audit:'false', npm_config_fund:'false', npm_config_offline:'true', JAXON_OPEN_BROWSER:'0'};
+const env = {...inherited, CI:'1', GIT_CEILING_DIRECTORIES:temporaryRoot, PATH:`${path.dirname(process.execPath)}${path.delimiter}${inherited.PATH ?? '/usr/bin:/bin'}`, HOME:file(root,'h'), USERPROFILE:file(root,'h'), XDG_RUNTIME_DIR:file(root,'r'), XDG_CACHE_HOME:file(root,'xc'), XDG_CONFIG_HOME:file(root,'xf'), XDG_DATA_HOME:file(root,'xd'), XDG_STATE_HOME:file(root,'xs'), TMPDIR:file(root,'tmp'), npm_config_cache:file(root,'npm'), npm_config_userconfig:file(root,'user.npmrc'), npm_config_globalconfig:file(root,'global.npmrc'), npm_config_update_notifier:'false', npm_config_audit:'false', npm_config_fund:'false', npm_config_offline:'true', JAXON_OPEN_BROWSER:'0'};
 await Promise.all(['h','r','xc','xf','xd','xs','tmp','npm'].map(d=>mkdir(file(root,d))));
 await Promise.all(['user.npmrc','global.npmrc'].map(d=>fs.writeFile(file(root,d),'')));
 if (args.nodedir) env.npm_config_nodedir=path.resolve(args.nodedir);

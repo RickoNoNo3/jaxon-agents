@@ -215,7 +215,7 @@ export class StationActivityGraph {
       if (closedAt && now - closedAt >= windowMs) continue;
       const outcomes = Object.values(meta.turn_outcomes ?? {}).map((value: any) => time(value.at));
       const startedAt = time(meta.turn_started_at) || time(meta.turn_progress?.started_at);
-      const lastAt = Math.max(time(meta.updated_at), startedAt, ...outcomes, latestSignals.get(meta.session_id) ?? 0);
+      const lastAt = Math.max(time(meta.updated_at), startedAt, time(meta.turn_event_at), ...outcomes, latestSignals.get(meta.session_id) ?? 0);
       if (!active && now - lastAt >= windowMs) continue;
       if (!active) expiry = Math.min(expiry, (closedAt || lastAt) + windowMs);
       const entries = recentSessionEntries(meta.session_id);

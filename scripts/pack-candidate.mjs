@@ -17,7 +17,8 @@ const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value, 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 function run(bin, args, cwd, capture = false, env = process.env) {
-  const proc = spawnSync(bin, args, { cwd, env: { ...env, ...temporaryEnvironment() }, stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit", maxBuffer: 16 * 1024 * 1024 });
+  const proc = spawnSync(bin, args, { cwd, env: { ...env, ...temporaryEnvironment(),
+    GIT_CEILING_DIRECTORIES: gitEnv.GIT_CEILING_DIRECTORIES }, stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit", maxBuffer: 16 * 1024 * 1024 });
   if (proc.error || proc.status !== 0) throw new Error(`${bin} ${args[0]} failed`, { cause: proc.error });
   return proc.stdout;
 }
@@ -45,12 +46,11 @@ function outputDirectory(requested) {
   }
   const physicalParent = fs.realpathSync(parent);
   const out = path.join(physicalParent, ...missing);
-  if (out.split(path.sep).includes("node_modules") || out.split(path.sep).includes(".git")) throw new Error("Output must be outside node_modules and git worktrees");
-  for (let ancestor = out; ; ancestor = path.dirname(ancestor)) {
-    try { fs.lstatSync(path.join(ancestor, ".git")); throw new Error("Output must be outside git worktrees"); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-    if (path.dirname(ancestor) === ancestor) break;
-  }
+  const relative = path.relative(fs.realpathSync(checkout), out);
+  const withinCheckout = !(relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative));
+  const components = out.split(path.sep).map(part => platform.tag === "win32" ? part.toLowerCase() : part);
+  if (withinCheckout || components.includes("node_modules") || components.includes(".git"))
+    throw new Error("Output must be outside node_modules and git worktrees");
   fs.mkdirSync(out, { recursive: true, mode: platform.privateDirectoryMode });
   return out;
 }
