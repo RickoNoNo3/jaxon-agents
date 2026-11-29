@@ -803,8 +803,8 @@ export class SessionSupervisor {
             return { turn_id: turnId, result: "cancelled" };
           }
           if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) return { turn_id: turnId, result: "running" };
-          const state = readJson(s.turnState(turnId));
-          if (s.meta.turn_outcomes?.[turnId] || state?.state === "finished") return { turn_id: turnId, result: "finished" };
+          const state = /^turn_\d+$/.test(turnId) ? readJson(s.turnState(turnId)) : null;
+          if (Object.hasOwn(s.meta.turn_outcomes ?? {}, turnId) || state?.state === "finished") return { turn_id: turnId, result: "finished" };
           return { turn_id: turnId, result: "not_found" };
         });
         if (cancelled.size) s.set({ queue: queue.filter(item => !cancelled.has(item.turn_id)) });
@@ -1318,8 +1318,8 @@ export class SessionSupervisor {
     const queue = (s.meta.queue ?? []) as any[];
     const index = queue.findIndex(item => item.turn_id === turnId);
     if (index < 0) {
-      const state = readJson(s.turnState(turnId));
-      const finished = Boolean(s.meta.turn_outcomes?.[turnId] || state?.state === "finished");
+      const state = /^turn_\d+$/.test(turnId) ? readJson(s.turnState(turnId)) : null;
+      const finished = Object.hasOwn(s.meta.turn_outcomes ?? {}, turnId) || state?.state === "finished";
       fail("INVALID_ARGUMENT", finished ? "The turn has already finished" : "The queued turn was not found",
         { turn_id: turnId, reason: finished ? "turn_already_finished" : "turn_not_found" });
     }

@@ -5,6 +5,7 @@ import { PageQuery } from "./pagination.ts";
 import { esc, formatTime } from "./util.ts";
 import { activityPanel } from "./activity-page.ts";
 import { topologyContent } from "./topology.ts";
+import { CONTEXT_EXHAUSTED_LABEL, exhaustedCueTargets } from "./cue-state.ts";
 import { consoleIcon } from "./icons.ts";
 import type { CueLog, CueWake, PendingCues } from "../stations/cues.ts";
 import type { ContinuityEvent } from "../sessions/continuity.ts";
@@ -224,12 +225,13 @@ function windowHint(member: MemberSession) {
 }
 
 function memberSessionsContent(station: StationDetails, members: MemberSession[], pages: PageQuery) {
+  const exhausted = exhaustedCueTargets(station.cue_log ?? []);
   const orderedMembers = members.slice().sort((a, b) => a.agent.localeCompare(b.agent) ||
     b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
   return `<section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2><a href="/sessions?station=${encodeURIComponent(station.station_id)}">All sessions →</a></div>
     ${pages.list("members_page", "Member sessions", orderedMembers, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
     <th scope="col">Member session</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col">Turn progress</th></tr></thead>
-    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small>${m.source ? `<small>${esc(`${m.source.provider}/${m.source.model}`)} · ${esc(m.source.connection ?? "No bound connection")} · ${esc(m.source.preset_revision)}${m.source.source_differs ? " · differs from CURRENT" : ""}${m.source.confirmed === false ? " · unconfirmed" : ""}${m.source.switch ? ` · switch ${esc(m.source.switch.state)}` : ""}</small>` : ""}</td><td><div class="status-group">${badge(m.status)}${continuityAdviceBadge(m)}${m.window_pct !== undefined ? `<span class="badge" title="Current model context window use">${esc(Math.round(m.window_pct))}% window</span>` : ""}${m.loosened_after_block ? `<span class="badge warning" title="Tier was loosened within ten minutes of a continuity block">loosened_after_block</span>` : ""}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}</div>${windowHint(m) ? `<small>${esc(windowHint(m))}</small>` : ""}</td>
+    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small>${m.source ? `<small>${esc(`${m.source.provider}/${m.source.model}`)} · ${esc(m.source.connection ?? "No bound connection")} · ${esc(m.source.preset_revision)}${m.source.source_differs ? " · differs from CURRENT" : ""}${m.source.confirmed === false ? " · unconfirmed" : ""}${m.source.switch ? ` · switch ${esc(m.source.switch.state)}` : ""}</small>` : ""}</td><td><div class="status-group">${badge(m.status)}${continuityAdviceBadge(m)}${m.window_pct !== undefined ? `<span class="badge" title="Current model context window use">${esc(Math.round(m.window_pct))}% window</span>` : ""}${m.loosened_after_block ? `<span class="badge warning" title="Tier was loosened within ten minutes of a continuity block">loosened_after_block</span>` : ""}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}${exhausted.has(m.session_id) ? `<span class="badge warning" data-cue-context-exhausted>${CONTEXT_EXHAUSTED_LABEL}</span>` : ""}</div>${windowHint(m) ? `<small>${esc(windowHint(m))}</small>` : ""}</td>
     <td>${esc(formatTime(m.updated_at))}</td><td>${m.turn_progress ? `${esc(m.turn_progress.elapsed_ms)} ms · ${esc(m.turn_progress.tool_calls)} tool calls${m.turn_progress.last_tool ? `<small>Last tool: ${esc(m.turn_progress.last_tool)}</small>` : ""}` : "—"}</td></tr>`).join("")}</tbody></table></div>` : empty("No open member sessions."), "member-sessions")}</section>`;
 }
 
@@ -280,7 +282,8 @@ function cueLogRow(cue: CueLog) {
   const undelivered = cue.delivery === "undelivered";
   const to = !cue.to.session_id ? esc(cue.to.target) : `<a href="${sessionUrl(cue.to.session_id)}">${esc(cue.to.target)}</a> <small><code>${esc(cue.to.session_id)}</code></small>`;
   const outcome = undelivered
-    ? `Undelivered (${esc(cueSkipLabel(cue.reason))})`
+    ? cue.reason === "context_exhausted" ? `<span class="badge warning" data-cue-context-exhausted>${CONTEXT_EXHAUSTED_LABEL}</span>`
+      : `Undelivered (${esc(cueSkipLabel(cue.reason))})`
     : cue.woken_turn_id ? `<a href="${sessionUrl(cue.to.session_id)}?turn=${encodeURIComponent(cue.woken_turn_id)}">${cue.delivery === 'steered' ? `<code>${cue.delivery}</code>` : 'Woken'} · ${esc(cue.woken_turn_id)}</a>`
     : cue.delivered_at ? "Delivered on a turn" : cue.wake ? `Pending · ${esc(cueWakeLabels[cue.wake])}` : "Pending";
   return `<tr><td>${esc(formatTime(cue.at))}</td><td>${esc(cue.from.agent)} <small><code>${esc(cue.from.session_id)}</code></small> → ${to}</td>
@@ -324,7 +327,7 @@ export function stationLiveRegions(station: StationDetails, members: MemberSessi
       regions["cue-activity-content"] = cueActivityContent(station, pages);
       break;
     case "topology": regions["station-topology"] = topologyContent(station.station_id, pages); break;
-    case "members": regions["station-members"] = memberPresetsContent(station, members, pages); break;
+    case "members": regions["station-members"] = memberPresetsContent(station, members, pages) + memberSessionsContent(station, members, pages); break;
     case "boards": regions["station-board-content"] = boardsContent(station, boards, pages); break;
     case "revisions": regions["station-revisions-content"] = revisionsContent(station, pages); break;
   }

@@ -1,4 +1,5 @@
 import { consoleIcon } from "./icons.ts";
+import { CONTEXT_EXHAUSTED_LABEL } from "./cue-state.ts";
 
 export const ACTIVITY_JS = String.raw`
 function mountStationActivity() {
@@ -139,9 +140,12 @@ function mountStationActivity() {
     const viewport = el('span', {className:'activity-topic-viewport'}, [track]);
     const cueBadge = el('span', {className:'cue-badge activity-cue-count'}); cueBadge.hidden = true;
     const cueIcon = el('span', {className:'activity-cue-origin'}, [icon('cue')]); cueIcon.hidden = true;
+    const exhaustedBadge = el('span', {className:'badge warning activity-context-exhausted', text:'!',
+      attrs:{'aria-hidden':'true', 'data-cue-context-exhausted':''}});
+    exhaustedBadge.hidden = true;
     const trigger = el('a', {className:'activity-session', attrs:{
-      'data-session-id':session.session_id, 'aria-haspopup':'dialog'}}, [badge, cueBadge, cueIcon, viewport]);
-    const row = {trigger, badge, cueBadge, cueIcon, track, viewport};
+      'data-session-id':session.session_id, 'aria-haspopup':'dialog'}}, [badge, cueBadge, cueIcon, exhaustedBadge, viewport]);
+    const row = {trigger, badge, cueBadge, cueIcon, exhaustedBadge, track, viewport};
     trigger.addEventListener('pointerenter', () => toggleTopic(row, true));
     trigger.addEventListener('pointerleave', () => toggleTopic(row, false));
     trigger.addEventListener('focus', () => toggleTopic(row, undefined, true));
@@ -187,8 +191,10 @@ function mountStationActivity() {
     const origin = row.cueOrigin ? 'Woken by a cue' : '';
     row.cueBadge.title = cueText; row.cueIcon.title = origin;
     if (arriving && rise) animate(row.cueBadge, [{transform:'scale(1.22)', color:'#fff'}, {transform:'scale(1)'}], {duration:340, easing:'ease-out'});
-    row.description = [topicText, name, cueText, origin, summary, session.session_id].filter(Boolean).join(' · ');
-    row.trigger.setAttribute('aria-label', ['Open chat', topicText, name, cueText, origin].filter(Boolean).join(' · '));
+    row.exhaustedBadge.hidden = !session.cue_context_exhausted;
+    const exhausted = session.cue_context_exhausted ? ${JSON.stringify(CONTEXT_EXHAUSTED_LABEL)} : '';
+    row.description = [topicText, name, cueText, origin, exhausted, summary, session.session_id].filter(Boolean).join(' · ');
+    row.trigger.setAttribute('aria-label', ['Open chat', topicText, name, cueText, origin, exhausted].filter(Boolean).join(' · '));
     if (row.text !== topicText) {
       row.text = topicText;
       setText(row.track, topicText);

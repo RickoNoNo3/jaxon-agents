@@ -6,6 +6,7 @@ import type { OperationsCore } from '../ops/core.ts';
 import { DATA_ROOT, STATE } from '../root.ts';
 import { fail } from '../ops/errors.ts';
 import { InteractionStore, type Interaction } from '../stations/interactions.ts';
+import { exhaustedCueTargets } from './cue-state.ts';
 import type { StationRef } from '../stations/station-store.ts';
 import { ActivityTopicGenerator, activityLanguage, topicInput, type TopicCandidate, type TopicTense } from './activity-topics.ts';
 
@@ -193,6 +194,7 @@ export class StationActivityGraph {
     const windowMs = WINDOWS[window]!;
     const interactions = this.interactions.list(ref);
     const cues = this.ops.cues.list(ref, 20_000);
+    const exhausted = exhaustedCueTargets(cues);
     const latestSignals = new Map<string, number>();
     for (const row of interactions) latestSignals.set(row.session_id, Math.max(latestSignals.get(row.session_id) ?? 0, time(row.at)));
     for (const row of cues) {
@@ -240,6 +242,7 @@ export class StationActivityGraph {
           return { session_id: meta.session_id, status: meta.status, queued_turns: meta.queue?.length ?? 0,
             turn_started_at: iso(row.startedAt), last_activity_at: iso(row.lastAt), closed_at: iso(row.closedAt),
             pending_cues: row.pendingCues,
+            ...(exhausted.has(meta.session_id) && !row.closedAt ? { cue_context_exhausted: true } : {}),
             ...(row.active && BUSY.has(meta.status) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),
             topic: topics[meta.session_id], url: `/sessions/${encodeURIComponent(meta.session_id)}` };
         }) });

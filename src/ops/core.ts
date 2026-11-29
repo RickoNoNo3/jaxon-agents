@@ -430,18 +430,20 @@ export class OperationsCore {
         }
         const result = await (target ? this.dispatchChecks.apply(params, target, name, options.dispatchClient, send) : send());
         const sessionId = result.session_id ?? params.session_id;
-        if (!promoting && ["session_start", "session_send", "session_duplicate"].includes(name) && typeof params.prompt === "string" &&
+        const submittedText = name === "ask_jaxon" && front === "human" ? params.text
+          : !promoting && dispatchOperation(name) ? params.prompt : undefined;
+        if (typeof sessionId === "string" && typeof submittedText === "string" &&
             typeof result.turn_id === "string" && result.delivery !== "not_delivered") {
-          if (typeof sessionId === "string") this.supervisor.recordUserSegment(sessionId, {
+          this.supervisor.recordUserSegment(sessionId, {
             at: new Date().toISOString(), turn_id: result.turn_id, source: front === "human" ? "human" : "master",
-            caller_id: options.callerId ?? front, text: params.prompt,
+            caller_id: options.callerId ?? front, text: submittedText,
           });
         }
         const meta = this.supervisor.sessions.get(sessionId)?.meta;
         if (ref && meta && result.delivery !== "not_delivered" &&
             ["session_start", "session_duplicate", "session_send", "session_reply", "session_interrupt", "session_close"].includes(name)) {
           this.activityGraph.recordDispatch(ref, { op: name as any, agent: meta.agent, session_id: sessionId,
-            turn_id: result.turn_id ?? meta.active_turn_id ?? undefined,
+            turn_id: result.turn_id ?? (name === "session_interrupt" && params.turn_ids ? undefined : meta.active_turn_id ?? undefined),
             delivery: result.delivery ?? (name === "session_start" || name === "session_duplicate" ? "started" : undefined),
             source: front === "human" ? "human" : "master",
             ...(target && params.user_mandates && result.turn_id ? { user_mandates: params.user_mandates, goal: params.prompt } : {}) });
