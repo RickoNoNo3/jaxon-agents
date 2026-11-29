@@ -441,17 +441,20 @@ export class OperationsCore {
         if (!siblings.length) { skipped.push({ target, reason: "no_session" }); continue; }
         // §16.10.1: the recency gate runs first, then the upper bound inside the surviving candidate set.
         const selection = selectCueSessions(siblings.map((session_id) => this.supervisor.cueFacts(session_id)));
-        for (const facts of selection.exhausted)
-          skipped.push({ target, session_id: facts.session_id, reason: "context_exhausted", detail: cueExhaustedDetail(facts) });
-        if (!selection.deliverable.length && !selection.exhausted.length) {
-          // Every unclosed session of this role is stale history; a spent context never falls back to it.
-          const recent = [...selection.stale].sort((a, b) => b.created_at - a.created_at)[0]!;
-          skipped.push({ target, session_id: recent.session_id, reason: "context_exhausted",
-            detail: { stale_only: true, session_id: recent.session_id, idle_ms: recent.idle_ms } });
+        if (selection.deliverable.length) {
+          // §16.10.5: a target that was skipped for a peer in the same phase was not "undelivered".
+          plans.push({ target, sessions: selection.deliverable.map((facts) => facts.session_id) });
           continue;
         }
-        if (selection.deliverable.length)
-          plans.push({ target, sessions: selection.deliverable.map((facts) => facts.session_id) });
+        if (selection.exhausted.length) {
+          for (const facts of selection.exhausted)
+            skipped.push({ target, session_id: facts.session_id, reason: "context_exhausted", detail: cueExhaustedDetail(facts) });
+          continue;
+        }
+        // Every unclosed session of this role is stale history; a spent context never falls back to it.
+        const recent = [...selection.stale].sort((a, b) => b.created_at - a.created_at)[0]!;
+        skipped.push({ target, session_id: recent.session_id, reason: "context_exhausted",
+          detail: { stale_only: true, session_id: recent.session_id, idle_ms: recent.idle_ms } });
         continue;
       }
       if (knownRoles.has(target)) { skipped.push({ target, reason: "not_in_roster" }); continue; }
@@ -480,7 +483,7 @@ export class OperationsCore {
       this.cues.append(ref, { ...base, to, delivery: "undelivered", reason, ...(error_code ? { error_code } : {}),
         ...(detail ? { detail } : {}) });
       cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
-        cue: { from, to: { agent: target, ...(session_id ? { session_id } : {}) },
+        cue: { from, to: { agent: target, ...(session_id ? { session_id } : {}) }, ...(session_id ? { session_id } : {}),
           delivery: "undelivered", reason, ...(message ? { message } : {}) } });
     };
     for (const item of skipped) publishSkipped(item);

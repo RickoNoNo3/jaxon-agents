@@ -44,6 +44,8 @@ export interface CueSessionFacts {
   queued_turns: number;
   /** The session already ran a turn, so it carries live work rather than being a fresh placeholder. */
   started: boolean;
+  /** When the session was last active; a never-run session falls back to its creation time. */
+  last_activity?: number;
   idle_ms: number;
   window_pct?: number;
   compactions: number;
@@ -84,8 +86,11 @@ export function selectCueSessions(facts: readonly CueSessionFacts[], recencyMs =
   const active: CueSessionFacts[] = [];
   const stale: CueSessionFacts[] = [];
   for (const item of facts) {
+    // A newer live session takes over only once this one went quiet before that session existed, so a
+    // parallel peer created later (still working) is never mistaken for the successor of an active one.
+    const lastActive = item.last_activity ?? item.created_at;
     const superseded = facts.some((newer) => newer.session_id !== item.session_id &&
-      newer.created_at > item.created_at && live.has(newer.session_id));
+      newer.created_at > item.created_at && lastActive <= newer.created_at && live.has(newer.session_id));
     const recent = busyOrPending(item) ||
       (QUIET.includes(item.status) && item.idle_ms <= recencyMs && !superseded);
     (recent ? active : stale).push(item);

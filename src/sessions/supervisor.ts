@@ -1930,6 +1930,7 @@ export class SessionSupervisor {
       created_at: s.meta.created_at ?? 0,
       queued_turns: s.meta.queue?.length ?? 0,
       started: (s.meta.turn_seq ?? 0) > 0,
+      ...(typeof s.meta.last_activity === "number" ? { last_activity: s.meta.last_activity } : {}),
       idle_ms: load.idle_ms ?? Math.max(0, Date.now() - (s.meta.last_activity ?? s.meta.created_at ?? Date.now())),
       ...(load.window_pct !== undefined ? { window_pct: load.window_pct } : {}),
       compactions: load.compactions,
