@@ -6,16 +6,22 @@ import * as path from "node:path";
 import {
   current,
   harnessOf,
+  hasDefaultModel,
+  jaxonInitialization,
+  JAXON,
   listPresets,
   settingsOf,
   snapshotRevision,
   STATE,
   writeJson,
+  type Patch,
+  type RevisionInfo,
 } from "../agents/directory-store.ts";
-import type { ConnectionManager } from "../connections/manager.ts";
+import type { ConnectionManager, PublicConnection } from "../connections/manager.ts";
 import { runPi } from "../connections/health.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
-import { piArguments } from "../environment/pi-launch-spec.ts";
+import { HARNESS_EXTENSION } from "../environment/pi-launch-spec.ts";
+import { piExec } from "../environment/runtime-binaries.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { fail } from "../ops/errors.ts";
 import { deadline } from "../ops/wait.ts";
@@ -85,12 +91,25 @@ export class ReadinessService {
     return `${digest}|${connection ?? "none"}`;
   }
 
-  private configuration(name: string) {
-    const cur = current(name);
+  private configuration(name: string, cur = current(name)) {
     const settings = settingsOf(cur.dir);
     const connection = harnessOf(cur.dir).connection;
     const key = this.detectionKey(cur.dir, connection);
-    return { cur, settings, connection, key, result: readResults()[key] };
+    let result = readResults()[key];
+    const initialized = name === JAXON ? jaxonInitialization(cur.dir)?.probe : undefined;
+    if (initialized?.key === key && (!result || initialized.tested_at >= result.tested_at)) {
+      result = { passed: true, tested_at: initialized.tested_at, generation: initialized.generation };
+    }
+    return { cur, settings, connection, key, result };
+  }
+
+  isReady(name: string, cur: RevisionInfo): boolean {
+    const config = this.configuration(name, cur);
+    try {
+      const running = this.inflight.get(config.key);
+      return hasDefaultModel(config.settings) && !this.degradedReason(cur.dir, config.settings, config.connection) &&
+        !!config.result?.passed && (!running || running.preserveReady);
+    } catch { return false; }
   }
 
   private degradedReason(dir: string, settings: ReturnType<typeof settingsOf>, connection: string | null) {
@@ -103,7 +122,7 @@ export class ReadinessService {
 
   status(name: string): ReadinessStatus {
     const config = this.configuration(name);
-    if (!config.settings.defaultProvider || !config.settings.defaultModel) {
+    if (!hasDefaultModel(config.settings)) {
       return { readiness: "draft", reason: "defaultProvider and defaultModel are required" };
     }
     const reason = this.degradedReason(config.cur.dir, config.settings, config.connection);
@@ -128,7 +147,7 @@ export class ReadinessService {
 
   async test(name: string, waitMs = 30_000): Promise<ReadinessStatus> {
     const config = this.configuration(name);
-    if (!config.settings.defaultProvider || !config.settings.defaultModel)
+    if (!hasDefaultModel(config.settings))
       fail("NO_MODEL", `Preset ${name} has no defaultProvider/defaultModel`, { agent: name });
     const reason = this.degradedReason(config.cur.dir, config.settings, config.connection);
     if (reason) return { readiness: "degraded", reason };
@@ -143,7 +162,7 @@ export class ReadinessService {
 
   ensure(name: string, backgroundRecheck = false): void {
     const config = this.configuration(name);
-    if (!config.settings.defaultProvider || !config.settings.defaultModel) return;
+    if (!hasDefaultModel(config.settings)) return;
     if (this.inflight.has(config.key) || this.degradedReason(config.cur.dir, config.settings, config.connection)) return;
     if (!config.result || backgroundRecheck)
       this.start(name, config.key, backgroundRecheck && Boolean(config.result?.passed));
@@ -172,16 +191,49 @@ export class ReadinessService {
     writeJson(RESULTS, results);
   }
 
+  private async probeSnapshot(snapshot: string, runDir: string) {
+    const settings = settingsOf(snapshot);
+    if (!hasDefaultModel(settings)) throw new Error("NO_MODEL");
+    const args = [...piExec(), "--print", "--mode", "json", "--no-session", "--no-tools", "--no-approve", "--no-context-files",
+      "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes", "-e", HARNESS_EXTENSION, "--", "Reply with OK."];
+    let stop: unknown;
+    const run = await runPi(args, snapshot, path.join(runDir, "home"), path.join(runDir, "workspace"), 60_000, {
+      JAXON_READINESS_PROVIDER: settings.defaultProvider,
+      JAXON_READINESS_MODEL: settings.defaultModel,
+    }, line => {
+      try {
+        const event = JSON.parse(line);
+        if (event.type === "message_end" && event.message?.role === "assistant") stop = event.message.stopReason;
+      } catch {}
+    });
+    return { run, passed: !run.error && !run.timed_out && run.code === 0 && (stop === "stop" || stop === "length") };
+  }
+
+  async probeCandidate(base: RevisionInfo, patch: Patch, connection?: PublicConnection) {
+    const runDir = scratchDirectory("readiness");
+    try {
+      const snapshot = path.join(runDir, "preset-snapshot");
+      const frozen = await snapshotRevision(JAXON, snapshot, base.rev, patch);
+      if (connection) this.connections.stageProbeCredential(connection, path.join(snapshot, "auth.json"));
+      const key = this.detectionKey(snapshot, frozen.connection);
+      const outcome = await this.probeSnapshot(snapshot, runDir).catch(() => undefined);
+      if (!outcome) return { passed: false as const, reason: "probe_start_failed", diagnostic: null };
+      const { run, passed } = outcome;
+      if (!passed) {
+        const reason = run.timed_out ? "probe_timeout" : run.error ? "probe_start_failed" : "model_probe_failed";
+        return { passed: false as const, reason, diagnostic: { exit_code: run.code, signal: run.signal } };
+      }
+      return { passed: true as const, probe: { key,
+        tested_at: Date.now(), generation: connection?.generation ?? 0 } };
+    } finally { fs.rmSync(runDir, { recursive: true, force: true }); }
+  }
+
   private async execute(name: string, key: string): Promise<void> {
     let runDir: string | undefined;
     let generation = 0;
     try {
       runDir = scratchDirectory("readiness");
       const snapshot = path.join(runDir, "preset-snapshot");
-      const home = path.join(runDir, "home");
-      const workspace = path.join(runDir, "workspace");
-      platform.createPrivateDirectory(home);
-      platform.createPrivateDirectory(workspace);
       const frozen = await snapshotRevision(name, snapshot);
       generation = frozen.connection ? this.connections.get(frozen.connection).generation : 0;
       // A concurrent revision switch gets its own key and its own test; never attribute
@@ -189,22 +241,14 @@ export class ReadinessService {
       if (this.detectionKey(snapshot, frozen.connection) !== key) return;
 
       const settings = settingsOf(snapshot);
-      if (typeof settings.defaultProvider !== "string" || typeof settings.defaultModel !== "string")
-        throw new Error("defaultProvider and defaultModel must be strings");
       if (this.degradedReason(snapshot, settings, frozen.connection)) return;
-      const args = piArguments(snapshot, name);
-      args.push("Reply with OK.");
-      const run = await runPi(args, snapshot, home, workspace, 60_000, {
-        JAXON_READINESS_PROVIDER: settings.defaultProvider,
-        JAXON_READINESS_MODEL: settings.defaultModel,
-      });
+      const { run, passed } = await this.probeSnapshot(snapshot, runDir);
       if (run.timed_out || run.error) {
         // A process-level failure is inconclusive: preserve the previous result and back off.
         this.retryAfter.set(key, Date.now() + 30_000);
         return;
       }
       this.retryAfter.delete(key);
-      const passed = run.code === 0;
       const error = passed ? undefined : boundedError(
         run.stderr.trim() || run.stdout.trim()
           || `Pi exited with ${run.signal ? `signal ${run.signal}` : `code ${String(run.code)}`}`,
@@ -231,7 +275,7 @@ export class ReadinessService {
     for (const preset of listPresets()) {
       if (preset.connection !== connectionId) continue;
       const config = this.configuration(preset.name);
-      if (!config.settings.defaultProvider || !config.settings.defaultModel) continue;
+      if (!hasDefaultModel(config.settings)) continue;
       this.ensure(preset.name, Boolean(config.result));
     }
   }

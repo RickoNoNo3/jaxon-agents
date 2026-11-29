@@ -27,6 +27,7 @@ import { ClerkRuntime } from "../clerk/runtime.ts";
 import { renderDispatch } from "../dispatch/envelope.ts";
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
+import { initJaXon } from "./init-jaxon.ts";
 import type { Actor } from "../connections/types.ts";
 import { ActivityRegistry } from "../daemon/activity.ts";
 import { StationActivityGraph } from "../console/activity.ts";
@@ -372,6 +373,12 @@ export class OperationsCore {
     if (front === "jaxon" && name.startsWith("board_")) fail("BOARD_FORBIDDEN", "JaXon cannot access boards", { owner: params?.owner });
     if (front === "jaxon" && !jaxonOps.has(name)) fail("JAXON_OP_FORBIDDEN", name);
     if (!operationNames.has(name)) fail("UNKNOWN_OPERATION", name);
+    if (name === "init_jaxon") {
+      if (front !== "master" || actor !== "agent") fail("UNKNOWN_OPERATION", name);
+      const done = this.begin(name);
+      try { return await initJaXon(params, this.connections, this.readiness, this.idempotency); }
+      finally { done(); }
+    }
     const humanOnly = new Set(["connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
       "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "login_flow_respond"]);
     if (actor !== "human" && humanOnly.has(name)) fail("HUMAN_ONLY", name);

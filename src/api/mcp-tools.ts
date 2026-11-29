@@ -8,51 +8,31 @@ import { APP_VERSION } from "../root.ts";
 import { consoleInfoFrom, consoleUrl } from "../console/console-info.ts";
 import type { OperationsCore } from "../ops/core.ts";
 import type { UpdateNotice } from "../release/update.ts";
+import { operationOutputSchema } from "./mcp-output-schemas.ts";
 
-export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start,
-follow up with session_send, answer blocking prompts with session_reply, and close
-sessions you no longer need.
+export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start, follow up with session_send, answer blocking prompts with session_reply, and close sessions you no longer need.
 Dispatch goals, not methods: a prompt to a Station member states the goal (\`text\`), \`refs\`, \`done_when\` and independently sourced \`limits\`, and the member decides how. If the human user explicitly mandates specific wording, locations, or commands, pass them verbatim in \`user_mandates\` (visibly audited in the console); the daemon rejects master-authored prescriptions of edit locations, wording, structure, size, or another member's text (\`DISPATCH_PRESCRIPTIVE\`).
+
+Cold start (JaXon)
+- When JaXon is uninitialized (\`ask_jaxon\` returns \`AGENT_NOT_READY\` with \`hint: "init_jaxon"\`), call \`connection_list\` first: for API/OAuth providers, ask the user to add credentials at \`/connections\` (via \`jaxon://console\`) if none are usable; for credential-free local loopback models (\`127.0.0.1\`, \`localhost\`, \`[::1]\`), pass \`base_url\` directly. Call \`init_jaxon\` once with \`model\` (never pass secrets), then use \`ask_jaxon\` for all agent/station management.
 
 Waiting policy
 - Supervise with event-driven checkpoints (\`session_read(session_id, after=cursor, wait_ms=...)\`, default \`wait_until="checkpoint"\`, capped at \`240000ms\`): checkpoints wake immediately on board/cue updates, write-phase entry, every 3 tool steps, drift/tool errors, or same-station events. Start with \`wait_ms=20000–30000\` for the initial probe; once direction is confirmed or if a slice returns \`timeout\` during a healthy long generation or command, progressively lengthen \`wait_ms\` (\`60000 -> 120000 -> 240000\`) instead of polling at a fixed short interval.
 
 What you see
-- History omits thinking by default and counts it in thinking_omitted. include_thinking
-  opts in; thinking greatly enlarges the context, so prefer actions, boards and results.
-  Usage includes reasoning tokens.
+- History omits thinking by default and counts it in thinking_omitted. include_thinking opts in; thinking greatly enlarges context, so prefer actions, boards and results. Usage includes reasoning tokens.
 
 Human-only blocks and retries
-- On NEEDS_HUMAN_AUTH, relay user_action and console_url to the user, then retry
-  resume.operation with resume.arguments unchanged. Credentials stay out of context;
-  never ask for secrets.
+- On NEEDS_HUMAN_AUTH, relay user_action and console_url to the user, then retry resume.operation with resume.arguments unchanged. Credentials stay out of context; never ask for secrets.
 - Console address: read resource jaxon://console or service_status.console_url.
-- Write operations accept client_request_id; reuse it when retrying after
-  DAEMON_RESTARTED. Reads can simply be retried.
+- Write operations accept client_request_id; reuse it when retrying after DAEMON_RESTARTED. Reads can simply be retried.
 
 Stations
-- Run specialised agents inside a Station: find it with station_search and pass
-  station=<id or name> to session_start. Prefer a Station over running without one.
-- You and every member share the same Station description. When no member of a Station
-  is active, your first call for that Station also returns the full description as
-  station_context; read it before dispatching, and use station_get to read it again.
-- All sessions of one preset share its role board. Every turn injects the full master
-  and own boards; read others with board_read and merge peers' latest content before
-  rewriting (a version conflict returns the current content). Put goals, constraints,
-  acceptance criteria, the final plan and decisions on master before dispatching, and
-  update boards at phase changes, key steps, blockers and wrap-up. Writes apply to the
-  next turn: dispatch short instructions that point to boards instead of pasting plans
-  or reports.
-- Use session_send to continue a session; busy calls queue, and delivery=steer
-  redirects the current turn. Use session_start for a fresh, parallel context; a role
-  may hold several equal sessions that all share its board. Members use cue to remind
-  peers to read boards; it wakes an idle peer, and a cue chain stops waking after 5
-  hops. Write conclusions on boards first.
-- A result carrying station_pending means a roster change is queued. It applies by
-  itself once no member turn is in flight and every leaving member's session is closed.
-  Stop dispatching new turns, let busy turns finish, answer or close the blocked_by
-  sessions, then read station_context(reason=revised). Remove temporary members once the
-  task is done.
+- Run specialised agents inside a Station: find it with station_search and pass station=<id or name> to session_start. Prefer a Station over running without one.
+- You and every member share the same Station description. When no member is active, your first call for that Station also returns station_context; read it before dispatching, and use station_get to read it again.
+- All sessions of one preset share its role board. Every turn injects the full master and own boards; read others with board_read and merge peers' latest content before rewriting (version conflict returns current content). Put goals, constraints, final plan and decisions on master before dispatching, and update boards at phase changes, blockers and wrap-up. Writes apply next turn: dispatch short instructions pointing to boards instead of pasting plans or reports.
+- Use session_send to continue a session; busy calls queue, and delivery=steer redirects the current turn. Use session_start for a fresh, parallel context; a role may hold several equal sessions sharing its board. Members use cue to remind peers to read boards (wakes idle peers; cue chain stops after 5 hops). Write conclusions on boards first.
+- A result carrying station_pending means a roster change is queued; it applies once no member turn is in flight and every leaving member's session is closed. Stop dispatching new turns, let busy turns finish, answer or close the blocked_by sessions, then read station_context(reason=revised). Remove temporary members once done.
 - *_duplicate copies configuration or session context; runtime state belongs to the new object.`;
 
 const ok = (data: any, images: any[] = []) => ({
@@ -83,8 +63,9 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
   });
   const tools = ops.publicOperationMetadata().map(({ name, description, schema }) => ({ name, description,
     inputSchema: z.toJSONSchema(operationSchema({ name, schema }), { target: "draft-07", io: "input" }) as { type: "object" },
+    outputSchema: operationOutputSchema(name),
   }));
-  const names = new Set(tools.map((tool) => tool.name));
+  const names = new Set<string>(tools.map((tool) => tool.name));
   // Use the protocol handlers so raw arguments reach the shared validation/error schema.
   server.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
   server.server.setRequestHandler(CallToolRequestSchema, async ({ params: request }, extra) => {

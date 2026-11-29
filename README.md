@@ -32,7 +32,7 @@
 
 > **No plan survives first contact with the codebase**: doing the work uncovers new knowledge, and that new knowledge has every right to redraw the boundaries of the job. JaXon refuses predetermined pipeline topologies and hardwired arrows—skipping brittle SOPs to stay focused on understanding the goal, judging new developments, and adjusting course live.
 
-- **Dispatches State the Goal; Roles Decide the Approach**: Your Agent app states the target and acceptance criteria, passing your explicit instructions verbatim; each role decides how to execute.
+- **Dispatches State the Goal; Roles Decide the Approach**: Your Agent app states the target and acceptance criteria; each role decides how to execute.
 - **Shared Boards & Direct Peer Reminders**: Every role keeps a shared Markdown board, writes its approach before editing files, and sends direct peer reminders to wake colleagues—no Master copy-pasting in the middle.
 - **Steer Live as Facts Change**: Implementation bugs bounce back to the coder, design flaws return to the planner, and heavy work spins up parallel sessions or cloned roles on the fly.
 
@@ -80,13 +80,13 @@ Install the MCP from github.com/rickonono3/jaxon-agents and help me finish confi
 
 ### Ask Your AI, and Ask JaXon
 
-- **Ask your Agent app**: State what you want to build. Your Agent app calls the built-in `JaXon` assistant to assemble roles and Stations, then coordinates the team via shared boards. Any explicit wording, paths, or commands you specify are passed verbatim to the executing role.
-- **Ask JaXon**: Use `Ask JaXon` in the bottom-right of the Web Console to create or clone roles, switch model connections, or update Station rules in plain language—or type directly into any active role session's chat box to steer it live.
+- **Ask your Agent app**: State your project goal, and let it assemble roles and Stations via `JaXon` and drive progress across shared boards.
+- **Ask JaXon**: Use the Web Console to add or edit roles, switch models, and adjust Stations in plain language, or message any role session directly to steer it live.
+- **Ready-to-use examples**: Point your AI at the bundled [`examples/`](./examples/) library to reference and assemble proven role presets and Stations out of the box.
 
 ### Your Credentials Stay Under Your Control
 
-- **Entered only in the local console**: Sign in via OAuth or paste an API key under **Connections** in the local Web Console, then bind a model to `JaXon` under **Agents**. Local `127.0.0.1` Ollama/vLLM connects without credentials.
-- **Isolated from every Agent**: Credentials are kept in a protected local directory readable only by your OS user account. Neither your Agent app, `JaXon`, nor any team role can read raw keys or create/modify credentials—they only reference connection names. If auth is missing or expires, execution pauses until you authorize in the console, then resumes in place.
+You only need to sign in via OAuth or paste an API key under **Connections** in the local Web Console—local `127.0.0.1` Ollama/vLLM connects without credentials, and your AI binds `JaXon`'s initial model automatically. All credentials stay in a protected local directory where your Agent app, `JaXon`, and team roles can only reference connection names, never read raw keys or create/modify credentials; if auth is missing or expires, execution pauses until you authorize in the console and resumes in place.
 
 > Author's Reminder: In practice, GPT-6 and newer models are best kept on code implementation and mathematical analysis roles—use caution elsewhere, and avoid using them as the Master agent.
 

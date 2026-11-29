@@ -192,6 +192,32 @@ export class ConnectionManager {
     return this.requireConnection(idValue).status;
   }
 
+  private usableCredential(meta: PublicConnection): Credential | undefined {
+    if (meta.status !== "active") return;
+    try {
+      const auth = JSON.parse(fs.readFileSync(connectionAuthFile(meta.connection_id), "utf8"));
+      if (!auth || !Object.hasOwn(auth, meta.provider)) return;
+      const credential = auth[meta.provider] as Credential | undefined;
+      if (credential?.type === "api_key" && (credential.key?.trim() ||
+          Object.values(credential.env ?? {}).some(value => typeof value === "string" && value.trim()))) return credential;
+      if (credential?.type === "oauth" && typeof credential.access === "string" && credential.access.trim() &&
+          typeof credential.expires === "number" && credential.expires > Date.now()) return credential;
+    } catch { /* No usable credential. */ }
+  }
+
+  isUsable(meta: PublicConnection): boolean {
+    return this.usableCredential(meta) !== undefined;
+  }
+
+  stageProbeCredential(meta: PublicConnection, destination: string): void {
+    const credential = this.usableCredential(meta);
+    if (!credential) fail("NEEDS_HUMAN_AUTH", "", { console_url: `${this.consoleUrl}/connections` });
+    fs.writeFileSync(destination, JSON.stringify({ [meta.provider]: credential }), {
+      flag: "wx", mode: platform.privateFileMode,
+    });
+    platform.makePrivateFile(destination);
+  }
+
   renameConnection(connectionId: string, label: string): PublicConnection {
     const meta = this.requireConnection(connectionId);
     if (typeof label !== "string" || !label.trim()) fail("INVALID_LABEL", "label is required");

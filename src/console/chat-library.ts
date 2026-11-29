@@ -548,28 +548,27 @@ export const CHAT_JS = String.raw`
   }
 
   function open(id, opts) {
-    opts = opts || {};
-    document.dispatchEvent(new CustomEvent("jaxon-chat-open", { detail: { sessionId: id, trigger: opts.trigger } }));
-    var existing = wins[id];
-    if (existing) {
-      if (opts.trigger) existing.trigger = opts.trigger;
-      if (existing.minimized) setMinimized(existing, false);
-      touch(id);
-      focusWindow(existing);
-      return existing;
-    }
     if (!id) return null;
-    if (isMobile()) { openIds().forEach(function (other) { closeWindow(other); }); }
-    else if (!(opts.restore && readState(id).minimized)) {
-      while (openCount() >= MAX_WINDOWS && minimizeOldestExcept(id)) {}
+    opts = opts || {};
+    var existing = wins[id], rec = existing;
+    if (existing) {
+      if (opts.trigger) rec.trigger = opts.trigger;
+      if (rec.minimized) setMinimized(rec, false);
+      touch(id);
+    } else {
+      if (isMobile()) { openIds().forEach(function (other) { closeWindow(other); }); }
+      else if (!(opts.restore && readState(id).minimized)) {
+        while (openCount() >= MAX_WINDOWS && minimizeOldestExcept(id)) {}
+      }
+      rec = create(id, opts);
+      rec.trigger = opts.trigger;
+      wins[id] = rec;
+      touch(id, opts.restore);
+      saveState(id, { open: true, agent: rec.agent, minimized: rec.minimized });
+      refresh(rec, true);
     }
-    var rec = create(id, opts);
-    rec.trigger = opts.trigger;
-    wins[id] = rec;
-    touch(id, opts.restore);
-    saveState(id, { open: true, agent: rec.agent, minimized: rec.minimized });
-    refresh(rec, true);
-    if (!opts.restore) focusWindow(rec);
+    if (existing || !opts.restore) focusWindow(rec);
+    document.dispatchEvent(new CustomEvent("jaxon-chat-open", { detail: { sessionId: id, trigger: opts.trigger } }));
     return rec;
   }
 

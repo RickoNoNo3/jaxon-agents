@@ -26,7 +26,17 @@ export interface OperationDef {
   hidden?: boolean;
 }
 
-const defs: OperationDef[] = [
+const nonBlank = z.string().regex(/\S/);
+export const initJaxonSchema = {
+  connection: nonBlank.optional(), connection_id: nonBlank.optional(),
+  model: nonBlank.optional(), model_id: nonBlank.optional(),
+  thinking: z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]).optional(),
+  base_url: nonBlank.optional(),
+  protocol: z.enum(["openai-completions", "openai-responses", "anthropic-messages"]).optional(),
+  provider: nonBlank.optional(), client_request_id: requestId,
+};
+
+const defs = [
   { name: "session_start", description: "Start a ready preset as a new member session. Starting a role that already has sessions creates another equal session and returns the others in same_role_sessions; to continue an existing session use session_send.", write: true, schema: {
     agent: z.string(), workspace: z.string(), prompt: goal, ...dispatchFields, attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
   } },
@@ -66,6 +76,7 @@ const defs: OperationDef[] = [
     agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(),
     station: station.optional(),
   } },
+  { name: "init_jaxon", description: "Initialize built-in JaXon once on cold start by binding a registered connection (by ID, label, or sole usable connection) or a credential-free loopback base_url (127.0.0.1/localhost/[::1]) with a required model, then verify readiness synchronously. Never pass credentials. Permanently locked once ready; use ask_jaxon thereafter.", write: true, schema: initJaxonSchema },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
     text: z.string(), attachments, session_id: z.string().optional(), delivery: z.literal("steer").optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
   } },
@@ -114,14 +125,23 @@ const defs: OperationDef[] = [
   { name: "board_clear", description: "Reset Station boards. MCP callers skip members with active sessions.", write: true, schema: {
     station, owners: z.array(z.string()).optional(), client_request_id: requestId,
   } },
-];
+] as const satisfies readonly OperationDef[];
 
-export const operationDefs = defs;
+export type PublicOperationName = typeof defs[number]["name"];
+export const operationDefs: readonly (OperationDef & { name: PublicOperationName })[] = defs;
 export const stationPublishing = (name: string) => name === "station_create" || name === "station_update";
 export const dispatchOperation = (name: string) => ["session_start", "session_send", "session_duplicate"].includes(name);
 const strictOperation = (name: string) => stationPublishing(name) || name === "station_duplicate" || dispatchOperation(name);
+export const initJaxonInput = z.strictObject(initJaxonSchema)
+  .refine(p => p.model !== undefined || p.model_id !== undefined)
+  .meta({
+    anyOf: [{ required: ["model"] }, { required: ["model_id"] }],
+    if: { required: ["base_url"] },
+    then: { not: { anyOf: [{ required: ["connection"] }, { required: ["connection_id"] }] } },
+    else: { not: { anyOf: [{ required: ["protocol"] }, { required: ["provider"] }] } },
+  });
 export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "schema">) =>
-  strictOperation(name) ? z.strictObject(schema) : z.object(schema);
+  name === "init_jaxon" ? initJaxonInput : strictOperation(name) ? z.strictObject(schema) : z.object(schema);
 export const operationNames = new Set([
   ...defs.map((d) => d.name),
   "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",

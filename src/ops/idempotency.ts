@@ -7,6 +7,16 @@ import { fail } from "./errors.ts";
 type Saved = { tool: string; sha: string; alloc: Record<string, unknown>; result?: unknown; stationId?: string };
 export type AllocationRecorder = (patch: Record<string, unknown>) => void;
 
+function requestDigest(name: string, params: Record<string, unknown>, scope: string) {
+  const { client_request_id: _, ...rest } = params;
+  return createHash("sha256").update((scope === "master" ? "" : scope + "\0") + name + JSON.stringify(rest)).digest("hex");
+}
+
+export function requestIdentity(name: string, params: Record<string, unknown>, scope = "master") {
+  const id = params.client_request_id;
+  if (typeof id === "string" && id) return { id, sha: requestDigest(name, params, scope) };
+}
+
 /** Cross-client retry table. Allocations are durable before their side effects. */
 export class IdempotencyStore {
   private records: Record<string, Saved>;
@@ -27,10 +37,8 @@ export class IdempotencyStore {
 
   execute(name: string, params: any, action: (rec: AllocationRecorder) => Promise<unknown>, scope = "master", stationId?: string) {
     const key = params.client_request_id as string;
-    const { client_request_id: _, ...rest } = params;
-    // Keep master retries compatible with the existing table. Other principals may
-    // not replay a result generated with different permissions.
-    const sha = createHash("sha256").update((scope === "master" ? "" : scope + "\0") + name + JSON.stringify(rest)).digest("hex");
+    // Other principals may not replay a result generated with different permissions.
+    const sha = requestDigest(name, params, scope);
     const saved = this.records[key];
     if (saved && saved.sha !== sha) fail("REQUEST_ID_CONFLICT", key);
     const running = this.running.get(key);

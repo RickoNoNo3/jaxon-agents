@@ -345,9 +345,11 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 #flow-events { list-style:none; padding:0; }
 #flow-events:empty { display:none; }
 
-/* Fixed insets exclude the classic scrollbar; viewport units include it. */
-.jaxon-dock { position:fixed; bottom:max(32px,env(safe-area-inset-bottom));
-  right:calc(max(32px,env(safe-area-inset-right)) - (100vw - 100%)); z-index:8; }
+.jaxon-dock {
+  --jaxon-dock-right:max(clamp(2.5rem,4vw,4rem),calc(env(safe-area-inset-right) + 1rem));
+  position:fixed; bottom:max(32px,env(safe-area-inset-bottom)); right:var(--jaxon-dock-right); z-index:8;
+  max-width:calc(100% - var(--jaxon-dock-right) - max(1rem,env(safe-area-inset-left)));
+}
 @keyframes jaxon-attention { 0%, 60%, 100% { transform:translateY(0); } 80% { transform:translateY(-4px); } }
 @media (prefers-reduced-motion: no-preference) {
   #jaxon-launch[aria-expanded="false"]:not(:hover,:focus) { animation:jaxon-attention 3s ease-in-out infinite; }
@@ -540,7 +542,7 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:4.9rem; }
   min-width:min(18rem,calc(100% - 1rem)); min-height:min(16rem,calc(100% - 1rem));
   max-width:calc(100% - 1rem); max-height:calc(100dvh - 1rem);
 }
-#jaxon-panel { width:min(456px,calc(100vw - 2rem)); height:min(568px,calc(100dvh - 2rem)); }
+#jaxon-panel { width:456px; max-width:100%; height:min(568px,calc(100dvh - 2rem)); }
 .jaxon-conversation [hidden] { display:none !important; }
 .jaxon-conversation:focus-within { border-color:#56746f; }
 .jaxon-chat-head { display:flex; flex:none; align-items:center; gap:.6rem; padding:.65rem .75rem;

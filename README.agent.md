@@ -4,7 +4,7 @@
 >
 > **单一权威源索引**：本手册与设计基线（`PLAN.md` §0.1 / §0.3 / §23.6）遵循“同一事实只在一处权威声明、其余位置按章节引用”原则：
 > - **全局安全与隔离不变量（`I1–I14`）**：见 `§1.4`
-> - **主控侧 MCP 工具集（27 个）与控制台资源**：见 `§2`
+> - **主控侧 MCP 工具集（28 个）与控制台资源**：见 `§2`（内置管家冷启动单次初始化 `init_jaxon` 流程见 `§2.2.1`）
 > - **三大状态机（Session / Connection / Readiness）与会话来源切换（`source`）**：见 `§3`
 > - **结构化错误码与恢复动作**：见 `§4`
 > - **Station 看板注入、成员内置协作本能、成员侧工具（`board_read / board_write / cue`）与排队切换**：见 `§5`
@@ -50,7 +50,7 @@
 |---|---|---|---|
 | **主控 Agent (`front="master"`)** | 由人类在控制台执行（见 `I1`、`I9`） | 主控侧全部公共 MCP 工具 + `jaxon://console` 资源（见 `§2`） | `owner="master"`（省略 `owner` 时默认 `"master"`） |
 | **成员子 Agent (`front="member"`)** | — | 会话内扩展注册的 3 个成员侧工具：`board_read`、`board_write`、`cue`（见 `§5.3`） | 自身所属角色的看板（由会话身份绑定） |
-| **内置管家 `JaXon` (`front="jaxon"`)** | 只读查询 `connection_list` | `agent_*`、`connection_list`、`station_*` | 管理预设与 Station 配置 |
+| **内置管家 `JaXon` (`front="jaxon"`)** | 只读查询 `connection_list` | `agent_*`、`connection_list`、`station_*`（不含 `session_*` 与 `init_jaxon`） | 管理预设与 Station 配置 |
 | **轻量内务角色 `JaXon's clerk` (`clerk`)** | — | 零工具、无持久化会话（`--print --no-session`、`thinking` 最低档） | 严格只读（承担活动图 `topic` 批量生成 `task_id: "activity-topic"` 与派单门 Tier 2 跨语言语义裁决 `task_id: "dispatch-gate"`） |
 | **人类 (`front="human"`，Web 控制台)** | 完整权限（创建、重登、测试、删除连接与 MCP 凭据；配置 `config.dispatch`、`config.continuity` 与 `config.clerk`） | 全部公共操作与控制台内部管理操作（聊天输入框对运行中会话一律按 `delivery: "steer"` 切入） | 可读写、清空任意看板（记录 `updated_by.kind = "human"`） |
 
@@ -75,9 +75,9 @@
 
 ---
 
-## 2. MCP 工具完整契约（主控侧 27 个对外 MCP 工具）与控制台资源
+## 2. MCP 工具完整契约（主控侧 28 个对外 MCP 工具）与控制台资源
 
-> **工具总数唯一权威声明**：当前发布的主控侧对外 MCP 工具集（`tools/list`，对应 `src/ops/catalog.ts` 的 `operationDefs`）共 **27 个工具**（会话 8 + 内置管家 1 + 预设 7 + 连接与状态 2 + Station 与看板 9）；成员侧工具（`board_read / board_write / cue`）由成员扩展注册，位于对外 MCP 工具集之外（见 `§5.3`）。
+> **工具总数唯一权威声明**：当前发布的主控侧对外 MCP 工具集（`tools/list`，对应 `src/ops/catalog.ts` 的 `operationDefs`）共 **28 个工具**（会话 8 + 内置管家 2 + 预设 7 + 连接与状态 2 + Station 与看板 9）；成员侧工具（`board_read / board_write / cue`）由成员扩展注册，位于对外 MCP 工具集之外（见 `§5.3`）。
 > - **三个 `*_duplicate` 工具的共同规则**：均在主控侧 MCP 工具与控制台提供（`agent_duplicate` 与 `station_duplicate` 同时开放给 `JaXon`，`session_duplicate` 为主控专属，见 `I4`）；参数均以 `*source` 指定源对象，返回结果与详情均记录 `duplicated_from`（副本与源随后各自独立演进）；**复制的是配置或已定稿会话上下文，运行状态（进程、队列、交互、成本账本、激活态）由新对象自行产生**；创建过程原子化，源对象字节与运行态保持原样（`I7`）。
 > - 所有 `write: true` 的工具均支持可选幂等键 `client_request_id?: string`；参数带 `*` 表示必填。
 
@@ -98,11 +98,21 @@
 - `{"type": "image_file", "path": "./rel/or/abs.png"}` 或 `{"type": "text_file", "path": "./rel/or/abs.txt"}`（相对 `workspace` 解析，真实路径位于 `workspace` 内；单文本 ≤1MB）
 - `{"type": "image_base64", "mime_type": "image/png" | "image/jpeg" | "image/webp" | "image/gif", "data": "<base64>"}`（单张 ≤10MB；单次附件合计 ≤25MB）
 
-### 2.2 内置预设管家工具（1 个）
+### 2.2 内置预设管家工具（2 个）
 
 | 工具名 | 读写 | 参数签名 | 返回结构与核心语义 |
 |---|---|---|---|
-| `ask_jaxon` | 写 | `*text: string`<br>`attachments?: Attachment[]`（绝对路径）<br>`session_id?: string`<br>`resolve_unknown_turn?: { turn_id: string, action: "retry" \| "abandon" }`<br>`client_request_id?: string` | `{ session_id, turn_id, status, leaf_id }`<br>• 启动或续聊内置管理角色 `JaXon`（工作目录为 `<ROOT>/agents/`），用自然语言创建/更新 Agent 预设与 Station 预设；随后通过 `session_read(session_id, wait_ms)` 读取执行结果。 |
+| `init_jaxon` | 写 | `connection?: string`（别名 `connection_id`；通路 A 绑定已注册连接，支持 `connection_id` 或 `label`，不可与 `base_url` 并用；缺省时仅当 `usable === 1` 自动选中）<br>`*model: string`（别名 `model_id`；必填非空模型 ID，优先级最高，不被连接 `meta.model_id` 覆盖）<br>`thinking?: "off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh"`<br>`base_url?: string`（通路 B 本机回环免凭据直连，仅限 `http(s)` 下 `127.0.0.1 / localhost / ::1 / [::1]`，不可与 `connection` 并用）<br>`protocol?: "openai-completions" \| "openai-responses" \| "anthropic-messages"`（仅传 `base_url` 时有效，默认 `"openai-completions"`）<br>`provider?: string`（仅传 `base_url` 时有效，默认 `"local"`）<br>`client_request_id?: string` | `{ initialized: true, agent: "JaXon", revision, connection, provider, model, thinking, readiness: { state: "ready", tested_at }, clerk: { same_as_jaxon, connection, model } }`<br>• **单次冷启动初始化**：为未初始化的 `JaXon` 绑定已注册连接或本机回环端点与模型，并在 `lock:init_jaxon` 下于 `preset:JaXon` 锁外执行同步真实就绪探测（失败不写入修订、不消耗额度，可修正重试）；探测通过后短锁二次核验并原子提交 `CURRENT`（`same_as_jaxon: true` 时同步继承给 `JaXon's clerk`）。<br>• **红线与门禁**：严禁传入任何凭据字段（`api_key / apiKey / token / access_token / secret / password / auth / credentials` 等报 `INVALID_ARGUMENT`）；不受 `§10` 派单形式门拦截；成功后入口永久关闭（再调优先对账 `client_request_id`，否则报 `JAXON_ALREADY_INITIALIZED`）；仅暴露于主控侧对外 MCP 工具面。 |
+| `ask_jaxon` | 写 | `*text: string`<br>`attachments?: Attachment[]`（绝对路径）<br>`session_id?: string`<br>`delivery?: "steer"`<br>`resolve_unknown_turn?: { turn_id: string, action: "retry" \| "abandon" }`<br>`client_request_id?: string` | `{ session_id, turn_id, status, leaf_id }`<br>• 启动或续聊内置管理角色 `JaXon`（工作目录为 `<ROOT>/agents/`），用自然语言创建/更新 Agent 预设与 Station 预设；随后通过 `session_read(session_id, wait_ms)` 读取执行结果。<br>• 若 `JaXon` 尚未初始化（`readiness.state === "draft"` 或缺 `defaultProvider / defaultModel`），固定返回 `AGENT_NOT_READY`（含 `agent: "JaXon", readiness: "draft", hint: "init_jaxon"`），提示先调用一次 `init_jaxon`。 |
+
+#### 2.2.1 冷启动单次初始化 `JaXon` 流程（`init_jaxon` → `ask_jaxon`）
+
+新安装或冷启动实例自举时，`JaXon` 默认处于未初始化态（`readiness.state === "draft"`），**无需人类前往 Web 控制台 `Agents` 页手动为其绑定模型**。主控按以下流程一次完成初始化并转入日常使用：
+1. **检查可用连接（`connection_list`）**：
+   - **通路 A（绑定已注册连接）**：调用 `connection_list` 查看连接状态：若 `total === 0`（无任何连接）报 `CONNECTION_NOT_FOUND`，若 `total >= 1` 且可用数 `usable === 0`（全部缺凭据/已过期）报 `NEEDS_HUMAN_AUTH`——两种情况均将 `jaxon://console` 的 `/connections` 地址转告人类先填写或重登凭据；若 `usable === 1`，调用 `init_jaxon` 时可省略 `connection` 自动选中；若 `usable >= 2`，需显式传入目标 `connection_id` 或唯一 `label`（重名报 `INVALID_ARGUMENT`）。
+   - **通路 B（本机回环免凭据直连）**：若使用运行于 `127.0.0.1`、`localhost` 或 `[::1]` 的 Ollama / vLLM / LM Studio 等本地服务，无需预建连接，直接向 `init_jaxon` 传入 `base_url`（及可选 `protocol`、`provider`）与 `model`（目标 `connection` 记为 `null`）。
+2. **单次调用 `init_jaxon` 并同步验证就绪**：传入必填 `model`（严禁传入任何凭据/密钥字段）。若因参数、凭据缺失或就绪探测未通过（`AGENT_NOT_READY`）失败，不写入正式修订也不消耗单次额度，补齐凭据或修正参数后可继续重试直至首次成功；成功后 `JaXon` 的 `CURRENT` 修订立即置为 `ready`（`config.clerk.same_as_jaxon === true` 时同步继承给 `JaXon's clerk`）。
+3. **永久封门并统一转入 `ask_jaxon`**：一旦 `init_jaxon` 成功一次（或 `JaXon` 已具备有效 `defaultProvider / defaultModel` 且 `readiness.state === "ready"`），`init_jaxon` 永久关闭（同 `client_request_id` 同参重放首次成功结果、异参报 `REQUEST_ID_CONFLICT`，其余再调报 `JAXON_ALREADY_INITIALIZED`）；此后预设与 Station 的创建、演进或换源统一通过 `ask_jaxon`（或人类控制台）完成。
 
 ### 2.3 Agent 预设与就绪检测工具（7 个）
 
@@ -113,7 +123,7 @@
 | `agent_create` | 写 | `*name: string`（`^[A-Za-z0-9_-]+$`）<br>`*description: string`<br>`provider?: string`<br>`model?: string`<br>`connection?: string \| null`<br>`thinking?: string`（默认 `"medium"`）<br>`tools?: string[]`<br>`instructions?: string`（写入 `APPEND_SYSTEM.md`）<br>`files?: Record<string, string \| null>`<br>`session_switch?: "strictly_eager" \| "eager" \| "balanced" \| "conservative" \| null`<br>`client_request_id?: string` | `{ name, preset_id, revision: "rev_0001", readiness, session_switch }`<br>• 创建预设并自动启动后台就绪检测；绑定 Custom 连接时自动生成 `models.json` 并同步 `defaultProvider / defaultModel`。 |
 | `agent_duplicate` | 写 | `*source: string`<br>`*name: string`<br>`description?: string`<br>`from_revision?: string`<br>`instructions?: string`<br>`tools?: string[]`<br>`thinking?: string`<br>`model?: string`<br>`connection?: string \| null`<br>`patch?: Record<string, string \| null>`<br>`session_switch?: "strictly_eager" \| "eager" \| "balanced" \| "conservative" \| null`<br>`client_request_id?: string` | `{ name, preset_id, revision: "rev_0001", readiness, session_switch?, duplicated_from: { name, revision }, not_copied: { mcp_auth: string[] } }`<br>• 基于源预设版本派生新预设（默认继承源预设的 `session_switch` 与共享模型连接；MCP 专属凭据不复制）。检测键未变时直接继承 `ready` 状态；**复制出的预设不在任何 Station 名单中**（需入阵时调用 `station_update` 或用于 `station_duplicate.agent_map`）。源为 `"JaXon"` 时需显式提供 `instructions`。 |
 | `agent_update` | 写 | `*name: string`<br>`patch?: Record<string, string \| null>`（`null` 删除文件）<br>`description?: string`<br>`connection?: string \| null`（`null` 解绑）<br>`session_switch?: "strictly_eager" \| "eager" \| "balanced" \| "conservative" \| null`（`null` 恢复默认 `"balanced"`）<br>`from_revision?: string`<br>`expected_rev?: string`<br>`apply_to_sessions?: "all" \| "none" \| string[]`（将目标来源层推送给该预设的哪些未关闭会话；新修订来源字段变化时缺省 `"all"`，仅改指令层或 `session_switch` 时缺省 `"none"`）<br>`source_revision?: string`（将某个已有修订的来源应用到选中会话而不发布新修订；不可与 `patch / description / connection / from_revision / session_switch` 并用；此形态下 `apply_to_sessions` 缺省 `"all"`）<br>`client_request_id?: string` | `{ name, preset_id, revision, description, connection?, readiness, session_switch?, switch?: { target: { preset_revision, provider, model, thinking, connection }, results: [{ session_id, station?, state: "switched" \| "recorded" \| "pending" \| "rejected" \| "unchanged", path?: "in_place" \| "relaunch" \| "recorded", reason?, error_code?, console_url? }], summary: { switched, recorded, pending, rejected, unchanged }, truncated?: true } }`<br>• 发布不可变新版本 `rev_xxxx`（或从 `from_revision` 回滚），或通过 `source_revision` 将已有修订来源推给存活会话。会话指令层快照保持创建时版本，来源层按 `§3.4` 在轮次边界切换（`results` 至多 100 条，超出带 `truncated: true`）；单独修改 `session_switch` 保持原 `readiness`。 |
-| `agent_delete` | 写 | `*name: string`（非 `"JaXon"`）<br>`expected_rev?: string`<br>`client_request_id?: string` | `{ deleted: true, preset_id }` |
+| `agent_delete` | 写 | `*name: string`（非 `"JaXon"`）<br>`expected_rev?: string`<br>`client_request_id?: string` | `{ deleted: string, preset_id }` |
 | `agent_test` | 读 | `*name: string`<br>`wait_ms?: number`（`>= 0`，无上限） | `{ readiness, last_test }`（触发或等待真实一次性 `Pi` 就绪探针）。 |
 
 ### 2.4 连接、服务状态工具（2 个）与控制台 MCP 资源
@@ -202,9 +212,12 @@
 
 | 错误码 (`error.code`) | 触发条件 | 附带字段 (`details`) 与主控恢复动作 |
 |---|---|---|
-| `NEEDS_HUMAN_AUTH` | 门禁 G1 / G2 缺少有效连接或连接已 `expired` | `{ agent, provider, connection_id, console_url, user_action, resume: { operation, arguments } }`<br>**恢复动作**：将 `console_url` 与 `user_action` 转告人类；人类在浏览器控制台完成配置后，直接使用 `resume.operation` 与 `resume.arguments` 原参重试。 |
-| `AGENT_NOT_READY` | 预设 `readiness` 为 `draft \| testing \| test_failed` | `{ readiness, reason, hint: "agent_test" \| "agent_update" }`<br>**恢复动作**：`testing` 或本地服务刚就绪时调 `agent_test(name, wait_ms)` 等待变为 `ready`；配置有误时调 `agent_update` 修正。 |
+| `NEEDS_HUMAN_AUTH` | 门禁 G1 / G2 缺少有效连接或连接已 `expired`；或 `init_jaxon` 省略 `connection` 且 `total >= 1, usable === 0` | `{ agent, provider, connection_id, console_url, user_action, resume?: { operation, arguments } }`<br>**恢复动作**：将 `console_url`（`/connections`）与 `user_action` 转告人类；人类在浏览器控制台完成配置后，直接使用 `resume.operation` 与 `resume.arguments` 原参重试（`init_jaxon` 场景补齐凭据后重调 `init_jaxon`）。 |
+| `AGENT_NOT_READY` | 预设 `readiness` 为 `draft \| testing \| test_failed`，或冷启动时 `JaXon` 未初始化即调用 `ask_jaxon` | `{ agent?, readiness, reason, hint: "init_jaxon" \| "agent_test" \| "agent_update" }`<br>**恢复动作**：当 `agent: "JaXon", readiness: "draft", hint: "init_jaxon"` 时，先检查 `connection_list`（必要时请人类在 `/connections` 配好凭据）或准备本机回环 `base_url`，调用一次 `init_jaxon` 后再调 `ask_jaxon`；普通预设处于 `testing` 或本地服务刚就绪时调 `agent_test(name, wait_ms)` 等待变为 `ready`；配置有误时调 `agent_update` 修正。 |
+| `JAXON_ALREADY_INITIALIZED` | `JaXon` 已完成首次初始化且处于 `ready` 后再次调用 `init_jaxon`（非同 `client_request_id` 同参幂等重放） | 固定英文提示 `"JaXon is already initialized and ready. Use ask_jaxon for subsequent agent or station management."`<br>**恢复动作**：`init_jaxon` 为单次冷启动工具，已永久关闭；后续预设与 Station 管理一律改用 `ask_jaxon`。 |
+| `REQUEST_ID_CONFLICT` | 同一 `client_request_id` 以不同参数重发（`init_jaxon` 等写操作优先于业务门禁检查） | 核对是否误用旧请求 ID；修正为原参重放，或更换新的 `client_request_id` 提交新请求。 |
 | `AUTH_EXPIRED` | 轮次因 `model_error` 结束且核实连接凭据失效 | 出现在 `session_read.error_code`；下一次 `session_send` 将返回带 `resume` 的 `NEEDS_HUMAN_AUTH`，交由人类重登后恢复。 |
+| `CONNECTION_NOT_FOUND` | `init_jaxon` 在 `total === 0` 时省略 `connection`、或显式传入的 `connection_id / label` 未命中任何已注册连接（亦见下方 `agent_update` 换源） | `{ console_url? }` —— 若本机尚无已注册连接，将 `<console_url>/connections` 转告人类添加连接（或改传本机回环 `base_url`）；若名称有误，先调 `connection_list` 查明规范 `connection_id` 后重试 `init_jaxon`。 |
 | `provider_unavailable`（附 `PROVIDER_UNREACHABLE` / `CONNECTION_NOT_FOUND`） | `agent_update` 的会话来源切换结果（`switch.results[]` 及 `session_list / session_read` 的 `source.switch`）返回 `state: "rejected", reason: "provider_unavailable"`（或操作直接报 `CONNECTION_NOT_FOUND`） | `{ state: "rejected", reason: "provider_unavailable", error_code: "PROVIDER_UNREACHABLE" \| "CONNECTION_NOT_FOUND" }`（**含义：本次换源被拒，该会话留在原来源继续工作**）<br>**恢复动作**：① 若 `error_code` 为 `PROVIDER_UNREACHABLE`（目标端点连不上，如本地 Ollama/vLLM 或自定义 `baseUrl` 未响应）：确认或请人类启动/修复目标端点服务，调 `agent_test(name, wait_ms)` 验证就绪后，用 `agent_update(name, source_revision, apply_to_sessions)` 重新推送换源；② 若为 `CONNECTION_NOT_FOUND`（目标连接不存在或已被删除）：先调 `connection_list` 查明可用连接（或请人类在控制台创建），再调 `agent_update(name, connection=..., apply_to_sessions)` 绑定有效连接并切换。 |
 | `DAEMON_RESTARTED` | 请求在途时守护进程重启 | `{ retryable: true }` —— 按 `§1.3` 重试（写操作复用原 `client_request_id`）。 |
 | `HANDOFF_STUCK` | 发布或热重执行（handoff）接棒时，看门狗（`handoff-watchdog`）在时限内未能让旧守护进程退出，或候选进程未释放宿主锁（旧进程仍持 `host` 互斥锁） | **含义**：版本热切换接棒卡住，旧守护进程仍占用宿主锁，新守护进程暂无法完成接管。<br>**恢复动作**：① **等待重试**：稍候片刻再调 `service_status`（或执行 `jaxon-agents status`），看门狗可能正在完成超期终止与自动回滚；② **检查残留进程**：若重试仍报 `HANDOFF_STUCK`，请人类结合报错中的 `pid` 与 `state/logs/handoff-*.log` 检查本机残留的 `jaxon-agents` 守护进程（`dist/daemon/main.js`）并结束卡住的旧进程，随后运行 `jaxon-agents console` 或 `jaxon-agents status` 恢复服务；③ **反馈**：若重复发生，请人类保留 `state/logs/handoff-*.log` 与 `state/logs/daemon.log` 反馈排查。 |
@@ -214,7 +227,7 @@
 | `DISPATCH_PRESCRIPTIVE` | 主控对 Station 成员的派单（`session_start` / `session_send` / `session_duplicate`）命中双层派单形式门（Tier 1 `S1–S4` 或 Tier 2 `JaXon's clerk` `CLERK_D1–CLERK_D4`，见 `§10`） | `{ findings: [{ class: "D1".."D6", rule: "S1".."S4" \| "CLERK_D1".."CLERK_D4", span, reason? }], allowed, fix }`（无论连续拒收多少次均不含人工放行链接、控制台放行带或例外 token）<br>**恢复动作（三条纯聊天化解路径）**：整条派单未送达、未分配 `turn_id`、会话状态不变。① 常规按 `fix` 指引改写为目标（`text` 仅写期望达成的结果与原因，`done_when` 写可观察结果，看板/文件通过 `refs` 引用，带独立出处的尺寸放入 `limits.size`）；② 若具体字句、位置或命令确系人类用户在聊天中亲口指定，将其原样放入 `user_mandates` 重发；③ 若人类需亲自向某成员交代做法，直接在控制台聊天框发送消息（`source: "human", delivery: "steer"`）。 |
 | `SESSION_REPLACE_REQUIRED` | `session_send` 续用会话或 `session_duplicate` 分叉历史时触发会话续用检查信号（`exhausted / wrong_version / drift / lingering / follow_chain / window_high`） | `{ session_id, signals: [{ code, fact }], options, handoff?, window_pct?, hint? }`<br>**恢复动作**：若属于同一任务跟进或有明确理由继续，按 `options` 传入 `follows` 或 `proceed`（每个信号配额 2 次）；若上下文已耗尽（`exhausted`）或应换新会话，将交接信息写入看板后传入 `on_replace: "close_and_start_new"`（或分叉时改用更早的 `at_leaf`）。 |
 | `CUE_NOT_DELIVERED` | 成员侧调用 `cue` 时全部目标均未送达（`reason: "no_session" \| "context_exhausted" \| "hop_limit" \| "mixed"`） | `{ reason, skipped: [{ target, reason, detail? }] }`<br>**恢复动作**：当 `reason: "context_exhausted"`（目标角色近期活跃会话窗口占比 `>= 90%` 或已 `exhausted`，或仅有超期陈旧会话）时，成员侧收到固定提示 `"Target session context is exhausted; keep your request on your board and let master start a replacement session."`，同时守护进程写入 `cues.jsonl` 并触发 `< 1 s` 的 `station_event` ① 高优异动提前唤醒主控（见 `station_digest.cues`）；主控应立即为该角色新开干净会话并关闭已耗尽及陈旧的旧会话。 |
-| `INVALID_ARGUMENT` | `session_switch` 取值非法或对 `JaXon` 设置、`apply_to_sessions` 含非该预设的 `session_id`（附 `not_of_preset`）、`source_revision` 与改动参数并用、`station_duplicate.agent_map` 含未知源角色、`session_interrupt(turn_ids: [])` 为空数组、`session_send(promote_turn_id)` 同时携带正文参数或 `delivery: "queued"`、或 `user_mandates` 为空/空白 | `{ field?, not_of_preset?, role?, reason? }` —— 按字段提示修正参数（整次调用原子拒绝，不产生半成品改动）。 |
+| `INVALID_ARGUMENT` | `init_jaxon` 传凭据字段、`connection` 与 `base_url` 并用、非回环 `base_url`、`usable >= 2` 未指定连接或 `label` 重名、`protocol / provider` 脱离 `base_url`；或 `session_switch` 取值非法或对 `JaXon` 设置、`apply_to_sessions` 含非该预设的 `session_id`（附 `not_of_preset`）、`source_revision` 与改动参数并用、`station_duplicate.agent_map` 含未知源角色、`session_interrupt(turn_ids: [])` 为空数组、`session_send(promote_turn_id)` 同时携带正文参数或 `delivery: "queued"`、或 `user_mandates` 为空/空白 | `{ field?, not_of_preset?, role?, reason? }` —— 按字段提示修正参数（整次调用原子拒绝，不产生半成品改动；`init_jaxon` 参数错误不消耗单次额度）。 |
 | `AGENT_NOT_IN_STATION` | `session_start(station)` 的角色不在生效名单中 | `{ station_id, agent, agents, station_pending? }` —— 若含 `station_pending`，按 `§5.4` 完成排队切换后再启动。 |
 | `STATION_NOT_FOUND` / `STATION_INVALID` / `STATION_AGENT_NOT_FOUND` / `STATION_IN_USE` | Station 不存在、配置不合 Schema、引用未知预设、或删除时仍有未关闭会话 | 按提示修正参数，或先对 `sessions` 逐一执行 `session_close`。 |
 | `BOARD_FORBIDDEN` / `BOARD_VERSION_CONFLICT` / `BOARD_TOO_LARGE` | 看板写入超出自身权限范围、`expected_version` 冲突或内容超 16KiB | `{ owner, current_version?, bytes?, limit? }` —— 重新 `board_read` 获取最新看板内容，合并有效结论并精简后重写。 |

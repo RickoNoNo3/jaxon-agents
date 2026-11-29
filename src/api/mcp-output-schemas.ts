@@ -1,0 +1,266 @@
+import { z } from "zod";
+import { sessionSwitchValues } from "../agents/session-switch.ts";
+import type { PublicOperationName } from "../ops/catalog.ts";
+
+const str = z.string();
+const num = z.number();
+const count = z.int().nonnegative();
+const bool = z.boolean();
+const nullableText = str.nullable();
+const names = z.array(str);
+const counts = z.record(str, count);
+const data = z.unknown();
+const object = z.looseObject;
+const sessionId = object({ session_id: str });
+const turnId = object({ turn_id: str });
+const queue = z.array(turnId.extend({ position: count }));
+const revision = object({ revision: str });
+const stationRef = revision.extend({ station_id: str, name: str });
+const stationOrigin = revision.extend({ station_id: str });
+const presetOrigin = revision.extend({ name: str });
+const sessionOrigin = sessionId.extend({ leaf: nullableText });
+const sessionSwitch = z.enum(sessionSwitchValues).optional();
+const readiness = z.enum(["draft", "degraded", "testing", "ready", "test_failed"]);
+const readinessStatus = object({ readiness, reason: str.optional(),
+  last_test: object({ passed: bool, error: str.optional(), tested_at: num, generation: count }).optional() });
+const stationMember = sessionId.extend({ agent: str, status: str });
+const boardWriter = z.union([
+  object({ kind: z.enum(["master", "human", "duplicate"]) }),
+  sessionId.extend({ kind: z.literal("member") }),
+]);
+const stationPending = object({
+  current_revision: str, target_revision: str, join: names, leave: names, rules_changed: bool,
+  blocked_by: z.array(stationMember.extend({ reason: z.enum(["busy_turn", "must_close_to_leave"]) })),
+});
+const stationFields = {
+  station_context: stationRef.extend({ reason: z.enum(["cold_start", "requested", "revised"]), description: str }).optional(),
+  station_pending: stationPending.optional(),
+};
+
+const gate = z.enum(["enforce", "advisory", "off"]);
+const advice = z.enum(["continue", "check", "replace"]);
+const signal = object({ code: str, fact: str });
+const signals = z.array(signal);
+const continuity = object({ advice, signals: signals.optional(),
+  via: z.enum(["off", "clear", "follows", "proceed", "replace", "advisory", "released_by_human"]) });
+const continuityLoad = object({
+  tokens: num.optional(), estimated: bool.optional(), window_pct: num.optional(), dispatches: count, queued_dispatches: count,
+  compactions: count, post_compaction_pct: num.optional(), idle_ms: num.optional(), cache_warm: bool.optional(),
+  recover_failures: count, follow_chain: count, versions: counts,
+});
+const handoff = object({ board_written_by_session: bool, board_version: count.optional(),
+  warning: z.literal("no_board_write_by_session").optional() });
+const dispatchAdvice = object({
+  findings: z.array(object({ rule: str, span: str, class: str.optional(), reason: str.optional() })), allowed: str, fix: str,
+});
+const advisory = z.union([dispatchAdvice.extend({ code: z.literal("DISPATCH_PRESCRIPTIVE") }),
+  object({ clerk_degraded: z.literal(true), reason: str })]);
+
+const source = object({ provider: str, model: str, thinking: str, connection: nullableText, preset_revision: str });
+const sourceFields = { target: source, reason: str.optional(), error_code: str.optional() };
+const switchResult = object({ target: source, results: z.array(sessionId.extend({
+  station: stationRef.optional(), state: z.enum(["switched", "recorded", "pending", "rejected", "unchanged"]),
+  path: z.enum(["in_place", "relaunch", "recorded"]).optional(), reason: str.optional(), error_code: str.optional(), console_url: str.optional(),
+})), summary: object({ switched: count, recorded: count, pending: count, rejected: count, unchanged: count }),
+  truncated: z.literal(true).optional() });
+const sourceView = source.extend({ current_revision: nullableText, source_differs: bool, confirmed: bool,
+  switch: object({ ...sourceFields, since: num, state: z.enum(["pending", "applying", "switched", "recorded", "rejected", "unchanged"]) }).optional() });
+
+const activitySummary = object({
+  since: str, since_kind: z.enum(["start", "last_poll"]), until: str,
+  cues: object({ sent: z.array(object({ to: str, count })), received: z.array(object({ from: str, count })) }),
+  user_segments: object({ count, omitted: count, items: z.array(turnId.extend({ at: str, source: z.enum(["human", "other_master"]), text: str })) }),
+});
+const turnProgress = object({
+  started_at: num, elapsed_ms: num, assistant_messages: count, tool_calls: count, last_tool: nullableText,
+  last_activity_ago_ms: num, last_output_age_ms: num, queued_turns: count, origin: z.literal("cue").optional(),
+  phase: z.enum(["exploring", "mutating", "communicating", "responding"]).optional(),
+  recent_actions: z.array(object({ tool: str, target: str.optional(), status: z.enum(["running", "ok", "error"]) })).optional(),
+  tool_calls_count: count.optional(), current_text_preview: str.optional(), turn_id: str.optional(),
+}).nullable();
+const cueEndpoint = object({ agent: str, session_id: str.optional() });
+const stationDigest = object({
+  board_updates: z.array(object({ owner: str, version: count, updated_by: boardWriter })).optional(),
+  cues: z.array(object({ from: cueEndpoint, to: cueEndpoint, session_id: str.optional(), delivery: str, reason: str.optional(), message: str.optional() })).optional(),
+  session_changes: z.array(stationMember.extend({ last_turn_outcome: nullableText.optional() })).optional(),
+  external_interventions: z.array(sessionId.extend({ agent: str, count, previews: names })).optional(),
+});
+const wakeDetail = object({ trigger: str, summary: str, tool_name: str.optional(), target_path: str.optional(),
+  peer_session_id: str.optional(), peer_agent: str.optional() });
+const history = z.array(object({ id: str, type: str, timestamp: str.optional(), role: str.optional(),
+  content: data.optional(), summary: nullableText.optional(), kind: z.literal("source_change").optional(),
+  provider: nullableText.optional(), model: nullableText.optional(), at: nullableText.optional(),
+  origin: z.literal("cue").optional(), thinking_omitted: count.optional(), tool_name: nullableText.optional(),
+  tool_call_id: nullableText.optional(), is_error: bool.optional(), stop_reason: nullableText.optional(),
+}));
+const usage = object({ usage_status: z.enum(["complete", "partial_or_unreported"]),
+  pricing_status: z.enum(["known", "unknown_rate"]), estimated_cost_usd: num.nullable(),
+  input: num.optional(), output: num.optional(), cacheRead: num.optional(), cacheWrite: num.optional(), totalTokens: num.optional(),
+  cost: object({ total: num.optional() }).optional(),
+});
+const sessionListItem = stationMember.extend({
+  workspace: str, task_id: nullableText, duplicated_from: sessionOrigin.optional(), preset_revision: str, leaf_id: nullableText,
+  has_pending_request: bool, updated_at: num, last_activity_at: num.nullable(), source: sourceView.optional(),
+  queue, queued_turns: count, pending_cues: object({ count, senders: names }), last_turn_outcome: nullableText, abort_reason: nullableText,
+  station: stationRef.extend({ session_switch: sessionSwitch }).optional(), in_roster: bool.optional(),
+  turn_progress: turnProgress, activity_summary: activitySummary, advice, signals: signals.optional(),
+  window_pct: num.optional(), lingering: bool.optional(),
+});
+const sessionRead = object({
+  status: str, turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice, signals,
+  source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
+  queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.literal("cue").optional(),
+    abort_reason: str.optional(), error_code: str.optional() })), pending_cues: count,
+  unknown_turn: turnId.extend({ prompt_preview: str, state: str }).nullable(), leaf_id: nullableText, view_leaf_id: nullableText,
+  pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional() }).nullable(),
+  duplicated_from: sessionOrigin.optional(), preset_revision: str, history, history_reset: bool,
+  return_reason: z.enum(["idle", "failed", "closed", "not_busy", "waiting_input", "turn_end", "checkpoint", "drift_signal",
+    "external_intervention", "station_event", "change", "timeout"]),
+  waited_ms: num, effective_wait_ms: num, wait_clamped: bool, turn_progress: turnProgress, last_activity_at: num.nullable(),
+  wake_detail: wakeDetail.optional(), station_digest: stationDigest.optional(), activity_summary: activitySummary,
+  usage: object({ current_turn: usage, session_total: usage, task_total: usage,
+    by_origin: object({ cue: usage.extend({ origin: z.literal("cue") }) }).optional() }),
+  screen: str.optional(), cursor: str, ...stationFields,
+});
+const turnResult = turnId.extend({ status: str, leaf_id: nullableText });
+const sessionStart = turnResult.extend({ session_id: str, workspace: str, preset_revision: str, task_id: nullableText,
+  station: stationRef.optional(),
+  same_role_sessions: z.array(sessionId.extend({ status: str, last_activity_at: num.nullable(), advice })).optional(),
+  reuse_candidates: z.array(sessionId.extend({ shared_objects: names })).max(3).optional(),
+  advisory: advisory.optional(), station_hint: object({ stations: z.array(object({ station_id: str, name: str })), advice: str }).optional(),
+  ...stationFields,
+});
+const steerFields = { steered_turn_id: nullableText, steered_turn_outcome: nullableText.optional(), steer_forced: bool.optional() };
+const sendFields = { session_id: str.optional(), continuity: continuity.optional(), advisory: advisory.optional(), ...stationFields };
+const turnSend = turnResult.extend(sendFields);
+const sessionSend = z.union([
+  turnSend.extend({ delivery: z.literal("started"), recovered: bool.optional(), promoted: bool.optional(),
+    task_id: nullableText.optional(), workspace: str.optional(), preset_revision: str.optional(), station: stationRef.optional(),
+    switched_from: str.optional(), old_closed: bool.optional(), old_left_open: z.literal("busy").optional(), handoff: handoff.optional() }),
+  turnSend.extend({ delivery: z.literal("queued"), queued: bool, queue_position: count }),
+  turnSend.extend({ delivery: z.literal("steered"), promoted: bool.optional(), ...steerFields }),
+  object({ turn_id: z.null(), status: z.literal("failed"), leaf_id: nullableText, delivery: z.literal("not_delivered"),
+    recovered: z.literal(false), error_code: str, ...sendFields }),
+]);
+const sessionFork = sessionId.extend({ duplicated_from: sessionOrigin, state: str, preset_revision: str, task_id: nullableText,
+  workspace: str, station: stationRef.optional(), history: object({ entries: count, tokens_est: num.optional() }), turn_id: str.optional(),
+  advice: advice.optional(), advisory: advisory.optional(), ...stationFields });
+
+const preset = object({ name: str, preset_id: str, revision: str, readiness, session_switch: sessionSwitch });
+const stationLint = object({ missing_sections: names });
+const stationActivation = { active: bool, active_revision: str.optional(), state: z.enum(["cold", "warm", "active", "queued"]),
+  delivery_state: z.enum(["cold", "delivered", "revised"]) };
+const boardVersion = object({ owner: str, version: count });
+const boardMeta = boardVersion.extend({ updated_at: num.nullable(), updated_by: boardWriter.nullable() });
+const updateTier = z.enum(["T1", "T2", "T3"]).nullable();
+const updateNotice = object({ current: str, latest: str, state: str, tier: updateTier, blocked_reason: nullableText });
+const update = object({ state: str, target: nullableText, latest: nullableText, tier: z.union([updateTier, z.literal("T0")]),
+  waiting_on: names, blocked_reason: nullableText,
+  hold: bool, last_error: nullableText, last_check_at: num.nullable(), mode: z.enum(["auto", "notify", "off"]), channel: str,
+  details: data.optional(), plan: data.optional() });
+const serviceFields = { console_url: str, sessions: counts, dispatch_gate: gate, dispatch_gate_clerk: z.enum(["ready", "degraded"]),
+  continuity_gate: gate };
+const daemonFields = { version: str, fingerprint: str, port: count, bind: str, daemon_instance: str };
+const serviceStatus = z.union([
+  z.strictObject({ ...serviceFields, ...daemonFields, mode: z.literal("source") }),
+  object({ ...serviceFields, ...daemonFields, mode: z.literal("npm"), outdated: bool,
+    runtime: object({ mode: z.literal("npm"), data_root: str, release: str, version: str,
+      node: object({ exec_path: str, abi: str, stat: object({ dev: str, ino: str, mtime: str, size: str }) }),
+      runtime: object({ pi: str, pty: str, protocol: count, state_schema: count, resumes_pi: str }),
+      previous: nullableText, journey: str.optional(), update }),
+    update: update.optional(), update_notice: updateNotice.optional() }),
+  z.strictObject(serviceFields),
+]);
+
+const successSchemas = {
+  session_start: sessionStart,
+  session_duplicate: sessionFork,
+  session_read: sessionRead,
+  session_send: sessionSend,
+  session_reply: object({ accepted: bool, status: str }),
+  session_interrupt: z.union([
+    object({ interrupted: z.literal(false), results: z.array(turnId.extend({ result: z.enum(["cancelled", "running", "finished", "not_found"]) })), queue, ...stationFields }),
+    object({ interrupted: z.literal(false), status: str, ...stationFields }),
+    turnId.extend({ interrupted: z.literal(true), outcome: nullableText, status: str, abort_reason: nullableText, ...stationFields }),
+  ]),
+  session_close: object({ status: z.literal("closed"), leaf_id: nullableText, total_usage: usage, handoff: handoff.optional(), ...stationFields }),
+  session_list: object({ sessions: z.array(sessionListItem), snapshot_at: num, ...stationFields }),
+  init_jaxon: object({ initialized: z.literal(true), agent: z.literal("JaXon"), revision: str, connection: nullableText,
+    provider: str, model: str, thinking: str, readiness: object({ state: z.literal("ready"), tested_at: str }),
+    clerk: object({ same_as_jaxon: bool, connection: nullableText, model: nullableText }) }),
+  ask_jaxon: turnResult.extend({ session_id: str, delivery: z.literal("steered").optional(),
+    steered_turn_id: nullableText.optional(), steered_turn_outcome: steerFields.steered_turn_outcome, steer_forced: steerFields.steer_forced }),
+  agent_list: object({ agents: z.array(revision.extend({ name: str, description: str, connection: nullableText,
+    readiness: z.union([readiness, z.literal("missing")]), session_switch: sessionSwitch, duplicated_from: presetOrigin.optional() })) }),
+  agent_get: preset.omit({ readiness: true }).extend({ description: str, connection: nullableText, duplicated_from: presetOrigin.optional(),
+    files: z.record(str, data), mcp_credentials_configured: names, revisions: names,
+    readiness: readinessStatus,
+    sessions: object({ total: count, by_source_revision: counts, source_differs: count, switch_pending: count }) }),
+  agent_create: preset,
+  agent_duplicate: preset.extend({ duplicated_from: presetOrigin, not_copied: object({ mcp_auth: names }) }),
+  agent_update: preset.extend({ description: str, connection: nullableText.optional(), switch: switchResult.optional() }),
+  agent_delete: object({ deleted: str, preset_id: str }),
+  agent_test: readinessStatus,
+  connection_list: object({ connections: z.array(object({ connection_id: str, label: str, provider: str,
+    method: z.enum(["oauth", "api_key"]), protocol: z.enum(["openai", "anthropic", "google"]).optional(), base_url: str.optional(),
+    model_id: str.optional(), status: z.enum(["active", "expired"]), generation: count, created_at: num, updated_at: num,
+    last_check: object({ result: z.enum(["ready", "not_ready", "invalid"]), at: num, detail: str.optional() }).optional(), used_by: names })) }),
+  service_status: serviceStatus,
+  station_search: object({ stations: z.array(stationRef.extend({ description: str, agents: names, duplicated_from: stationOrigin.optional(),
+    ...stationActivation, active_members: z.array(stationMember), has_pending: bool })) }),
+  station_get: stationRef.extend({ description: str, duplicated_from: stationOrigin.optional(), ...stationActivation, revisions: names,
+    agents: z.array(object({ name: str, readiness: z.union([readiness, z.literal("missing")]), session_switch: sessionSwitch })),
+    members: z.array(stationMember.extend({ in_roster: bool })), station_md: str, ...stationFields,
+    station_context: stationFields.station_context.unwrap(), lint: stationLint }),
+  station_create: stationRef.extend({ lint: stationLint, ...stationFields }),
+  station_duplicate: stationRef.extend({ lint: stationLint, agents: names, copied_boards: names,
+    left_in_source: z.tuple([z.literal("sessions"), z.literal("cues"), z.literal("activity"), z.literal("topics"), z.literal("active_state"), z.literal("revision_history")]),
+    duplicated_from: stationOrigin, ...stationFields }),
+  station_update: stationOrigin.extend({ takes_effect: z.enum(["now", "switched", "queued", "no_change"]), lint: stationLint, ...stationFields }),
+  station_delete: object({ deleted: z.literal(true), station_id: str }),
+  board_read: z.union([
+    object({ board: boardMeta.extend({ content: str }), ...stationFields }),
+    object({ boards: z.array(boardMeta.extend({ bytes: count, owner_active: bool, owner_session_id: str.optional(),
+      active_sessions: z.array(sessionId), in_roster: bool })), ...stationFields }),
+  ]),
+  board_write: boardVersion.extend({ warning: object({ code: z.literal("BOARD_SOFT_LIMIT"), bytes: count, soft_limit_bytes: count, message: str }).optional(), ...stationFields }),
+  board_clear: object({ cleared: names, skipped: z.array(object({ owner: str, reason: z.literal("owner_active") })), ...stationFields }),
+} satisfies Record<PublicOperationName, z.ZodType>;
+
+const recovery = { status: str, recovered: z.literal(true) };
+const recoverySchemas: Partial<Record<PublicOperationName, z.ZodType>> = {
+  session_start: sessionId.extend({ turn_id: str.optional(), ...recovery, ...stationFields }),
+  session_send: turnId.extend({ ...recovery, ...stationFields }),
+  ask_jaxon: z.union([sessionId.extend({ turn_id: str.optional(), ...recovery }), turnId.extend(recovery)]),
+  station_create: stationRef.extend({ ...recovery, ...stationFields }),
+  station_update: stationRef.extend({ ...recovery, ...stationFields }),
+};
+
+const error = object({ code: str, message: str,
+  ...dispatchAdvice.partial().shape,
+  agent: str.optional(), readiness: str.optional(), hint: str.optional(), reason: str.nullable().optional(), diagnostic: data.optional(),
+  console_url: str.optional(), candidates: z.array(object({ connection_id: str, label: str })).optional(),
+  signals: signals.optional(), blocking: signals.optional(), close_candidates: names.optional(),
+  sessions: z.array(sessionId.extend({ status: str, advice: advice.optional() })).optional(), limit: count.optional(),
+  options: object({ follows: bool.optional(), proceed: names.optional(), on_replace: names.optional() }).optional(),
+  resume: object({ operation: str, arguments: data }).optional(),
+  user_action: str.optional(), message_for_user: str.optional(),
+});
+const errorResult = object({ error });
+
+type OutputSchema = z.core.JSONSchema.JSONSchema & { type: "object" };
+function jsonSchema(schema: z.ZodType) {
+  const { $schema: _, ...json } = z.toJSONSchema(schema, { target: "draft-07", io: "input" });
+  return json;
+}
+
+export function operationOutputSchema(name: PublicOperationName): OutputSchema {
+  const success = jsonSchema(successSchemas[name]);
+  const recovered = recoverySchemas[name];
+  // The SDK validates structured error payloads as well as successful results.
+  // Keep the successful shapes intact and permit only the actual error and replay envelopes.
+  return { type: "object",
+    ...(name === "service_status" ? {} : { properties: { update_notice: jsonSchema(updateNotice) } }),
+    anyOf: [success, jsonSchema(errorResult), ...(recovered ? [jsonSchema(recovered)] : [])],
+  };
+}

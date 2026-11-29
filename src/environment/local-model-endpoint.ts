@@ -1,6 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+// Transport SDKs require a non-empty key even for a server that needs no credentials.
+export const LOOPBACK_SDK_PLACEHOLDER = "jaxon-loopback";
+
 const hasAuthHeader = (headers: unknown) => headers != null && Object.keys(headers).some(
   (name) => /^(authorization|proxy-authorization|x-api-key|api-key|x-goog-api-key|cookie)$/i.test(name),
 );
@@ -8,7 +11,8 @@ const hasAuthHeader = (headers: unknown) => headers != null && Object.keys(heade
 /** An explicit loopback endpoint that does not declare credentials. */
 export function isLocalModelEndpoint(endpoint: any, model: string): boolean {
   try {
-    if (!endpoint || endpoint.apiKey || endpoint.oauth || endpoint.authHeader || hasAuthHeader(endpoint.headers)) return false;
+    if (!endpoint || (endpoint.apiKey && endpoint.apiKey !== LOOPBACK_SDK_PLACEHOLDER) ||
+        endpoint.oauth || endpoint.authHeader || hasAuthHeader(endpoint.headers)) return false;
     const selected = Array.isArray(endpoint.models) ? endpoint.models.find((entry: any) => entry?.id === model) : undefined;
     if (hasAuthHeader(selected?.headers) || hasAuthHeader(endpoint.modelOverrides?.[model]?.headers)) return false;
     const url = new URL(selected?.baseUrl ?? endpoint.baseUrl);

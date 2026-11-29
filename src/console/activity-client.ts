@@ -74,12 +74,12 @@ function mountStationActivity() {
       if (row.over || row.focus || document.hidden) row.scroll.pause();
       else if (row.scroll.playState === 'paused') row.scroll.play();
     }
-    if ((row.over || row.focus) && row.text) {
+    if ((over === true || focus === true) && row.text) {
       tooltipOwner = row;
       setText(tooltip, row.description);
       tooltip.hidden = false;
       locateTooltip();
-    } else if (tooltipOwner === row) hideTooltip();
+    } else if (tooltipOwner === row && !row.over && !row.focus) hideTooltip();
   }
   function hideTooltip() { tooltip.hidden = true; tooltipOwner = undefined; }
   function locateTooltip() {
@@ -146,15 +146,12 @@ function mountStationActivity() {
     const trigger = el('a', {className:'activity-session', attrs:{
       'data-session-id':session.session_id, 'aria-haspopup':'dialog'}}, [badge, cueBadge, cueIcon, exhaustedBadge, viewport]);
     const row = {trigger, badge, cueBadge, cueIcon, exhaustedBadge, track, viewport};
-    trigger.addEventListener('pointerenter', () => toggleTopic(row, true));
+    trigger.addEventListener('pointermove', event => {
+      if (!row.over && event.pointerType !== 'touch') toggleTopic(row, true);
+    });
     trigger.addEventListener('pointerleave', () => toggleTopic(row, false));
     trigger.addEventListener('focus', () => toggleTopic(row, undefined, true));
     trigger.addEventListener('blur', () => toggleTopic(row, undefined, false));
-    trigger.addEventListener('click', event => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      toggleTopic(row, false, false);
-      hideTooltip();
-    });
     watchTopics.set(viewport, row); resize.observe(viewport);
     return row;
   }
@@ -189,7 +186,6 @@ function mountStationActivity() {
     row.cueIcon.hidden = !row.cueOrigin;
     const cueText = cueDescription(cue);
     const origin = row.cueOrigin ? 'Woken by a cue' : '';
-    row.cueBadge.title = cueText; row.cueIcon.title = origin;
     if (arriving && rise) animate(row.cueBadge, [{transform:'scale(1.22)', color:'#fff'}, {transform:'scale(1)'}], {duration:340, easing:'ease-out'});
     row.exhaustedBadge.hidden = !session.cue_context_exhausted;
     const exhausted = session.cue_context_exhausted ? ${JSON.stringify(CONTEXT_EXHAUSTED_LABEL)} : '';
@@ -677,7 +673,6 @@ function mountStationActivity() {
   document.addEventListener('jaxon-chat-open', event => {
     const { trigger, sessionId } = event.detail;
     if ((trigger && root.contains(trigger)) || tooltipOwner?.trigger.dataset.sessionId === sessionId) {
-      if (tooltipOwner) toggleTopic(tooltipOwner, false, false);
       hideTooltip();
     }
   });

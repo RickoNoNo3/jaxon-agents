@@ -2,19 +2,29 @@
 
 > 🌐 [**English README (`README.md`)**](../README.md) · [**简体中文 README (`README.zh-CN.md`)**](../README.zh-CN.md) · 🤖 [**Manual for Master Agents (`README.agent.md`)**](../README.agent.md)
 
-本目录收录了 **JaXon Agents** 在真实工程环境中的多智能体协作站（Station）模板、角色预设（Agent Presets）、端到端 MCP 调度轨迹（Workflows）以及主控 CLI 接入配置（MCP Clients），与主 README 正文中的 [`dev-loop` 典型简单示例](../README.zh-CN.md#examples) 直接呼应。
+**JaXon Agents** 让你的Agent应用（Claude Code、Codex、OpenCode）在后台带起一支各司其职的 AI 角色团队，在共享白板（看板）上分工接力。  
+本目录收录可直接复用的**协作站（Station）**团队模板、角色预设、调度轨迹和客户端配置，与主 README 中的 [`dev-loop` 典型示例](../README.zh-CN.md#examples) 对应。
 
-> 所有示例均已脱敏，不含本机个人路径、私有连接 ID 或真实 API 密钥。你无需手动逐个复制配置文件——在控制台配好模型凭据后，只需通过**「问 Master」**（在你的编码 CLI 里开口）或**「问 JaXon」**（在 Web 控制台点右下角 **Ask JaXon**）即可用一句自然语言导入、克隆或定制。
+> 所有示例均已脱敏，不含本机个人路径或密钥。你不需要手动复制配置——在本地 Web 控制台 **Connections** 页填好凭据（或用本机 `127.0.0.1` 免凭据模型）后，用一句自然语言就能导入并跑起来。
 
 ---
 
-## 一句话导入与复用：问 Master、问 JaXon
+## 先分清两个入口：问你的Agent应用 vs 问 JaXon
 
-- **🗣️ 问 Master（在 Claude Code / Codex / OpenCode 中直接说）**：
+| 入口 | 它是谁 | 什么时候找它 | 怎么开口 |
+|---|---|---|---|
+| **🗣️ 问你的Agent应用（Master）** | 你正在用的 Claude Code / Codex / OpenCode 等客户端 | **做具体项目任务**（写功能、修 Bug、做评审） | 直接在客户端对话框下达需求 |
+| **🎩 问 JaXon** | 运行在后台的**内置团队管家**（专管角色与团队配置） | **建/改角色预设、换模型、调整团队成员** | 在 Web 控制台打开 **Ask JaXon**，或让你的Agent应用转达 |
+
+> **冷启动提示**：首次使用新实例时，你的Agent应用会自动调用一次 `init_jaxon` 为内置管家 `JaXon` 绑定模型（云端模型走 **Connections** 页凭据，本机 `127.0.0.1` 模型可直接免凭据绑定），无需再去 **Agents** 页手动配置。
+
+### 一句话直接导入示例
+
+- **发给你的Agent应用**（带团队干活）：
   ```text
   请让内置管家 JaXon 参考 /path/to/jaxon-agents/examples 创建 dev-loop 协作站及所需角色预设，并带领团队在 /path/to/your-project 完成：<你的需求>
   ```
-- **🎩 问 JaXon（在 Web 控制台右下角 `Ask JaXon` 中直接说）**：
+- **发给 JaXon**（只建配置）：
   ```text
   请读取 examples/stations/parallel-coders 和 examples/agents 下的配置，帮我创建 planner、coder、coder-alt、reviewer 预设与 parallel-coders 协作站。
   ```
@@ -23,27 +33,24 @@
 
 ## 目录导航
 
-| 目录 | 包含示例 | 解决的核心问题 |
+| 目录 | 包含示例 | 解决什么问题 |
 |---|---|---|
-| [`stations/`](./stations/) | • [`dev-loop/`](./stations/dev-loop/)（规划 ⇄ 编码 ⇄ 交叉评审有环闭环）<br>• [`parallel-coders/`](./stations/parallel-coders/)（契约先行 + 正交模块双路并行编码 + 汇合评审）<br>• [`research-writer/`](./stations/research-writer/)（源码契约调研 → 技术主笔 → 事实与脱敏独立审校） | 针对不同任务形态划分角色编制，利用自然语言协作规则、共享看板与同事间同级提醒驾驭动态回环与并行协同 |
-| [`agents/`](./agents/) | • [`planner/`](./agents/planner/)（架构规划与定稿）<br>• [`coder/`](./agents/coder/)（生产编码实现）<br>• [`reviewer/`](./agents/reviewer/)（纯只读独立交叉评审）<br>• [`local-qwen/`](./agents/local-qwen/)（`127.0.0.1` 免凭据本地 Ollama / vLLM 端点）<br>• [`custom-gateway/`](./agents/custom-gateway/)（OpenAI / Anthropic / Google 兼容自定义网关） | 为每个角色定制「模型 — 提示 — 工具 — 技能 — 记忆」配置，按角色设定会话换用策略，并实现连接凭据与预设配置的安全解耦 |
-| [`workflows/`](./workflows/) | • [`01-dev-loop-e2e.md`](./workflows/01-dev-loop-e2e.md)（冷启动、开工首步写看板与同级直连、编码阻塞退回规划、按阶段拉长检查点等待、评审返工全轨迹）<br>• [`02-human-auth-and-roster-switch.md`](./workflows/02-human-auth-and-roster-switch.md)（凭据门禁恢复、角色克隆与运行中动态换阵） | 主控 Agent 在实战中如何通过目标级派单、共享看板与会话管理实现零上下文搬运与动态换阵（含完整底层 MCP 请求/响应 JSON） |
-| [`mcp-clients/`](./mcp-clients/) | • [`claude-code.json`](./mcp-clients/claude-code.json)（Claude Code）<br>• [`codex.toml`](./mcp-clients/codex.toml)（Codex CLI）<br>• [`opencode.json`](./mcp-clients/opencode.json)（OpenCode V2） | 将你顺手的编码 CLI 挂载为主控 `master`，配置长轮询超时并与后台常驻守护进程保持稳定连接 |
+| [`stations/`](./stations/) | • [`dev-loop/`](./stations/dev-loop/)（示例一：规划 ⇄ 编码 ⇄ 独立评审）<br>• [`parallel-coders/`](./stations/parallel-coders/)（示例二：契约先行 + 双路并行编码 + 汇合评审）<br>• [`research-writer/`](./stations/research-writer/)（示例三：调研定基准 → 主笔 → 只读核对） | 为不同任务拆出合适分工，靠共享看板和同级提醒支持打回返工与并行协作 |
+| [`agents/`](./agents/) | • [`planner/`](./agents/planner/)（规划员）<br>• [`coder/`](./agents/coder/)（编码员）<br>• [`reviewer/`](./agents/reviewer/)（纯只读评审）<br>• [`local-qwen/`](./agents/local-qwen/)（本机 `127.0.0.1` 免凭据 Ollama / vLLM）<br>• [`custom-gateway/`](./agents/custom-gateway/)（企业或第三方兼容网关） | 给每个角色分别配好模型、提示词、工具权限、记忆方式与会话换用策略 |
+| [`workflows/`](./workflows/) | • [`01-dev-loop-e2e.md`](./workflows/01-dev-loop-e2e.md)（有环研发全流程轨迹）<br>• [`02-human-auth-and-roster-switch.md`](./workflows/02-human-auth-and-roster-switch.md)（缺凭据续做与中途动态换阵） | 展示主控 Agent 在实战中如何与后台团队交接（含完整 MCP 请求与返回示例） |
+| [`mcp-clients/`](./mcp-clients/) | • [`claude-code.json`](./mcp-clients/claude-code.json)（Claude Code）<br>• [`codex.toml`](./mcp-clients/codex.toml)（Codex CLI）<br>• [`opencode.json`](./mcp-clients/opencode.json)（OpenCode V2） | 把你的Agent应用接成主控，避免长任务超时断连 |
 
 ---
 
-## 阅读与设计方法：从任务需求到团队落地的四层逻辑
+## 每个示例怎么读：四层结构说明
 
-本目录下的每个示例均按以下四个层级展开设计脉络（底层 MCP 协议与工具参数契约详见 [`README.agent.md`](../README.agent.md) 与 [`workflows/`](./workflows/)）：
+本目录下每个示例都按同样四步组织（底层协议与参数细节见 [`README.agent.md`](../README.agent.md) 与 [`workflows/`](./workflows/)）：
 
-1. **① 任务需求决定团队拓扑（需求 → 角色拆分与回环结构）**
-   分析任务本身的工程特征（是否存在串行契约依赖、可否正交并行、是否需要跨视角独立挑刺或事实核查），确定需要拆出哪些专业角色、由谁把关回环。
-2. **② JaXon 核心机制支撑动态运转（团队拓扑 → 运行时协同机制）**
-   - **无预画死流程图 + 角色内置三项协作本能**：所有协作站角色均内置三项协作习惯——**① 开工首步先更新自己的角色看板**写明当前目标与做法；**② 先写看板再发同级提醒直接唤醒或引导同事会话**，无需事事绕经主控传话；**③ 在自身专业职责范围内对主控的事实错误、契约冲突或越界微操在看板显著位置直接指出**。
-   - **目标级派单把关与纯聊天人机交互**：主控派单只下达目标、参考资料与可观察验收条件（替下级规定具体步骤的微操会被守护进程拦截）；凡属人类用户在聊天中亲口指定的具体做法、字句、位置或命令，均会原样直达角色执行（或由人类在控制台聊天框直接引导角色会话）。
-   - **同角色多会话并行与一键克隆**：同一角色可直接多开并行会话或从已有历史分叉探索（共享同一块角色看板）；需要不同模型连接、不同指令或不同工具集的角色变体时，可基于现有角色一键克隆派生。
-   - **事件级检查点等待与按阶段拉长**：主控在派单后先用 **20–30 秒（如 25 秒）** 做首探把控；角色一旦更新看板、发同级提醒、进入写文件阶段或报错，均会在 1 秒内立即唤醒主控；确认方向无误或处于健康长耗时推理/编码阶段（流式输出与思考流持续刷新活跃心跳）后，主控按阶段将单次等待拉长至 **60 秒 → 120 秒 → 240 秒**。
-3. **③ 角色配置覆盖「模型 — 提示 — 工具 — 技能 — 记忆」全链路（角色身份 → 预设配置）**
-   拆解每个角色在模型连接（云端 OAuth/API、企业 Custom 网关、本机 `127.0.0.1` 免凭据端点及已有会话原地换模型）、系统指令、工具权限边界（如评审角色物理锁死纯只读）、会话换用策略与看板记忆上的具体取舍。
-4. **④ 落地步骤、回环熔断与实战纪律（配置要点与避坑指南）**
-   给出可直接复用的配置要点、文件边界锁定纪律与回环熔断条件。
+1. **① 为什么这样分工**：先看任务哪里容易出错（如一边改计划一边写代码、或自己审自己），再拆出对应角色和返工流向。
+2. **② JaXon 怎样支撑团队运转**：
+   - **共享看板 + 三项协作习惯**：成员开工先写看板说明做法；写完或遇阻时发 `cue` 直接喊同事来看；职责内发现主控判断有误时直接在看板指出。
+   - **派单只给目标 + 纯聊天纠偏**：主控只下达目标、引用和验收条件，不微操步骤；你在聊天里亲口指定的字句或命令会原样直达角色，也可在控制台聊天框直接 `steer` 引导。
+   - **平等并行与一键克隆**：同一角色可多开并行会话或从历史分叉，共用同一块看板；需要新配置时可基于现有角色一键克隆。
+   - **事件驱动等待**：主控先短等 20–30 秒确认方向，长任务再逐步拉长等待；成员一写看板、发提醒或报错就会立即唤醒主控（详见 [`README.agent.md` `§6`](../README.agent.md)）。
+3. **③ 角色如何配置**：说明每个角色选什么模型（云端连接、企业网关或本机 `127.0.0.1` 免凭据端点）、给哪些工具权限，以及何时续用老会话或换新会话（`session_switch`）。
+4. **④ 落地步骤与避坑纪律**：给出导入命令、文件修改边界和防死循环规则（如同一问题最多返工两轮）。

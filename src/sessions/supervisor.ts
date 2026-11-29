@@ -11,7 +11,7 @@ import * as store from "../agents/directory-store.ts";
 import { JAXON, STATE } from "../agents/directory-store.ts";
 import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
-import { fail } from "../ops/errors.ts";
+import { fail, OpError } from "../ops/errors.ts";
 import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
@@ -690,6 +690,11 @@ export class SessionSupervisor {
   }
 
   async askJaXon(p: any, rec: Rec) {
+    if (!store.hasDefaultModel(store.settingsOf(store.current(JAXON).dir))) {
+      throw new OpError("AGENT_NOT_READY",
+        "JaXon is not initialized yet. Call init_jaxon once to bind a connection and model (or configure credentials in the console Connections page first), then use ask_jaxon.",
+        { agent: JAXON, readiness: "draft", hint: "init_jaxon" });
+    }
     const content = this.buildContent(p.text, p.attachments, null);
     let s: ManagedSession;
     if (p.session_id) {
