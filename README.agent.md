@@ -3,15 +3,17 @@
 > 🤖 **本文档是主控 Agent（Master Agent，即通过 MCP 接入的 Claude Code、Codex、OpenCode 等编码客户端）的技术与协议手册**；Station 成员子 Agent 与系统预设 `JaXon` 的契约作为参考章节一并保留。👤 **首次了解本项目的读者请先阅读主 README**：[**English (`README.md`)**](./README.md) · [**简体中文 (`README.zh-CN.md`)**](./README.zh-CN.md) · 📦 [**实战示例库 (`examples/`)**](./examples/)。
 >
 > **单一权威源索引**：本手册与设计基线（`PLAN.md` §0.1 / §0.3 / §23.6）遵循“同一事实只在一处权威声明、其余位置按章节引用”原则：
-> - **全局安全与隔离不变量（`I1–I9`）**：见 `§1.4`
+> - **全局安全与隔离不变量（`I1–I14`）**：见 `§1.4`
 > - **主控侧 MCP 工具集（27 个）与控制台资源**：见 `§2`
 > - **三大状态机（Session / Connection / Readiness）与会话来源切换（`source`）**：见 `§3`
 > - **结构化错误码与恢复动作**：见 `§4`
-> - **Station 看板注入、成员侧工具（`board_read / board_write / cue`）与排队切换**：见 `§5`
-> - **主控放权与自适应长轮询策略（`wait_ms`）**：见 `§6`
+> - **Station 看板注入、成员内置协作本能、成员侧工具（`board_read / board_write / cue`）与排队切换**：见 `§5`
+> - **主控放权与事件级检查点按阶段拉长等待策略（`wait_ms`）**：见 `§6`
 > - **角色会话换用策略（四档 `session_switch`）与「续用 / 分叉 / 新开 / 换源」权衡**：见 `§7`
 > - **`src/ -> dist/` 构建与静默热升级契约**：见 `§8`
 > - **向外部读者取样（`layman` 协议）**：见 `§9`
+> - **文档类任务中主控的职责与双层派单形式门（`user_mandates` + `JaXon's clerk`）**：见 `§10`
+> - **实战配置与调用轨迹索引（`examples/`）**：见 `§11`
 
 ---
 
@@ -42,28 +44,34 @@
   - **只读操作**（`write: false`）：直接原参重试；
   - **写操作**（`write: true`）：携带原调用的 `client_request_id` 重试，服务端幂等表（`IdempotencyStore`）确保单次执行语义。
 
-### 1.4 主体权限矩阵与全局不变量（`I1–I9`）
+### 1.4 主体权限矩阵与全局不变量（`I1–I14`）
 
 | 通道 / 主体 | 凭据管理 (`connection_*` 写操作) | 可用工具集合 | Station 看板写入范围 |
 |---|---|---|---|
 | **主控 Agent (`front="master"`)** | 由人类在控制台执行（见 `I1`、`I9`） | 主控侧全部公共 MCP 工具 + `jaxon://console` 资源（见 `§2`） | `owner="master"`（省略 `owner` 时默认 `"master"`） |
 | **成员子 Agent (`front="member"`)** | — | 会话内扩展注册的 3 个成员侧工具：`board_read`、`board_write`、`cue`（见 `§5.3`） | 自身所属角色的看板（由会话身份绑定） |
 | **内置管家 `JaXon` (`front="jaxon"`)** | 只读查询 `connection_list` | `agent_*`、`connection_list`、`station_*` | 管理预设与 Station 配置 |
-| **人类 (`front="human"`，Web 控制台)** | 完整权限（创建、重登、测试、删除连接与 MCP 凭据） | 全部公共操作与控制台内部管理操作 | 可读写、清空任意看板（记录 `updated_by.kind = "human"`） |
+| **轻量内务角色 `JaXon's clerk` (`clerk`)** | — | 零工具、无持久化会话（`--print --no-session`、`thinking` 最低档） | 严格只读（承担活动图 `topic` 批量生成 `task_id: "activity-topic"` 与派单门 Tier 2 跨语言语义裁决 `task_id: "dispatch-gate"`） |
+| **人类 (`front="human"`，Web 控制台)** | 完整权限（创建、重登、测试、删除连接与 MCP 凭据；配置 `config.dispatch`、`config.continuity` 与 `config.clerk`） | 全部公共操作与控制台内部管理操作（聊天输入框对运行中会话一律按 `delivery: "steer"` 切入） | 可读写、清空任意看板（记录 `updated_by.kind = "human"`） |
 
-**全局安全与隔离不变量（`I1–I9`，全文唯一权威声明，后续章节直接引用编号）**：
+**全局安全与隔离不变量（`I1–I14`，全文唯一权威声明，后续章节直接引用编号）**：
 
 | 编号 | 不变量定义 |
 |---|---|
 | **`I1` 凭据保密** | 凭据与令牌仅存于 `0600` 权限保护的 `state/connections/<id>/auth.json` 及受控连接存储中；MCP 工具返回、Resource、日志、成员 `system`、浮窗与控制台界面仅呈现脱敏值或连接引用。 |
 | **`I2` 控制台边界** | Web 控制台仅监听本机回环地址（`127.0.0.1`），静态资源同源加载（CSP）；控制台入口指引仅包含地址与命令。 |
-| **`I3` 看板与 `cue` 方向** | `board_write` 仅执行原子落盘并递增 `version`，写看板本身只承载结论、不自动触发任何会话动作；成员更新看板后如需同伴查阅，显式调用 `cue` 发送主动提醒（会唤醒空闲同伴对齐看板）；`master` 是所有看板的读者并负责全局裁决与派单。 |
-| **`I4` 会话开闭与分叉归主控** | 会话的创建、分叉与关闭由主控操作发起（`session_start` / `session_duplicate` / `session_close`）；成员侧工具与 `cue` 对会话数量无写权限（`cue` 不新开或分叉会话）。 |
+| **`I3` 看板与 `cue` 方向** | `board_write` 仅执行原子落盘并递增 `version`，写看板本身只承载结论、不自动触发任何会话动作；成员更新看板后如需同伴查阅，显式调用 `cue` 发送主动提醒（会唤醒空闲同伴或切入运行中同伴对齐看板）；`master` 是所有看板的读者并负责全局裁决与派单。 |
+| **`I4` 会话开闭与分叉归主控** | 会话的创建、分叉与关闭由主控操作发起（`session_start` / `session_duplicate` / `session_close` 及 `session_send(on_replace)`）；成员侧工具与 `cue` 对会话数量无写权限（`cue` 不新开或分叉会话）。 |
 | **`I5` 元数据隔离** | `session_switch`（存储键 `jaxonSessionSwitch`）仅由 JaXon 读写供主控参考；`Pi` 会话请求字节、就绪检测键与成员 `system` 与其取值无关。 |
 | **`I6` 前缀稳定** | 会话内 `system` 前缀在常态轮次间及模型/连接来源切换（`§3.4`）时保持字节稳定，仅在显式重冻事件（如硬边界变更、上下文压缩、实例重启、Station 规则切换或 `session_duplicate` 分叉按当前头条冻结）时更新。 |
 | **`I7` 源对象守恒** | 只读视图（活动图、`session_list`、`session_read`）与复制操作（`agent_duplicate`、`station_duplicate`、`session_duplicate`）仅读取源对象，源对象自身状态与字节保持原样。 |
 | **`I8` 验收隔离** | 隔离测试与验收在独立台架中进行，主工作区与常驻生产实例保持只读。 |
 | **`I9` 发布与凭据归人类** | 外部账号登录、API Key 录入与真实 npm 发布操作由人类执行。 |
+| **`I10` 会话平等** | 同一 `(Station, 角色)` 的所有会话地位平等，各自拥有独立生命周期、上下文与轮次记录，共用同一块角色看板，`session_switch` 属于角色而不隶属单个会话。 |
+| **`I11` 会话来源守恒** | 切换模型或连接（`§3.4`）保留全部历史（`session.jsonl` 只追加）与全部排队轮次的顺序和内容。 |
+| **`I12` 派单形式归产品** | 主控对 Station 成员的派单形式由守护进程双层派单形式门检查并按固定信封渲染（`§10`），对所有 MCP 客户端行为一致。 |
+| **`I13` 派单与内务策略归人类** | 派单形式门（`config.dispatch`）、续用检查（`config.continuity`）与 `JaXon's clerk`（`config.clerk`，控制台 `/settings` 与 `/agents/JaXon` 双入口同步）只能由人类经控制台或本机配置文件修改；主控侧 MCP 工具、`JaXon` 与成员工具均无写入口，派单参数无绕过开关。 |
+| **`I14` 自然语言分工** | 自然语言文档、提示词、文案与测试语料由文档角色撰写、评审角色审定；编码与测试角色只原样搬运已定稿文字，不自行改写或编造。 |
 
 ---
 
@@ -77,14 +85,14 @@
 
 | 工具名 | 读写 | 参数签名 | 返回结构 (`structuredContent`) 与核心语义 |
 |---|---|---|---|
-| `session_start` | 写 | `*agent: string`（非 `"JaXon"`）<br>`*workspace: string`（绝对路径）<br>`*prompt: string`<br>`attachments?: Attachment[]`<br>`task_id?: string`<br>`station?: string`（Station ID 或名称）<br>`client_request_id?: string` | `{ session_id, turn_id, task_id, workspace, preset_revision, status, leaf_id, station?, same_role_sessions?, station_context?, station_pending?, station_hint? }`<br>• **只负责新建**：启动已就绪（`ready`）预设并冻结当前版本快照。对已有未关闭会话的角色再次 `session_start`，得到的是**另一个平等的新会话**（结果中的 `same_role_sessions` 列出该角色其他未关闭会话）；要续用某个会话改用 `session_send`。<br>• 每个 (Station, 角色) 的未关闭会话数 ≤ `MAX_SESSIONS_PER_ROLE`（默认 5），超限返回 `STATION_SESSION_LIMIT`。 |
-| `session_duplicate` | 写 | `*source: string`（源 `session_id`，可为 `idle \| running \| dormant \| failed \| closed`，只要磁盘 `session.jsonl` 仍存在；已清理则 `SESSION_NOT_FOUND`）<br>`at_leaf?: string`（分叉点，缺省取源最近一个已定稿叶子，运行中未定稿部分不复制；也可取 `session_read` 返回的更早叶子）<br>`prompt?: string`（首轮指示；**缺省不起轮**，新会话处于 `idle`、零费用，待后续 `session_send`；传入时立即启动首轮）<br>`workspace?: string`（绝对路径，缺省沿用源）<br>`task_id?: string`（缺省沿用源，可覆盖）<br>`preset_revision?: "same" \| "latest"`（默认 `"same"`，沿用源当前的来源记录与指令层快照；`"latest"` 取预设 `CURRENT` 的来源与指令层，常用于已 `closed` 会话换新模型续用上下文）<br>`client_request_id?: string` | `{ session_id, duplicated_from: { session_id, leaf }, state, preset_revision, task_id, workspace, station?, history: { entries, tokens_est? }, turn_id?, station_context?, station_pending? }`（采用 `z.strictObject` 校验，无 `seat` 参数）<br>• **逐字节历史分叉**：将源会话截至分叉点的 `session.jsonl` 条目（含工具结果与磁盘思考签名）复制为该角色另一个平等独立的新会话；排队消息、待送达 `cue`、等待中交互、进程状态与旧成本账本留在源会话（新会话账本从零计，`tokens_est` 在提供方上报时提示首轮整段重发规模）。<br>• **同一 Station 与门禁**：副本留在源所在 Station（与同角色会话共享角色看板与 `cue` 广播），遵守与 `session_start` 相同的 G1/G2、预设就绪、Station 准入与 `MAX_SESSIONS_PER_ROLE` 限制；创建时按所选预设快照与当前最新头条冻结 `system`（记录 `refreeze.reason = "duplicate"`）。 |
-| `session_read` | 读 | `*session_id: string`<br>`after?: string`（上次返回的 `cursor`）<br>`wait_ms?: number`（`>= 0`，无上限）<br>`wait_until?: "turn_end" \| "change"`（默认 `"turn_end"`）<br>`at_leaf?: string`<br>`include_inline_images?: boolean`<br>`include_thinking?: boolean`（默认 `false`） | `{ status, turn_id, turn_delivery, source?, last_turn_outcome, abort_reason, last_error, error_code, queue, queued_turns, turn_outcomes, pending_cues, unknown_turn, leaf_id, view_leaf_id, pending_request, duplicated_from?, preset_revision, history, history_reset, return_reason, waited_ms, turn_progress, usage, screen?, cursor, station_context?, station_pending? }`<br>• **默认剔除 `thinking`**：`include_thinking` 默认为 `false`，`history` 自动剥离推理块并通过每条消息的 `thinking_omitted` 计数（`usage` 仍包含推理 token）；仅在确需排查子 Agent 推理过程时显式传 `true`，日常保持默认以精简主控上下文。<br>• **来源可观测（`source`）**：结构与 `session_list` 的 `source` 一致（见下及 `§3.4`）；当会话发生过模型切换（Pi 追加 `model_change`）时，`history` 中对应呈现为 `{ id, type: "source_change", kind: "source_change", provider, model, at, summary }` 条目。<br>• `return_reason`: `"turn_end" \| "waiting_input" \| "not_busy" \| "timeout" \| "change"`。 |
-| `session_send` | 写 | `*session_id: string`（非 `JaXon` 会话）<br>`*prompt: string`<br>`attachments?: Attachment[]`<br>`delivery?: "queued" \| "steer"`（默认 `"queued"`）<br>`resolve_unknown_turn?: { turn_id: string, action: "retry" \| "abandon" }`<br>`client_request_id?: string` | `{ turn_id, status, leaf_id, delivery: "started" \| "queued" \| "steered", recovered?, queued?, queue_position?, steered_turn_id?, steered_turn_outcome?, station_context?, station_pending? }`<br>• **状态自适应**，调用方只需要决定 `delivery`：`idle / dormant` 立即开始新轮次（`delivery: "started"`；`dormant` 先唤醒）；忙碌时默认排队（`delivery: "queued"`），或 `delivery: "steer"` 打断当前轮并优先本条（`delivery: "steered"`）。<br>• **`failed`**：先重过门禁并在原 `session.jsonl` 上恢复，成功后按 `idle` 开始新一轮，结果带 `recovered: true`；恢复失败则会话仍为 `failed`，本条 `not_delivered` 并附 `error_code`。`closed` 返回 `SESSION_CLOSED`（终态）。 |
+| `session_start` | 写 | `*agent: string`（非 `"JaXon"`）<br>`*workspace: string`（绝对路径）<br>`*prompt: string`（目标 `<= 500` 码点，过双层派单形式门，见 `§10`）<br>`user_mandates?: string[]`（1–6 项人类亲口指定指令，单条 `<= 240` 码点、总长 `<= 800` 码点，豁免 D1–D4 与 S3，见 `§10`）<br>`refs?: DispatchRef[]`（`<= 12` 项 `board / file / session / url` 引用）<br>`done_when?: string[]`（`<= 6` 条可观察验收条件，单条 `<= 160` 码点）<br>`limits?: { time_ms?, budget?, size?: { value, unit, source } }`（`size.source` 须指向独立仓库文件或非 `master` 角色看板）<br>`attachments?: Attachment[]`<br>`task_id?: string`<br>`station?: string`（Station ID 或名称）<br>`client_request_id?: string` | `{ session_id, turn_id, task_id, workspace, preset_revision, status, leaf_id, station?, same_role_sessions?, advisory?, station_context?, station_pending?, station_hint? }`<br>• **只负责新建**：启动已就绪（`ready`）预设并冻结当前版本快照。对已有未关闭会话的角色再次 `session_start`，得到的是**另一个平等的新会话**（结果中的 `same_role_sessions` 列出该角色其他未关闭会话）；要续用某个会话改用 `session_send`。<br>• 每个 (Station, 角色) 的未关闭会话数 ≤ `MAX_SESSIONS_PER_ROLE`（默认 5），超限返回 `STATION_SESSION_LIMIT`。 |
+| `session_duplicate` | 写 | `*source: string`（源 `session_id`，可为 `idle \| running \| dormant \| failed \| closed`，只要磁盘 `session.jsonl` 仍存在；已清理则 `SESSION_NOT_FOUND`）<br>`at_leaf?: string`（分叉点，缺省取源最近一个已定稿叶子，运行中未定稿部分不复制；也可取 `session_read` 返回的更早叶子）<br>`prompt?: string`（首轮目标指示；**缺省不起轮**，新会话处于 `idle`、零费用，待后续 `session_send`；传入时受 `§10` 双层派单形式门约束并立即启动首轮）<br>`user_mandates?: string[]`<br>`refs?: DispatchRef[]`<br>`done_when?: string[]`<br>`limits?: DispatchLimits`<br>`workspace?: string`（绝对路径，缺省沿用源）<br>`task_id?: string`（缺省沿用源，可覆盖）<br>`preset_revision?: "same" \| "latest"`（默认 `"same"`，沿用源当前的来源记录与指令层快照；`"latest"` 取预设 `CURRENT` 的来源与指令层，常用于已 `closed` 会话换新模型续用上下文）<br>`client_request_id?: string` | `{ session_id, duplicated_from: { session_id, leaf }, state, preset_revision, task_id, workspace, station?, history: { entries, tokens_est? }, turn_id?, advisory?, station_context?, station_pending? }`（采用 `z.strictObject` 校验，无 `seat` 参数）<br>• **逐字节历史分叉**：将源会话截至分叉点的 `session.jsonl` 条目（含工具结果与磁盘思考签名）复制为该角色另一个平等独立的新会话；排队消息、待送达 `cue`、等待中交互、进程状态与旧成本账本留在源会话（新会话账本从零计，`tokens_est` 在提供方上报时提示首轮整段重发规模）。<br>• **同一 Station 与门禁**：副本留在源所在 Station（与同角色会话共享角色看板与 `cue` 广播），遵守与 `session_start` 相同的 G1/G2、预设就绪、Station 准入、分叉点 `exhausted` 检查与 `MAX_SESSIONS_PER_ROLE` 限制；创建时按所选预设快照与当前最新头条冻结 `system`（记录 `refreeze.reason = "duplicate"`）。 |
+| `session_read` | 读 | `*session_id: string`<br>`after?: string`（上次返回的 `cursor`）<br>`wait_ms?: number`（`>= 0`，单次上限 `MAX_WAIT_MS = 240000` ms / 240 秒；传入 `> 240000` 自动截断为 `240000`，返回 `effective_wait_ms: 240000, wait_clamped: true`）<br>`wait_until?: "checkpoint" \| "change" \| "turn_end"`（**默认 `"checkpoint"`**，见 `§6`）<br>`watch_station?: boolean`（Station 会话默认 `true`，同站异动提前唤醒并附带 `station_digest`）<br>`at_leaf?: string`<br>`include_inline_images?: boolean`<br>`include_thinking?: boolean`（默认 `false`） | `{ status, turn_id, turn_delivery, source?, last_turn_outcome, abort_reason, last_error, error_code, queue, queued_turns, turn_outcomes, pending_cues, unknown_turn, leaf_id, view_leaf_id, pending_request, duplicated_from?, preset_revision, history, history_reset, return_reason, waited_ms, effective_wait_ms, wait_clamped, wake_detail?, station_digest?, activity_summary, load?, advice?, signals?, turn_progress, usage, screen?, cursor, station_context?, station_pending? }`<br>• **事件级检查点等待与按阶段拉长（见 `§6`）**：默认 `wait_until="checkpoint"` 在看板更新、发 `cue`、首次写/执行工具、每 3 步工具、报错/偏航或同站异动时 `< 1 s` 即时唤醒；首探 `wait_ms=20000–30000`，方向确认或健康长步骤 `timeout` 时按阶段拉长 `60000 -> 120000 -> 240000` ms。`turn_progress` 含 `phase`、`recent_actions`、`current_text_preview` 与流活跃度心跳 **`last_output_age_ms`**。<br>• **监控区间活动摘要（`activity_summary`）**：按 `(caller_id, session_id)` 维护观察水位 `(since, until]`（`since_kind: "start" \| "last_poll"`），每次返回汇报本区间内的 `cues: { sent: [{ to, count }], received: [{ from, count }] }` 与外部介入 `user_segments: { count, omitted, items: [{ at, turn_id, source: "human" \| "other_master", text }] }`（排除当前主控自身派单与内部 `origin: "cue"` 触发轮；`text` 按 Unicode 码点截取前 `100` 个码点预览，原文 `> 100` 码点时追加纯文本 `" (truncated to 100)"`，`<= 100` 码点原样返回；最多保留最近 20 条）。<br>• **默认剔除 `thinking`** 与 **来源可观测（`source`）**：`include_thinking` 默认 `false`；发生过模型切换时 `history` 呈现 `type: "source_change"` 条目。<br>• `return_reason`: `"checkpoint" \| "turn_end" \| "waiting_input" \| "not_busy" \| "timeout" \| "change" \| "station_event"`。 |
+| `session_send` | 写 | `*session_id: string`（非 `JaXon` 会话）<br>`prompt?: string`（或 `text?: string`；除传入 `promote_turn_id / promote` 外必填，受 `§10` 双层派单形式门约束）<br>`user_mandates?: string[]`<br>`refs?: DispatchRef[]`<br>`done_when?: string[]`<br>`limits?: DispatchLimits`<br>`attachments?: Attachment[]`<br>`delivery?: "queued" \| "steer"`（常规默认 `"queued"`；传入 `promote_turn_id` 时默认 `"steer"`）<br>`promote_turn_id?: string`（兼容别名 `promote?: string`：将队列中指定已排队 `turn_id` 移至队首并按 `steer` 打断当前运行轮次立即执行；禁止同时传入 `text / prompt / refs / done_when / limits / user_mandates` 或 `delivery: "queued"`，否则报 `INVALID_ARGUMENT`；免重复执行派单门与续用检查）<br>`follows?: string` / `proceed?: string` / `on_replace?: "start_new" \| "close_and_start_new"`（回应会话续用检查，见 `§4`、`§7`）<br>`resolve_unknown_turn?: { turn_id: string, action: "retry" \| "abandon" }`<br>`client_request_id?: string` | `{ session_id?, turn_id, status, leaf_id, delivery: "started" \| "queued" \| "steered", promoted?: boolean, recovered?, queued?, queue_position?, steered_turn_id?, steered_turn_outcome?, continuity?, replacement?, advisory?, station_context?, station_pending? }`<br>• **状态自适应**：`idle / dormant` 立即开始新轮次（`delivery: "started"`）；忙碌时默认排队（`delivery: "queued"`），或 `delivery: "steer"` 打断当前轮并优先执行本条（`delivery: "steered"`）。<br>• **排队轮次提升（`promote_turn_id`）**：目标 `turn_id` 在队列中时移至队首并打断当前轮立即执行（返回 `delivery: "steered", promoted: true, steered_turn_id, steered_turn_outcome`，其余排队项顺序不变）；目标 `turn_id` 已成为当前运行轮次时幂等返回 `delivery: "started", promoted: false`；已定稿或不存在时报 `INVALID_ARGUMENT`（`reason: "turn_already_finished" \| "turn_not_found"`）。<br>• **`failed`**：先重过门禁并在原 `session.jsonl` 上恢复，成功后带 `recovered: true`。`closed` 返回 `SESSION_CLOSED`。 |
 | `session_reply` | 写 | `*session_id: string`<br>`*request_id: string`<br>`*answer: { confirm?: boolean, select_index?: number, text?: string }`<br>`client_request_id?: string` | `{ accepted: boolean, status }`<br>• 当会话处于 `waiting_input` 时，按 `pending_request` 所需字段答复阻塞式 TUI 交互提示。 |
-| `session_interrupt` | 写 | `*session_id: string`<br>`client_request_id?: string` | `{ interrupted, turn_id?, outcome?, status?, abort_reason? }`<br>• **叫停现场轮次**并清空排队消息，不启动新轮次；会话是单线程的，所以不需要 `turn_id`（旧调用方传入的 `turn_id` 被接受并忽略）。忙碌时返回 `{ interrupted: true, turn_id, outcome }`；`idle / dormant / closed` 时返回 `{ interrupted: false, status }`（不是错误）。若需打断并改派新指令，使用 `session_send(delivery="steer")`。 |
-| `session_close` | 写 | `*session_id: string`<br>`client_request_id?: string` | `{ status: "closed", leaf_id, total_usage, station_context?, station_pending? }`<br>• 发送 `/quit` 优雅退出并终止进程；关闭后历史与 `total_usage` 仍可读（并取消任何 `pending` 的来源切换）。若关闭的是阻碍 Station 切换的最后一个待离职会话，当场完成切换并返回 `station_context(reason="revised")`。 |
-| `session_list` | 读 | `agent?: string`<br>`status?: string`<br>`task_id?: string`<br>`station?: string` | `{ sessions: [{ session_id, agent, workspace, task_id, status, duplicated_from?: { session_id, leaf }, preset_revision, leaf_id, has_pending_request, updated_at, source?: { provider, model, thinking, connection, preset_revision, current_revision, source_differs, confirmed, switch?: { state, target, reason?, error_code?, since } }, queue, queued_turns, pending_cues, last_turn_outcome, abort_reason, station?: { station_id, name, revision, session_switch }, in_roster?, turn_progress }], station_context?, station_pending? }`<br>• **纯集体快照**：恒定立即返回，不等待任何会话；只按 `agent` / `status` / `task_id` / `station` 过滤并按最近活动排序。`source` 反映会话当前权威来源记录与切换状态（`source_differs` 标识与预设 `CURRENT` 来源是否不同，详见 `§3.4`）。<br>• **等待归 `session_read`**：要等某个成员，用 `session_read(session_id, after=cursor, wait_ms)`。 |
+| `session_interrupt` | 写 | `*session_id: string`<br>`turn_ids?: string[]`（可选非空数组，1–8 个排队 `turn_id`；传入空数组 `[]` 返回 `INVALID_ARGUMENT`；schema 无单数 `turn_id`）<br>`client_request_id?: string` | • **缺省 `turn_ids`（整批叫停）**：结束当前现场轮次（`abort_reason: "interrupt"`）并把全部排队消息以 `cancelled` 结束；忙碌时返回 `{ interrupted: true, turn_id, outcome }`，`idle / dormant / closed` 时返回 `{ interrupted: false, status }`（不是错误；未知单数 `turn_id` 字段被忽略）。<br>• **传入 `turn_ids: string[]`（单条/多条排队轮次定向撤销）**：**只撤销指定的排队中轮次**（记为 `outcome: "cancelled", abort_reason: "interrupt"`），**绝不打断或影响当前正在运行的现场轮次**，也不改变其余排队轮次的顺序与 `turn_id`；返回 `{ interrupted: false, results: [{ turn_id, result: "cancelled" \| "running" \| "finished" \| "not_found" }], queue: [{ turn_id, position }] }`（重复撤销已取消的同一 `turn_id` 幂等返回 `"finished"`；部分项非排队不回滚其余合法排队项的原子撤销）。 |
+| `session_close` | 写 | `*session_id: string`<br>`client_request_id?: string` | `{ status: "closed", leaf_id, total_usage, handoff?, station_context?, station_pending? }`<br>• 发送 `/quit` 优雅退出并终止进程；关闭后历史与 `total_usage` 仍可读（并取消任何 `pending` 的来源切换）。若关闭的是阻碍 Station 切换的最后一个待离职会话，当场完成切换并返回 `station_context(reason="revised")`。 |
+| `session_list` | 读 | `agent?: string`<br>`status?: string`<br>`task_id?: string`<br>`station?: string` | `{ sessions: [{ session_id, agent, workspace, task_id, status, duplicated_from?: { session_id, leaf }, preset_revision, leaf_id, has_pending_request, updated_at, source?: { provider, model, thinking, connection, preset_revision, current_revision, source_differs, confirmed, switch?: { state, target, reason?, error_code?, since } }, queue, queued_turns, pending_cues, last_turn_outcome, abort_reason, station?: { station_id, name, revision, session_switch }, in_roster?, turn_progress, activity_summary, advice?, signals?, window_pct?, lingering? }], station_context?, station_pending? }`<br>• **带监控区间活动摘要的纯集体快照**：恒定立即返回（`< 1 s`），不等待任何会话（传入 `wait_ms` 或 `wait_any` 返回 `INVALID_ARGUMENT`）；每个会话条目携带与 `session_read` 同水位的 `activity_summary`（汇报自上次观察以来的 `cues.{sent, received}` 与外部 `user_segments` 100 码点截断预览）。<br>• **等待归 `session_read`**：要等某个成员，用 `session_read(session_id, after=cursor, wait_ms)`。 |
 
 **多模态输入附件 (`Attachment`) 格式**：
 - `{"type": "image_file", "path": "./rel/or/abs.png"}` 或 `{"type": "text_file", "path": "./rel/or/abs.txt"}`（相对 `workspace` 解析，真实路径位于 `workspace` 内；单文本 ≤1MB）
@@ -113,7 +121,7 @@
 | 工具 / 资源 | 类型 | 参数 / URI | 返回结构与核心语义 |
 |---|---|---|---|
 | `connection_list` | 读工具 | `{}` | `{ connections: [{ connection_id, label, provider, method, protocol?, base_url?, model_id?, status, generation, created_at, updated_at, last_check?, used_by }] }`（仅含脱敏元数据）。 |
-| `service_status` | 读工具 | `{}` | `{ version, fingerprint, outdated, console_url, sessions }` |
+| `service_status` | 读工具 | `{}` | `{ version, fingerprint, outdated, console_url, sessions, dispatch_gate: "enforce" \| "advisory" \| "off", dispatch_gate_clerk: "ready" \| "degraded" }` |
 | `jaxon://console` | MCP Resource | `jaxon://console`<br>`jaxon://console/stations/{station}` | 返回 JSON（含 `console_url`，Station 模板额外返回 `station_url`），支持 `resources/subscribe` 订阅端口更新。需要人类操作控制台时，主控从 `jaxon://console` 或 `service_status.console_url` 读取地址并转告对应页面链接（人类亦可直接运行 `jaxon-agents console`）。Resource 独立于 MCP 工具集（见 `I1`、`I2`）。 |
 
 ### 2.5 Station 协作站与看板工具（9 个）
@@ -203,10 +211,15 @@
 | `DELIVERY_UNKNOWN` | 上一轮在 `dispatched` 与 `persisted` 之间遭遇崩溃 | `{ session_id, turn_id }` —— 先 `session_read` 核对末尾历史，再调用 `session_send(..., resolve_unknown_turn: { turn_id, action: "retry" \| "abandon" })`。 |
 | `SESSION_BUSY` | 会话排队队列已满，或对忙碌中的 `JaXon` 会话发起并发请求 | `{ queue_length?, limit? }` —— 用 `session_read(wait_ms)` 等待轮次推进，或用 `session_send(delivery="steer")` / `session_interrupt` 处置。 |
 | `STATION_SESSION_LIMIT` | `session_start` 或 `session_duplicate` 时，同一 (Station, 角色) 的未关闭会话数已达 `MAX_SESSIONS_PER_ROLE`（默认 5） | `{ limit, sessions }` —— 续用或关闭 `sessions` 中的会话后再新建或分叉。 |
-| `INVALID_ARGUMENT` | `session_switch` 取值非法或对 `JaXon` 设置、`apply_to_sessions` 含非该预设的 `session_id`（附 `not_of_preset`）、`source_revision` 与改动参数并用、或 `station_duplicate.agent_map` 含未知源角色 | `{ field?, not_of_preset?, role? }` —— 按字段提示修正参数（整次调用原子拒绝，不产生半成品改动）。 |
-| `AGENT_NOT_IN_STATION` | `session_start(station)` 的角色不在当前生效名单中 | `{ station_id, agent, agents, station_pending? }` —— 若含 `station_pending`，按 `§5.4` 完成排队切换后再启动。 |
+| `DISPATCH_PRESCRIPTIVE` | 主控对 Station 成员的派单（`session_start` / `session_send` / `session_duplicate`）命中双层派单形式门（Tier 1 `S1–S4` 或 Tier 2 `JaXon's clerk` `CLERK_D1–CLERK_D4`，见 `§10`） | `{ findings: [{ class: "D1".."D6", rule: "S1".."S4" \| "CLERK_D1".."CLERK_D4", span, reason? }], allowed, fix, human_release_url? }`<br>**恢复动作**：整条派单未送达、未分配 `turn_id`、会话状态不变。按 `fix` 指引改写：`text` 仅写期望达成的结果与原因，`done_when` 写可观察结果，把人类用户亲口指定的字句/位置/命令原样放入 `user_mandates`，将同事看板或文件通过 `refs` 引用，带独立出处的尺寸放入 `limits.size`，不要换同义词重试微操。 |
+| `SESSION_REPLACE_REQUIRED` | `session_send` 续用会话或 `session_duplicate` 分叉历史时触发会话续用检查信号（`exhausted / wrong_version / drift / lingering / follow_chain / window_high`） | `{ session_id, signals: [{ code, fact }], options, handoff?, window_pct?, hint? }`<br>**恢复动作**：若属于同一任务跟进或有明确理由继续，按 `options` 传入 `follows` 或 `proceed`（每个信号配额 2 次）；若上下文已耗尽（`exhausted`）或应换新会话，将交接信息写入看板后传入 `on_replace: "close_and_start_new"`（或分叉时改用更早的 `at_leaf`）。 |
+| `CUE_NOT_DELIVERED` | 成员侧调用 `cue` 时全部目标均未送达（`reason: "no_session" \| "context_exhausted" \| "hop_limit" \| "mixed"`） | `{ reason, skipped: [{ target, reason, detail? }] }`<br>**恢复动作**：当 `reason: "context_exhausted"`（目标角色近期活跃会话窗口占比 `>= 90%` 或已 `exhausted`，或仅有超期陈旧会话）时，成员侧收到固定提示 `"Target session context is exhausted; keep your request on your board and let master start a replacement session."`，同时守护进程写入 `cues.jsonl` 并触发 `< 1 s` 的 `station_event` ① 高优异动提前唤醒主控（见 `station_digest.cues`）；主控应立即为该角色新开干净会话并关闭已耗尽及陈旧的旧会话。 |
+| `INVALID_ARGUMENT` | `session_switch` 取值非法或对 `JaXon` 设置、`apply_to_sessions` 含非该预设的 `session_id`（附 `not_of_preset`）、`source_revision` 与改动参数并用、`station_duplicate.agent_map` 含未知源角色、`session_interrupt(turn_ids: [])` 为空数组、`session_send(promote_turn_id)` 同时携带正文参数或 `delivery: "queued"`、或 `user_mandates` 为空/空白 | `{ field?, not_of_preset?, role?, reason? }` —— 按字段提示修正参数（整次调用原子拒绝，不产生半成品改动）。 |
+| `AGENT_NOT_IN_STATION` | `session_start(station)` 的角色不在生效名单中 | `{ station_id, agent, agents, station_pending? }` —— 若含 `station_pending`，按 `§5.4` 完成排队切换后再启动。 |
 | `STATION_NOT_FOUND` / `STATION_INVALID` / `STATION_AGENT_NOT_FOUND` / `STATION_IN_USE` | Station 不存在、配置不合 Schema、引用未知预设、或删除时仍有未关闭会话 | 按提示修正参数，或先对 `sessions` 逐一执行 `session_close`。 |
 | `BOARD_FORBIDDEN` / `BOARD_VERSION_CONFLICT` / `BOARD_TOO_LARGE` | 看板写入超出自身权限范围、`expected_version` 冲突或内容超 16KiB | `{ owner, current_version?, bytes?, limit? }` —— 重新 `board_read` 获取最新看板内容，合并有效结论并精简后重写。 |
+
+[228 more lines in file. Use offset=221 to continue.]
 | `REVISION_CONFLICT` | `agent_update / station_update` 的 `expected_rev` 不匹配 | `{ current_revision }` —— 重新 `agent_get / station_get` 后基于最新 revision 更新。 |
 
 ---
@@ -232,10 +245,10 @@
 
 ```xml
 <station id="stn_..." name="dev-loop">
-...当前生效的共享 Station 描述与 STATION.md 规则...
+...生效的共享 Station 描述与 STATION.md 规则...
 </station>
 <station_member agent="coder" session="ses_...">
-...角色身份、共享看板合并提示与 cue 使用说明...
+...角色身份、共享看板合并提示、三项不可变内置协作本能与 cue 使用说明...
 </station_member>
 <master_board>
 ...主控 master 看板当前全文...
@@ -249,13 +262,18 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 </cues>
 ```
 
+**`<station_member>` 固定段内置三项不可变协作本能**（守护进程按会话语言择一写死注入中/英文定稿文字，不含动态变量，不由 `STATION.md` 覆盖或删除，会话生命周期内字节恒定，`I6`）：
+1. **开工即更看板**：每轮收到新任务或切入新目标时，在调用写/执行类工具或展开长链路操作前，第一步先调用 `board_write` 更新自身角色看板，写明正在推进的目标与做法并归档过期结论（确保 `JaXon's clerk` 生成活动图 `progressive` 主题时读到反映当前任务的新看板，并与 `write_without_board` 预警及 `approach_before_write` 指标闭环）。
+2. **放开使用 `cue` 横向协同**：需要同事对齐设计、核对接口、审阅产出或协同排查时，先把实质内容写在自身角色看板上，再主动调用 `cue` 直接向同事发起平级请求（运行中的同事通过 `steer` 即时收到，空闲同事直接被唤醒），无需事事绕经 `master` 中转；收到的 `cue` 在自身看板给出回应前是一项待办，一个问题回应一次即可。
+3. **职责范围内对 `master` 错误判断直接叫板**：以 `master` 的整体方向与人类用户在 `User mandates` 中的直接指定为准；但在自身专业职责范围内，若发现 `master` 的判断存在事实错误、契约冲突、违背硬边界或越界指定具体做法，有义务在自身角色看板显著位置直接指出并列明事实依据与正确方案，不得盲从执行错误判断。
+
 **成员侧注册的 3 个专属工具**（仅在成员会话内部可见，位于 `§2` 主控侧 MCP 工具集之外）：
 
 | 成员工具名 | 参数签名 | 核心语义与联动机制 |
 |---|---|---|
 | `board_read` | `owner?: string` | 省略 `owner` 时列出 Station 所有看板元数据及当前 `pending_cues`；传入同事角色名时读取该同事看板全文（`master` 看板与自身角色看板已在 `system` 中注入，直接阅读即可）。 |
-| `board_write` | `*content: string`（≤16KiB）<br>`expected_version?: number` | 更新自身所属角色的看板（见 `I3`）。成员在完成阶段性子步、遇到卡点或收尾交付时更新核心结论与文件引用。 |
-| `cue` | `*to: string[]`（1–8 个目标角色名或成员 `session_id`）<br>`message?: string`（可选单行原因，≤100 Unicode 字符） | **同事间平级看板提醒**（见 `I3`、`I4`）：成员先将结论与指针写入自身看板，再发 `cue` 提醒相关同事查阅（`master` 读取所有看板，不属于 `cue` 目标）。<br>• **目标解析（无会话不新开，遵循 `I4`）**：指定角色名且该角色有未关闭会话时，广播给该角色的这些会话；若目标角色当前没有未关闭会话（含对自身角色发 `cue` 但无其他同伴会话），记入 `skipped: "no_session"`（不新开会话，若全部目标均未送达则返回 `CUE_NOT_DELIVERED`，由成员写在看板上交主控开会话）；指定显式 `session_id` 时投递给该会话。<br>• **空闲唤醒与忙碌排队**：目标会话处于 `idle / dormant` 时立即唤醒执行一轮对齐（`failed` 会话不唤醒）；目标正在忙碌时收入其收件箱，待下一轮开始时通过 `<cues>` 注入。<br>• **防循环跳数上限（`hop >= 5`）**：每次由 `cue` 唤醒的轮次递增跳数 `hop`；当 **`hop >= 5`**（`CUE_HOP_LIMIT = 5`）时，后续 `cue` **仅注入目标下一轮的 `<cues>` 收件箱而不触发自动唤醒**（标记 `wake: "hop_limit"`），配合单会话冷却（60s）与唤醒配额（单会话 6次/h、全站 20次/h）保持协作收敛。 |
+| `board_write` | `*content: string`（≤16KiB）<br>`expected_version?: number` | 更新自身所属角色的看板（见 `I3`）。成员在开工首步、完成阶段性子步、遇到卡点或收尾交付时更新核心结论与文件引用。 |
+| `cue` | `*to: string[]`（1–8 个目标角色名或成员 `session_id`）<br>`message?: string`（可选单行原因，≤100 Unicode 字符） | **同事间平级看板提醒**（见 `I3`、`I4`）：成员先将结论与指针写入自身看板，再发 `cue` 提醒相关同事查阅（`master` 读取所有看板，不属于 `cue` 目标）。<br>• **第一步：近期活跃候选集筛选（Recency Gate，`CUE_ACTIVE_RECENCY_MS = 1800000` / 30 分钟，支持 `JAXON_CUE_ACTIVE_RECENCY_MS` 覆盖）**：按角色名解析时，若无未关闭会话则记 `skipped: "no_session"`；若有未关闭会话，仅将当前处于忙碌/待处理（`starting / running / stopping / waiting_input` 或 `queued_turns > 0`），或处于 `idle / dormant / failed` 且 `load.idle_ms <= CUE_ACTIVE_RECENCY_MS` **且未被该角色下更晚活跃的新会话接替**的会话纳入近期活跃候选集。超期闲置或已被新会话接替的陈旧会话一律排除（若仅有陈旧会话，记 `skipped: "context_exhausted", detail: { stale_only: true, session_id, idle_ms }`）。<br>• **第二步：上下文冗余上界熔断（`context_exhausted`，`CUE_CONTEXT_EXHAUSTED_PCT = 90`）与严禁回退捞陈旧会话**：当目标会话 `load.window_pct >= 90` 或已触发 `exhausted` 信号（`window_pct >= 95`、`compactions >= 1 && post_compaction_pct >= 80` 或 `recover_failures >= 2`）时判定为 `context_exhausted`。同阶段存在多个并行近期活跃会话时自动跳过已达上界的会话、只投递给未达上界的近期活跃会话；当近期活跃候选集全部达到 `context_exhausted`（或按 `session_id` 指定的会话已达上界）时，**严禁回退唤醒或切入更早残留的陈旧低占比老会话**，直接拒绝投递并记入 `skipped: "context_exhausted"`（全部未送达时返回 `CUE_NOT_DELIVERED` 及固定换会话提示），写 `cues.jsonl` 并触发 `< 1 s` 的 `station_event` ① 高优异动提前唤醒 `master`。<br>• **空闲唤醒与运行中 `steer` 切入**：对通过筛选与熔断的近期活跃会话，`idle / dormant` 时立即唤醒开轮；普通 `running` 时在安全工具步边界以 `steer` 即时切入（旧轮记 `aborted / abort_reason: "steer"`，已输出历史与原有队列保留）；`starting / waiting_input` 或正在执行 `cue` 轮次时收入 `pending_cues` 待边界送达。<br>• **防循环跳数上限（`hop >= 5`）**：每次由 `cue` 触发的轮次递增跳数 `hop`；当 **`hop >= 5`**（`CUE_HOP_LIMIT = 5`）时拒绝继续自动触发（返回 `hop_limit`）。 |
 
 ### 5.4 激活期排队增减员（`station_pending`）与原子切换
 
@@ -266,18 +284,26 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 
 ---
 
-## 6. 主控放权准则与自适应长轮询策略 (`Waiting Policy`)
+## 6. 主控放权准则与事件级检查点按阶段拉长等待策略 (`Waiting Policy`)
 
-1. **目标级放权（Delegate Authority）**：
+1. **目标级放权（Delegate Authority，见 `§10`）**：
    - 派单前在 `master` 看板写清任务目标、硬边界、定稿 `PLAN.md` 路径与验收标准；
-   - `session_start` / `session_send` 的 `prompt` 传递目标、边界与看板引用，将如何规划、如何写代码、如何审校或测试交给各专业角色自主完成。
-2. **并行优先，最后阻塞（Non-blocking First）**：
+   - `session_start` / `session_send` / `session_duplicate` 的 `prompt` 仅传递目标（期望达成的结果与原因），把人类用户亲口指定的字句/位置/命令放入 `user_mandates`，将看板或文件通过 `refs` 引用，可观察条件放入 `done_when`，带独立出处的尺寸放入 `limits.size`，将如何规划、如何写代码、如何审校或测试交给各专业角色自主决定。
+2. **读状态与等待分离，并行优先（Snapshot vs Event-Driven Wait）**：
    - 发出 `session_start` 或 `session_send` 后，先启动其他可并行的独立子 Agent 或处理主控侧工作；
-   - 无其他并行工作可推进时再进入等待：用 `session_read(session_id, after=cursor, wait_ms)` 等待某个成员；多会话并发时先用 `session_list` 立即拿到全体快照，再对最可能先完成的那个成员 `session_read` 等待（详见 `§2.1`）。
-3. **自适应 `wait_ms`（Natural Waiting Instinct）**：
-   - `wait_ms` 无上限，轮次一旦结束、进入 `waiting_input` 或失败即刻提前返回。
-   - **起步估值**：调研、架构规划、模块编码设 `60000–120000`（60–120s）；简短追问、小修补、复评设 `20000–40000`（20–40s）。
-   - **深水区果断拉长**：当等待以 `timeout` 返回，且增量历史或 `turn_progress` 显示子 Agent 仍在持续调用工具（`read / grep / edit / write / bash`）推进实现时，将下一次 `wait_ms` 果断拉长（如 `60s -> 120s -> 240s`）；成员在轮次中途调用 `board_write` 同步阶段进展属于正常过程，待观察到进入最终验证或收尾总结时再将等待缩至 `20000–30000`（20–30s）。
+   - **`session_list` 是纯集体快照**：立即返回（`< 1 s`）全体会话状态与各会话监控区间活动摘要 `activity_summary`（不接受 `wait_ms / wait_any`）；
+   - **等待归 `session_read`**：用 `session_read(session_id, after=cursor, wait_ms=...)`（默认 `wait_until="checkpoint"`、`watch_station=true`，单次上限 `MAX_WAIT_MS = 240000` ms / 240 秒，超限自动截断并返回 `effective_wait_ms: 240000, wait_clamped: true`）监督并等待目标会话。
+3. **事件级检查点提前唤醒与按阶段拉长 `wait_ms`（Initial Probe + Progressive Lengthening）**：
+   - **为什么放宽至 240 秒且安全**：在默认 `wait_until="checkpoint"` 下，中途纠偏安全由**事件级提前唤醒**保障——成员调用 `board_write` 更新看板（`board_update`）、发送 `cue`（`cue_sent`）、首次调用写/执行类工具（`phase_write`）、每完成 3 次工具调用（`step_budget`）、发生工具报错或未写看板先动手或重复打转（`drift_signal`）、收到人类或另一主控外部介入（`external_intervention`）、发生同站异动（`station_event`，含同站其他成员完轮/写看板/发 `cue` 以及未送达 `cue` 如 `no_session` 或 `context_exhausted`）或轮次结束（`turn_end`）时，均在 **`< 1 s`** 内立即打断等待提前返回。
+   - **等待用法对照表**：
+
+| 想做的事 | 做法 |
+|---|---|
+| 看全貌与区间互动摘要 | `session_list()`，立即得到全体快照与各会话的 `activity_summary`（含区间内 `cues.{sent, received}` 与外部 `user_segments` 100 码点截断预览） |
+| 刚派单后的首探把控（Initial Probe） | `session_read(session_id, after=cursor, wait_ms=25000)`（**首探推荐 `20000–30000` ms**，默认 `wait_until="checkpoint"`）。成员开工首步调用 `board_write` 更新看板、或触发 `write_without_board` 偏航时均会立即提前唤醒主控 |
+| 方向已确认或单步长生成/长命令执行期（Progressive Lengthening） | 一旦成员已更新看板且做法方向无误，或前一次等待以 `return_reason="timeout"` 返回且 `turn_progress` 显示仍在健康输出/执行（`phase` 为 `responding / mutating / exploring`、流活跃度心跳 **`last_output_age_ms`** 正常推进），**按阶段果断拉长 `wait_ms`（`60000 -> 120000 -> 240000` ms）**，严禁固定以 20–30 秒短间隔机械重复轮询。拉长 `wait_ms` 期间，`wait_until="checkpoint"` 仍在写看板、发 `cue`、首次写文件、每 3 步工具、报错打转或同站异动时 `< 1 s` 即时唤醒 |
+| 已核对方案无误、只需等本轮定稿 | `session_read(session_id, after=cursor, wait_ms=120000, wait_until="turn_end")`（可拉长至 `240000` ms）；遇 `drift_signal`（工具报错/重复打转）、外部介入或同站高优异动（`failed / waiting_input / no_session / context_exhausted / human`）仍会在 `< 1 s` 内立即提前唤醒 |
+
    - **游标连续**：每次续读传入上次返回的 `after=cursor`；若客户端侧等待超时，携带同一 `cursor` 重新调用即可。
 
 ---
@@ -296,7 +322,7 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
   2. **已被推翻的结论或设计仍在上下文中**，成员引用旧结论、旧函数名或旧路径；
   3. 历史主体是**与当前任务无关的已完成场景**（大段探索、旧日志、旧测试输出），新任务需要反复「先读最新再对照」；
   4. 回答与最新版本不符，或同一错误被纠正后重复出现。
-- **明确指定**（`conservative` 档的换会话判据）：主控或人类在 `master` 看板或派单中**写明要换会话**（如「v0.4 起请用新会话」）；成员在自身看板写「建议换会话」仅作为给主控的提示，不构成明确指定。
+- **明确指定**（`conservative` 档的换会话判据）：主控或人类在 `master` 看板或派单中**写明要换会话**（如「下一阶段请用新会话」）；成员在自身看板写「建议换会话」仅作为给主控的提示，不构成明确指定。
 
 ### 7.2 四档语义判定表与共同规则 (`strictly_eager / eager / balanced / conservative`)
 
@@ -355,7 +381,7 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 | **D8** | `balanced` | 同一编码者先后做了三个特性，同一源文件在历史里读了 4 个版本，它引用了已删除的函数 | **换** | 混乱信号 1、2 |
 | **D9** | `balanced` | 主控从「设计」阶段进入「实现」阶段，同一规划者要继续，历史里只有当前设计、没有过期版本 | **续** | 阶段切换本身不是混乱信号 |
 | **D10** | `conservative` | 长周期实现者上下文约 85%，已压缩两次，仍能正确工作，master 看板没有写要换 | **续** | 未明确指定 |
-| **D11** | `conservative` | master 看板写明「v0.4 起请用新会话」 | **换** | 明确指定 |
+| **D11** | `conservative` | master 看板写明「下一阶段请用新会话」 | **换** | 明确指定 |
 | **D12** | `conservative` | 该会话 `failed`，恢复多次失败 | **换** | 共同规则 1（技术必要）；成员写「建议换会话」但无上述情形时则续 |
 
 ---
@@ -383,7 +409,37 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 
 ---
 
-## 10. 实战配置与调用轨迹索引 (`examples/`)
+## 10. 文档类任务中主控的职责
+
+主控在文档类任务里是**需求方与裁决者**，不是作者。你写：**读者是谁、读完应当能做什么**（目标）、**到哪里读**（引用）、**怎样算成**（验收，例如"随机取三位读者扫读，没有人在前 30 行离开"，见第 9 节）。你不写：改哪一节、分几段、首句怎么写、写多长；这些由撰稿成员决定并写在它自己的看板上。
+
+成稿后你**裁决**：对照验收逐条判断，退回时说明理由并指向看板或文件，不要替它改。需要读者视角时按第 9 节取样；需要数据出处的限制（例如协议规定 ≤ 4KB）写进 `limits`，并引用一个不是你自己写的出处。守护进程会拒收替下级决定方法的派单（`DISPATCH_PRESCRIPTIVE`）；遇到拒收，按它给出的形状改写，不要换措辞重试。
+
+### 10.1 派单信封、人类指令显式豁免（`user_mandates`）与双层派单形式门
+
+主控对 Station 成员的派单（`session_start`、`session_send` 含 `steer`、`session_duplicate` 的 `prompt`）由守护进程在 MCP 工具入口统一校验并按固定版式渲染（`session_send(promote_turn_id)` 提升已入队轮次不引入新文本，免重检）：
+
+| 参数 / 成分 | 约束规则与门控范围 |
+|---|---|
+| `text` / `prompt`（**G 目标**） | `<= 500` 个 Unicode 码点；仅陈述期望达成的结果与原因，过 Tier 1（`S1–S4`）与 Tier 2（`JaXon's clerk` 跨语言 `CLERK_D1–CLERK_D4`） |
+| `user_mandates?`（**M 人类指定**） | 可选字符串数组，`1–6` 项，单条非空且 `<= 240` 个码点，总长 `<= 800` 个码点。**仅用于原样转达人类用户亲口指定的具体做法、字句、位置或命令**：该字段自身**豁免 D1–D4 与 S3（代码块/引用块）**，但仍受 **S1（信封总长 `<= 2000`）** 与 **S2（严禁将其他成员看板或助手输出伪装成人类指令转抄，D5）** 约束，且绝不豁免主控在 `text` 或 `done_when` 中自行编造的做法。成员信封显式标明 `User mandates (explicitly specified by the human user):`，控制台活动图、浮窗、会话详情与 `Topology` 面板均高亮展示 **`Human mandate · N`** 徽标与逐条原文供人类审计 |
+| `refs?`（**R 引用**） | `<= 12` 项（`board: "<角色>[@版本]"`、`file: "<路径>"` 可附 `sha256`、`session: "<id>"` 可附 `leaf`、`url: "https://..."`）；守护进程校验目标存在（`S4`），只引用不粘贴 |
+| `done_when?`（**A 验收**） | `<= 6` 条，每条 `<= 160` 个码点，描述结果成立时可观察的条件；与 `text` 同样过 Tier 1 与 Tier 2 检查 |
+| `limits?`（**L 限制**） | `{ time_ms?, budget?, size?: { value, unit, source } }`；`size.source` 必须指向非主控独立出处（已跟踪的仓库文件或非 `master` 角色看板），缺失或指向 `master` 看板报 `size_source_not_independent`（`S4`） |
+
+**双层派单形式门（Tier 1 结构快检 + Tier 2 `JaXon's clerk` 跨语言语义门控）**：
+1. **第一层（Tier 1，0 ms 确定性结构与字节快检，无模型调用）**：
+   - **`S1`（D6 长度与同轮未完成累计）**：单条 `text > 500`、`done_when` 单条 `> 160`（或 `> 6` 条）、`user_mandates` 超出 `1–6` 条 / 单条 `> 240` / 总长 `> 800`、整封信封 `> 2000` 码点，或同一目标会话在**当前未结束轮次（`starting / running / stopping / waiting_input` 及队列中未完成的 `queued` 轮次）10 分钟窗口**内累计 `text > 1500` 码点（**已 `completed` 的历史轮次已闭环，绝不跨轮计入或拼接到新轮次**）；
+   - **`S2`（D5 大段原文转抄）**：`text`、`done_when` 或 `user_mandates` 与另一角色看板（24 小时内任一版本）或该角色最近 20 条助手输出存在 `>= 80` 个码点的连续重合片段；
+   - **`S3`（D2 成稿块塞入）**：`text` 或 `done_when` 含围栏代码块（```` ``` ````）或连续 `>= 2` 行引用块（`>`）（`user_mandates` 豁免 `S3`）；
+   - **`S4`（引用与限制出处）**：`refs` 目标不存在、`sha256` 不符，或 `limits.size.source` 非独立出处。
+2. **第二层（Tier 2，`JaXon's clerk` 跨语言语义裁决，支持中、英、泰、日等任意语言）**：
+   - 传入 `target_role.{agent, description}`、`active_turn_prior_texts`（仅限当前未完成轮次的前置派单文本，隔离已 `completed` 历史轮次）与 `dispatch.{text, done_when, user_mandates}`，专项拦截 `text` 与 `done_when` 中的 **`CLERK_D1`（子文件级内部编辑位置：具体行号、节号、函数/字段名）**、**`CLERK_D2`（指定具体成文字句、首尾句或精确标题文案）**、**`CLERK_D3`（指定分步执行顺序或段落/章节数量）** 与 **`CLERK_D4`（在 `limits.size` 之外私设字数/行数/句数/字节数限制）**；向审阅或外部读者取样角色交代已完成的过去时背景、点名目标文件或宏观主题、以及可观察验收条件均正常放行。
+   - 内置 LRU 1024 指纹缓存（幂等重试 `0 ms`）、3000 ms 超时与 `task_id: "dispatch-gate"` 记账；当 `clerk` 未配置凭据或超时/不可用时，Tier 1 照常强制拦截，Tier 2 记 `clerk_degraded` 审计日志并在结果附 `advisory: { clerk_degraded: true, reason }` 优雅降级放行（`service_status.dispatch_gate_clerk = "degraded"`）。
+
+---
+
+## 11. 实战配置与调用轨迹索引 (`examples/`)
 
 - **客户端接入配置**：[`examples/mcp-clients/`](./examples/mcp-clients/)（`codex.toml`、`opencode.json`、`claude-code.json`）
 - **Station 拓扑模板**：[`examples/stations/`](./examples/stations/)（`dev-loop`、`parallel-coders`、`research-writer`）
