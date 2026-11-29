@@ -369,8 +369,6 @@ label.settings-check { display:flex; align-items:center; gap:.55rem; }
 .session-queue-row > code { margin-inline-end:auto; }
 .session-queue-rows { padding:0; list-style:none; display:grid; gap:.3rem; margin:.25rem 0; }
 .jaxon-chat-queue .session-queue-row button { min-height:1.8rem; padding:.2rem .55rem; }
-#compose .jaxon-chat-composer textarea { resize:none; }
-#compose .jaxon-chat-composer > * { height:2.5rem; min-height:2.5rem; }
 #jaxon-launch { display:flex; align-items:center; gap:.5rem; border-radius:2rem; padding:.75rem 1.15rem; box-shadow:0 4px 18px #0005; }
 .jaxon-dock [hidden] { display:none !important; }
 
@@ -594,10 +592,11 @@ button.jaxon-chat-older { flex:none; align-self:center; margin:0 0 .65rem; min-h
 .jaxon-chat-error { color:#ffc2b8; background:#402b33; }
 .jaxon-chat-composer { display:flex; align-items:stretch; gap:.3rem; padding:.28rem; border:1px solid #354953; border-radius:10px; background:#0e171f; }
 .jaxon-chat-composer:focus-within { border-color:#69958a; }
-.jaxon-chat-composer textarea { flex:1; margin:0; min-width:0; min-height:2.35rem; max-height:min(8.25rem,23dvh);
+.jaxon-chat-composer > * { box-sizing:border-box; height:var(--composer-height,2.35rem); min-height:2.35rem; }
+.jaxon-chat-composer textarea { flex:1; margin:0; min-width:0;
   background:transparent; border:0; outline:none; padding:.52rem .45rem; resize:none; font-size:.87rem; line-height:1.4; }
 .jaxon-chat-composer textarea::placeholder { color:#93a8b9; }
-.jaxon-chat-composer button { flex:none; min-height:2.35rem; padding-inline:.65rem; font-size:.78rem; }
+.jaxon-chat-composer button { flex:none; padding-inline:.65rem; font-size:.78rem; }
 .jaxon-chat-composer button:disabled { cursor:not-allowed; }
 button.jaxon-chat-stop { background:transparent; color:#e3b8ac; border-color:#664c4c; }
 button.jaxon-chat-stop:disabled { color:var(--chat-muted); border-color:transparent; }

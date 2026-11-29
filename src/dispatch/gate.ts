@@ -11,7 +11,7 @@ import type { BoardStore } from "../stations/boards.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { dispatchDirectory, dispatchGate } from "./settings.ts";
 import { renderDispatch, type DispatchInput } from "./envelope.ts";
-import { DISPATCH_RULESET_VERSION, inspectStructure, normalizeDispatchText, type DispatchFinding } from "./rules.ts";
+import { DISPATCH_RULESET_VERSION, inspectStructure, normalizeDispatchText, type DispatchFinding, type ClerkClass } from "./rules.ts";
 import { checkReferences, DispatchOutputIndex, type SessionSources } from "./references.ts";
 
 const DAY = 86_400_000;
@@ -52,12 +52,13 @@ export const dispatchAudit = (stationId: string) => ({
   rejected: rows(files.rejected).filter(row => row.target?.station_id === stationId && row.at > Date.now() - RETENTION && row.kind !== "clerk_degraded"),
 });
 
-function verdict(text: string, fields: string[]): DispatchFinding[] {
+function verdict(text: string): DispatchFinding[] {
   for (const value of parseJsonCandidates(text)) {
     if (typeof value?.pass !== "boolean" || !Array.isArray(value.findings) || value.pass !== (value.findings.length === 0)) continue;
-    if (!value.findings.every((item: any) => item && /^D[1-4]$/.test(item.class) && item.rule === `CLERK_${item.class}` &&
-      typeof item.span === "string" && item.span.length > 0 && fields.some(field => field.includes(item.span)) && typeof item.reason === "string")) continue;
-    return value.findings.map(({ class: category, rule, span, reason }: DispatchFinding) => ({ class: category, rule, span, reason }));
+    if (!value.findings.every((item: any) => item && typeof item.class === "string" && /^D[1-4]$/.test(item.class) &&
+      (item.rule === undefined || item.rule === `CLERK_${item.class}`) && typeof item.span === "string" && item.span.trim())) continue;
+    return value.findings.map(({ class: category, span, reason }: { class: ClerkClass; span: string; reason?: unknown }): DispatchFinding =>
+      ({ class: category, rule: `CLERK_${category}`, span, ...(typeof reason === "string" ? { reason } : {}) }));
   }
   return fail("invalid_json");
 }
@@ -134,7 +135,7 @@ export class DispatchGateService {
       (!item.retry || item.at > now - WINDOW) && this.unfinished(item));
   }
 
-  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget, fields: string[]) {
+  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget) {
     const cached = this.cache.get(fp);
     if (cached) {
       this.cache.delete(fp);
@@ -146,7 +147,7 @@ export class DispatchGateService {
     const result = this.clerk.run(binding, DISPATCH_PROMPT, JSON.stringify(payload), 160, 3000, (model, usage) => {
       append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
     }).then(response => {
-      const findings = verdict(response.text, fields);
+      const findings = verdict(response.text);
       this.cache.set(fp, findings);
       if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value!);
       this.clerk.mark(binding, true);
@@ -201,7 +202,7 @@ export class DispatchGateService {
             active_turn_prior_texts: priorTexts.map(norm), dispatch: { text: norm(input.prompt), done_when: doneWhen.map(norm),
               user_mandates: mandates.map(norm), has_independent_size_limit: Boolean(input.limits?.size?.source) } };
           const fp = sha(JSON.stringify([binding.id, payload]));
-          const decision = this.decide(binding, fp, payload, target, [payload.dispatch.text, ...payload.dispatch.done_when]);
+          const decision = this.decide(binding, fp, payload, target);
           clerkCached = decision.cached;
           findings.push(...await decision.result);
         } catch (error) {

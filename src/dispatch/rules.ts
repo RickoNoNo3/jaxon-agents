@@ -8,7 +8,10 @@ export type DispatchFinding = {
 
 export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-2";
 const ZERO_WIDTH = /[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/gu;
-const normalized = new Map<string, { lines: string; flat: string; points: string[] }>();
+interface Comparison { all: string[]; kept: string[]; at: number[] }
+interface Normalized { lines: string; flat: string; points: string[]; comparison?: Comparison }
+const DROPPED_FOR_COPY = /[\p{P}\p{S}\p{Z}\s]/u;
+const normalized = new Map<string, Normalized>();
 let cacheSize = 0;
 export function normalizeDispatchText(value: string) {
   const cached = normalized.get(value);
@@ -16,7 +19,7 @@ export function normalizeDispatchText(value: string) {
   const lines = value.normalize("NFKC").replace(ZERO_WIDTH, "").split(/\r\n?|\n|\u2028|\u2029/u)
     .map(line => line.replace(/[^\S\n]+/gu, " ").trimEnd()).join("\n").trim();
   const flat = lines.replace(/\s+/gu, " ");
-  const result = { lines, flat, points: Array.from(flat) };
+  const result: Normalized = { lines, flat, points: Array.from(flat) };
   if (value.length <= 1_000_000) {
     normalized.set(value, result);
     cacheSize += value.length;
@@ -73,6 +76,95 @@ function sharedFragment(fields: string[], corpus: readonly string[]) {
   }
 }
 
+const HASH_BASE = 131;
+/** LG7: the shared fragment is measured in Unicode code points, not UTF-16 units. */
+const COPY_MIN_CODE_POINTS = 80;
+/**
+ * Comparison points required inside the shared run. The authoritative LG7 threshold is the code-point
+ * span on the source (corpus) side: a sub-80 coincidence never rejects, while a copy that only edited
+ * punctuation or whitespace still does. This bound just keeps a short kept-run from counting.
+ */
+const COPY_MIN_MATCH_POINTS = 48;
+/**
+ * Hash window over the comparison form. It is deliberately shorter than 80 so a copied fragment
+ * keeps matching when punctuation and whitespace differ; the `≥ 80 code points on both sides`
+ * check below then keeps sub-80 coincidences out.
+ */
+const COPY_HASH_WINDOW = 48;
+
+const POWERS = (() => {
+  let power = 1;
+  for (let i = 1; i < COPY_HASH_WINDOW; i++) power = Math.imul(power, HASH_BASE);
+  return power;
+})();
+
+const pointValue = (points: string[], index: number) => points[index]!.codePointAt(0)!;
+
+function hashWindow(points: string[], from: number) {
+  let value = 0;
+  for (let i = 0; i < COPY_HASH_WINDOW; i++) value = (Math.imul(value, HASH_BASE) + pointValue(points, from + i)) | 0;
+  return value;
+}
+
+/**
+ * A run shared by the dispatch and one corpus entry, ignoring punctuation, symbols and whitespace.
+ * Both sides must contribute ≥ 80 code points of original text, so a short coincidence never rejects.
+ * The small side is indexed and the corpus streamed, keeping the scan linear in corpus size.
+ */
+function copiedFragment(dispatch: Comparison, corpus: Comparison): string | undefined {
+  const width = COPY_HASH_WINDOW;
+  const need = dispatch.kept, have = corpus.kept;
+  if (need.length < width || have.length < width) return undefined;
+  const index = new Map<number, number>();
+  let rolling = hashWindow(need, 0);
+  index.set(rolling, 0);
+  for (let i = 1; i + width <= need.length; i++) {
+    rolling = (Math.imul(rolling - Math.imul(pointValue(need, i - 1), POWERS), HASH_BASE) + pointValue(need, i + width - 1)) | 0;
+    if (!index.has(rolling)) index.set(rolling, i);
+  }
+  let current = hashWindow(have, 0);
+  for (let i = 0; ; i++) {
+    const start = index.get(current);
+    if (start !== undefined) {
+      let equal = true;
+      for (let k = 0; k < width; k++) if (need[start + k] !== have[i + k]) { equal = false; break; }
+      if (equal) {
+        let from = start, at = i, end = start + width, cursor = i + width;
+        while (from > 0 && at > 0 && need[from - 1] === have[at - 1]) { from--; at--; }
+        while (end < need.length && cursor < have.length && need[end] === have[cursor]) { end++; cursor++; }
+        // Both original strings must span at least 80 code points. Punctuation and
+        // whitespace inside the match count, but trailing slack outside it never does.
+        const dispatchFrom = dispatch.at[from]!;
+        const dispatchTo = dispatch.at[end - 1]! + 1;
+        const corpusFrom = corpus.at[at]!;
+        const corpusTo = corpus.at[cursor - 1]! + 1;
+        if (end - from >= COPY_MIN_MATCH_POINTS && dispatchTo - dispatchFrom >= COPY_MIN_CODE_POINTS &&
+            corpusTo - corpusFrom >= COPY_MIN_CODE_POINTS)
+          return dispatch.all.slice(dispatchFrom, Math.min(dispatchTo, dispatchFrom + 120)).join("");
+      }
+    }
+    if (i + width >= have.length) return undefined;
+    current = (Math.imul(current - Math.imul(pointValue(have, i), POWERS), HASH_BASE) + pointValue(have, i + width)) | 0;
+  }
+}
+
+function comparisonFor(text: string): Comparison {
+  const record = normalizeDispatchText(text);
+  if (record.comparison) return record.comparison;
+  const all = record.points;
+  const kept: string[] = [];
+  const at: number[] = [];
+  for (let i = 0; i < all.length; i++) {
+    const ch = all[i]!.toLowerCase();
+    if (DROPPED_FOR_COPY.test(ch)) continue;
+    kept.push(ch);
+    at.push(i);
+  }
+  const comparison: Comparison = { all, kept, at };
+  record.comparison = comparison;
+  return comparison;
+}
+
 export function inspectStructure(input: { text: string; doneWhen: string[]; mandates: string[]; rendered: string;
   priorTexts: string[]; corpus: () => readonly string[] }): DispatchFinding[] {
   const { text, doneWhen, mandates, rendered, priorTexts } = input;
@@ -89,10 +181,22 @@ export function inspectStructure(input: { text: string; doneWhen: string[]; mand
     const block = /\x60{3,}|(?:^|\n) *>[^\n]*\n *>/u.exec(lines);
     if (block) return [{ class: "D2", rule: "S3", span: block[0] }];
   }
-  const fields = [text, ...doneWhen, ...mandates];
-  if (fields.some(field => normalizeDispatchText(field).points.length >= COPY)) {
-    const fragment = sharedFragment(fields, input.corpus());
-    if (fragment) return [{ class: "D5", rule: "S2", span: fragment }];
+  const current = normalizeDispatchText(text).flat;
+  const prior = priorTexts.map(row => normalizeDispatchText(row).flat);
+  const fields = [text, ...doneWhen, ...mandates, ...(prior.length ? [prior.join("") + current, [...prior, current].join(" ")] : [])];
+  const eligible = fields.filter(field => normalizeDispatchText(field).points.length >= COPY_MIN_CODE_POINTS);
+  if (eligible.length) {
+    const corpus = input.corpus();
+    const exact = sharedFragment(eligible, corpus);
+    if (exact) return [{ class: "D5", rule: "S2", span: exact }];
+    const dispatches = eligible.map(comparisonFor).filter(row => row.kept.length >= COPY_HASH_WINDOW);
+    if (dispatches.length) for (const row of corpus) {
+      const candidate = comparisonFor(row);
+      for (const dispatch of dispatches) {
+        const fragment = copiedFragment(dispatch, candidate);
+        if (fragment) return [{ class: "D5", rule: "S2", span: fragment }];
+      }
+    }
   }
   return [];
 }

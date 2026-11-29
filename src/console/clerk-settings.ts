@@ -1,5 +1,5 @@
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import { clerkConfig, inheritedBinding } from "../clerk/runtime.ts";
+import { clerkConfig, clerkModelChoices, inheritedBinding } from "../clerk/runtime.ts";
 import { attrJson, esc } from "./util.ts";
 
 type Connection = { connection_id: string; provider: string; label: string; model_id?: string };
@@ -10,8 +10,11 @@ export function clerkSettingsCard(connections: Connection[]) {
   let inherited: ReturnType<typeof inheritedBinding> | undefined;
   try { inherited = inheritedBinding(); } catch {}
   builtins ??= new Map(builtinProviders().map(provider => [provider.id, provider.getModels().map(model => model.id)]));
-  const models = (connection: Connection) => connection.model_id ? [connection.model_id] : builtins?.get(connection.provider) ?? [];
-  const choices = Object.fromEntries(connections.map(connection => [connection.connection_id, models(connection)]));
+  const configured = clerkModelChoices(connections);
+  const choices = Object.fromEntries(connections.map(connection => [connection.connection_id, [...new Set([
+    ...(configured.get(connection.connection_id) ?? []),
+    ...(connection.model_id ? [] : builtins?.get(connection.provider) ?? []),
+  ])]]));
   const current = config.connection ? choices[config.connection] ?? [] : [];
   const selectedModels = [...new Set([...(config.model ? [config.model] : []), ...current])];
   const selectedConnection = config.connection && !connections.some(connection => connection.connection_id === config.connection)

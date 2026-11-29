@@ -1,9 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { JAXON, connectionAuthFile, connectionMeta, current, harnessOf, revisionForConnection, settingsOf } from "../agents/directory-store.ts";
+import { JAXON, connectionAuthFile, connectionMeta, current, harnessOf, listPresets, revisionForConnection, settingsOf } from "../agents/directory-store.ts";
 import { runPi } from "../connections/health.ts";
-import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
+import { hasLocalModelEndpoint, isLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { HARNESS_EXTENSION } from "../environment/pi-launch-spec.ts";
 import { piExec } from "../environment/runtime-binaries.ts";
 import { assistantText } from "../pi-host/history-reader.ts";
@@ -38,6 +38,69 @@ export function setClerkConfig(value: unknown) {
   return clerk;
 }
 
+function readModels(dir: string) {
+  const file = path.join(dir, "models.json");
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined;
+}
+
+function presetModels() {
+  return listPresets().flatMap(preset => {
+    try {
+      const revision = current(preset.name, preset.revision);
+      const settings = settingsOf(revision.dir);
+      const data = readModels(revision.dir);
+      return [{ ...preset, provider: field(settings.defaultProvider),
+        model: field(settings.defaultModel), providers: data ? JSON.parse(data).providers : undefined }];
+    } catch { return []; }
+  });
+}
+
+function providerSpec(preset: ReturnType<typeof presetModels>[number], provider: string) {
+  const providers = preset.providers;
+  const spec = providers && Object.hasOwn(providers, provider) ? providers[provider] : undefined;
+  return spec && typeof spec === "object" && !Array.isArray(spec) ? spec : undefined;
+}
+const declaredModels = (spec: any): Record<string, any>[] => Array.isArray(spec?.models)
+  ? spec.models.filter((entry: any) => typeof entry?.id === "string") : [];
+
+export function clerkModelChoices(connections: readonly { connection_id: string; provider: string; model_id?: string }[]) {
+  const presets = presetModels();
+  return new Map(connections.map(({ connection_id, provider, model_id }) => {
+    const models = new Set<string>(model_id ? [model_id] : []);
+    for (const preset of presets) {
+      const selectable = (model: string) => preset.connection === connection_id ||
+        (!model_id && presets.some(source => isLocalModelEndpoint(providerSpec(source, provider), model)));
+      if (preset.provider === provider && preset.model && selectable(preset.model)) models.add(preset.model);
+      for (const { id } of declaredModels(providerSpec(preset, provider))) if (selectable(id)) models.add(id);
+    }
+    return [connection_id, [...models]];
+  }));
+}
+
+function independentModelData(connection: string, provider: string, model: string) {
+  const explicit = revisionForConnection({ defaultProvider: provider, defaultModel: model }, connection).modelsJson;
+  if (explicit) return explicit;
+
+  const candidates = presetModels().flatMap(preset => {
+    const definition = providerSpec(preset, provider);
+    if (!definition) return [];
+    const bound = preset.connection === connection;
+    // Never attach the selected connection's credentials to an unrelated remote endpoint.
+    if (!bound && !isLocalModelEndpoint(definition, model)) return [];
+    const declared = declaredModels(definition).some(entry => entry.id === model);
+    return [{ preset, definition, bound, declared }];
+  }).sort((a, b) => Number(b.bound) - Number(a.bound) || Number(b.declared) - Number(a.declared) ||
+    Number(b.preset.name === JAXON) - Number(a.preset.name === JAXON) || a.preset.name.localeCompare(b.preset.name));
+  const definition = candidates[0]?.definition;
+  if (!definition) return;
+  const declared = declaredModels(definition);
+  if (declared.length && !declared.some(entry => entry.id === model)) {
+    const { baseUrl: _, headers: __, ...template } = declared[0]!;
+    definition.models = [...declared, { ...template, id: model, name: model }];
+  }
+  return JSON.stringify({ providers: { [provider]: definition } });
+}
+
 export function resolveClerk() {
   const config = clerkConfig();
   const inherited = config.same_as_jaxon ? inheritedBinding() : undefined;
@@ -51,9 +114,8 @@ export function resolveClerk() {
     try { auth = JSON.parse(fs.readFileSync(connectionAuthFile(connection), "utf8")); } catch {}
     if (credential?.status !== "active" || !auth?.[provider]) fail("NEEDS_HUMAN_AUTH");
   } else if (!inherited || !hasLocalModelEndpoint(inherited.rev.dir, provider, model)) fail("NEEDS_HUMAN_AUTH");
-  const file = inherited && path.join(inherited.rev.dir, "models.json");
-  const modelData = file && fs.existsSync(file) ? fs.readFileSync(file, "utf8") :
-    inherited ? undefined : revisionForConnection({ defaultProvider: provider, defaultModel: model }, connection).modelsJson;
+  const modelData = inherited ? readModels(inherited.rev.dir) :
+    connection ? independentModelData(connection, provider, model) : undefined;
   const id = createHash("sha256").update(JSON.stringify([connection, credential?.generation, provider, model, modelData])).digest("hex");
   return { connection, provider, model, modelData, id };
 }
@@ -82,10 +144,12 @@ export class ClerkRuntime {
       if (connection) (platform.createCredentialLink ?? fs.symlinkSync)(connectionAuthFile(connection), path.join(agentDir, "auth.json"));
       fs.writeFileSync(path.join(agentDir, "settings.json"), json({ defaultProvider: provider, defaultModel: model, defaultThinkingLevel: "off" }));
       const models = binding.modelData ? JSON.parse(binding.modelData) : {};
-      const definition = (models.providers ??= {})[provider] ??= {};
-      const override = (definition.modelOverrides ??= {})[model] ??= {};
+      const providers = (models.providers = Object.assign(Object.create(null), models.providers));
+      const definition = providers[provider] ??= {};
+      const overrides = (definition.modelOverrides = Object.assign(Object.create(null), definition.modelOverrides));
+      const override = overrides[model] ??= {};
       override.maxTokens = Math.min(maxTokens, override.maxTokens ?? Infinity);
-      for (const entry of definition.models ?? []) if (entry.id === model) entry.maxTokens = Math.min(maxTokens, entry.maxTokens ?? Infinity);
+      for (const entry of declaredModels(definition)) if (entry.id === model) entry.maxTokens = Math.min(maxTokens, entry.maxTokens ?? Infinity);
       fs.writeFileSync(path.join(agentDir, "models.json"), json(models));
       const args = [...piExec(), "--print", "--mode", "json", "--no-session", "--no-tools", "--no-approve", "--no-context-files",
         "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes", "--thinking", "off", "-e", HARNESS_EXTENSION,

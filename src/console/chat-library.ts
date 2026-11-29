@@ -361,8 +361,12 @@ export const CHAT_JS = String.raw`
   }
 
   function sizeDraft(input) {
-    input.style.height = "auto";
-    if (input.value && input.offsetHeight) input.style.height = Math.min(input.scrollHeight, 132) + "px";
+    const composer = input.parentElement;
+    composer.style.removeProperty("--composer-height");
+    if (input.value && input.offsetHeight) {
+      const height = Math.min(input.scrollHeight, 132, Math.floor(innerHeight * 0.23));
+      if (height > input.offsetHeight) composer.style.setProperty("--composer-height", height + "px");
+    }
   }
 
   // Both shells mount the same conversation, changing only the send operation and chrome.
