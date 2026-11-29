@@ -1,15 +1,12 @@
 <div align="center">
   <img src="assets/jaxon-logo.svg" width="80" height="80" alt="JaXon Agents Logo" />
   <h1>JaXon Agents</h1>
-  <p>
-    <strong>Your AI coding CLI as Master of a persistent multi-model team on shared boards—with no pre-drawn workflow graph (no DAG / no DSL).</strong><br/>
-    <sub><strong>让你的 AI 编码 CLI 坐镇主控（Master），统领常驻多模型小团队——拒绝预画死流程图（无 DAG / 无 DSL），看板留痕、现场研判。</strong></sub>
-  </p>
+  <h2>Your Persistent Multi-Model Coding Team</h2>
   <h3>
     🌐 <strong>English (Current)</strong> &nbsp;｜&nbsp; 👉 <a href="./README.zh-CN.md"><strong>点击切换至简体中文完整版 (<code>README.zh-CN.md</code>)</strong></a>
   </h3>
   <p>
-    🧭 <a href="#core-principles"><strong>Core Philosophy</strong></a> · 🎯 <a href="#three-scenarios"><strong>3 Scenarios</strong></a> · ⚡ <a href="#quick-start"><strong>Quick Start</strong></a> · 📦 <a href="./examples/"><strong>Examples</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
+    🧭 <a href="#core-principles"><strong>Core Philosophy</strong></a> · ⚡ <a href="#quick-start"><strong>Quick Start</strong></a> · 📦 <a href="#examples"><strong>Examples</strong></a> · 🤖 <a href="./README.agent.md"><strong>Manual for Master Agents (<code>README.agent.md</code>)</strong></a>
   </p>
 </div>
 
@@ -21,183 +18,140 @@
   <em><strong>角色协同示意动画</strong>：各角色通过共享看板交接，主控 CLI 按现场进展实时调度下一步。</em>
 </p>
 
-<div align="center">
-  <h3>🌐 下面进入英文正文 · 需要中文版？ 👉 <a href="./README.zh-CN.md"><strong>立即切换至简体中文完整文档 (<code>README.zh-CN.md</code>)</strong></a></h3>
-</div>
-
 ---
 
-<h2 id="core-principles">🧭 Core Design Philosophy: Why JaXon Rejects Static DAGs &amp; Workflow DSLs</h2>
+<h2 id="core-principles">🧭 Core Design Philosophy: Live Teamwork Without Static Workflows</h2>
 
-Single-agent sessions drown in context noise, while most multi-agent frameworks force you to pre-draw static DAGs or write workflow DSLs before reading a line of code—**JaXon Agents** skips pre-drawn flowcharts entirely, operating around three principles:
+**JaXon Agents** is a local background service that gives your coding CLI (**Claude Code**, **Codex**, or **OpenCode**, acting as **Master**) a persistent team of specialized AI roles coordinating on shared Markdown boards—without pre-drawn workflow graphs (DAGs) or workflow DSLs. It operates around three principles:
 
-### 1. Plans Never Survive First Contact with the Codebase — Why We Don't Pre-Draw Flowcharts
+### 1. Plans Never Survive First Contact with the Codebase — No Pre-Drawn Flowcharts
 
 ![Live Station activity graph in the Web Console showing member nodes shaded by activity, one-line session topics, and time-decaying dispatch, report, and peer reminder links](docs/assets/station-activity.png)
 
-<em><strong>Captured live from the real dogfooding Station building JaXon itself</strong>: the lines trace live Master dispatches, role reports, and peer reminders (<code>cue</code>).</em>
+<em><strong>Captured live from the real dogfooding Station building JaXon itself</strong> (role names shown are from this project's own team): the lines trace live Master dispatches, role reports, and direct peer reminders.</em>
 
 > **No plan survives first contact with the codebase**: doing the work uncovers new knowledge, and that new knowledge has every right to redraw the boundaries of the job. JaXon refuses predetermined pipeline topologies and hardwired arrows—skipping brittle SOPs to stay focused on understanding the goal, judging new developments, and adjusting course live.
 
-- **Dispatches State the Goal; Roles Decide the Approach**: The **Master** *(your coding CLI)* states the target goal and completion criteria, while step-by-step micromanagement is rejected at the gate so each role decides its own method.
-- **Shared Boards & Direct Peer Reminders (`cue`)**: Roles record conclusions on their **Shared Board** and send a **`cue`** *(peer reminder)* to wake a teammate for direct alignment without the Master copy-pasting in the middle.
-- **Live Course Correction**: Code slips go back to the coder, design flaws go back to the planner, and heavy parallel work brings in temporary helpers on the fly.
+- **Dispatches State the Goal; Roles Decide the Approach**: The **Master** *(your coding CLI)* states the target goal and completion criteria, passes any explicit human instructions verbatim, and leaves the concrete method to each role.
+- **Shared Boards & Direct Peer Reminders**: Every role maintains a **Shared Board** *(an auto-synced Markdown notepad for plans and conclusions)*, updates its board with its current approach before modifying files, and sends direct peer reminders to wake or guide a colleague without the Master copy-pasting in the middle.
+- **Live Course Correction**: Implementation bugs go back to the coder role, design flaws go back to the planner role, and heavy parallel work brings in extra role sessions or cloned role presets on the fly.
 
-### 2. The Boss Is the Boss; The Staff Are the Staff — Switch Your Master CLI Anytime While the Team Keeps Running
+### 2. The Boss Is the Boss; The Staff Are the Staff — Persistent Team, Any Master CLI
 
-> **The boss is the boss, and the staff are the staff**: the boss can change while the crew keeps moving steadily forward. Carrying clear responsibilities, unbroken history, and shared records earns each role its seat—JaXon's master-agnostic, always-on MCP architecture lets you switch coding clients anytime while sub-agent workspaces keep running.
+> **The boss is the boss, and the staff are the staff**: the boss can change while the crew keeps moving steadily forward. Carrying clear responsibilities, unbroken history, and shared records gives each role its place—JaXon's master-agnostic, always-on MCP architecture lets you switch coding clients anytime while sub-agent workspaces keep running.
 
-- **Switch Master Clients Anytime**: A local background **Daemon** *(resident background service)* hosts your team **Station** over **MCP**, so you can use **Claude Code**, **Codex**, or **OpenCode** as Master and switch clients mid-project.
-- **Persistent Sessions & Shared Boards**: Closing your terminal never wipes the team—idle member sessions and shared boards persist on disk, ready to resume or rotate to a fresh session whenever context gets crowded.
+- **Switch Master Clients Anytime**: A local background **Daemon** *(resident background service)* hosts your team **Station** *(a team workspace pairing plain-language team rules with a role roster)* over **MCP** *(Model Context Protocol, the standard protocol connecting AI coding CLIs to local tools)*. You can use **Claude Code**, **Codex**, or **OpenCode** as Master and switch clients mid-project.
+- **Persistent Sessions & Shared Boards**: Closing your terminal never wipes the team—idle role sessions hibernate on local disk with their full conversation history, ready to wake or rotate to a clean session with board handoff.
 
-### 3. Real Teamwork Takes Different Minds, Not Three Hats on One Brain — Freely Configure Each Role's Model, Prompt, Tools, Skills & Memory to Grow Freely
+### 3. Real Teamwork Takes Different Minds — Per-Role Models, Tools & Memory
 
-> **Real teamwork takes different minds, not three hats on the same brain**: collective intelligence never comes from pinning different job titles onto one identical setup, but from giving every role room to grow with different knowledge, fitting tools, and independent judgment. JaXon opens the full "Model — Prompt — Tools — Skills — Memory" chain for recursive self-improvement (RSI) on every sub-agent.
+> **Real teamwork takes different minds, not three hats on the same brain**: collective intelligence comes from giving every role room to grow with different knowledge, fitting tools, and independent judgment. JaXon opens the full "Model — Prompt — Tools — Skills — Memory" chain for recursive self-improvement (RSI) on every role.
 
-- **Heterogeneous Model Freedom**: Bind each role in the same Station to its best-fit model—freely mixing **subscription OAuth** *(Anthropic, OpenAI, Codex)*, **built-in APIs** *(Claude, GPT, Gemini, OpenRouter, DeepSeek, xAI, Groq, etc.)*, **compatible custom gateways**, and **zero-auth local `127.0.0.1` models** *(Ollama / vLLM)* with daemon-isolated credentials.
-- **Full-Stack Role Configuration & Free Growth (RSI)**: Freely configure each role's model, prompt instructions, tool boundaries (e.g., locking reviewers to read-only), external MCP servers, and skill packages; across iterations, each role grows freely by accumulating versioned instructions, skills, and long-lived board memory.
+- **What You Can Freely Configure**: Bind each role preset in the same Station to a fitting model—mixing **subscription OAuth** *(Anthropic, OpenAI, Codex)*, **built-in APIs** *(Claude, GPT, Gemini, OpenRouter, DeepSeek, xAI, Groq, etc.)*, **compatible custom gateways**, and **zero-auth local `127.0.0.1` models** *(Ollama / vLLM)*—and customize each role's instructions, tool permissions, external MCP services, and skills.
+- **How Roles Accumulate Experience Within Hard Boundaries**: You can switch an existing role session's model in place while keeping its history, and across iterations each role accumulates versioned configuration snapshots and shared board memory—while hard permission boundaries (such as locking a reviewer role to read-only tools) always remain enforced.
 
----
-
-<h2 id="three-scenarios">🎯 Three Core Scenarios (3 Sentences Each)</h2>
-
-### Scenario A: Adapt Boundaries Live Without Pre-Drawn Graphs
-1. When real work uncovers a missing interface or a new parallel task, no workflow graph needs rewiring. Members post findings on their shared board or send a peer reminder (`cue`) to align, while the Master *(your coding CLI)* routes back to planning or asks the built-in quartermaster to add or remove roles live.
-2. If the Master tries to micromanage how a member works (e.g., `"Rewrite Section 3 as ..., split into three paragraphs of two sentences each"`), the daemon intercepts the prescriptive dispatch and prompts it to state the goal, references, and completion criteria instead.
-3. **Try it yourself**: Ask your Master CLI to send a step-by-step micromanaging instruction to a Station member, watch the daemon intercept it, and see the member record its own approach on its board once resent as a goal.
-
-### Scenario B: Close the Terminal or Switch Coding CLIs Without Losing Your Team
-1. Dispatch your coding and review roles from Claude Code on Monday and close your laptop. Connect from Codex or OpenCode on Wednesday and keep directing the exact same team, boards, and progress in the background daemon.
-2. Idle member sessions automatically hibernate to local disk with their full conversation history, ready to wake right where they left off—or rotate cleanly to a fresh session with board handoff when multi-version history gets crowded.
-3. **Try it yourself**: Dispatch a task from Client A and exit the terminal, then open Client B to inspect the running team and continue directing the same roles.
-
-### Scenario C: Switch or Add Alongside Single-Session Sub-Agents
-1. **Switch**: When your daily work spans multiple days, client switches, or heterogeneous models that need persistent role boards and independent toolsets, run that team on a JaXon Station.
-2. **Add**: Keep lightweight in-session sub-agents for quick parallel subtasks inside a single terminal window, and put cross-session, cross-client persistent teams on JaXon—each handling its own layer cleanly.
+- **Switch *(when your work spans multiple days or coding clients)***: When you need a dynamic self-organizing team without static flowcharts—and want to switch coding clients or return days later to direct the exact same crew—put your team on JaXon, where roles, sessions, and boards stay resident in the background service.
+- **Add *(keep quick one-window tasks as is; put multi-role projects on JaXon)***: Keep using your coding client's built-in helper for quick parallel subtasks inside a single terminal window, and put cross-window, cross-client, multi-role projects on JaXon—each handling its own layer.
 
 ---
 
 <h2 id="quick-start">⚡ Quick Start</h2>
 
-> 💡 **Zero-Friction Setup: Let Your Coding Agent Install & Configure JaXon for You**
->
-> Since you already use **Claude Code**, **Codex**, or **OpenCode**, **you do not need to manually check dependencies, type build commands, or hand-edit JSON/TOML files below**—just hand this repository URL (or this README) to your coding Agent and say:
-> ```text
-> Follow the Quick Start in https://github.com/RickoNoNo3/jaxon-agents to check my environment, build and start the JaXon background daemon, and add it to your MCP configuration.
-> ```
-> The requirements and steps below are written so your coding Agent can execute them automatically (and so you can inspect what it does). Once connected and you bind your model credentials in the local Web Console, creating roles and assembling Stations is just as hands-free—tell your Master Agent what you want to build, and it will ask the built-in quartermaster **JaXon** to configure the entire crew for you!
+### 1. One Sentence to Let Your AI CLI Install & Connect JaXon
 
-> **Requirements**:
-> - **Core**: Linux, macOS (Apple Silicon `arm64` / Intel `x64`), or Windows `x64` (OS release from **2022 or later**) with **Node.js `>= 22.19.0`** (including `npm`).
-> - **macOS Add-on**: **Xcode Command Line Tools** (`xcode-select --install`).
-> - **Windows `x64` Add-on**: Runs directly in PowerShell without WSL; requires NTFS, .NET Framework 4, Git, built-in `tar.exe`, and Developer Mode (or file symbolic-link privilege) so sessions can share credentials.
-
-### 1. Build & Start the Background Daemon
-
-```bash
-git clone https://github.com/RickoNoNo3/jaxon-agents.git
-cd jaxon-agents
-./init.sh
-```
-
-`./init.sh` checks Node.js, installs dependencies, builds the project, starts the singleton background daemon, and **prints the local Web Console URL** to your terminal (starting from `http://127.0.0.1:7391` and choosing the first available loopback port; it prints the URL without auto-opening a browser).
-
-- **macOS**: Run `./init.sh` or `node scripts/init.mjs` to build and start the background daemon.
-- **Windows**: Run `node scripts/init.mjs` or `.\init.cmd` in PowerShell to build and start the background daemon.
-- **Open the Console**: Open the printed URL in your browser. *(On a remote Linux host, forward the printed port via `ssh -L 7391:127.0.0.1:7391 user@example-host`.)*
-
-### 2. Connect Your Coding CLI via MCP
-
-Point your MCP client at `node /path/to/jaxon-agents/dist/index.js` (full templates in [`examples/mcp-clients/`](./examples/mcp-clients/)):
-
-<details open>
-<summary><strong>Claude Code (<code>~/.claude.json</code> or <code>.mcp.json</code>)</strong></summary>
-
-```json
-{
-  "mcpServers": {
-    "jaxon-agents": {
-      "type": "stdio",
-      "command": "node",
-      "args": ["/path/to/jaxon-agents/dist/index.js"]
-    }
-  }
-}
-```
-</details>
-
-<details>
-<summary><strong>Codex (<code>~/.codex/config.toml</code>)</strong></summary>
-
-```toml
-[mcp_servers.jaxon-agents]
-command = "node"
-args = ["/path/to/jaxon-agents/dist/index.js"]
-tool_timeout_sec = 1800
-```
-</details>
-
-<details>
-<summary><strong>OpenCode V2 (<code>~/.config/opencode/opencode.json</code>)</strong></summary>
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "servers": {
-      "jaxon-agents": {
-        "type": "local",
-        "command": ["node", "/path/to/jaxon-agents/dist/index.js"],
-        "enabled": true,
-        "timeout": {
-          "execution": 1800000
-        }
-      }
-    }
-  }
-}
-```
-</details>
-
-### 3. Bind a Model in the Console & Prompt Your CLI in Plain Language
-
-You do not need to manually pre-build roles or stations before starting work:
-
-1. Open the local Web Console → **Connections** and add your model connection(s)—**OAuth**, **API**, any OpenAI-, Anthropic-, or Google-compatible **Custom** endpoint, or a zero-auth local `127.0.0.1` Ollama / vLLM endpoint ([`examples/agents/local-qwen/`](./examples/agents/local-qwen/)).
-2. In **Agents**, bind a model to the built-in **`JaXon`** quartermaster (saving runs an automatic readiness check).
-   > 💡 **Author's Personal Model Note**: From my own hands-on testing, **GPT-6 and newer models** shine when assigned to **code implementation and mathematical analysis** roles—exercise caution before using them for other roles (and especially avoid making them the Master agent), where they tend to leave the workspace tangled.
-3. In your MCP-connected coding CLI, simply describe your goal in plain language (your CLI automatically discovers and calls JaXon's tools):
+You already use **Claude Code**, **Codex**, or **OpenCode**—do not waste time hand-editing JSON/TOML config files. Send this one sentence to your coding CLI and let it install, start, and wire up JaXon for you:
 
 ```text
-Connect to JaXon, ask the built-in quartermaster to assemble a Station with planning, coding, and independent review roles for /path/to/your-project, and coordinate the team as Master to complete: <Your requirement>
+Clone https://github.com/RickoNoNo3/jaxon-agents, run ./init.sh (or node scripts/init.mjs on Windows) to start the background daemon, add dist/index.js to your MCP configuration (see examples/mcp-clients/), and print the local Web Console URL.
 ```
 
----
-
-### Key Concepts in 30 Seconds
-
 <details>
-<summary><strong>📖 Expand Key Concepts (how the pieces fit together in 30 seconds)</strong></summary>
+<summary><strong>🔧 Manual Commands, OS Requirements &amp; MCP Config Snippets (for AI execution / manual inspection)</strong></summary>
 
-| Concept | One-Sentence Explanation |
-|---|---|
-| **Master Agent *(Your Coding CLI)*** | The coding CLI you already use (**Claude Code**, **Codex**, or **OpenCode**), which sets the goal, delegates work, and decides each next step from board updates. |
-| **Background Daemon** | The local resident service (serving the `127.0.0.1` Web Console) that keeps member sessions and workspaces alive even when your CLI terminal closes. |
-| **Collaboration Station** | A team workspace pairing plain-language collaboration rules with a role roster—with no pre-drawn workflow graph (no DAG / no DSL). |
-| **Shared Board & Peer Reminder (`cue`)** | Each role maintains an auto-synced Markdown Board for plans and conclusions (writing to a board never auto-triggers steps), and sends peer reminders (`cue`) to wake colleagues when board alignment is needed. |
-| **Built-in Quartermaster (`JaXon`)** | The built-in team builder that scaffolds and updates role presets and Stations from plain-language requests. |
+- **Requirements**: Linux, macOS (`arm64` / `x64`, with Xcode Command Line Tools `xcode-select --install`), or Windows `x64` (2022+ release, PowerShell without WSL, NTFS, .NET Framework 4, Git, built-in `tar.exe`, and Developer Mode / symlink privilege) with **Node.js `>= 22.19.0`** (`npm` included).
+- **Build & Start Daemon**:
+  ```bash
+  git clone https://github.com/RickoNoNo3/jaxon-agents.git
+  cd jaxon-agents
+  ./init.sh   # Windows PowerShell: node scripts/init.mjs or .\init.cmd
+  ```
+  Prints the local Web Console URL (default `http://127.0.0.1:7391`; on a remote Linux host, forward via `ssh -L 7391:127.0.0.1:7391 user@example-host`).
+- **MCP Client Config Templates ([`examples/mcp-clients/`](./examples/mcp-clients/))**:
+  - **Claude Code (`~/.claude.json` or `.mcp.json`)**: [`examples/mcp-clients/claude-code.json`](./examples/mcp-clients/claude-code.json)
+  - **Codex (`~/.codex/config.toml`)**: [`examples/mcp-clients/codex.toml`](./examples/mcp-clients/codex.toml)
+  - **OpenCode V2 (`~/.config/opencode/opencode.json`)**: [`examples/mcp-clients/opencode.json`](./examples/mcp-clients/opencode.json)
 
 </details>
 
+### 2. What Actually Needs You: Ask Master, or Ask JaXon
+
+Open the local Web Console (`http://127.0.0.1:7391`) for a one-time credential setup: add your model provider credentials in **Connections** *(OAuth, API Key, Custom endpoint, or a zero-auth local `127.0.0.1` Ollama/vLLM model)*, and in **Agents** bind a model to **`JaXon`** *(the built-in team-builder assistant named after the project, which creates and updates roles and Stations for you)*. After that, **everything in daily use is just plain-language chat**:
+
+- **🗣️ Ask Master *(in your coding CLI)***: Tell your coding CLI what you want to build. Your Master CLI automatically asks the built-in **`JaXon`** assistant to scaffold roles and Stations, dispatches goals to the team, and coordinates handoffs on shared boards. Whenever you state explicit instructions on wording, file paths, or commands in chat, Master forwards your exact requirements directly to the team roles.
+- **🎩 Ask JaXon *(in the Web Console)***: Click **Ask JaXon** in the bottom-right corner of the Web Console anytime to create or clone role presets, switch a role's model connection, or adjust Station rules in plain language. *(You can also type directly into any active role session's console chat box to guide it live.)*
+
+> 💡 **Author's Model Note**: From hands-on testing, **GPT-6 and newer models** excel when assigned to **code implementation and mathematical analysis** roles—use caution before assigning them to other roles (and avoid making them the Master agent).
+
 ---
 
-## Examples, Manual for Master Agents & Daily CLI
+<h2 id="examples">📦 Examples</h2>
 
-- **Runnable Examples ([`examples/`](./examples/))** *(each example breaks down why the task maps to its team structure, why JaXon fits it, why each member is configured as it is, and what to watch for in practice)*:
-  - **Stations ([`examples/stations/`](./examples/stations/))**: [`dev-loop`](./examples/stations/dev-loop/) (Plan ⇄ Code ⇄ Review), [`parallel-coders`](./examples/stations/parallel-coders/) (parallel coding + review), [`research-writer`](./examples/stations/research-writer/) (research → writing → fact check).
-  - **Agent Presets ([`examples/agents/`](./examples/agents/))**: [`planner`](./examples/agents/planner/), [`coder`](./examples/agents/coder/), [`reviewer`](./examples/agents/reviewer/), [`local-qwen`](./examples/agents/local-qwen/) (zero-auth local Ollama/vLLM), [`custom-gateway`](./examples/agents/custom-gateway/) (enterprise custom gateway).
-  - **End-to-End Traces ([`examples/workflows/`](./examples/workflows/))**: [`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md) (board handoffs & review bounce-back) and [`02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md) (credential recovery & live roster cutover).
-- **[Manual for Master Agents](./README.agent.md) (`README.agent.md`)**: Complete MCP tool contracts, state machines, and protocol specification for master agents and engineering implementers.
+### Typical Example: Plan ⇄ Code ⇄ Independent Review (`dev-loop`)
+
+> Full example directory: [`examples/stations/dev-loop/`](./examples/stations/dev-loop/) · Role presets: [`planner`](./examples/agents/planner/) · [`coder`](./examples/agents/coder/) · [`reviewer`](./examples/agents/reviewer/) · End-to-end trace: [`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md)
+
+#### Motivation: Splitting Planning, Coding & Read-Only Review Prevents Self-Review Blind Spots
+
+Suppose you are adding a sliding-window rate limiter to an existing service while keeping backward compatibility:
+
+1. **Prevent silent design compromises during coding**: When one single session both writes the plan and implements the code, hitting an unexpected interface gap mid-file tempts it to quietly water down the design just to finish. In `dev-loop`, **`planner`** owns the design document while **`coder`** must treat it as read-only—if the design conflicts with the codebase, `coder` records the blocker on its board and stops so Master can route the design change back to `planner`.
+2. **Eliminate self-review blind spots and stray workspace edits**: A session that just wrote 300 lines of code rarely catches its own edge-case bugs, and a reviewer with write access tends to edit files directly without running the coder's typecheck loop. In `dev-loop`, **`reviewer`** uses a different model family and is **locked to read-only file inspection tools**, posting `Agree / Disagree` with exact `file:line` references on its board and classifying each issue as a **design flaw** (back to `planner`) or **implementation bug** (back to `coder`).
+
+| Role in `dev-loop` | Preset & Tool Access | Role Boundary & Collaboration Flow |
+|---|---|---|
+| **`planner`** | [`examples/agents/planner/`](./examples/agents/planner/)<br>Codebase read/write + external docs lookup | Surveys the codebase, writes and updates the architecture plan with module boundaries and testable criteria, and summarizes key decisions on the `planner` board. |
+| **`coder`** *(+ optional `coder-alt`)* | [`examples/agents/coder/`](./examples/agents/coder/)<br>Full workspace read/write + shell verification | Updates its board with its approach first, implements production code while keeping the design document strictly read-only, runs typechecks, and sends a peer reminder to `reviewer` (or reports blockers on its board). |
+| **`reviewer`** | [`examples/agents/reviewer/`](./examples/agents/reviewer/)<br>**Read-only file inspection** | Audits code against the design plan and `coder`'s board with zero file modifications; reports `Agree / Disagree` + `file:line` + `design vs. implementation` on the `reviewer` board. |
+
+#### How to Run It: Just Tell Your Master CLI
+
+Open your MCP-connected coding CLI (**Claude Code**, **Codex**, or **OpenCode**) and say:
+
+```text
+Ask JaXon to create the planner, coder, and reviewer presets and the dev-loop Station from /path/to/jaxon-agents/examples, then coordinate dev-loop on /path/to/your-project to design, implement, and review: <your feature requirement>
+```
+
+What happens next automatically:
+1. **Master** writes the project goal and boundaries to the shared Master board (automatically visible to every member each turn) and dispatches `planner`.
+2. **`planner`** updates its board, drafts the design plan, and hands off; Master locks the approved plan path on the Master board and dispatches `coder`.
+3. **`coder`** records its approach on the `coder` board before touching code, implements the feature (or stops on a design blocker for `planner` to revise), verifies with `tsc --noEmit`, and sends a direct peer reminder to wake `reviewer`.
+4. **`reviewer`** inspects the changes read-only and posts `file:line` findings on the `reviewer` board; Master routes any implementation fixes back to `coder` (reusing the same persistent session and prompt cache) until `reviewer` signs off.
+
+---
+
+### More Runnable Examples in [`examples/`](./examples/)
+
+Every example in [`examples/`](./examples/) is sanitized, ready to import via **Ask JaXon** or **Ask Master**, and breaks down **task motivation → JaXon runtime mechanisms → role configuration details**:
+
+- **Collaboration Stations ([`examples/stations/`](./examples/stations/))**:
+  - [`examples/stations/dev-loop/`](./examples/stations/dev-loop/) — **Plan ⇄ Code ⇄ Independent Review loop**: Dynamic multi-directional bounce-back between planning, coding, and read-only review.
+  - [`examples/stations/parallel-coders/`](./examples/stations/parallel-coders/) — **Contract-first dual-track parallel coding + merged review**: `planner` freezes shared types and disjoint file sets first, two coders run concurrently without file collisions, and `reviewer` verifies cross-module integration.
+  - [`examples/stations/research-writer/`](./examples/stations/research-writer/) — **Codebase contract research → technical writing → fact & sanitization check**: Eliminates parameter hallucinations, schema drift, and leaked local paths in technical documentation.
+- **Role & Endpoint Presets ([`examples/agents/`](./examples/agents/))**:
+  - [`examples/agents/planner/`](./examples/agents/planner/) · [`examples/agents/coder/`](./examples/agents/coder/) · [`examples/agents/reviewer/`](./examples/agents/reviewer/) — Core engineering presets with role-specific prompts, tool boundaries, and external documentation lookup.
+  - [`examples/agents/local-qwen/`](./examples/agents/local-qwen/) — **Zero-auth local `127.0.0.1` Ollama / vLLM preset**: Connects directly to loopback inference endpoints (`http://127.0.0.1:11434/v1`) without requiring a Connection or API key.
+  - [`examples/agents/custom-gateway/`](./examples/agents/custom-gateway/) — **Enterprise / third-party custom gateway preset**: Demonstrates OpenAI-, Anthropic-, or Google-compatible custom endpoints with isolated credentials.
+- **End-to-End Dispatch Traces ([`examples/workflows/`](./examples/workflows/))**:
+  - [`examples/workflows/01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md) — Full request/response walkthrough of `dev-loop`, including cold-start context delivery, coding blocker bounce-back to `planner`, progressive checkpoint waits, and review rework.
+  - [`examples/workflows/02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md) — Credential prompt recovery, cloning role variants, and live roster cutover without interrupting active turns.
+- **MCP Client Configs ([`examples/mcp-clients/`](./examples/mcp-clients/))**:
+  - [`claude-code.json`](./examples/mcp-clients/claude-code.json) · [`codex.toml`](./examples/mcp-clients/codex.toml) · [`opencode.json`](./examples/mcp-clients/opencode.json)
+
+---
+
+## Manual for Master Agents & Daily CLI
+
+- **[Manual for Master Agents (`README.agent.md`)](./README.agent.md)**: Complete MCP tool contracts, state machines, event-driven waiting policy, two-tier dispatch gate, and session switching rules for master agents and engineering implementers.
 
 ```bash
 node dist/index.js --help          # List available commands
@@ -207,5 +161,3 @@ node dist/index.js status          # Print daemon health, build fingerprint, and
 npm run typecheck                  # Typecheck src/ without touching dist/ or restarting the daemon
 npm run build                      # Atomically build src/ -> dist/ (daemon hot-upgrades when quiet)
 ```
-
-Not sure what to run next? Start with `node dist/index.js --help` (or `jaxon-agents --help` for a global npm installation).

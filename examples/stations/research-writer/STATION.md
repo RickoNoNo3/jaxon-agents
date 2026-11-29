@@ -1,17 +1,17 @@
 ## 角色编制与职责边界
 
-- **master（主控）**：定义文档受众、核心交付物清单与脱敏红线，写入 `master` 看板。在调研、撰写与审校之间传递看板引用，负责最终脱敏扫描与放行。
+- **master（主控）**：定义文档受众、核心交付物清单与脱敏红线，写入 `master` 看板。派单只传目标（`prompt`）、引用（`refs`）与可观察验收条件（`done_when`），将人类用户亲口指定的字句、标题或结构原样放入 `user_mandates`；通过 `session_read(after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`）首探并在长文撰写期间按阶段拉长 `wait_ms`（`60000 → 120000 → 240000` ms），负责最终脱敏扫描与放行。
 - **planner（源码调研与契约提炼）**：阅读架构计划并梳理对外契约、工具签名、状态机与边界条件，在大纲文档或看板中固定事实基准，不改业务源码。
-- **writer（技术文档与示例主笔）**：负责撰写和修订面向人类的 `README.md`、Manual for Master Agents（`README.agent.md`）及 `examples/` 实战示例。人类文档追求结构利落、痛点与爽点一针见血；Manual for Master Agents 追求高密度、零歧义、契约完整；严格对齐仓库真实实现与脱敏规范，不改 `src/` 业务代码。
+- **writer（技术文档与示例主笔）**：负责撰写和修订面向人类的 `README.md` / `README.zh-CN.md`、主控技术手册（`README.agent.md`）及 `examples/` 实战示例。人类文档追求结构利落、痛点与上手路径一针见血；主控技术手册追求高密度、零歧义、契约完整；严格对齐仓库真实实现与脱敏规范，不改 `src/` 业务代码。
 - **reviewer（事实与契约审校）**：只读核对全部文档、示例配置与真实源码（`src/ops/catalog.ts`、`src/stations/` 等）及脱敏规则。只抓工具名/参数不符、Schema 违规、路径错误或脱敏遗漏，逐项给出「同意 / 不同意」与具体行号。
 
 ## 预期正向流转
 
-`master` 在 `master` 看板写明文档目标与脱敏红线 →（按需）`planner` 提炼契约大纲 → `writer` 撰写文档与 `examples/` 并更新看板 → `reviewer` 对照源码与 Schema 逐项审校 → `master` 验收交付。
+`master` 在 `master` 看板写明文档目标与脱敏红线 →（按需）`planner` 提炼契约大纲 → `writer` 撰写文档与 `examples/`、更新看板并 `cue` `reviewer`（对外人类文档同时按需向 `layman` 取样） → `reviewer` 对照源码与 Schema 逐项审校 → `master` 验收交付。
 
 ## 异常处理与回环准则
 
-- **契约偏差或 Schema 不合法**：`reviewer` 在看板列出不符的文件路径、行号与源码依据，`master` 通过 `session_send` 派回 `writer` 修正。
+- **契约偏差或 Schema 不合法**：`reviewer` 在看板列出不符的文件路径、行号与源码依据，通过 `cue` 或由 `master` 通过 `session_send` 派回 `writer` 修正。
 - **脱敏命中**：发现任何个人绝对路径、私有连接 ID 或密钥前缀时，必须立即退回 `writer` 清理，零容忍。
 - **回环上限**：同一审校问题最多回环两轮。
 
@@ -20,10 +20,10 @@
 - **放行**：全部交付文档与示例文件就位、与真实源码工具清单及 Schema 完全一致、脱敏检索零命中、`reviewer` 审校通过。
 - **停手交人类**：存在未决的产品设计歧义、遇到 `NEEDS_HUMAN_AUTH` 或超过回环上限。
 
-## 看板约定
+## 看板与内置横向协同约定
 
-`master` 看板与成员自己的看板已每轮自动注入 `system`。`writer` 在阶段推进与收尾时通过 `board_write` 更新产出文件清单与核心设计说明；`reviewer` 开工前用 `board_read(owner="writer")` 获取产出列表，并在自己看板给出逐项核对结论。
+`master` 看板、成员自己的看板与三项不可变协作本能已每轮自动注入 `system`。`writer` 开工首步先调用 `board_write` 更新目标与撰写方案，收尾时更新产出文件清单（含 SHA-256）并发 `cue` 提醒 `reviewer`；`reviewer` 用 `board_read(owner="writer")` 获取产出列表，并在自己看板给出逐项核对结论。
 
 ## 读者取样
 
-需要读者取样（文档、页面、错误信息）时，主控按手册第 9 节向 layman 取样：扫读、一次一个干净会话、结论逐条记录采纳与否。layman 的反馈是输入，改不改由主控决定并写明理由。
+需要读者取样（对外人类文档、页面、错误信息）时，按手册第 9 节向 layman 取样：扫读、一次一个干净会话、结论逐条记录采纳与否。layman 的反馈是输入，改不改由主控结合事实裁决并写明理由。

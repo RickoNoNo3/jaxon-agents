@@ -6,25 +6,25 @@
 
 ---
 
-## 设计解析：从需求到轨迹的三级逻辑
+## 设计解析：从需求到轨迹的四层逻辑
 
-### ① 为什么真实任务演进需要这套团队与弹性变阵结构？
-在真实工程推进中，团队配置从来不是一成不变的伊甸园：
-1. **多模型混编时的凭据按需就位**：当团队为第二编码席位 `coder-alt` 分配了新的提供商（如 `openrouter`），首次派单时可能发现本机尚未录入该提供商凭据或 OAuth 令牌已过期；此时团队不能崩溃丢失现场，也不能诱导人类在聊天窗口明文粘贴密钥。
-2. **任务阶段演进催生新席位与旧席位退场**：当核心代码实现与 `reviewer` 审查接近尾声、临时需要补齐模块文档时，最合理的做法是**动态引入一名专职文档成员（`docs-specialist`），并在 `reviewer` 完成使命后将其移出编制**，而不是让编码员分心写长篇文档。
+### ① 真实任务演进需要弹性凭据就位与动态变阵
+在真实工程推进中，团队配置会随项目进展动态演进：
+1. **多模型混编时的凭据按需就位**：当团队为第二编码角色 `coder-alt` 分配了新的提供商（如 `openrouter`），首次派单时可能发现本机尚未录入该提供商凭据或 OAuth 令牌已过期；此时团队不能崩溃丢失现场，也不能诱导人类在聊天窗口明文粘贴密钥。
+2. **任务阶段演进催生新角色与旧角色退场**：当核心代码实现与 `reviewer` 审查接近尾声、临时需要补齐模块文档时，最合理的做法是**动态克隆引入一名专职文档成员（`docs-specialist`），并在 `reviewer` 完成使命后将其移出编制**，而不是让编码员分心写长篇文档。
 
-### ② 为什么用 JaXon 能良好实现？
+### ② JaXon 核心机制支撑原参无损续做与原子换阵
 1. **显式凭据门禁（`NEEDS_HUMAN_AUTH`）+ 原参无损续做（`resume`）**：当预设缺少有效连接时，守护进程在入口门禁直接拦截并返回结构化的 `NEEDS_HUMAN_AUTH`，内含本地控制台地址 `console_url`、人类操作指引 `user_action` 以及完整的 `resume` 调用载荷。人类在浏览器配好凭据后，主控无需重新拼装上下文，直接用 `resume` 原参即可一键续做。
 2. **激活期排队切换（`station_pending`）+ 原子“一波切入”（`revised`）**：当 Station 正有成员处于 `running` 状态时，直接修改名单若立即生效会导致上下文撕裂。JaXon 的 `station_update` 会将新版本放入排队区（`takes_effect: "queued"`），并在后续响应中持续附带 `station_pending` 清晰列出 `blocked_by` 卡点（如正在运行的 `busy_turn` 和待离职未关闭的 `must_close_to_leave`）。一旦在途轮次收尾且离职者会话关闭，守护进程当场原子切换快照并送达 `station_context(reason="revised")`。
 
-### ③ 为什么涉及的成员是这样设计的身份与配置？
-- **`coder-alt`（触发凭据门禁的编码席位）**：预设本身只声明模型与提供商需求，不包含任何密钥；人类在 Web 控制台完成连接绑定后自动通过真实 `Pi` 探针转为 `ready`。
-- **`docs-specialist`（中途克隆入阵的专职席位）**：主控无需从头手写全套配置文件，只需调用 `agent_duplicate(source="coder-alt", name="docs-specialist", instructions="...")` 覆盖系统指令。由于复用了 `coder-alt` 已就绪的 `openrouter` 连接且未改模型，**新预设直接继承 `readiness: "ready"`**，切入名单后立即可用。
+### ③ 角色预设与克隆继承配置细节
+- **`coder-alt`（触发凭据门禁的编码角色）**：预设本身只声明模型与提供商需求，不包含任何密钥；人类在 Web 控制台完成连接绑定后自动通过真实 `Pi` 探针转为 `ready`（若需将已有运行中会话原地切换到新连接，也可调用 `agent_update(apply_to_sessions="all")`）。
+- **`docs-specialist`（中途克隆入阵的专职角色）**：主控无需从头手写全套配置文件，只需调用 `agent_duplicate(source="coder-alt", name="docs-specialist", instructions="...")` 覆盖系统指令。由于复用了 `coder-alt` 已就绪的 `openrouter` 连接且未改模型，**新预设自动继承 `session_switch` 与 `readiness: "ready"`**，切入名单后立即可用。
 
-### ④ 具体怎么设计编排、有什么值得注意？
+### ④ 编排与实战注意事项
 - **严禁向人类索要明文 API Key**：遇到 `NEEDS_HUMAN_AUTH` 时，主控只需把 `console_url` 和 `user_action` 转告人类，待人类确认后再用 `error.resume` 重试。
 - **看到 `station_pending` 后立即停派新活**：收到 `station_pending` 意味着协作站正在等待安全切换窗口——主控应先等待 `busy_turn` 的在途会话自然收尾，再调用 `session_close` 关闭 `must_close_to_leave` 的待离职会话，切勿在切换前继续派发新轮次。
-- **离职成员的看板记录不会丢失**：成员移出名单且关闭会话后，其此前写下的非空看板依然保留在协作站中（`in_roster: false`），后续新成员仍可通过 `board_read` 查阅历史交接结论。
+- **离职成员的看板记录完整保留**：成员移出名单且关闭会话后，其此前写下的非空看板依然保留在协作站中（`in_roster: false`），后续新成员仍可通过 `board_read` 查阅历史交接结论。
 
 ---
 
@@ -40,7 +40,13 @@
   "station": "dev-loop",
   "workspace": "/path/to/app",
   "task_id": "task_202",
-  "prompt": "按 master 看板实现导出模块"
+  "prompt": "按 master 看板锁定的导出契约完成导出子模块实现。",
+  "refs": [
+    { "file": "PLAN.md" }
+  ],
+  "done_when": [
+    "导出子模块通过 tsc --noEmit 且看板已记录改动文件清单"
+  ]
 }
 
 // Response (isError: true, structuredContent)
@@ -60,7 +66,13 @@
         "station": "dev-loop",
         "workspace": "/path/to/app",
         "task_id": "task_202",
-        "prompt": "按 master 看板实现导出模块"
+        "prompt": "按 master 看板锁定的导出契约完成导出子模块实现。",
+        "refs": [
+          { "file": "PLAN.md" }
+        ],
+        "done_when": [
+          "导出子模块通过 tsc --noEmit 且看板已记录改动文件清单"
+        ]
       }
     }
   }
@@ -80,7 +92,13 @@
   "station": "dev-loop",
   "workspace": "/path/to/app",
   "task_id": "task_202",
-  "prompt": "按 master 看板实现导出模块"
+  "prompt": "按 master 看板锁定的导出契约完成导出子模块实现。",
+  "refs": [
+    { "file": "PLAN.md" }
+  ],
+  "done_when": [
+    "导出子模块通过 tsc --noEmit 且看板已记录改动文件清单"
+  ]
 }
 // -> 门禁通过，返回 { "session_id": "ses_example_coder_alt", "status": "running", ... }
 ```
@@ -106,7 +124,7 @@
   "description": "技术文档专员",
   "instructions": "负责根据定稿与代码编写模块文档，完成后更新看板。"
 }
-// -> 共享 openrouter 连接且模型未变，直接继承 readiness: "ready"
+// -> 共享 openrouter 连接且模型未变，直接继承 readiness: "ready" 与 session_switch: "eager"
 
 // Request: station_update
 {
@@ -167,7 +185,7 @@
   "client_request_id": "req_close_rev_01"
 }
 
-// Response (structuredContent) — 排队区清空，不再有 station_pending，且当场附带切换后的完整描述！
+// Response (structuredContent) — 排队区清空，不再有 station_pending，且当场附带切换后的完整描述
 {
   "status": "closed",
   "leaf_id": "leaf_rev_05",
