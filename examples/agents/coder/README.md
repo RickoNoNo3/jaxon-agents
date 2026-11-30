@@ -23,7 +23,7 @@
 - **系统提示（[`APPEND_SYSTEM.md`](./APPEND_SYSTEM.md)）的三条硬约束**：
   1. **首步写看板且 `PLAN.md` 严格只读**：每轮开工先用 `board_write` 写明做法，严格按照 `<master_board>` 指定的定稿 `PLAN.md`（及 `User mandates`）实现生产代码，绝不擅自修改计划文档；
   2. **遇设计硬阻塞立即写看板停手**：当发现 `PLAN.md` 缺失关键接口契约或与现有代码存在矛盾时，不硬猜、不私改公共契约，而是在自己看板（`board_write`）写清卡点、涉及文件与可选方案（可 `cue` `planner`），并立即结束本轮交回主控裁决；
-  3. **收尾必附自检结论并 `cue` 评审**：收尾时在看板附上改动文件清单与类型检查（如 `tsc --noEmit`）结果，并调用 `cue` 唤醒 `reviewer`。
+  3. **收尾必附自检结论并 `cue` 下游**：收尾时在看板附上改动文件清单与类型检查（如 `tsc --noEmit`）结果，并调用 `cue` 唤醒下游测试（如 `tester`）或 `reviewer`。
 - **工具与推理配置（[`settings.json`](./settings.json) + [`mcp.json`](./mcp.json)）**：
   - `defaultThinkingLevel: "high"`：保障复杂算法与边界逻辑实现的严密性；
   - `defaultTools: ["read", "write", "edit", "bash", "grep", "find", "ls"]`：开放全套文件读写与终端命令执行能力；

@@ -8,21 +8,22 @@
 
 ## 设计解析：从需求到轨迹的四层逻辑
 
-### ① 任务需求决定团队拓扑：规划、编码与只读审查职责分离
+### ① 任务需求决定团队拓扑：规划、编码、隔离测试与只读审查职责分离
 本任务要求在既有 `src/ratelimit/` 模块中新增滑动窗口限流器并保持向后兼容。这类需求在接触真实代码时极易暴露出**预先未知的接口约束**（如本例中现有 `LimiterStore.increment()` 接口缺少上一窗口计数支持），在实现代码里也容易出现**数值边界疏漏**（如 `windowMs <= 0` 除零）。
-- 若由单智能体包揽，模型遇到接口不足时常会擅自破坏向后兼容或降低验收标准；
-- 拆分为 **`master`（主控裁决）+ `planner`（定接口与改方案）+ `coder`（按定稿写代码）+ `reviewer`（只读审边界）** 后，方案变更归 `planner`、代码落地归 `coder`、独立挑刺归 `reviewer`，职责清晰且形成闭环制约。
+- 若由单智能体包揽，模型遇到接口不足时常会擅自破坏向后兼容或降低验收标准，且编码兼任测试易在局部断言中自锁；
+- 拆分为 **`master`（主控裁决）+ `planner`（定接口与改方案）+ `coder`（按定稿写代码）+ `tester`（隔离环境跑验收）+ `reviewer`（只读审边界）** 后，方案变更归 `planner`、代码落地归 `coder`、隔离验证归 `tester`、独立挑刺归 `reviewer`，职责清晰且形成闭环制约。
 
 ### ② JaXon 核心机制支撑零上下文搬运与事件级等待
 1. **结构化目标派单（`prompt / refs / done_when / user_mandates`）+ 自动看板注入**：主控在整个轨迹中从不在 `prompt` 里粘贴 `PLAN.md` 全文或评审意见，而是通过 `refs` 指向看板或文件、通过 `done_when` 声明可观察验收条件，并将人类用户亲口指定的约束原样放入 `user_mandates`。
-2. **成员内置三项协作本能（首步 `board_write` + 同级 `cue` 直连）**：每个成员收到任务后第一步先调用 `board_write` 更新当前目标与做法（确保 `JaXon's clerk` 生成活动图 `topic` 时读到最新看板）；`coder` 完工后直接调用 `cue(to=["reviewer"])` 唤醒评审，无需主控居中传话。
+2. **成员内置三项协作本能（首步 `board_write` + 同级 `cue` 直连）**：每个成员收到任务后第一步先调用 `board_write` 更新当前目标与做法（确保 `JaXon's clerk` 生成活动图 `topic` 时读到最新看板）；`coder` 完工后直接调用 `cue(to=["tester"])` 唤醒测试，`tester` 跑完隔离测试后 `cue(to=["reviewer"])` 唤醒评审，无需主控居中传话。
 3. **事件级 `checkpoint` 检查点等待与按阶段拉长（首探 `20–30s` 如 `25s` → `60s → 120s → 240s`）**：`session_read` 默认 `wait_until="checkpoint"`（单次上限 `MAX_WAIT_MS = 240000` ms），在成员写看板、发 `cue`、首次写文件、每 3 步工具、报错偏航或同站异动时 `< 1 s` 即时提前返回，并附带监控区间活动摘要 `activity_summary`；长思考或长编码期间，流式输出与 `thinking` 流式增量实时刷新 `turn_progress.last_output_age_ms`，主控确认方向后按阶段拉长 `wait_ms`。
 4. **持久会话复用与 `thinking` 默认剥离**：回环时通过 `session_send` 直接复用原有的 `ses_01plan` 和 `ses_example_coder` 会话（命中热缓存）；`session_read` 默认剔除庞大的 `thinking` 正文（计入 `thinking_omitted`），保护主控上下文。
 
 ### ③ 角色身份与权限边界在轨迹中的体现
 - **`planner`（`ses_01plan`，`session_switch: "balanced"`）**：首轮调研代码并写出 `PLAN.md`；在 Step 3 回环中读取 `coder` 看板的阻塞报告，精准修订 `PLAN.md` 第 2.2 节。
-- **`coder`（`ses_example_coder`，`session_switch: "eager"`）**：系统提示严令**保持 `PLAN.md` 只读**。因此在 Step 3 发现 `LimiterStore` 接口不足时，它没有擅自篡改 `PLAN.md`，而是在看板写明卡点与两个可选方案并停手交由 `master` 裁决。
-- **`reviewer`（`ses_03rev`，`session_switch: "strictly_eager"`）**：仅配备 `["read", "grep", "find", "ls"]` 只读工具，无法修改代码；在 Step 4 中精准指出 `src/ratelimit/sliding-window.ts:42` 的除零漏洞，并明确标注为**「实现问题」**，使 `master` 直接将问题派回 `coder`。
+- **`coder`（`ses_example_coder`，`session_switch: "eager"`）**：系统提示严令**保持 `PLAN.md` 只读**且不兼任验收测试。因此在 Step 3 发现 `LimiterStore` 接口不足时，它没有擅自篡改 `PLAN.md`，而是在看板写明卡点与两个可选方案并停手交由 `master` 裁决。
+- **`tester`（`ses_04test`，`session_switch: "eager"`）**：对主仓库生产代码与 `PLAN.md` 保持只读，只在 `/tmp` 隔离工作目录运行功能与边界测试并写回实测结论。
+- **`reviewer`（`ses_03rev`，`session_switch: "strictly_eager"`）**：仅配备 `["read", "grep", "find", "ls"]` 只读工具，无法修改代码；在 Step 4 中结合 `coder` 与 `tester` 看板精准指出 `src/ratelimit/sliding-window.ts:42` 的除零漏洞，并明确标注为**「实现问题」**，使 `master` 直接将问题派回 `coder`。
 
 ### ④ 编排与实战注意事项
 - **定稿哈希锁定**：`master` 在 Step 2 定稿及 Step 3 修订定稿后，均在 `master` 看板与 `refs` 中锁定 `PLAN.md`，防止计划版本混淆。
@@ -46,8 +47,8 @@
     {
       "station_id": "stn_3c1d...",
       "name": "dev-loop",
-      "description": "规划 → 编码 → 交叉评审的有环研发流程",
-      "agents": ["planner", "coder", "coder-alt", "reviewer"],
+      "description": "规划 → 编码 → 测试 → 交叉评审的有环研发流程",
+      "agents": ["planner", "coder", "coder-alt", "reviewer", "tester"],
       "revision": "rev_0001",
       "active": false,
       "active_members": [],
@@ -67,14 +68,14 @@
 
 // Response (structuredContent) — 此时 dev-loop 未激活，标记为 cold，首次成功调用自动附带 station_context
 {
-  "cleared": ["master", "planner", "coder", "coder-alt", "reviewer"],
+  "cleared": ["master", "planner", "coder", "coder-alt", "reviewer", "tester"],
   "skipped": [],
   "station_context": {
     "station_id": "stn_3c1d...",
     "name": "dev-loop",
     "revision": "rev_0001",
     "reason": "cold_start",
-    "description": "<station id=\"stn_3c1d...\" name=\"dev-loop\" revision=\"rev_0001\">\n规划 → 编码 → 交叉评审的有环研发流程\n...(STATION.md 全文)...\n## Members\n- planner — 架构规划与定稿\n- coder — 生产代码实现\n- coder-alt — 第二路编码\n- reviewer — 独立交叉评审\n- master — 主控 Agent（看板 master 为公共任务说明区）\n## Boards\nRead boards with board_read. Members may update only their own boards with board_write.\nKeep conclusions and file references on boards, not transcripts or thinking. Boards never trigger actions.\n</station>"
+    "description": "<station id=\"stn_3c1d...\" name=\"dev-loop\" revision=\"rev_0001\">\n规划 → 编码 → 测试 → 交叉评审的有环研发流程\n...(STATION.md 全文)...\n## Members\n- planner — 架构规划与定稿\n- coder — 生产代码实现\n- coder-alt — 第二路编码\n- reviewer — 独立交叉评审\n- tester — 隔离测试执行与验收\n- master — 主控 Agent（看板 master 为公共任务说明区）\n## Boards\nRead boards with board_read. Members may update only their own boards with board_write.\nKeep conclusions and file references on boards, not transcripts or thinking. Boards never trigger actions.\n</station>"
   }
 }
 ```
@@ -84,7 +85,7 @@
 // Request: board_write
 {
   "station": "dev-loop",
-  "content": "# 任务：为速率限制器模块增加滑动窗口算法 (task_201)\n\n- **工作区**：`/path/to/app`\n- **目标**：在 `src/ratelimit/` 下设计并实现滑动窗口限流器，保持现有令牌桶接口向后兼容。\n- **验收条件**：\n  1. 产出定稿 `/path/to/app/PLAN.md`；\n  2. 完成 `src/ratelimit/sliding-window.ts` 并通过 `tsc --noEmit`；\n  3. 通过 `reviewer` 独立交叉评审。",
+  "content": "# 任务：为速率限制器模块增加滑动窗口算法 (task_201)\n\n- **工作区**：`/path/to/app`\n- **目标**：在 `src/ratelimit/` 下设计并实现滑动窗口限流器，保持现有令牌桶接口向后兼容。\n- **验收条件**：\n  1. 产出定稿 `/path/to/app/PLAN.md`；\n  2. 完成 `src/ratelimit/sliding-window.ts` 并通过 `tsc --noEmit`；\n  3. 通过 `tester` 在 `/tmp` 隔离台架的功能与回归测试；\n  4. 通过 `reviewer` 独立交叉评审。",
   "expected_version": 0,
   "client_request_id": "req_master_v1"
 }
@@ -254,19 +255,19 @@
 }
 ```
 
-待 `planner` 修订完成，主控在 `master` 看板更新新定稿 `sha256`，同时先行启动 `reviewer` 会话就位，并通过 `session_send` 唤醒原编码会话 `ses_example_coder` 继续实现：
+待 `planner` 修订完成，主控在 `master` 看板更新新定稿 `sha256`，同时先行启动 `tester`（`ses_04test`）与 `reviewer`（`ses_03rev`）会话就位，并通过 `session_send` 唤醒原编码会话 `ses_example_coder` 继续实现：
 ```json
 // Request: session_send (复用 ses_example_coder)
 {
   "session_id": "ses_example_coder",
-  "prompt": "PLAN.md 已补齐存储接口契约，请继续完成实现与类型检查，完成后在看板记录结论并 cue reviewer。",
+  "prompt": "PLAN.md 已补齐存储接口契约，请继续完成实现与类型检查，完成后在看板记录结论并 cue tester。",
   "refs": [
     { "file": "PLAN.md" },
     { "board": "planner@3" }
   ],
   "done_when": [
     "滑动窗口限流器实现完成并通过 tsc --noEmit",
-    "已更新 coder 看板并 cue reviewer"
+    "已更新 coder 看板并 cue tester"
   ],
   "client_request_id": "req_send_code_02"
 }
@@ -299,19 +300,19 @@
   "after": "cur_sol_02",
   "wait_ms": 120000
 }
-// -> 18 秒后 coder 更新看板并调用 cue(to=["reviewer"])，立即触发 checkpoint (cue_sent) 在 < 1 s 内提前唤醒主控！
-// 返回的 activity_summary.cues.sent 显示: [{ "to": "reviewer", "count": 1 }]
+// -> 18 秒后 coder 更新看板并调用 cue(to=["tester"])，立即触发 checkpoint (cue_sent) 在 < 1 s 内提前唤醒主控！
+// 返回的 activity_summary.cues.sent 显示: [{ "to": "tester", "count": 1 }]
 ```
 
 ---
 
-## Step 4：`reviewer` 独立交叉评审 → 回环二（修复边界缺陷） → 放行关闭
+## Step 4：`tester` 隔离测试与 `reviewer` 独立交叉评审 → 回环二（修复边界缺陷） → 放行关闭
 
-`coder` 发出的 `cue` 已自动唤醒（或由主控派发）`reviewer`（`ses_03rev`）结合 `PLAN.md`、`coder` 看板与实际代码进行只读审查。
-
-`reviewer` 完成后，主控读取其看板，发现第 2 项为「不同意（实现问题：当 `windowMs <= 0` 时除零产生 `NaN`，位于 `src/ratelimit/sliding-window.ts:42`）」。
-
-1. 主控通过 `session_send(session_id="ses_example_coder", prompt="修复 reviewer 看板指出的非正窗口参数边界缺陷并完成自检。", refs=[{ "board": "reviewer@2" }], done_when=["非正窗口参数校验已补齐且 tsc --noEmit 通过"])` 派回 `coder`。
-2. `coder` 修复后更新看板并直接 `cue(to=["reviewer"])` 唤醒 `ses_03rev` 增量复评。
-3. `reviewer` 看板更新为 **「全部同意」**。
-4. 主控验收无误，依次调用 `session_close` 关闭 `ses_01plan`、`ses_example_coder`、`ses_03rev`，汇总 `total_usage` 并向人类交付。最后一个成员会话关闭后，`dev-loop` 自动退出激活期。
+1. **`tester` 隔离测试验收**：`coder` 发出的 `cue` 唤醒了 `tester`（`ses_04test`）。`tester` 保持主仓库生产代码与 `PLAN.md` 只读，在 `/tmp/test-ratelimit` 下运行功能与边界用例，并在 `tester` 看板写明实测结果后调用 `cue(to=["reviewer"])` 唤醒 `reviewer`。
+2. **`reviewer` 独立只读审查**：`reviewer`（`ses_03rev`）结合 `PLAN.md`、`coder` 看板、`tester` 看板与实际代码进行只读审查。完成后，主控读取其看板，发现第 2 项为「不同意（实现问题：当 `windowMs <= 0` 时除零产生 `NaN`，位于 `src/ratelimit/sliding-window.ts:42`）」。
+3. **回环二（修复并复测复评）**：
+   - 主控通过 `session_send(session_id="ses_example_coder", prompt="修复 reviewer 看板指出的非正窗口参数边界缺陷并完成自检。", refs=[{ "board": "reviewer@2" }], done_when=["非正窗口参数校验已补齐且 tsc --noEmit 通过"])` 派回 `coder`；
+   - `coder` 修复后更新看板并直接 `cue(to=["tester"])` 唤醒 `ses_04test` 补充边界回归测试；
+   - `tester` 验证通过并 `cue(to=["reviewer"])` 唤醒 `ses_03rev` 增量复评；
+   - `reviewer` 看板更新为 **「全部同意」**。
+4. **收尾交付**：主控验收无误，依次调用 `session_close` 关闭 `ses_01plan`、`ses_example_coder`、`ses_04test`、`ses_03rev`，汇总 `total_usage` 并向人类交付。最后一个成员会话关闭后，`dev-loop` 自动退出激活期。

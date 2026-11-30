@@ -3,7 +3,7 @@
   <h1>JaXon Agents</h1>
   <h2>Your Persistent Multi-Model Team</h2>
   <h3>
-    <strong>English</strong> &nbsp;｜&nbsp; <a href="./README.zh-CN.md"><strong>点击切换至简体中文完整版</strong></a>
+    <strong>English</strong> &nbsp;｜&nbsp; <a href="./README.zh.md"><strong>点击切换至简体中文完整版</strong></a>
   </h3>
   <p>
     <a href="#core-principles"><strong>Core Philosophy</strong></a> · <a href="#quick-start"><strong>Quick Start</strong></a> · <a href="#examples"><strong>Examples</strong></a> · <a href="./README.agent.md"><strong>Manual for Master Agents</strong></a>
@@ -14,7 +14,7 @@
   <img src="docs/assets/jaxon-demo.gif" width="100%" alt="Illustrative demo: planner, coder, and reviewer roles coordinate on shared boards while your Agent app steers each step live." />
 </p>
 <p align="center">
-  <em><strong>Role-Driven Collaboration Demo</strong>: Roles hand off on shared boards while your Agent app steers each step live.</em><br/>
+  <em><strong>Role-Driven Collaboration Demo</strong>: Roles stay in their lanes and hand off on demand while your Agent app steers the team and adjusts the roster live.</em><br/>
   <em><strong>角色协同示意动画</strong>：各角色通过共享看板交接，你的Agent应用按现场进展实时调度。</em>
 </p>
 
@@ -30,11 +30,11 @@
 
 <em><strong>Captured from the live dogfooding Station building JaXon itself</strong>: lines trace Master dispatches, role reports, and direct peer reminders.</em>
 
-> **No plan survives first contact with the codebase**: doing the work uncovers new knowledge, and that new knowledge has every right to redraw the boundaries of the job. JaXon refuses predetermined pipeline topologies and hardwired arrows—skipping brittle SOPs to stay focused on understanding the goal, judging new developments, and adjusting course live.
+> **No plan survives first contact with the codebase**: doing the work uncovers new knowledge, and that new knowledge has every right to redraw the boundaries of the job. JaXon refuses predetermined pipeline topologies and hardwired arrows—skipping brittle SOPs and vanity KPIs to stay focused on understanding the goal, judging new developments, and adjusting course live.
 
-- **Dispatches State the Goal; Roles Decide the Approach**: Your Agent app states the target and acceptance criteria; each role decides how to execute.
-- **Shared Boards & Direct Peer Reminders**: Every role keeps a shared Markdown board, writes its approach before editing files, and sends direct peer reminders to wake colleagues—no Master copy-pasting in the middle.
-- **Steer Live as Facts Change**: Implementation bugs bounce back to the coder, design flaws return to the planner, and heavy work spins up parallel sessions or cloned roles on the fly.
+- **Blueprints expire on contact with real code**: Drawing fixed flowcharts upfront assumes every constraint is visible before anyone writes a line. Deep in the codebase, missing interfaces and unexpected edge cases always surface—hardwired arrows either force downstream roles to build on a broken premise or pressure a single agent into quietly lowering the bar.
+- **Completing steps is not solving the problem**: Rigid SOPs make agents burn context on handoff rituals instead of returning to the role that owns the actual blocker.
+- **Keep every role aligned with live reality**: Your Agent app states the goal and acceptance criteria; each role records its approach and findings on shared Markdown boards and wakes peers directly with reminders—design gaps return to the planner, and implementation or test failures return to the coder.
 
 ### 2. The Boss Is the Boss; The Staff Are the Staff — Switch Your Agent App Anytime, Keep the Same Background Team
 
@@ -45,11 +45,11 @@
 
 ### 3. Real Teamwork Takes Different Minds — Different Models, Tools & Memory per Role
 
-> **Real teamwork takes different minds, not three hats on the same brain**: collective intelligence comes from giving every role room to grow with different knowledge, fitting tools, and independent judgment. JaXon opens the full "Model — Prompt — Tools — Skills — Memory" chain for recursive self-improvement on every role.
+> **Real teamwork takes different minds, not three hats on the same brain**: collective intelligence comes from giving every role room to grow with different knowledge, fitting tools, and independent judgment.
 
-- **Mix Models & Permissions per Role**: Combine subscription OAuth, mainstream model APIs, compatible custom gateways, and zero-auth local Ollama/vLLM models in one Station—with per-role instructions, tool permissions, external MCP servers, and skills.
-- **Accumulate Memory Within Hard Boundaries**: Switch a session's model in place without losing history; versioned snapshots and board memory carry across iterations while read-only and other tool boundaries stay strictly enforced.
-- **When to Use JaXon, When Not To**: Multi-day work, switching Agent apps, or multi-role loops—put them on JaXon's persistent background team; quick one-window subtasks—just use your Agent app's built-in helper.
+**JaXon** opens the full "Model — Prompt — Tools — Skills — Memory" chain for recursive self-improvement on every role.
+
+Combine **subscription OAuth**, mainstream **model APIs**, and **any compatible custom gateway** in one Station, with **per-role instructions, tool permissions, external MCP servers, and skills**.
 
 ---
 
@@ -80,58 +80,62 @@ Install the MCP from github.com/rickonono3/jaxon-agents and help me finish confi
 
 ### Ask Your AI, and Ask JaXon
 
-- **Ask your Agent app**: State your project goal, and let it assemble roles and Stations via `JaXon` and drive progress across shared boards.
-- **Ask JaXon**: Use the Web Console to add or edit roles, switch models, and adjust Stations in plain language, or message any role session directly to steer it live.
-- **Ready-to-use examples**: Point your AI at the bundled [`examples/`](./examples/) library to reference and assemble proven role presets and Stations out of the box.
+- **Ask your Agent app**: Give your project goal directly; it calls `JaXon` tools to coordinate roles and drive progress toward the goal.
+- **Ask JaXon**: Use the Web Console to add or edit roles, switch models, change settings, or even build a complete Station by goal in plain language.
+- **Direct individual Agent roles**: Send messages directly in any role's session box in the Web Console to steer it live and avoid spinning.
+- **Ready-to-use examples**: Explore the bundled [`examples/`](./examples/) library for curated templates to quickly assemble role presets and Stations and align your Master with each role.
 
 ### Your Credentials Stay Under Your Control
 
-You only need to sign in via OAuth or paste an API key under **Connections** in the local Web Console—local `127.0.0.1` Ollama/vLLM connects without credentials, and your AI binds `JaXon`'s initial model automatically. All credentials stay in a protected local directory where your Agent app, `JaXon`, and team roles can only reference connection names, never read raw keys or create/modify credentials; if auth is missing or expires, execution pauses until you authorize in the console and resumes in place.
+Sign in via OAuth or enter an API key on the **Connections** page in the local Web Console (local `127.0.0.1` Ollama/vLLM connects without credentials). All credentials stay in a protected local directory where your Agent app, `JaXon`, and role sessions can only reference connection names—never read raw keys or create/modify credentials.
 
-> Author's Reminder: In practice, GPT-6 and newer models are best kept on code implementation and mathematical analysis roles—use caution elsewhere, and avoid using them as the Master agent.
+> Author's Reminder: In practice, GPT-6 and newer models are best kept on code implementation and mathematical analysis roles—use caution elsewhere, and especially avoid using them as the Master agent. Otherwise, they will turn your workspace into a mess.
 
 ---
 
 <h2 id="examples">Examples</h2>
 
-### Typical Example: Plan ⇄ Code ⇄ Independent Review
+### Typical Example: Plan ⇄ Code ⇄ Test ⇄ Independent Review
 
-> Directory: [`examples/stations/dev-loop/`](./examples/stations/dev-loop/) · Role presets: [`planner`](./examples/agents/planner/) · [`coder`](./examples/agents/coder/) · [`reviewer`](./examples/agents/reviewer/) · Trace: [`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md)
+> Directory: [`examples/stations/dev-loop/`](./examples/stations/dev-loop/) · Role presets: [`planner`](./examples/agents/planner/) · [`coder`](./examples/agents/coder/) · [`tester`](./examples/agents/tester/) · [`reviewer`](./examples/agents/reviewer/) · Trace: [`01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md)
 
-#### Why Split into Three Roles
+#### Why Split into Four Roles
 
 1. **No silent design compromises mid-coding**: When one session both plans and codes, hitting an interface snag tempts it to quietly water down the design or break compatibility. Splitting roles gives **`planner`** ownership of the plan while **`coder`** treats it as read-only—if the plan conflicts with the code, `coder` posts the blocker on its board and stops so `planner` can revise the design.
-2. **No self-review blind spots or stray edits**: A session that just wrote 300 lines rarely catches its own edge cases, and a reviewer with write access tends to patch files directly without running typechecks. **`reviewer`** runs on a different model family and is locked to read-only tools, posting `Agree / Disagree + file:line` on its board and routing design flaws to `planner` or implementation bugs to `coder`.
+2. **Separate coding from testing to prevent self-locking**: Having `coder` write and run all acceptance tests blurs implementation assumptions with verification and risks loosening assertions in a local loop. Separating **`tester`** for isolated functional and regression verification—while keeping production code read-only—routes failures cleanly back to their owner.
+3. **No self-review blind spots or stray edits**: A session that just wrote hundreds of lines rarely catches its own edge cases, and a reviewer with write access tends to patch files directly without running typechecks. **`reviewer`** runs on a different model family and is locked to read-only tools, posting `Agree / Disagree + file:line` on its board and routing design flaws to `planner` or implementation bugs to `coder`.
 
 | `dev-loop` Role | Preset & Access | Responsibility & Flow |
 |---|---|---|
-| **`planner`** | [`examples/agents/planner/`](./examples/agents/planner/)<br>Code read/write + official docs lookup | Surveys the codebase, drafts or revises the design plan and testable criteria, and logs key decisions on the `planner` board. |
-| **`coder`** | [`examples/agents/coder/`](./examples/agents/coder/)<br>Workspace read/write + shell build checks | Writes its approach on the board first, keeps the approved plan strictly read-only, runs typechecks, and sends a peer reminder to wake `reviewer`, or logs design blockers and stops. |
-| **`reviewer`** | [`examples/agents/reviewer/`](./examples/agents/reviewer/)<br>Read-only file inspection | Audits code against the plan and `coder` board with zero file edits; posts `Agree / Disagree + file:line + design vs. implementation` on the `reviewer` board. |
+| **`planner`** | [`examples/agents/planner/`](./examples/agents/planner/)<br>Code read/write + official docs lookup | Surveys the codebase, drafts or revises the design plan and testable criteria, and logs key decisions. |
+| **`coder`** | [`examples/agents/coder/`](./examples/agents/coder/)<br>Workspace read/write + shell build checks | Writes production code without writing verification tests to avoid self-locking; keeps the approved plan strictly read-only; runs typechecks and wakes `tester`, or logs design blockers and stops. |
+| **`tester`** | [`examples/agents/tester/`](./examples/agents/tester/)<br>Read-only source + isolated test execution | Writes and runs functional and regression tests in a dedicated isolated environment, records observed results on the `tester` board, and wakes `reviewer` (or returns failures to `coder` / `planner`). |
+| **`reviewer`** | [`examples/agents/reviewer/`](./examples/agents/reviewer/)<br>Read-only file inspection | Audits code against the plan and `coder` / `tester` boards with zero file edits; posts `Agree / Disagree + file:line + explanation` on the `reviewer` board. |
 
 #### How to Run It
 
 **Send to your Agent app**:
 
 ```text
-Ask JaXon to create the planner, coder, and reviewer presets and the dev-loop Station from /path/to/jaxon-agents/examples, then coordinate dev-loop on /path/to/your-project to design, implement, and review: <your feature requirement>
+Ask JaXon to create the planner, coder, reviewer, and tester presets and the dev-loop Station from /path/to/jaxon-agents/examples, then coordinate dev-loop on /path/to/your-project to design, implement, test, and review: <your feature requirement>
 ```
 
 1. **Master kicks off**: Writes the goal and constraints to the shared Master board and dispatches `planner`.
 2. **`planner` finalizes the plan**: Surveys the code and writes the design; Master locks the plan path on the Master board and dispatches `coder`.
-3. **`coder` implements or flags blockers**: Updates its board before editing code, passes `tsc --noEmit`, and sends a direct peer reminder to wake `reviewer`—or posts a design gap for `planner`.
-4. **`reviewer` audits read-only**: Posts `file:line` findings on the `reviewer` board; implementation fixes return to the same `coder` session until everything passes.
+3. **`coder` implements or flags blockers**: Updates its board before editing code, passes `tsc --noEmit`, and sends a direct peer reminder to wake `tester`—or posts a design gap for `planner`.
+4. **`tester` verifies in isolation**: Keeps production code read-only, runs build and functional/regression checks in an isolated environment, logs observed outcomes on its board, and wakes `reviewer` (or returns failures to `coder` / `planner`).
+5. **`reviewer` audits read-only**: Inspects the code alongside the `coder` and `tester` boards, posting `file:line` findings on the `reviewer` board; implementation fixes return to the same `coder` session until everything passes.
 
 ---
 
 ### More Runnable Examples
 
 - **Collaboration Stations**
-  - [`examples/stations/dev-loop/`](./examples/stations/dev-loop/): Plan ⇄ Code ⇄ Read-Only Review loop, routing findings by design vs. implementation.
+  - [`examples/stations/dev-loop/`](./examples/stations/dev-loop/): Plan ⇄ Code ⇄ Test ⇄ Read-Only Review loop, routing findings by design vs. implementation.
   - [`examples/stations/parallel-coders/`](./examples/stations/parallel-coders/): Contract-first dual-track parallel coding on disjoint file sets with merged review.
   - [`examples/stations/research-writer/`](./examples/stations/research-writer/): Source contract research, technical writing, and fact/sanitization audit.
 - **Role & Endpoint Presets**
-  - [`planner`](./examples/agents/planner/) · [`coder`](./examples/agents/coder/) · [`reviewer`](./examples/agents/reviewer/): Planning, coding, and read-only review presets.
+  - [`planner`](./examples/agents/planner/) · [`coder`](./examples/agents/coder/) · [`reviewer`](./examples/agents/reviewer/) · [`tester`](./examples/agents/tester/): Planning, coding, read-only review, and isolated testing presets.
   - [`local-qwen`](./examples/agents/local-qwen/): Zero-auth local `127.0.0.1` Ollama/vLLM preset at `http://127.0.0.1:11434/v1`.
   - [`custom-gateway`](./examples/agents/custom-gateway/): OpenAI-, Anthropic-, or Google-compatible custom gateway preset.
 - **End-to-End Dispatch Traces**

@@ -1,3 +1,9 @@
 {
-  "agents": ["planner", "coder", "coder-alt", "reviewer"]
+  "agents": [
+    "planner",
+    "coder",
+    "coder-alt",
+    "reviewer",
+    "tester"
+  ]
 }

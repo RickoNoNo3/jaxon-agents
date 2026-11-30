@@ -1,0 +1,14 @@
+{
+  "defaultThinkingLevel": "high",
+  "defaultTools": [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "grep",
+    "find",
+    "ls"
+  ],
+  "jaxonSessionSwitch": "eager",
+  "quietStartup": true
+}

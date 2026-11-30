@@ -10,29 +10,31 @@
 
 | 示例目录 | 适用场景 | 团队成员 | 核心协同特点 |
 |---|---|---|---|
-| [`dev-loop/`](./dev-loop/) | 含设计、实现与独立校验的研发任务 | `master` + `planner` · `coder` · `coder-alt` · `reviewer` | **多向动态回环**：编码卡壳退回规划、评审问题退回编码或规划 |
+| [`dev-loop/`](./dev-loop/) | 含设计、实现、隔离测试与独立评审的研发任务 | `master` + `planner` · `coder` · `coder-alt` · `tester` · `reviewer` | **多向动态回环**：编码卡壳退回规划、测试/评审问题按归属退回编码或规划 |
 | [`parallel-coders/`](./parallel-coders/) | 可拆分为互不干扰子模块的研发任务 | `master` + `planner` · `coder` · `coder-alt` · `reviewer` | **契约先行 + 双路并行 + 汇合把关**：先锁接口与文件边界，再双路并发 |
 | [`research-writer/`](./research-writer/) | 需严格对齐源码事实的技术文档任务 | `master` + `planner` · `writer` · `reviewer` | **调研定基准 + 专职主笔 + 只读核对**：消除参数幻觉与脱敏遗漏 |
 
 ---
 
-## 示例一：`dev-loop` —— 规划 ⇄ 编码 ⇄ 交叉评审的有环研发站
+## 示例一：`dev-loop` —— 规划 ⇄ 编码 ⇄ 测试 ⇄ 交叉评审的有环研发站
 
 > 配置文件：[`dev-loop/DESCRIPTION`](./dev-loop/DESCRIPTION) · [`dev-loop/STATION.md`](./dev-loop/STATION.md) · [`dev-loop/station.json`](./dev-loop/station.json) · [独立说明](./dev-loop/README.md)
 
 ### ① 为什么要这样分工
 - **防编码中途改坏计划**：单会话既做计划又写代码，遇阻时容易悄悄降低标准。拆开后，`planner` 管方案，`coder` 对定稿方案严格只读。
+- **编码与测试分离，防自测自锁**：`coder` 专注写生产代码并跑通类型检查，不同时编写验收测试；由 `tester` 对生产代码只读并在隔离环境执行实测验收。
 - **防自己审自己的盲区**：写完代码的上下文已被实现细节占满。换用纯只读且不同模型家族的 `reviewer` 独立挑刺，才更容易抓出边界漏洞。
 
 ### ② JaXon 怎样支撑运转
-- **按进展动态返工**：`coder` 发现接口缺口写看板停手退回 `planner`。`reviewer` 标出「实现问题」退回 `coder`、「方案问题」退回 `planner`，细枝末节由 `master` 直接拍板放行。
-- **派单只给目标 + 人类指令直达**：主控只下达目标、引用 `refs` 和验收条件 `done_when`。你在聊天里亲口指定的字句或命令会原样放入 `user_mandates` 直达执行，也可在控制台聊天框直接 `steer` 引导。
+- **按进展动态返工**：`coder` 发现接口缺口写看板停手退回 `planner`；`tester` 在隔离环境跑出失败按归属退回 `coder` 或 `planner`；`reviewer` 标出「实现问题」退回 `coder`、「方案问题」退回 `planner`，细枝末节由 `master` 直接拍板放行。
+- **派单只给目标 + 人类指令直达**：主控只下达目标、引用和验收条件。你在聊天里亲口指定的字句或命令会原样直达角色执行，也可在控制台聊天框直接 `steer` 引导。
 - **跨轮复用热缓存**：返工时用 `session_send` 复用原有会话，保留代码记忆与提示缓存。同角色并行可直接多开 `session_start` 或分叉 `session_duplicate`。
 
 ### ③ 角色配置要点
 - **`planner`**（`session_switch: "balanced"`）：高思考预算 + 文件读写 + `context7` 文档检索；回环时用 `board_read` 读取同事看板修订 `PLAN.md`。
-- **`coder` / `coder-alt`**（`session_switch: "eager"`）：全读写 + `bash`（跑 `tsc --noEmit` 等轻量检查），**对定稿 `PLAN.md` 严格只读**。
-- **`reviewer`**（`session_switch: "strictly_eager"`）：**只保留 `["read", "grep", "find", "ls"]` 纯只读工具**，逐项给出「同意 / 不同意 + 文件:行号 + 方案/实现归类」。
+- **`coder` / `coder-alt`**（`session_switch: "eager"`）：全读写 + `bash`（跑 `tsc --noEmit` 等轻量检查，不兼任验收测试），**对定稿 `PLAN.md` 严格只读**。
+- **`tester`**（`session_switch: "eager"`）：**对生产代码与 `PLAN.md` 严格只读**，在指定隔离环境编写并运行功能/回归测试，将实测结果写回看板。
+- **`reviewer`**（`session_switch: "strictly_eager"`）：**只保留 `["read", "grep", "find", "ls"]` 纯只读工具**，结合计划与 `coder` / `tester` 看板逐项给出「同意 / 不同意 + 文件:行号 + 方案/实现归类」。
 
 ### ④ 落地纪律
 - `master` 在 `master` 看板锁定定稿 `PLAN.md` 路径；

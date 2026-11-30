@@ -4,7 +4,7 @@
 
 | 轨迹文件 | 核心场景 | 涉及团队角色 | 关键状态机与机制 |
 |---|---|---|---|
-| [`01-dev-loop-e2e.md`](./01-dev-loop-e2e.md) | **有环研发全流程（含两次真实回环）**：<br>冷启动 → 规划定稿 → 编码遇接口硬阻塞退回规划 → 编码完成并发 `cue` 唤醒评审 → 评审发现边界缺陷退回编码 → 复评通过关闭 | `master` + `planner` · `coder` · `reviewer` | • `station_context(reason="cold_start")` 单次送达<br>• 结构化派单（`prompt / refs / done_when / user_mandates`）<br>• 成员内置本能（首步 `board_write` + 同级 `cue` 直连）<br>• `checkpoint` 事件级等待与按阶段拉长（首探 `20–30s` 如 `25s` → `60s → 120s → 240s`）+ `activity_summary` |
+| [`01-dev-loop-e2e.md`](./01-dev-loop-e2e.md) | **有环研发全流程（含两次真实回环）**：<br>冷启动 → 规划定稿 → 编码遇接口硬阻塞退回规划 → 编码完成并发 `cue` 唤醒 `tester` 隔离测试 → `reviewer` 评审发现边界缺陷退回编码 → 复测复评通过关闭 | `master` + `planner` · `coder` · `tester` · `reviewer` | • `station_context(reason="cold_start")` 单次送达<br>• 结构化派单（`prompt / refs / done_when / user_mandates`）<br>• 成员内置本能（首步 `board_write` + 同级 `cue` 直连）<br>• `checkpoint` 事件级等待与按阶段拉长（首探 `20–30s` 如 `25s` → `60s → 120s → 240s`）+ `activity_summary` |
 | [`02-human-auth-and-roster-switch.md`](./02-human-auth-and-roster-switch.md) | **凭据门禁恢复与运行中动态换阵**：<br>场景 A：缺凭据触发 `NEEDS_HUMAN_AUTH` → 人类配好后 `resume` 原参续做；<br>场景 B：激活期 `agent_duplicate` + `station_update` 排队增减员 → 收尾后原子“一波切入” | `master` + `planner` · `coder` · `coder-alt` · `reviewer` → `docs-specialist` | • `NEEDS_HUMAN_AUTH` 显式阻塞与 `resume` 载荷<br>• `agent_duplicate` 连接与 `session_switch` 继承及秒级就绪<br>• `station_pending`（`busy_turn` / `must_close_to_leave`）<br>• `station_context(reason="revised")` 原子切入 |
 
 ---

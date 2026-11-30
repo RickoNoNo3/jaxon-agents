@@ -6,17 +6,18 @@
   - **事件级检查点等待与按阶段拉长（必须遵守）**：`session_list` 是立即返回的纯集体快照（含区间互动摘要 `activity_summary`），等待归 `session_read(session_id, after=cursor, wait_ms=...)`（默认 `wait_until="checkpoint"`，单次上限 `MAX_WAIT_MS = 240000` ms / 240 秒）。刚派单后首探推荐 `wait_ms=20000–30000`；一旦成员已调用 `board_write` 更新看板且做法方向无误，或前一次等待以 `timeout` 返回且 `turn_progress.last_output_age_ms`（含流式输出与 `thinking` 流式心跳）显示仍在健康生成或执行长命令，**下一次等待必须按阶段果断拉长（`60000 → 120000 → 240000` ms），严禁固定以 20–30 秒短间隔机械重复轮询**。拉长等待期间，`checkpoint` 仍在成员写看板、发 `cue`、首次写文件、每 3 步工具、报错偏航或同站异动时 `< 1 s` 即时提前唤醒。
   - **增减员纪律**：用 `station_update` 发布变更；收到 `station_pending` 后停派新轮次，等在途轮次收尾，待离职者写好交接看板后调用 `session_close` 关闭其会话。自动切换后读完 `station_context(reason="revised")` 再派单。
 - **planner（规划与定稿）**：负责调研、设计和维护 `PLAN.md`，在自己的看板交代模块边界、核心验收条件及未决问题。
-- **coder / coder-alt（编码实现）**：按定稿 `PLAN.md` 实现代码（保持 `PLAN.md` 只读），报告改动和验证结果。同配置并行可直接对 `coder` 多开 `session_start` 平等会话（或 `session_duplicate` 分叉）；需不同模型连接或独立看板时启用 `coder-alt` 并划分正交工作范围。
-- **reviewer（独立评审）**：只读审查计划与生产代码。**只抓真实缺陷、契约不一致与边界遗漏，不吹毛求疵**。逐项给出「同意 / 不同意」，不同意时指明文件行号、属于方案问题还是实现问题，并给出直接可改的建议。
+- **coder / coder-alt（编码实现）**：按定稿 `PLAN.md` 实现生产代码（保持 `PLAN.md` 只读；不同时编写验收测试以避免流程自锁），跑通类型检查后报告改动清单并发 `cue` 唤醒 `tester`。同配置并行可直接对 `coder` 多开 `session_start` 平等会话（或 `session_duplicate` 分叉）；需不同模型连接或独立看板时启用 `coder-alt` 并划分正交工作范围。
+- **tester（隔离测试执行与验收）**：对主仓库生产代码与定稿 `PLAN.md` 严格只读，只在指定隔离目录（如 `/tmp` 下的隔离工作目录）执行构建、功能与回归测试；在看板写明被测摘要、实测命令与逐项结论（区分实现缺陷还是计划契约缺口），通过后 `cue` `reviewer`，未通过则按归属退回 `coder` 或 `planner`。
+- **reviewer（独立评审）**：只读审查计划、生产代码以及 `coder` / `tester` 看板记录。**只抓真实缺陷、契约不一致与边界遗漏，不吹毛求疵**。逐项给出「同意 / 不同意」，不同意时指明文件行号、属于方案问题还是实现问题，并给出直接可改的建议。
 
 ## 预期正向流转
 
-`master` 写好 `master` 看板 → `planner` 起草计划 →（按需）`reviewer` 审计划 → `master` 拍板定稿 → `coder / coder-alt` 实现生产代码并 `cue` `reviewer` → `reviewer` 独立审代码 → `master` 验收交付。具体下一步由 `master` 按实际产出灵活裁决。
+`master` 写好 `master` 看板 → `planner` 起草计划 →（按需）`reviewer` 审计划 → `master` 拍板定稿 → `coder / coder-alt` 实现生产代码并 `cue` `tester` → `tester` 隔离测试验收通过后 `cue` `reviewer` → `reviewer` 独立审代码与测试结论 → `master` 验收交付。具体下一步由 `master` 按实际产出灵活裁决。
 
 ## 异常处理与回环准则
 
 - **编码遇硬阻塞**：编码成员在自己看板写清卡点与可选方案并停手（或直接 `cue` `planner` 核对接口）；`master` 能直接拍板的直接澄清，需改设计的交回 `planner` 修订。
-- **评审有不同意项**：真缺陷回原编码成员修改，方案硬伤回 `planner` 修订；若属细枝末节或过度挑剔，`master` 可在看板注明理由后直接放行，不为形式完美反复回环。
+- **测试未通过或评审有不同意项**：代码实现缺陷回原编码成员修改，方案硬伤回 `planner` 修订；若属细枝末节或过度挑剔，`master` 可在看板注明理由后直接放行，不为形式完美反复回环。
 - **回环上限**：同一问题回环两轮仍未收敛即停手，交人类拍板。
 
 ## 放行与停手条件

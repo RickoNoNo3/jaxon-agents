@@ -1,9 +1,9 @@
 # JaXon Agents 实战示例库 (Examples)
 
-> 🌐 [**English README (`README.md`)**](../README.md) · [**简体中文 README (`README.zh-CN.md`)**](../README.zh-CN.md) · 🤖 [**Manual for Master Agents (`README.agent.md`)**](../README.agent.md)
+> 🌐 [**English README (`README.md`)**](../README.md) · [**简体中文 README (`README.zh.md`)**](../README.zh.md) · 🤖 [**Manual for Master Agents (`README.agent.md`)**](../README.agent.md)
 
 **JaXon Agents** 让你的Agent应用（Claude Code、Codex、OpenCode）在后台带起一支各司其职的 AI 角色团队，在共享白板（看板）上分工接力。  
-本目录收录可直接复用的**协作站（Station）**团队模板、角色预设、调度轨迹和客户端配置，与主 README 中的 [`dev-loop` 典型示例](../README.zh-CN.md#examples) 对应。
+本目录收录可直接复用的**协作站（Station）**团队模板、角色预设、调度轨迹和客户端配置，与主 README 中的 [`dev-loop` 典型示例](../README.zh.md#examples) 对应。
 
 > 所有示例均已脱敏，不含本机个人路径或密钥。你不需要手动复制配置——在本地 Web 控制台 **Connections** 页填好凭据（或用本机 `127.0.0.1` 免凭据模型）后，用一句自然语言就能导入并跑起来。
 
@@ -35,8 +35,8 @@
 
 | 目录 | 包含示例 | 解决什么问题 |
 |---|---|---|
-| [`stations/`](./stations/) | • [`dev-loop/`](./stations/dev-loop/)（示例一：规划 ⇄ 编码 ⇄ 独立评审）<br>• [`parallel-coders/`](./stations/parallel-coders/)（示例二：契约先行 + 双路并行编码 + 汇合评审）<br>• [`research-writer/`](./stations/research-writer/)（示例三：调研定基准 → 主笔 → 只读核对） | 为不同任务拆出合适分工，靠共享看板和同级提醒支持打回返工与并行协作 |
-| [`agents/`](./agents/) | • [`planner/`](./agents/planner/)（规划员）<br>• [`coder/`](./agents/coder/)（编码员）<br>• [`reviewer/`](./agents/reviewer/)（纯只读评审）<br>• [`local-qwen/`](./agents/local-qwen/)（本机 `127.0.0.1` 免凭据 Ollama / vLLM）<br>• [`custom-gateway/`](./agents/custom-gateway/)（企业或第三方兼容网关） | 给每个角色分别配好模型、提示词、工具权限、记忆方式与会话换用策略 |
+| [`stations/`](./stations/) | • [`dev-loop/`](./stations/dev-loop/)（示例一：规划 ⇄ 编码 ⇄ 测试 ⇄ 独立评审）<br>• [`parallel-coders/`](./stations/parallel-coders/)（示例二：契约先行 + 双路并行编码 + 汇合评审）<br>• [`research-writer/`](./stations/research-writer/)（示例三：调研定基准 → 主笔 → 只读核对） | 为不同任务拆出合适分工，靠共享看板和同级提醒支持打回返工与并行协作 |
+| [`agents/`](./agents/) | • [`planner/`](./agents/planner/)（规划员）<br>• [`coder/`](./agents/coder/)（编码员）<br>• [`reviewer/`](./agents/reviewer/)（纯只读评审）<br>• [`tester/`](./agents/tester/)（隔离测试与验收）<br>• [`local-qwen/`](./agents/local-qwen/)（本机 `127.0.0.1` 免凭据 Ollama / vLLM）<br>• [`custom-gateway/`](./agents/custom-gateway/)（企业或第三方兼容网关） | 给每个角色分别配好模型、提示词、工具权限、记忆方式与会话换用策略 |
 | [`workflows/`](./workflows/) | • [`01-dev-loop-e2e.md`](./workflows/01-dev-loop-e2e.md)（有环研发全流程轨迹）<br>• [`02-human-auth-and-roster-switch.md`](./workflows/02-human-auth-and-roster-switch.md)（缺凭据续做与中途动态换阵） | 展示主控 Agent 在实战中如何与后台团队交接（含完整 MCP 请求与返回示例） |
 | [`mcp-clients/`](./mcp-clients/) | • [`claude-code.json`](./mcp-clients/claude-code.json)（Claude Code）<br>• [`codex.toml`](./mcp-clients/codex.toml)（Codex CLI）<br>• [`opencode.json`](./mcp-clients/opencode.json)（OpenCode V2） | 把你的Agent应用接成主控，避免长任务超时断连 |
 

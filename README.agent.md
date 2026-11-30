@@ -1,6 +1,6 @@
 # JaXon Agents — Manual for Master Agents
 
-> 🤖 **本文档是主控 Agent（Master Agent，即通过 MCP 接入的 Claude Code、Codex、OpenCode 等编码客户端）的技术与协议手册**；Station 成员子 Agent 与系统预设 `JaXon` 的契约作为参考章节一并保留。👤 **首次了解本项目的读者请先阅读主 README**：[**English (`README.md`)**](./README.md) · [**简体中文 (`README.zh-CN.md`)**](./README.zh-CN.md) · 📦 [**实战示例库 (`examples/`)**](./examples/)。
+> 🤖 **本文档是主控 Agent（Master Agent，即通过 MCP 接入的 Claude Code、Codex、OpenCode 等编码客户端）的技术与协议手册**；Station 成员子 Agent 与系统预设 `JaXon` 的契约作为参考章节一并保留。👤 **首次了解本项目的读者请先阅读主 README**：[**English (`README.md`)**](./README.md) · [**简体中文 (`README.zh.md`)**](./README.zh.md) · 📦 [**实战示例库 (`examples/`)**](./examples/)。
 >
 > **单一权威源索引**：本手册与设计基线（`PLAN.md` §0.1 / §0.3 / §23.6）遵循“同一事实只在一处权威声明、其余位置按章节引用”原则：
 > - **全局安全与隔离不变量（`I1–I14`）**：见 `§1.4`
@@ -347,7 +347,7 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 | **交付后处置** | 交付即关 | 场景内的交付继续使用；场景结束（该版本验收完成、特性发布）后关 | 交付本身不触发关闭 | 保持 |
 | **缓存已过期** | 任务结束已关；未结束则续用 | 本身不触发换 | 本身不触发换；上下文较大（≥ 50%）时作为「先查混乱信号」的提醒 | 本身不触发换 |
 | **控制台辅助提示水位** | 无占比提示（按任务边界裁决） | 上下文 ≥ 30% 提示 `Check whether the scenario/version has changed` | 上下文 ≥ 50% 提示 `Check for stale or mixed-version context` | 无占比提示 |
-| **典型适用角色** | 评审（`reviewer`）、一次性调研、文档审校 | 测试（`sol-test`）、按版本验收、按特性迭代的编码 | 规划与设计（`planner`）、综合型、文档主笔 | 长周期实现、熟悉大代码库后收益递增的核心编码 |
+| **典型适用角色** | 评审（`reviewer`）、一次性调研、文档审校 | 测试（`tester`）、按版本验收、按特性迭代的编码 | 规划与设计（`planner`）、综合型、文档主笔 | 长周期实现、熟悉大代码库后收益递增的核心编码 |
 
 **共同规则（覆盖上表常规情形）**：
 1. **技术必要，所有档位（含 `conservative`）一律换**：会话 `failed` 且无法恢复或恢复代价高于新开；上下文已达窗口上限且压缩也无法继续工作。此时新开会话并按交接清单（当前目标、头条硬边界、定稿文档路径、未决问题、下一步首个动作）交接。
@@ -440,7 +440,7 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 | 参数 / 成分 | 约束规则与门控范围 |
 |---|---|
 | `text` / `prompt`（**G 目标**） | `<= 500` 个 Unicode 码点；仅陈述期望达成的结果与原因，过 Tier 1（`S1–S4`）与 Tier 2（`JaXon's clerk` 跨语言 `CLERK_D1–CLERK_D4`） |
-| `user_mandates?`（**M 人类指定**） | 可选字符串数组，`1–6` 项，单条非空且 `<= 240` 个码点，总长 `<= 800` 个码点。**仅用于原样转达人类用户亲口指定的具体做法、字句、位置或命令**：该字段自身**豁免 D1–D4 与 S3（代码块/引用块）**，但仍受 **S1（信封总长 `<= 2000`）** 与 **S2（严禁将其他成员看板或助手输出伪装成人类指令转抄，D5）** 约束，且绝不豁免主控在 `text` 或 `done_when` 中自行编造的做法。成员信封显式标明 `User mandates (explicitly specified by the human user):`，控制台活动图、浮窗、会话详情与 `Topology` 面板均高亮展示 **`Human mandate · N`** 徽标与逐条原文供人类审计 |
+| `user_mandates?`（**M 人类指定**） | 可选字符串数组，`1–6` 项，单条非空且 `<= 240` 个码点，总长 `<= 800` 个码点。**仅用于原样转达人类用户亲口指定的具体做法、字句、位置或命令**：该字段自身**豁免 D1–D4 与 S3（代码块/引用块）**，但仍受 **S1（信封总长 `<= 2000`）** 与 **S2（严禁将其他成员看板或助手输出伪装成人类指令转抄，D5）** 约束，且绝不豁免主控在 `text` 或 `done_when` 中自行编造的做法。成员信封显式标明 `User mandates (explicitly specified by the human user):`；`user_mandates` 仅限 MCP tool calling 参数与成员派单信封，不在任何控制台界面或历史接口中显示、也不对用户暴露 |
 | `refs?`（**R 引用**） | `<= 12` 项（`board: "<角色>[@版本]"`、`file: "<路径>"` 可附 `sha256`、`session: "<id>"` 可附 `leaf`、`url: "https://..."`）；守护进程校验目标存在（`S4`），只引用不粘贴 |
 | `done_when?`（**A 验收**） | `<= 6` 条，每条 `<= 160` 个码点，描述结果成立时可观察的条件；与 `text` 同样过 Tier 1 与 Tier 2 检查 |
 | `limits?`（**L 限制**） | `{ time_ms?, budget?, size?: { value, unit, source } }`；`size.source` 必须指向非主控独立出处（已跟踪的仓库文件或非 `master` 角色看板），缺失或指向 `master` 看板报 `size_source_not_independent`（`S4`） |
@@ -456,7 +456,7 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
    - 内置 LRU 1024 指纹缓存（幂等重试 `0 ms`）、3000 ms 超时与 `task_id: "dispatch-gate"` 记账；当 `clerk` 未配置凭据或超时/不可用时，Tier 1 照常强制拦截，Tier 2 记 `clerk_degraded` 审计日志并在结果附 `advisory: { clerk_degraded: true, reason }` 优雅降级放行（`service_status.dispatch_gate_clerk = "degraded"`）。
 3. **拒收后的三条纯聊天化解路径（无人工放行链接、无控制台人工放行控制带或例外 token）**：
    - **① 主控改写为纯目标（常规）**：依据 `DISPATCH_PRESCRIPTIVE` 返回的 `findings / allowed / fix` 删去具体做法，仅保留目标（`text`）、可观察验收条件（`done_when`）、引用（`refs`）与有独立出处的限制（`limits`）后重发；
-   - **② 人类在聊天中向主控下达的具体要求写入 `user_mandates`**：若具体字句、位置或命令确系人类用户在与主控的聊天中亲口指定，主控将其原样放入 `user_mandates` 字段重发（豁免 D1–D4 与 S3，并在成员信封及控制台 `Human mandate · N` 公开审计）；
+   - **② 人类在聊天中向主控下达的具体要求写入 `user_mandates`**：若具体字句、位置或命令确系人类用户在与主控的聊天中亲口指定，主控将其原样放入 `user_mandates` 字段重发（豁免 D1–D4 与 S3，并仅在成员派单信封中标明，控制台界面不显示）；
    - **③ 人类在控制台聊天框直接与成员对话（`steer`）**：人类直接在控制台对话浮窗或会话详情页的聊天输入框向成员会话发送消息（`source: "human", delivery: "steer"`），不受派单形式门限制。
 
 ---
@@ -465,7 +465,7 @@ from=reviewer session=ses_... at=2026-... board=reviewer version=3 message="Revi
 
 - **客户端接入配置**：[`examples/mcp-clients/`](./examples/mcp-clients/)（`codex.toml`、`opencode.json`、`claude-code.json`）
 - **Station 拓扑模板**：[`examples/stations/`](./examples/stations/)（`dev-loop`、`parallel-coders`、`research-writer`）
-- **Agent 预设范本**：[`examples/agents/`](./examples/agents/)（`planner`、`coder`、`reviewer`、本地免凭据 `local-qwen`、自定义网关 `custom-gateway`）
+- **Agent 预设范本**：[`examples/agents/`](./examples/agents/)（`planner`、`coder`、`reviewer`、`tester`、本地免凭据 `local-qwen`、自定义网关 `custom-gateway`）
 - **端到端调用轨迹**：
   - [`examples/workflows/01-dev-loop-e2e.md`](./examples/workflows/01-dev-loop-e2e.md)
   - [`examples/workflows/02-human-auth-and-roster-switch.md`](./examples/workflows/02-human-auth-and-roster-switch.md)
