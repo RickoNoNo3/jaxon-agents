@@ -452,8 +452,7 @@ export class OperationsCore {
           this.activityGraph.recordDispatch(ref, { op: name as any, agent: meta.agent, session_id: sessionId,
             turn_id: result.turn_id ?? (name === "session_interrupt" && params.turn_ids ? undefined : meta.active_turn_id ?? undefined),
             delivery: result.delivery ?? (name === "session_start" || name === "session_duplicate" ? "started" : undefined),
-            source: front === "human" ? "human" : "master",
-            ...(target && params.user_mandates && result.turn_id ? { user_mandates: params.user_mandates, goal: params.prompt } : {}) });
+            source: front === "human" ? "human" : "master" });
         }
         return result;
       };

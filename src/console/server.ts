@@ -23,7 +23,6 @@ import { dispatchGate, dispatchDirectory, setDispatchGate } from "../dispatch/se
 import { dispatchSettingsPage, setActivitySettings, setConsoleSettings, type DispatchPolicyEntry } from "./dispatch-settings.ts";
 import { clerkSettingsCard } from "./clerk-settings.ts";
 import { setClerkConfig } from "../clerk/runtime.ts";
-import { dispatchAudit } from "../dispatch/gate.ts";
 import { continuityGate, continuityLedger, setContinuityGate } from "../sessions/continuity.ts";
 
 const JSON_LIMIT = 2 * 1024 * 1024;
@@ -188,16 +187,6 @@ export class WebConsole {
     }
     const result = await this.ops.execute("human", name, params, "human", { signal });
     return sanitize(result, secretValues(name, params));
-  }
-
-  private markMandates(sessionId: string, history: any[]) {
-    const station = this.ops.supervisor.sessions.get(sessionId)?.meta.station;
-    if (!station || !history.some(entry => entry.role === "user" && entry.turn_id)) return history;
-    const byTurn = new Map(dispatchAudit(station.station_id).accepted
-      .filter(row => row.target.session_id === sessionId && row.turn_id && row.user_mandates?.length)
-      .map(row => [row.turn_id, row.user_mandates]));
-    return history.map(entry => entry.role === "user" && byTurn.has(entry.turn_id)
-      ? { ...entry, user_mandates: byTurn.get(entry.turn_id) } : entry);
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse) {
@@ -407,7 +396,7 @@ export class WebConsole {
             return;
           }
           const { history, history_before, history_reset } = sanitize(this.ops.consoleSessionHistoryBefore(id, before, atLeaf));
-          sendJson(response, 200, { conversation: sessionHistoryContent(id, this.markMandates(id, history), language), before: history_before, reset: history_reset });
+          sendJson(response, 200, { conversation: sessionHistoryContent(id, history, language), before: history_before, reset: history_reset });
           return;
         }
         const after = view === "live" ? url.searchParams.get("after") ?? undefined : undefined;
@@ -415,7 +404,6 @@ export class WebConsole {
         const [read, screen] = await Promise.all([
           this.ops.consoleSessionRead(id, after, atLeaf).then(data => sanitize(data)), screenPromise,
         ]);
-        read.history = this.markMandates(id, read.history);
         if (view === "live") {
           const { history, ...state } = read;
           sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history, language) });
@@ -488,7 +476,7 @@ export class WebConsole {
         sendJson(response, 413, { ok: false, error: { code: "BODY_TOO_LARGE", message: `This operation is limited to ${limit} bytes.` } });
         return;
       }
-      if (!ALLOWED_OPERATIONS.has(operation)) {
+      if (!ALLOWED_OPERATIONS.has(operation) || Object.hasOwn(params, "user_mandates")) {
         sendJson(response, 403, { ok: false, error: { code: "OP_NOT_ALLOWED", message: "This operation is not available through the web API." } });
         return;
       }

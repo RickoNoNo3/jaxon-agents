@@ -12,7 +12,7 @@ import { dispatchGate } from "../dispatch/settings.ts";
 import { continuityGate } from "../sessions/continuity.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const CONSOLE_UI_VERSION = "station-ui-9";
+const CONSOLE_UI_VERSION = "station-ui-10";
 const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {
@@ -628,17 +628,13 @@ function toolResultHtml(sessionId: string, entry: any, language: SessionLanguage
   return `<details class="tool-result${failed ? " failed" : ""}"><summary><span class="tool-heading"><code>${esc(entry.tool_name || "tool")}</code><span class="tool-status ${failed ? "failed" : "completed"}">${failed ? "Failed" : "Completed"}</span></span><span class="tool-summary">${esc(summary)}</span></summary><div class="tool-detail">${historyContentHtml(sessionId, entry.content, language, true) || '<pre class="tool-output">(empty result)</pre>'}</div></details>`;
 }
 
-export function humanMandateHtml(items?: string[]) {
-  return items?.length ? `<div class="human-mandates"><span class="badge warning">Human mandate · ${items.length}</span><ul>${items.map(item => `<li><pre>${esc(item)}</pre></li>`).join("")}</ul></div>` : "";
-}
-
 export function sessionHistoryContent(sessionId: string, history: any[], language: SessionLanguage) {
   return history.map((entry) => {
     const role = entry.role ?? entry.type ?? "event";
     let body = role === "toolResult" ? toolResultHtml(sessionId, entry, language) : historyContentHtml(sessionId, entry.content, language);
     if (!body && entry.summary) body = `<pre class="message-text">${esc(entry.summary)}</pre>`;
     const speaker = role === "user" ? entry.origin === "cue" ? "Cue" : "You" : role === "assistant" ? "Agent" : role === "toolResult" ? "Tool result" : role;
-    return `<article class="message" data-entry-id="${esc(entry.id)}" data-role="${esc(role)}"><header><strong>${esc(speaker)}</strong><small>${esc(entry.id ?? "")} · ${esc(formatTime(entry.timestamp))}</small></header>${humanMandateHtml(entry.user_mandates)}${body}</article>`;
+    return `<article class="message" data-entry-id="${esc(entry.id)}" data-role="${esc(role)}"><header><strong>${esc(speaker)}</strong><small>${esc(entry.id ?? "")} · ${esc(formatTime(entry.timestamp))}</small></header>${body}</article>`;
   }).join("");
 }
 
@@ -667,6 +663,11 @@ export function sessionDetailPage(sessionId: string, read: any, screen: any, isJ
   const body = `<a class="back" href="/sessions">← Sessions</a>
 ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href="/sessions/${encodeURIComponent(sessionId)}">Return to live session</a></p>` : ""}
 <header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${duplicatedFromTag(read.duplicated_from, `/sessions/${encodeURIComponent(read.duplicated_from?.session_id ?? "")}`)}</div><span id="session-status">${badge(read.status)}</span></header>
+<div id="session-failure" class="jaxon-chat-error jaxon-turn-failure" data-failure-state="${attrJson({
+  status: read.status, turn_id: read.turn_id, last_turn_outcome: read.last_turn_outcome,
+  error_code: read.error_code, last_error: Boolean(read.last_error),
+})}" hidden></div>
+<div id="session-request-error" class="jaxon-chat-error" hidden></div>
 <section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}"${cueTurn ? ` data-cue-turn="${esc(cueTurn)}"` : ""}>
   <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><div class="actions"><button type="button" class="secondary" id="session-thinking-toggle" aria-controls="session-history" lang="en" data-expand="${labels.expand}" data-collapse="${labels.collapse}" hidden>${labels.expand}</button><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div></div>
   <div id="session-scroll" role="region" aria-labelledby="conversation-heading" tabindex="0">

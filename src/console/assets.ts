@@ -346,8 +346,9 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 #flow-events:empty { display:none; }
 
 .jaxon-dock {
-  --jaxon-dock-right:max(clamp(2.5rem,4vw,4rem),calc(env(safe-area-inset-right) + 1rem));
-  position:fixed; bottom:max(32px,env(safe-area-inset-bottom)); right:var(--jaxon-dock-right); z-index:8;
+  --jaxon-dock-right:max(56px,calc(env(safe-area-inset-right) + 1rem));
+  --jaxon-dock-bottom:max(54px,env(safe-area-inset-bottom));
+  position:fixed; bottom:var(--jaxon-dock-bottom); right:var(--jaxon-dock-right); z-index:8;
   max-width:calc(100% - var(--jaxon-dock-right) - max(1rem,env(safe-area-inset-left)));
 }
 @keyframes jaxon-attention { 0%, 60%, 100% { transform:translateY(0); } 80% { transform:translateY(-4px); } }
@@ -367,8 +368,6 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 .settings-row :is(select, input:not([type=checkbox]), button) { box-sizing:border-box; height:2.5rem; min-height:2.5rem; margin:0; border-radius:.55rem; }
 label.settings-check { display:flex; align-items:center; gap:.55rem; }
 .settings-check input { width:auto; margin:0; }
-.human-mandates { margin-block:.25rem; }
-.human-mandates pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-queue-row { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; }
 .session-queue-row > code { margin-inline-end:auto; }
 .session-queue-rows { padding:0; list-style:none; display:grid; gap:.3rem; margin:.25rem 0; }
@@ -388,8 +387,8 @@ label.settings-check { display:flex; align-items:center; gap:.55rem; }
 .jaxon-markdown th, .jaxon-markdown td { padding:.35rem .5rem; }
 .jaxon-chat-question { flex:none; margin:.55rem 0 0; padding:.65rem; border:1px solid var(--accent); border-radius:.6rem; }
 .jaxon-chat-question pre { max-height:9rem; }
-body:has(.jaxon-dock) main { padding-bottom:6rem; }
-body:has(#jaxon-launch:not([hidden])) .toast { bottom:4.9rem; }
+body:has(.jaxon-dock) main { padding-bottom:7rem; }
+body:has(#jaxon-launch:not([hidden])) .toast { bottom:calc(max(54px,env(safe-area-inset-bottom)) + 3.25rem); }
 
 .activity-panel {
   position:relative; margin:0 0 1.5rem; padding:clamp(.9rem,2vw,1.5rem); border:1px solid #2b3946;
@@ -542,7 +541,7 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:4.9rem; }
   min-width:min(18rem,calc(100% - 1rem)); min-height:min(16rem,calc(100% - 1rem));
   max-width:calc(100% - 1rem); max-height:calc(100dvh - 1rem);
 }
-#jaxon-panel { width:456px; max-width:100%; height:min(568px,calc(100dvh - 2rem)); }
+#jaxon-panel { width:456px; max-width:100%; height:min(568px,calc(100dvh - var(--jaxon-dock-bottom) - 1rem)); }
 .jaxon-conversation [hidden] { display:none !important; }
 .jaxon-conversation:focus-within { border-color:#56746f; }
 .jaxon-chat-head { display:flex; flex:none; align-items:center; gap:.6rem; padding:.65rem .75rem;
@@ -594,6 +593,8 @@ button.jaxon-chat-older { flex:none; align-self:center; margin:0 0 .65rem; min-h
 .jaxon-chat-queue,.jaxon-chat-error { margin:0 0 .5rem; padding:.3rem .5rem; border-radius:6px; font-size:.74rem; overflow-wrap:anywhere; }
 .jaxon-chat-queue { color:#ebce97; background:#393125; }
 .jaxon-chat-error { color:#ffc2b8; background:#402b33; }
+.jaxon-chat-error:not([hidden]) { display:flex; justify-content:space-between; align-items:center; gap:.5rem; }
+.jaxon-chat-error > button { padding:0 .45rem; }
 .jaxon-chat-composer { display:flex; align-items:stretch; gap:.3rem; padding:.28rem; border:1px solid #354953; border-radius:10px; background:#0e171f; }
 .jaxon-chat-composer:focus-within { border-color:#69958a; }
 .jaxon-chat-composer > * { box-sizing:border-box; height:var(--composer-height,2.35rem); min-height:2.35rem; }
@@ -1012,7 +1013,9 @@ document.addEventListener("submit", async event => {
     } else params.apply_to_sessions = "all";
     delete params.apply_scope;
   }
-  if (form.matches("[data-session-chat]")) {
+  const requestError = form.matches("[data-session-chat]") ? document.getElementById("session-request-error") : null;
+  if (requestError) {
+    requestError.hidden = true;
     const key = JSON.stringify(params);
     let retry = chatRequests.get(form);
     if (retry?.key !== key) { retry = { key, id: crypto.randomUUID() }; chatRequests.set(form, retry); }
@@ -1058,6 +1061,10 @@ document.addEventListener("submit", async event => {
     }
     document.dispatchEvent(new CustomEvent("console-operation", {detail: {operation, result, sessionId: params.session_id}}));
   } catch (e) {
+    if (requestError && window.JaxonChat) {
+      window.JaxonChat.paintError(requestError, e.code);
+      return;
+    }
     toast(e.code === "BOARD_VERSION_CONFLICT" ? "Board changed while you were editing. Your draft was not saved. Use the latest version before retrying."
       : (e.code ? e.code + ": " : "") + e.message, true);
   } finally {
@@ -1506,6 +1513,7 @@ if (document.body.dataset.page === "session") {
       const text = (elementId, value) => { const node = document.getElementById(elementId); if (node) node.textContent = value ?? "—"; };
       text("session-turn", read.turn_id); text("session-outcome", read.last_turn_outcome); text("session-leaf", read.leaf_id);
       text("session-error", read.error_code || read.last_error || "—");
+      window.JaxonChat?.renderTurnFailure(document.getElementById("session-failure"), read);
       const queue = document.querySelector("[data-session-queue]");
       if (queue) window.JaxonChat?.renderQueue(queue, id, read.queue ?? []);
       const stop = document.querySelector("[data-session-stop]");

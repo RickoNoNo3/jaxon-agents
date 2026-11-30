@@ -115,7 +115,7 @@ export const CHAT_JS = String.raw`
       saveState(id, { usedAt: lastUsed });
     }
   }
-  function errorLine(code) { return MESSAGES[code] || "The request failed."; }
+  function errorLine(code) { return Object.hasOwn(MESSAGES, code) ? MESSAGES[code] : "The request failed."; }
   function openIds() { return Object.keys(wins); }
 
   // CSS contains the native scroll chain. This also consumes wheels on the title,
@@ -134,12 +134,30 @@ export const CHAT_JS = String.raw`
     event.preventDefault();
   }
 
-  function showError(rec, code) {
-    rec.error.replaceChildren();
-    rec.error.appendChild(document.createTextNode(errorLine(code)));
-    var href = HUMAN_LINK[code];
-    if (href) rec.error.appendChild(h("a", { href: href, text: " Fix it", attrs: { target: "_blank", rel: "noopener" } }));
-    rec.error.hidden = false;
+  function paintError(target, code) {
+    target.replaceChildren();
+    var message = h("span", { text: errorLine(code), attrs: { role: "alert" } });
+    var href = Object.hasOwn(HUMAN_LINK, code) ? HUMAN_LINK[code] : null;
+    if (href) message.appendChild(h("a", { href: href, text: " Fix it", attrs: { target: "_blank", rel: "noopener" } }));
+    var dismiss = h("button", { class: "secondary", text: "×", attrs: { type: "button", "aria-label": "Dismiss" } });
+    dismiss.addEventListener("click", function () { target.hidden = true; });
+    target.append(message, dismiss);
+    target.hidden = false;
+  }
+
+  function showError(rec, code) { paintError(rec.error, code); }
+
+  function renderTurnFailure(target, read) {
+    if (!target) return;
+    var failed = BUSY.indexOf(read.status) < 0 && read.last_turn_outcome !== "completed" &&
+      (read.status === "failed" || (["failed", "not_delivered"].indexOf(read.last_turn_outcome) >= 0 &&
+        (read.error_code || read.last_error)));
+    var key = failed ? JSON.stringify([read.turn_id, read.last_turn_outcome, read.error_code]) : null;
+    if (key === target._turnFailure) return;
+    target._turnFailure = key;
+    if (!key) { target.hidden = true; return; }
+    var code = read.error_code;
+    paintError(target, Object.hasOwn(MESSAGES, code) ? code : "TURN_FAILED");
   }
 
   function updateControls(rec) {
@@ -202,12 +220,7 @@ export const CHAT_JS = String.raw`
         rec.scroll.scrollTop = rec.scroll.scrollHeight;
       }
     }
-    var turnError = read.error_code || (read.last_error ? "TURN_FAILED" : null);
-    if (turnError !== rec.turnError) {
-      if (turnError) showError(rec, turnError);
-      else if (rec.turnError) rec.error.hidden = true;
-      rec.turnError = turnError;
-    }
+    renderTurnFailure(rec.failure, read);
     updateControls(rec);
   }
 
@@ -226,7 +239,7 @@ export const CHAT_JS = String.raw`
       })
       .then(function (data) {
         if (!rec.open) return;
-        if (rec.readFailed) { rec.error.hidden = true; rec.turnError = undefined; }
+        if (rec.readFailed) rec.error.hidden = true;
         rec.readFailed = false;
         applyRead(rec, data.read || {}, data.conversation || "", initial);
       })
@@ -388,18 +401,19 @@ export const CHAT_JS = String.raw`
     var pending = h("div"); question.appendChild(pending);
     var scroll = h("div", { class: "jaxon-chat-scroll", attrs: { role: "region", tabindex: "0", "aria-label": "Conversation" } }, [older, empty, history, question]);
     var queueEl = h("div", { class: "jaxon-chat-queue" }); queueEl.hidden = true;
-    var error = h("p", { class: "jaxon-chat-error", attrs: { role: "alert" } }); error.hidden = true;
+    var error = h("div", { class: "jaxon-chat-error", attrs: { hidden: "" } });
+    var failure = h("div", { class: "jaxon-chat-error jaxon-turn-failure", attrs: { hidden: "" } });
     var input = h("textarea", { class: "jaxon-chat-input", attrs: { rows: "1", placeholder: "Send a message (will steer if running)...", "aria-label": "Message " + agentName } });
     var stop = h("button", { class: "secondary jaxon-chat-stop", text: "Interrupt", attrs: { type: "button" } });
     var sendBtn = h("button", { class: "jaxon-chat-send", text: "Send", attrs: { type: "button" } });
     var composer = h("div", { class: "jaxon-chat-composer" }, [input, stop, sendBtn]);
     var note = h("p", { class: "jaxon-chat-note", text: NOTE });
-    var footer = h("footer", { class: "jaxon-chat-footer" }, [queueEl, error, composer, note]);
+    var footer = h("footer", { class: "jaxon-chat-footer" }, [queueEl, failure, error, composer, note]);
     el.replaceChildren(head, scroll, footer);
     var rec = { el: el, head: head, id: options.id, agent: agentName, transport: options.transport,
       save: options.save, onSession: options.onSession, retry: options.retry,
       history: history, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
-      queueEl: queueEl, error: error, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
+      queueEl: queueEl, error: error, failure: failure, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
       cursor: null, before: null, status: options.id ? "unknown" : "idle",
       turnId: null, busy: false, closed: false, queued: 0, queue: [], minimized: false, open: true, loading: false,
       loadingOlder: false, sending: false, lastPoll: 0 };
@@ -709,7 +723,10 @@ export const CHAT_JS = String.raw`
 
   var initialQueue = document.querySelector("[data-session-queue]");
   if (initialQueue) renderQueue(initialQueue, initialQueue.closest("[data-session-id]").dataset.sessionId, JSON.parse(initialQueue.dataset.items));
-  window.JaxonChat = { open: open, closeAll: closeAll, close: closeWindow, renderQueue: renderQueue, notify: notify };
+  var detailFailure = document.getElementById("session-failure");
+  if (detailFailure) renderTurnFailure(detailFailure, JSON.parse(detailFailure.dataset.failureState));
+  window.JaxonChat = { open: open, closeAll: closeAll, close: closeWindow, renderQueue: renderQueue, notify: notify,
+    renderTurnFailure: renderTurnFailure, paintError: paintError };
 
   function restoreWindows() {
     try {

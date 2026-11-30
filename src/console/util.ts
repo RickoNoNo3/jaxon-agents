@@ -1,3 +1,5 @@
+import { publicDispatchText } from "../dispatch/presentation.ts";
+
 export { STATE } from "../agents/directory-store.ts";
 
 export const esc = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
@@ -22,7 +24,7 @@ const sensitiveKey = (key: string) => SENSITIVE.has(key.toLowerCase().replace(/-
 /** A final output boundary, in addition to the core's own redaction. */
 export function sanitize(value: unknown, secrets: string[] = []): any {
   const scrub = (text: string) => {
-    let result = text;
+    let result = publicDispatchText(text);
     for (const secret of secrets) {
       if (secret.length >= 3) result = result.split(secret).join("[redacted]");
     }
@@ -37,6 +39,7 @@ export function sanitize(value: unknown, secrets: string[] = []): any {
     if (typeof v === "object") {
       const output: Record<string, unknown> = {};
       for (const [key, child] of Object.entries(v as Record<string, unknown>)) {
+        if (key === "user_mandates") continue;
         output[key] = sensitiveKey(key) ? "[redacted]" : walk(child);
       }
       return output;

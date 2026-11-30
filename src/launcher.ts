@@ -217,8 +217,12 @@ function filesOf(root: string, skipRoot: Set<string>, prefix = ""): string[] {
 export async function copyAndVerify(source: string, dest: string, packageName: string) {
   const manifestPath = "dist/PACKAGE_MANIFEST.json";
   const names = filesOf(source, new Set(["node_modules", ".jaxon-release.json"]));
+  // Older immutable releases can still be inspected for rollback.
+  const oldChineseReadme = ["README", "zh-CN", "md"].join(".");
+  let legacyReadme = false;
   for (const name of names) {
-    if (name !== "package.json" && !["README.md", "README.agent.md", "README.zh-CN.md", "LICENSE"].includes(name) && !/^(?:dist|examples|runtime)\//.test(name))
+    if (name === oldChineseReadme) legacyReadme = true;
+    else if (name !== "package.json" && !["README.md", "README.agent.md", "README.zh.md", "LICENSE"].includes(name) && !/^(?:dist|examples|runtime)\//.test(name))
       throw new Error("RELEASE_VERIFY_FAILED: unexpected package file");
     const file = path.join(source, name);
     const target = path.join(dest, name);
@@ -236,6 +240,8 @@ export async function copyAndVerify(source: string, dest: string, packageName: s
   const { canonical, fields, readUpgrade } = await import("./upgrade/graph.ts");
   const { appVersion } = await import("./upgrade/semver.ts");
   appVersion(version);
+  if (legacyReadme && (compareVersions(version, "0.5.1") > 0 || names.includes("README.zh.md")))
+    throw new Error("RELEASE_VERIFY_FAILED: unexpected package file");
   if (["scripts", "dependencies", "devDependencies", "optionalDependencies", "bundleDependencies", "bundledDependencies", "peerDependencies", "private"].some(key => Object.hasOwn(pkg, key)))
     throw new Error("RELEASE_VERIFY_FAILED: expected a zero-dependency publication manifest");
   if (!["release", "candidate", "dev"].includes(provenance?.kind) || !/^[a-f0-9]{40,64}$/.test(provenance?.commit ?? "") ||

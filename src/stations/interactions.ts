@@ -12,8 +12,6 @@ export interface Interaction {
   turn_id?: string;
   delivery?: 'started' | 'queued' | 'steered';
   source: 'master' | 'human';
-  goal?: string;
-  user_mandates?: string[];
 }
 
 /** Small append-only master/member signal journal used only by the activity view. */

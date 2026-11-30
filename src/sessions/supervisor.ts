@@ -43,6 +43,13 @@ import {
   type SwitchPath,
 } from "./source.ts";
 import { readHistoryFork } from "./history-fork.ts";
+import { dispatchHasPrivateSection, publicDispatchText } from "../dispatch/presentation.ts";
+
+function hasPrivateDispatch(content: unknown): boolean {
+  return Array.isArray(content)
+    ? content.some(part => part?.type === "text" && dispatchHasPrivateSection(part.text))
+    : dispatchHasPrivateSection(content);
+}
 
 const SESSIONS = path.join(STATE, "sessions");
 const IDLE_MS = 5 * 60_000;
@@ -326,6 +333,8 @@ class ManagedSession {
   cueSteer?: AbortController;
   lastStop: string | null = null;
   lastScreen?: string;
+  // The PTY can echo and wrap the agent's full input; expose only the projected conversation in that case.
+  privateTerminal = false;
   watcher?: fs.FSWatcher;
   listeners = new Set<() => void>();
   checkpoints = new SessionCheckpoints();
@@ -422,6 +431,11 @@ export class SessionSupervisor {
       const meta = readJson(path.join(SESSIONS, id, "meta.json"));
       if (!meta) continue;
       let migrated = false;
+      if (["idle", "dormant", "closed"].includes(meta.status) && meta.last_turn_outcome === "completed" &&
+          (meta.error_code != null || meta.last_error != null)) {
+        meta.error_code = meta.last_error = null;
+        migrated = true;
+      }
       // Only inbox entries accepted by the event-driven implementation survive an upgrade.
       if (meta.cue_inbox_version !== 1 && (meta.pending_cues?.length || meta.dropped_cues)) {
         meta.pending_cues = [];
@@ -521,7 +535,7 @@ export class SessionSupervisor {
     const s = this.get(sessionId);
     if (!s.host) return { screen: "", alive: false };
     const result = await s.host.screen();
-    return { screen: result.screen, alive: result.alive };
+    return { screen: s.privateTerminal ? "" : result.screen, alive: result.alive };
   }
 
   private credentialBlock(agent: string, connection: string | null, operation: string, args: unknown): never {
@@ -1664,6 +1678,10 @@ export class SessionSupervisor {
    */
   private async submit(s: ManagedSession, turnId: string, started?: () => void) {
     const state = readJson(s.turnState(turnId));
+    if (!s.privateTerminal && hasPrivateDispatch(readJson(s.file(`inbox/${turnId}.json`))?.content)) {
+      s.privateTerminal = true;
+      s.lastScreen = undefined;
+    }
     s.lastStop = null;
     s.set({ turn_origin: state?.origin ?? null, turn_cue_hop: state?.hop ?? null, cue_starting: false,
       status: "running", active_turn_id: turnId, turn_started_at: Date.now(), turn_event_at: null, last_turn_outcome: null,
@@ -1710,11 +1728,12 @@ export class SessionSupervisor {
     truncatePartialTail(spec.eventFile);
     s.ready = false;
     s.lastScreen = undefined;
+    s.privateTerminal = s.entries().some(entry => entry.message?.role === "user" && hasPrivateDispatch(entry.message.content));
     const effective = member ? this.beforeMemberLaunch?.(s.meta.station) : undefined;
     const station = member ? { ...(firstLaunch && effective ? effective : stationRef(s.meta.station)),
       member_token_sha256: tokenHash(member.token).toString("hex") } : undefined;
     s.set({ status: "starting", instance_id: instanceId, turn_started_at: Date.now(), turn_event_at: null,
-      ...(station ? { station } : {}), ...(RELEASE ? { last_runtime_release: RELEASE.id } : {}), event_offset: fs.existsSync(spec.eventFile) ? fs.statSync(spec.eventFile).size : 0, error_code: null });
+      ...(station ? { station } : {}), ...(RELEASE ? { last_runtime_release: RELEASE.id } : {}), event_offset: fs.existsSync(spec.eventFile) ? fs.statSync(spec.eventFile).size : 0, error_code: null, last_error: null });
     started?.();
     this.watch(s);
     try {
@@ -1787,7 +1806,7 @@ export class SessionSupervisor {
     if (await this.expirePendingInput(s)) return undefined;
     if (!s.host || !LIVE.includes(s.meta.status) || s.meta.status === "starting") return undefined;
     const scr = await s.host.screen().catch(() => null);
-    if (scr) s.lastScreen = scr.screen;
+    if (scr && !s.privateTerminal) s.lastScreen = scr.screen;
     if (scr ? !scr.alive : s.host.closed) {
       this.pump(s);
       await this.stopProcess(s);
@@ -1814,6 +1833,13 @@ export class SessionSupervisor {
     if (userId || leaf !== s.meta.leaf_id) s.set({ leaf_id: leaf });
   }
 
+  private clearResumedTurnError(s: ManagedSession) {
+    const m = s.meta;
+    if (!BUSY.includes(m.status) || m.last_turn_outcome) return;
+    m.error_code = m.last_error = null;
+    if (s.lastStop === "error") s.lastStop = null;
+  }
+
   private pump(s: ManagedSession) {
     const { events, offset } = readFromByteOffset(s.file("events.jsonl"), s.meta.event_offset);
     const m = s.meta;
@@ -1823,9 +1849,10 @@ export class SessionSupervisor {
       if (ev.instance_id !== m.instance_id) continue;
       // The heartbeat updates progress without advancing the history cursor or ending a change wait.
       if (ev.type === "stream_activity") {
-        if (ev.turn_id && ev.turn_id === m.active_turn_id && pollBusy(m.status) && Number.isFinite(ev.ts) && ev.ts > (m.turn_event_at ?? 0)) {
+        if (ev.turn_id && ev.turn_id === m.active_turn_id && BUSY.includes(m.status) && Number.isFinite(ev.ts) && ev.ts > (m.turn_event_at ?? 0)) {
           m.turn_event_at = ev.ts;
           m.last_activity = Math.max(m.last_activity ?? 0, ev.ts);
+          this.clearResumedTurnError(s);
           changed = true;
         }
         continue;
@@ -1834,8 +1861,10 @@ export class SessionSupervisor {
       m.event_seq = (m.event_seq ?? 0) + 1;
       const mine = !ev.turn_id || ev.turn_id === m.active_turn_id; // drop late events of earlier turns
       if (!mine) continue;
-      if (ev.turn_id && (ev.type === "tool_execution_start" || ev.type === "tool_execution_end") && typeof ev.tool === "string")
+      if (ev.turn_id && (ev.type === "tool_execution_start" || ev.type === "tool_execution_end") && typeof ev.tool === "string") {
         s.checkpoints.tool(ev.turn_id, ev, Boolean(m.station));
+        this.clearResumedTurnError(s);
+      }
       if (ev.type === "assistant_message_end" && ev.turn_id && ev.has_text) s.checkpoints.text(ev.turn_id);
       if (["dispatched", "user_message_appended", "ui_prompt_start", "ui_prompt_end", "tool_execution_start", "tool_execution_end"].includes(ev.type))
         m.turn_event_at = Math.max(m.turn_event_at ?? 0, ev.ts ?? 0);
@@ -1862,6 +1891,7 @@ export class SessionSupervisor {
       } else if (ev.type === "assistant_message_end") {
         s.lastStop = ev.stop_reason;
         if (ev.error_message) m.last_error = ev.error_message;
+        else if (ev.stop_reason !== "error") this.clearResumedTurnError(s);
       } else if (ev.type === "settled" && BUSY.includes(m.status)) {
         m.last_turn_outcome = ev.aborted ? "aborted" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
         if (m.last_turn_outcome !== "aborted") m.abort_reason = null;
@@ -1876,7 +1906,11 @@ export class SessionSupervisor {
             const turnId = m.active_turn_id;
             queueMicrotask(() => void this.finalizeModelError(s, turnId, key).finally(done).catch(console.error));
           }
-        } else Object.assign(m, { status: "idle", pending_request: null, last_activity: Date.now() });
+        } else {
+          if (m.last_turn_outcome === "completed" || (m.last_turn_outcome === "aborted" && ["steer", "interrupt"].includes(m.abort_reason)))
+            m.error_code = m.last_error = null;
+          Object.assign(m, { status: "idle", pending_request: null, last_activity: Date.now() });
+        }
       } else if (ev.type === "duplicate_ignored") {
         Object.assign(m, { status: "idle", last_turn_outcome: "aborted", last_error: "TURN_ALREADY_PERSISTED", last_activity: Date.now() });
         this.recordOutcome(s, m.active_turn_id, "aborted", "TURN_ALREADY_PERSISTED", m.abort_reason ?? null);
@@ -2617,13 +2651,14 @@ export class SessionSupervisor {
     const m = e.message;
     if (!m) return { id: e.id, type: e.type, summary: e.summary ?? null, timestamp: e.timestamp };
     let omitted = 0;
-    const content = !Array.isArray(m.content) ? m.content : m.content.flatMap((c: any, i: number) => {
+    const publicText = (text: unknown) => m.role === "user" && typeof text === "string" ? publicDispatchText(text) : text;
+    const content = !Array.isArray(m.content) ? publicText(m.content) : m.content.flatMap((c: any, i: number) => {
       if (c.type === "thinking") {
         if (thinking === "include") return [thinkingPart(c)];
         omitted++;
         return [];
       }
-      if (c.type === "text") { const { textSignature: _, ...text } = c; return [text]; }
+      if (c.type === "text") { const { textSignature: _, ...text } = c; return [{ ...text, text: publicText(text.text) }]; }
       if (c.type === "toolCall") { const { thoughtSignature: _, ...call } = c; return [call]; }
       if (c.type !== "image") return [c];
       const buf = Buffer.from(c.data, "base64");

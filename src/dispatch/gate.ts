@@ -172,7 +172,7 @@ export class DispatchGateService {
     const mode = dispatchGate();
     const rendered = renderDispatch(input);
     const prompt = target.station || input.user_mandates || input.refs?.length || input.done_when?.length || input.limits ? rendered : undefined;
-    const original = { text: input.prompt, user_mandates: input.user_mandates, refs: input.refs, done_when: input.done_when, limits: input.limits };
+    const original = { text: input.prompt, refs: input.refs, done_when: input.done_when, limits: input.limits };
     const base = { at: now, source: "master", ...(client ? { client } : {}), op, ruleset_version: DISPATCH_RULESET_VERSION,
       target: { agent: target.agent, station_id: target.station?.station_id, session_id: target.sessionId } };
     const summary = () => ({ ...base, check_ms: performance.now() - started });
@@ -209,9 +209,11 @@ export class DispatchGateService {
         }
       }
     }
+    const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" || item.span.startsWith("user_mandates "))
+      ? { ...item, span: "" } : item);
     const advice = { findings, allowed: ALLOWED, fix: FIX };
     if (findings.length && mode === "enforce" && target.station) {
-      append(files.rejected, { ...summary(), findings, original, clerk_cached: clerkCached });
+      append(files.rejected, { ...summary(), findings: auditedFindings, original, clerk_cached: clerkCached });
       fail("DISPATCH_PRESCRIPTIVE", MESSAGE, advice);
     }
     const advisory = degraded ? { clerk_degraded: true, reason: degraded } : findings.length ? { code: "DISPATCH_PRESCRIPTIVE", ...advice } : undefined;
@@ -223,8 +225,8 @@ export class DispatchGateService {
       append(files.passed, { ...checked, target: { ...base.target, session_id: sessionId }, turn_id: result.turn_id,
         text_chars: Array.from(input.prompt).length, ref_count: input.refs?.length ?? 0,
         done_when_count: doneWhen.length, limit_count: Object.keys(input.limits ?? {}).length,
-        user_mandates_count: mandates.length, clerk_cached: clerkCached, clerk_degraded: Boolean(degraded),
-        ...(mandates.length ? { goal: input.prompt, user_mandates: mandates } : {}), ...(advisory ? { advisory } : {}) });
+        clerk_cached: clerkCached, clerk_degraded: Boolean(degraded),
+        ...(advisory ? { advisory: "findings" in advisory ? { ...advisory, findings: auditedFindings } : advisory } : {}) });
       if (sessionId && result.turn_id) {
         const at = Date.now();
         this.saveWindow([...this.window().map((item): WindowItem =>

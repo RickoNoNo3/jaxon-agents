@@ -21,6 +21,5 @@ export function activityPanel(stationId = '', overview = false) {
       <div class="activity-nodes" data-activity-nodes><div class="activity-hub"></div><div class="activity-agent-lanes"><div class="activity-lane"></div><div class="activity-lane"></div></div></div>
     </div>
   </div>
-  <details class="activity-secondary" data-activity-dispatch hidden><summary>Dispatch</summary><div data-activity-dispatch-rows></div></details>
 </section>`;
 }

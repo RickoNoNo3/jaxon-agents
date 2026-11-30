@@ -525,41 +525,7 @@ function mountStationActivity() {
       ? 'Topics off' : '');
     root.classList.toggle('activity-offline', offline);
   }
-  const dispatchPanel = find('[data-activity-dispatch]');
-  const dispatchRows = find('[data-activity-dispatch-rows]');
-  let dispatchPage = 0, dispatchStation;
-  function renderDispatches() {
-    const items = snapshot.mandate_dispatches ?? [];
-    if (dispatchStation !== snapshot.station_id) {
-      dispatchStation = snapshot.station_id;
-      dispatchPage = 0;
-      dispatchPanel.open = !!items.length;
-    }
-    if (dispatchPanel.hidden && items.length) dispatchPanel.open = true;
-    dispatchPanel.hidden = !items.length;
-    if (!items.length) { dispatchRows.replaceChildren(); return; }
-    const size = 4;
-    dispatchPage = Math.min(dispatchPage, Math.ceil(items.length / size) - 1);
-    const rows = el('ul', {className:'asset-list'}, items.slice(dispatchPage * size, (dispatchPage + 1) * size).map(item =>
-      el('li', {}, [el('div', {}, [
-        el('a', {text:item.agent, attrs:{href:'/sessions/' + encodeURIComponent(item.session_id)}}),
-        el('span', {className:'badge warning', text:'Human mandate · ' + item.user_mandates.length}),
-        el('p', {text:item.goal}),
-        el('ul', {className:'human-mandates'}, item.user_mandates.map(text => el('li', {}, [el('pre', {text})]))),
-      ])])));
-    dispatchRows.replaceChildren(rows);
-    if (items.length > size) {
-      const prev = el('button', {className:'secondary', text:'Previous', attrs:{type:'button'}});
-      const next = el('button', {className:'secondary', text:'Next', attrs:{type:'button'}});
-      prev.disabled = dispatchPage === 0;
-      next.disabled = (dispatchPage + 1) * size >= items.length;
-      prev.onclick = () => { dispatchPage--; renderDispatches(); };
-      next.onclick = () => { dispatchPage++; renderDispatches(); };
-      dispatchRows.append(el('div', {className:'actions'}, [prev,next]));
-    }
-  }
   function render(previous, effects) {
-    renderDispatches();
     if (overview && previous && snapshot._selected?.station_id !== previous._selected?.station_id) crossFade();
     updateStatus();
     if (overview) {
