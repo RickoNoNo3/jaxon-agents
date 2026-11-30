@@ -25,6 +25,11 @@
           "id": "from-0-5-0",
           "range": ">=0.5.0 <0.5.1",
           "kind": "replace"
+        },
+        {
+          "id": "from-0-5-1",
+          "range": ">=0.5.1 <0.5.2",
+          "kind": "replace"
         }
       ]
     }
