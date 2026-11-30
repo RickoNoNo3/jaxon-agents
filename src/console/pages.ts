@@ -660,6 +660,7 @@ export function sessionDetailPage(sessionId: string, read: any, screen: any, isJ
     redirect: "/sessions/{session_id}", open: duplicate?.open,
     primaryFields: `<p class="muted">${esc(scale)} Copied entries: ${esc(duplicate?.history.entries ?? 0)}.</p><label>First prompt (optional)<textarea name="prompt" rows="4"></textarea></label>`,
     moreOptions: '<label>Fork leaf<input name="at_leaf" placeholder="Latest settled leaf"></label><label>Absolute workspace<input name="workspace" placeholder="Inherit source"></label><label>Task ID<input name="task_id" placeholder="Inherit source"></label><label>Preset revision<select name="preset_revision"><option value="same">Same source snapshot</option><option value="latest">Latest CURRENT</option></select></label>' });
+  const closed = read.status === "closed";
   const body = `<a class="back" href="/sessions">← Sessions</a>
 ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href="/sessions/${encodeURIComponent(sessionId)}">Return to live session</a></p>` : ""}
 <header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${duplicatedFromTag(read.duplicated_from, `/sessions/${encodeURIComponent(read.duplicated_from?.session_id ?? "")}`)}</div><span id="session-status">${badge(read.status)}</span></header>
@@ -677,9 +678,9 @@ ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href=
   </div>
 </section>
 ${isJaXon ? `<button type="button" data-ask-jaxon="${esc(sessionId)}">Open in Ask JaXon</button>` : `<section class="card" id="pending-prompt"${read.pending_request ? "" : " hidden"}><h2>Pending prompt</h2><div id="pending-body" data-signature="${esc(JSON.stringify(read.pending_request || null))}">${pendingPromptHtml(read.pending_request, sessionId)}</div></section>
-<div class="session-bar"><a href="#compose">Write a follow-up ↓</a></div>`}
+${closed ? "" : `<div class="session-bar"><a href="#compose">Write a follow-up ↓</a></div>`}`}
 ${isJaXon ? "" : duplicateForm}
-${isJaXon || cueTurn ? "" : `<section id="compose" class="card editor"><h2>Send a follow-up</h2>
+${isJaXon || cueTurn ? "" : closed ? `<section id="compose" class="card editor"><h2>Send a follow-up</h2><p class="muted">This session is closed; the conversation is read-only.</p></section>` : `<section id="compose" class="card editor"><h2>Send a follow-up</h2>
 <div data-session-queue data-items="${attrJson(read.queue ?? [])}" hidden></div>
 <form method="post" action="/api/op" data-op="session_send" data-session-chat data-success="none" data-reset="prompt attachments">${hidden("session_id", sessionId)}${hidden("delivery", "steer")}
 <div class="jaxon-chat-composer"><textarea name="prompt" aria-label="Prompt" placeholder="Send a message (will steer if running)..." required rows="1"></textarea>
