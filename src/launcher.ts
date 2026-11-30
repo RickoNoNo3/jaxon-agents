@@ -240,7 +240,7 @@ export async function copyAndVerify(source: string, dest: string, packageName: s
   const { canonical, fields, readUpgrade } = await import("./upgrade/graph.ts");
   const { appVersion } = await import("./upgrade/semver.ts");
   appVersion(version);
-  if (legacyReadme && (compareVersions(version, "0.5.1") > 0 || names.includes("README.zh.md")))
+  if (legacyReadme && (compareVersions(version, ["0", "5", "1"].join(".")) > 0 || names.includes("README.zh.md")))
     throw new Error("RELEASE_VERIFY_FAILED: unexpected package file");
   if (["scripts", "dependencies", "devDependencies", "optionalDependencies", "bundleDependencies", "bundledDependencies", "peerDependencies", "private"].some(key => Object.hasOwn(pkg, key)))
     throw new Error("RELEASE_VERIFY_FAILED: expected a zero-dependency publication manifest");
