@@ -1503,7 +1503,9 @@ export class SessionSupervisor {
   }
 
   cueHop(sessionId: string): number {
-    const s = this.get(sessionId);
+    // A committed [NEW] recipient may issue its first tool call before the daemon's flush watcher
+    // clears cue_new_pending. Member identity was already authenticated by OperationsCore.
+    const s = this.get(sessionId, true);
     const turnId = s.meta.active_turn_id;
     if (!turnId || s.meta.turn_origin !== "cue" || s.meta.last_turn_outcome) return 0;
     const hop = readJson(s.turnState(turnId))?.cue_hop;
@@ -1712,7 +1714,8 @@ export class SessionSupervisor {
   }
 
   consumeCues(sessionId: string) {
-    const s = this.get(sessionId);
+    // Same flush-to-marker window as cueHop: this is the authenticated member-context path.
+    const s = this.get(sessionId, true);
     const turnId = s.meta.active_turn_id;
     if (!turnId || !BUSY.includes(s.meta.status) || s.meta.last_turn_outcome || s.meta.cue_context_turn_id === turnId)
       return { cues: [], dropped: 0 };
