@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { ClerkRuntime, resolveClerk, type ClerkBinding } from "../clerk/runtime.ts";
+import { ClerkRuntime, resolveClerk, type ClerkBinding, type ClerkTiming } from "../clerk/runtime.ts";
 import { DISPATCH_PROMPT } from "../clerk/dispatch-prompt.ts";
 import { fail } from "../ops/errors.ts";
 import { platform } from "../platform/index.ts";
@@ -16,6 +16,7 @@ import { checkReferences, DispatchOutputIndex, type SessionSources } from "./ref
 const DAY = 86_400_000;
 const WINDOW = 600_000;
 const RETENTION = 7 * DAY;
+const CLERK_TIMEOUT_MS = 3000;
 const ALLOWED = "goal (text), user_mandates (explicit human instructions only), refs, done_when, limits (size needs an independent source).";
 const FIX = "state the outcome you want in text and observable criteria in done_when; put literal human-user mandates in user_mandates; the member chooses the method and writes it on its own board.";
 const MESSAGE = "this dispatch decides how the member should do the work.";
@@ -29,6 +30,8 @@ const files = {
 
 export type DispatchClient = { name: string; version: string };
 export type DispatchTarget = { agent: string; description: string; workspace: string; station?: StationRef; sessionId?: string };
+type ClerkRun = { id: string; timing: ClerkTiming; result: Promise<DispatchFinding[]> };
+type ClerkDecision = { cached: boolean; run?: ClerkRun; result: Promise<DispatchFinding[]> };
 type WindowItem = { sessionId: string; turnId: string; at: number; text: string; retry?: true };
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const BUSY = new Set(["starting", "running", "waiting_input", "stopping"]);
@@ -69,7 +72,7 @@ function verdict(text: string): DispatchFinding[] {
 export class DispatchGateService {
   private readonly outputs = new DispatchOutputIndex();
   private readonly cache = new Map<string, DispatchFinding[]>();
-  private readonly deciding = new Map<string, Promise<DispatchFinding[]>>();
+  private readonly deciding = new Map<string, ClerkRun>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private accepted?: WindowItem[];
   private lastSweep = -Infinity;
@@ -136,7 +139,7 @@ export class DispatchGateService {
       (!item.retry || item.at > now - WINDOW) && this.unfinished(item));
   }
 
-  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget) {
+  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget): ClerkDecision {
     const cached = this.cache.get(fp);
     if (cached) {
       this.cache.delete(fp);
@@ -144,10 +147,11 @@ export class DispatchGateService {
       return { cached: true, result: Promise.resolve(cached) };
     }
     const existing = this.deciding.get(fp);
-    if (existing) return { cached: false, result: existing };
-    const result = this.clerk.run(binding, DISPATCH_PROMPT, JSON.stringify(payload), 160, 3000, (model, usage) => {
+    if (existing) return { cached: false, run: existing, result: existing.result };
+    const timing: ClerkTiming = { budget_ms: CLERK_TIMEOUT_MS };
+    const result = this.clerk.run(binding, DISPATCH_PROMPT, JSON.stringify(payload), 160, CLERK_TIMEOUT_MS, (model, usage) => {
       append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
-    }).then(response => {
+    }, timing).then(response => {
       const findings = verdict(response.text);
       if (findings.length) {
         this.cache.set(fp, findings);
@@ -156,8 +160,9 @@ export class DispatchGateService {
       this.clerk.mark(binding, true);
       return findings;
     }).catch(error => { this.clerk.mark(binding, false); throw error; }).finally(() => this.deciding.delete(fp));
-    this.deciding.set(fp, result);
-    return { cached: false, result };
+    const run = { id: randomUUID(), timing, result };
+    this.deciding.set(fp, run);
+    return { cached: false, run, result };
   }
 
   apply(input: DispatchInput & { attachments?: readonly { type: string }[]; client_request_id?: string }, target: DispatchTarget,
@@ -189,6 +194,7 @@ export class DispatchGateService {
     const doneWhen = input.done_when ?? [];
     const findings: DispatchFinding[] = [];
     let clerkCached = false, clerkFingerprint: string | undefined, clerkFailure: string | undefined;
+    let clerkRun: ClerkRun | undefined;
     if (mode !== "off") {
       findings.push(...inspectStructure({ text: input.prompt, doneWhen, mandates, rendered, priorTexts, corpus: () => target.station ? [
         ...this.boards.dispatchBoardTexts(target.station, target.agent, now - DAY),
@@ -208,6 +214,7 @@ export class DispatchGateService {
           clerkFingerprint = sha(JSON.stringify([binding.id, payload]));
           const decision = this.decide(binding, clerkFingerprint, payload, target);
           clerkCached = decision.cached;
+          clerkRun = decision.run;
           findings.push(...await decision.result);
         } catch (error) {
           const code = (error as { code?: string })?.code;
@@ -218,7 +225,8 @@ export class DispatchGateService {
     const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" || item.span.startsWith("user_mandates "))
       ? { ...item, span: "" } : item);
     const checked = { ...summary(), clerk_cached: clerkCached, clerk_fingerprint: clerkFingerprint };
-    const audit = { ...checked, original, active_turn_prior_texts: priorTexts,
+    const audit = { ...checked, clerk_run_id: clerkRun?.id, clerk_timing: clerkRun?.timing,
+      original, active_turn_prior_texts: priorTexts,
       attachment_types: input.attachments?.map(item => item.type), mandate_count: mandates.length,
       mandate_sha256: mandates.length ? sha(JSON.stringify(mandates)) : undefined };
     if (clerkFailure) {

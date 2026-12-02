@@ -37,6 +37,7 @@ export function runPi(
   timeout: number,
   extraEnv: Record<string, string> = {},
   onStdoutLine?: (line: string) => void,
+  timing?: { onSpawn: () => void; onDeadline: () => void },
 ): Promise<PiRunResult> {
   if (!args.length) throw new Error("runPi requires an executable");
   platform.createPrivateDirectory(home);
@@ -63,6 +64,7 @@ export function runPi(
       return;
     }
 
+    if (timing) child.once("spawn", timing.onSpawn);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -74,6 +76,7 @@ export function runPi(
 
     const timer = setTimeout(() => {
       timedOut = true;
+      timing?.onDeadline();
       child.kill("SIGKILL");
     }, Math.max(1, timeout));
     child.once("close", (code, signal) => {

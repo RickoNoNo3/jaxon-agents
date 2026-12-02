@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { JAXON, connectionAuthFile, connectionMeta, current, harnessOf, listPresets, revisionForConnection, settingsOf } from "../agents/directory-store.ts";
 import { runPi } from "../connections/health.ts";
 import { hasLocalModelEndpoint, isLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -156,6 +157,18 @@ export function resolveClerk() {
 }
 
 export type ClerkBinding = ReturnType<typeof resolveClerk>;
+// All event timestamps are monotonic offsets from entry to run().
+export type ClerkTiming = {
+  budget_ms: number;
+  launch_ms?: number;
+  spawned_ms?: number;
+  agent_start_ms?: number;
+  first_text_ms?: number;
+  message_end_ms?: number;
+  deadline_ms?: number;
+  child_close_ms?: number;
+  total_ms?: number;
+};
 export class ClerkRuntime {
   private failureBinding?: string;
 
@@ -170,11 +183,14 @@ export class ClerkRuntime {
   }
 
   async run(binding: ClerkBinding, system: string, input: string, maxTokens: number, timeout: number,
-    onUsage: (model: string, usage: Record<string, any>) => void) {
-    const root = scratchDirectory("clerk");
-    const agentDir = path.join(root, "agent");
+    onUsage: (model: string, usage: Record<string, any>) => void, timing?: ClerkTiming) {
+    const started = performance.now();
+    const elapsed = () => performance.now() - started;
+    let root: string | undefined;
     const { connection, provider, model } = binding;
     try {
+      root = scratchDirectory("clerk");
+      const agentDir = path.join(root, "agent");
       platform.createPrivateDirectory(agentDir);
       if (connection) (platform.createCredentialLink ?? fs.symlinkSync)(connectionAuthFile(connection), path.join(agentDir, "auth.json"));
       fs.writeFileSync(path.join(agentDir, "settings.json"), json({ defaultProvider: provider, defaultModel: model, defaultThinkingLevel: "off" }));
@@ -190,22 +206,36 @@ export class ClerkRuntime {
         "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes", "--thinking", "off", "-e", HARNESS_EXTENSION,
         "--system-prompt", system, "--", input];
       let response: any;
+      if (timing) timing.launch_ms = elapsed();
       const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), timeout, {
         JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model,
       }, line => {
         try {
           const event = JSON.parse(line);
+          if (timing) {
+            if (event.type === "agent_start") timing.agent_start_ms ??= elapsed();
+            if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta" &&
+                event.assistantMessageEvent.delta?.length) timing.first_text_ms ??= elapsed();
+          }
           if (event.type !== "message_end" || event.message?.role !== "assistant") return;
+          if (timing) timing.message_end_ms = elapsed();
           response = event.message;
           if (response.usage) onUsage(response.model ?? model, response.usage);
         } catch {}
-      });
+      }, timing ? {
+        onSpawn: () => { timing.spawned_ms = elapsed(); },
+        onDeadline: () => { timing.deadline_ms = elapsed(); },
+      } : undefined);
+      if (timing) timing.child_close_ms = elapsed();
       if (run.timed_out) fail("timeout");
       if (run.error || run.code !== 0 || !response || ["error", "aborted"].includes(response.stopReason)) {
         const reason = String(response?.errorMessage ?? run.stderr);
         return fail(/(?:\b401\b|\b403\b|unauthori[sz]ed|invalid api key|no api key)/i.test(reason) ? "NEEDS_HUMAN_AUTH" : "clerk_unavailable");
       }
       return { text: assistantText(response), model: response.model ?? model };
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    } finally {
+      try { if (root) fs.rmSync(root, { recursive: true, force: true }); }
+      finally { if (timing) timing.total_ms = elapsed(); }
+    }
   }
 }
