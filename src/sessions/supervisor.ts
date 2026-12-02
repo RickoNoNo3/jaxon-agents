@@ -464,6 +464,12 @@ export class SessionSupervisor {
     this.admission = admission;
     this.connections = connections;
     this.readiness = readiness;
+    // Readiness owns the retry plan; the supervisor owns which revisions still wait for it.
+    this.readiness.pendingTargets = () => this.pendingReadinessTargets();
+    this.readiness.onSettled = () => {
+      void this.settlePendingSourceSwitches()
+        .catch((error) => console.error("Settling readiness switches", error));
+    };
     fs.mkdirSync(SESSIONS, { recursive: true });
     for (const id of fs.readdirSync(SESSIONS)) {
       const meta = readJson(path.join(SESSIONS, id, "meta.json"));
@@ -2871,6 +2877,23 @@ export class SessionSupervisor {
     }
   }
 
+  /** Revisions of pending switches that wait for readiness: the other half of a key's target set. */
+  private pendingReadinessTargets(): { agent: string; revision: string }[] {
+    const targets: { agent: string; revision: string }[] = [];
+    const seen = new Set<string>();
+    for (const s of this.sessions.values()) {
+      const pending = s.meta.source?.switch;
+      if (pending?.state !== "pending" || pending.reason !== "awaiting_ready") continue;
+      const revision = pending.target?.preset_revision;
+      if (typeof revision !== "string" || !revision) continue;
+      const id = `${s.meta.agent}\u0000${revision}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      targets.push({ agent: s.meta.agent, revision });
+    }
+    return targets;
+  }
+
   /** Re-evaluates pending switches at once, e.g. right after a readiness test settled. */
   async settlePendingSourceSwitches(agent?: string) {
     const pending = [...this.sessions.values()].filter((s) => s.meta.source?.switch?.state === "pending"
@@ -3023,10 +3046,11 @@ export class SessionSupervisor {
     let currentRevision: string;
     try { currentRevision = store.current(agent).rev; } catch { return null; }
     if (target.preset_revision !== currentRevision) return null;
-    let status: { readiness: string; last_test?: { error?: string } };
+    let status: { readiness: string; last_test?: { error?: string }; retry?: unknown };
     try { status = this.readiness.status(agent); } catch { return null; }
     if (status.readiness === "ready") return null;
-    if (status.readiness === "testing") return { pending: true };
+    // A network retry chain keeps the target pending; it must never cancel `awaiting_ready`.
+    if (status.readiness === "testing" || status.retry) return { pending: true };
     // A probe that failed because nothing answered the endpoint is an unreachable provider, not
     // an unready preset (§16.14.6). Endpoints we can probe directly are classified before this.
     const failure = status.last_test?.error;
