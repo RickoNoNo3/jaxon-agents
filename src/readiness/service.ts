@@ -142,6 +142,7 @@ export class ReadinessService {
   private targetsCache: { at: number; byKey: Map<string, ReadyTarget[]> } | null = null;
   private readonly pumpTimer: NodeJS.Timeout;
   private dueTimer: NodeJS.Timeout | null = null;
+  private dueAt: number | null = null;
   private stopped = false;
 
   /** Supervisor hook: revisions of pending source switches waiting for readiness (§16.14). */
@@ -167,6 +168,7 @@ export class ReadinessService {
     clearInterval(this.pumpTimer);
     if (this.dueTimer) clearTimeout(this.dueTimer);
     this.dueTimer = null;
+    this.dueAt = null;
   }
 
   private killProbeChildren() {
@@ -341,7 +343,11 @@ export class ReadinessService {
     catch (error) { console.error("Settling readiness switches", error); }
   }
 
-  /** Every valid target revision of a detection key, read from disk, bypassing the cache. */
+  /**
+   * Every valid target revision of a detection key, read from disk, bypassing the cache so
+   * a revision replaced a moment ago is already gone. An unreadable roster keeps the
+   * historical behaviour: the decision is committed and the next pump re-checks the key.
+   */
   private hasLiveTargets(key: string): boolean {
     try { return (this.targets(Date.now(), true).get(key)?.length ?? 0) > 0; }
     catch { return true; }
@@ -354,13 +360,14 @@ export class ReadinessService {
    * plan, the in-flight qualification and any stale result are dropped instead.
    */
   private decide(key: string, probe: RunningProbe, decision: CommitDecision): boolean {
-    if (!this.hasLiveTargets(key)) {
-      this.blockedUntil.delete(key);
-      this.blockedNotes.delete(key);
-      this.plans.purge(key, "no_targets");
-      return false;
-    }
-    return this.plans.commit(key, probe.claim.id, decision);
+    if (this.hasLiveTargets(key)) return this.plans.commit(key, probe.claim.id, decision);
+    // Consume the claim first so the late decision is audited (a plan already gone reports
+    // the stale sequence), then drop the plan and any stale result of the key (§26.3).
+    this.plans.commit(key, probe.claim.id, { kind: "discard", reason: "no_targets" });
+    this.blockedUntil.delete(key);
+    this.blockedNotes.delete(key);
+    this.plans.purge(key, "no_targets");
+    return false;
   }
 
   /** The revision still has to be the one that asked: a key changed mid-run is discarded. */
@@ -526,12 +533,11 @@ export class ReadinessService {
   }
 
   /**
-   * Arm the exact deadline of the next startable plan (§26.3). A due that is already past
-   * is left to the safety-net interval: start attempts that a hard gate refused must not
-   * turn into a zero-delay spin.
+   * Arm the exact deadline of the earliest planned start (§26.3). A timer already armed for
+   * the same deadline is kept, and a deadline that is already due never cancels an armed
+   * timer: a probe settling at the deadline must not postpone the start it asked for.
    */
   private armDue() {
-    if (this.dueTimer) { clearTimeout(this.dueTimer); this.dueTimer = null; }
     if (this.stopped) return;
     const now = Date.now();
     let due: number | null = null;
@@ -541,8 +547,17 @@ export class ReadinessService {
       const at = Math.max(plan.next_attempt_at, this.blockedUntil.get(key) ?? 0);
       if (due === null || at < due) due = at;
     }
-    if (due === null || due <= now) return;
-    this.dueTimer = setTimeout(() => { this.dueTimer = null; this.pump(); }, due - now);
+    if (due === null) {
+      if (this.dueTimer) { clearTimeout(this.dueTimer); this.dueTimer = null; this.dueAt = null; }
+      return;
+    }
+    // A plan that is already due was just refused by a pump (hard gate, no usable target):
+    // the safety-net interval retries it, a zero-delay timer would only spin.
+    if (due <= now) return;
+    if (this.dueTimer && this.dueAt === due) return;
+    if (this.dueTimer) clearTimeout(this.dueTimer);
+    this.dueAt = due;
+    this.dueTimer = setTimeout(() => { this.dueTimer = null; this.dueAt = null; this.pump(); }, due - now);
     this.dueTimer.unref?.();
   }
 
