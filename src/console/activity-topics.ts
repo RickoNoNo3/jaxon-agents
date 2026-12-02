@@ -58,6 +58,7 @@ interface StationTopics {
   pendingDone?: BatchCompletion;
   runningDone?: Promise<void>;
   running: boolean;
+  attempts: number[];
   nextAt: number;
   lastBatchAt: number | null;
   lastError: string | null;
@@ -66,6 +67,8 @@ interface StationTopics {
   timer?: NodeJS.Timeout;
 }
 const BACKOFF = [30_000, 300_000, 1_800_000];
+const STATION_ATTEMPT_LIMIT = 1_000;
+const STATION_ATTEMPT_WINDOW_MS = 3_600_000;
 const USAGE_FILE = path.join(STATE, 'activity-topic-usage.jsonl');
 const bytes = (text: string) => Buffer.byteLength(text);
 const chars = (text: string, limit: number) => [...text].slice(0, limit).join('');
@@ -259,7 +262,6 @@ export class ActivityTopicGenerator {
   private ops: OperationsCore;
   private stations = new Map<string, StationTopics>();
   private failures = new Map<string, { fp: string; until: number; count: number; reason: string }>();
-  private attempts: { station: string; at: number; trigger: 'on_demand' | 'background' }[] = [];
   private globalRunning = 0;
   private backgroundRunning = false;
   private notify: (stationId: string) => void;
@@ -269,7 +271,7 @@ export class ActivityTopicGenerator {
     let state = this.stations.get(ref.station_id);
     if (!state) {
       state = { ref, viewedAt: 0, pending: new Map(), window: [], inFlight: new Map(), running: false,
-        nextAt: 0, lastBatchAt: null, lastError: null, diagnostics: {}, trigger: 'on_demand' };
+        attempts: [], nextAt: 0, lastBatchAt: null, lastError: null, diagnostics: {}, trigger: 'on_demand' };
       this.stations.set(ref.station_id, state);
     }
     return state;
@@ -288,11 +290,10 @@ export class ActivityTopicGenerator {
   private cache(sessionId: string): CachedTopic | null {
     try { return JSON.parse(fs.readFileSync(path.join(STATE, 'sessions', sessionId, 'topic.json'), 'utf8')); } catch { return null; }
   }
-  private limited(ref: StationRef, trigger: 'on_demand' | 'background' = 'on_demand') {
-    const now = Date.now();
-    this.attempts = this.attempts.filter(attempt => attempt.at >= now - 86_400_000);
-    if (trigger === 'background' && this.attempts.filter(attempt => attempt.trigger === 'background').length >= 250) return true;
-    return this.attempts.length >= 500 || this.attempts.filter(attempt => attempt.station === ref.station_id && attempt.at >= now - 3_600_000).length >= 60;
+  private limited(state: StationTopics, now = Date.now()) {
+    const cutoff = now - STATION_ATTEMPT_WINDOW_MS;
+    state.attempts = state.attempts.filter(at => at > cutoff);
+    return state.attempts.length >= STATION_ATTEMPT_LIMIT;
   }
 
   private changed(state: StationTopics) {
@@ -344,7 +345,7 @@ export class ActivityTopicGenerator {
     }
     // A narrower view supersedes queued demand. Background cannot replace it.
     const enqueue = !!trigger && !off && !closed && !(trigger === 'background' && state.pending.size && state.trigger === 'on_demand');
-    const limited = this.limited(ref, trigger);
+    const limited = this.limited(state);
     const next = new Map<string, TopicCandidate>();
     const output: Record<string, any> = {};
     for (const candidate of candidates) {
@@ -405,7 +406,7 @@ export class ActivityTopicGenerator {
     if (off || this.ops.admission.closed) this.discard(state);
     const nextAt = this.nextBatchAt(state, state.trigger);
     return {
-      state: off ? 'off' : this.limited(ref) ? 'rate_limited' : state.running ? 'running' : state.pending.size ? 'pending' : 'idle',
+      state: off ? 'off' : this.limited(state) ? 'rate_limited' : state.running ? 'running' : state.pending.size ? 'pending' : 'idle',
       pending: off ? 0 : state.pending.size + state.inFlight.size,
       last_batch_at: state.lastBatchAt ? new Date(state.lastBatchAt).toISOString() : null,
       next_batch_at: state.pending.size && nextAt ? new Date(nextAt).toISOString() : null,
@@ -422,7 +423,7 @@ export class ActivityTopicGenerator {
   private schedule(state: StationTopics) {
     const { ref } = state;
     if (!state.pending.size) { this.discard(state); return; }
-    if (this.ops.admission.closed || this.config()?.topics === 'off' || this.limited(ref, state.trigger) ||
+    if (this.ops.admission.closed || this.config()?.topics === 'off' || this.limited(state) ||
         (state.trigger === 'background' ? this.backgroundBlocked() : Date.now() - state.viewedAt > 120_000)) {
       this.discard(state);
       return;
@@ -490,8 +491,9 @@ export class ActivityTopicGenerator {
       let previousCodes: string[] = [];
       let conflicts: PeerTopic[] = [];
       for (let attempt = 1; attempt <= 3 && remaining.length; attempt++) {
-        if (this.config()?.topics === 'off' || this.limited(ref, trigger) || (trigger === 'background' && backgroundAttempts >= 6)) break;
-        this.attempts.push({ station: ref.station_id, at: Date.now(), trigger });
+        const now = Date.now();
+        if (this.config()?.topics === 'off' || this.limited(state, now) || (trigger === 'background' && backgroundAttempts >= 6)) break;
+        state.attempts.push(now);
         backgroundAttempts++;
         const batchId = `act_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
         try {
@@ -513,7 +515,7 @@ export class ActivityTopicGenerator {
             if (taken.has(topicKey(topic))) {
               conflicts.push({ session_id: id, topic });
               result.errors.push({ session_id: id, code: 'duplicate_topic' });
-              if (attempt === 3 || (trigger === 'background' && backgroundAttempts >= 6) || this.limited(ref, trigger))
+              if (attempt === 3 || (trigger === 'background' && backgroundAttempts >= 6) || this.limited(state))
                 result.accepted.set(id, uniqueTopic(topic, id, reserved));
               else result.accepted.delete(id);
             }
