@@ -1,5 +1,9 @@
 export const MANDATE_HEADER = "User mandates (explicitly specified by the human user):";
-const GOAL_PREFIX = /^\[dispatch from master\]\nGoal: [^\n]*\n/;
+const GOAL_PREFIX = /^\[dispatch from master\]\nGoal: ([^\n]*)(?:\n|$)/;
+
+export function dispatchGoal(text: string): string | undefined {
+  return GOAL_PREFIX.exec(text)?.[1];
+}
 
 function privateSectionStart(text: string): number {
   const goal = GOAL_PREFIX.exec(text)?.[0];

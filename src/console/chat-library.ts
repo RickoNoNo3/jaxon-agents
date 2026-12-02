@@ -16,7 +16,7 @@ export const CHAT_JS = String.raw`
   var NOTE = "Images and attachments are not supported yet. Put files in the workspace and tell it the path.";
   var BUSY = ["starting", "running", "stopping", "waiting_input"];
   var STATUS = { unknown: "Connecting…", starting: "Starting", running: "Running", stopping: "Stopping",
-    waiting_input: "Waiting for input", idle: "Idle", dormant: "Dormant", closed: "Closed", failed: "Failed", open: "Open" };
+    waiting_input: "Waiting for input", idle: "Idle", closed: "Closed", failed: "Failed", open: "Open" };
   var MINIMIZE = ${JSON.stringify(consoleIcon("minimize"))};
   var RESTORE = ${JSON.stringify(consoleIcon("restore"))};
   var HUMAN_LINK = { NEEDS_HUMAN_AUTH: "/connections", AGENT_NOT_READY: "/agents", PRESET_NOT_FOUND: "/agents", CONNECTION_NOT_FOUND: "/connections" };
@@ -25,7 +25,6 @@ export const CHAT_JS = String.raw`
     AGENT_NOT_READY: "This preset is not ready yet; check its connection.",
     CONNECTION_NOT_FOUND: "The preset connection is missing.",
     PRESET_NOT_FOUND: "This preset no longer exists.",
-    SESSION_CLOSED: "This session is closed and cannot receive messages.",
     SESSION_BUSY: "This session cannot accept another message yet. Wait for a turn to finish or interrupt it.",
     INVALID_PARAMS: "That message could not be sent. Check it and try again.",
     NOT_FOUND: "This session no longer exists.",
@@ -165,12 +164,11 @@ export const CHAT_JS = String.raw`
     rec.badge.textContent = STATUS[status] || status.replace(/_/g, " ");
     rec.badge.dataset.status = status;
     rec.stop.disabled = rec.closed || !rec.busy || !rec.turnId || rec.interrupting;
-    rec.send.disabled = rec.closed || rec.sending || (rec.transport.canSend && !rec.transport.canSend(rec));
-    rec.input.disabled = rec.closed;
+    rec.send.disabled = rec.sending || (rec.transport.canSend && !rec.transport.canSend(rec));
     rec.input.readOnly = rec.sending;
     if (rec.newChat) rec.newChat.disabled = rec.sending || rec.interrupting;
     rec.el.classList.toggle("closed", rec.closed);
-    rec.note.textContent = rec.closed ? "This session is closed; the conversation is read-only." : NOTE;
+    rec.note.textContent = NOTE;
     renderQueue(rec.queueEl, rec.id, rec.queue || [], function (error) { showError(rec, error); });
   }
 
@@ -193,7 +191,7 @@ export const CHAT_JS = String.raw`
   }
 
   function applyRead(rec, read, html, initial) {
-    rec.status = read.status || "unknown";
+    rec.status = read.waiting_input ? "waiting_input" : read.status || "unknown";
     rec.turnId = read.turn_id || null;
     rec.busy = BUSY.indexOf(rec.status) >= 0;
     rec.closed = rec.status === "closed";

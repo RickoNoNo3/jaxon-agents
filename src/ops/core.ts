@@ -77,7 +77,7 @@ export class OperationsCore {
   serviceInfo: (() => any) | null = null;
   private opSequence = 0;
   private begin(name: string) { return this.admission.enter(`op:${name}:${++this.opSequence}`); }
-  private idempotency = new IdempotencyStore((id) => this.supervisor.sessions.get(id)?.meta.status ?? "unknown");
+  private idempotency = new IdempotencyStore((id) => this.supervisor.statusOf(id));
   private memberBoardVersions = new Map<string, number>();
   private checkpointFeeds = new Map<string, CheckpointFeed>();
   private cueWaits = new Map<string, Map<string, number>>();
@@ -123,7 +123,8 @@ export class OperationsCore {
       return session ? this.supervisor.adviceOf(session).advice : undefined;
     };
     this.supervisor.cueWakePaused = () => ["waiting_quiet", "handing_off", "maintenance"].includes(this.serviceInfo?.()?.runtime?.update?.state);
-    this.supervisor.admitCueWake = (ref, agent, sessionId) => {
+    this.supervisor.admitCueWake = (ref, agent, sessionId, reopening) => {
+      if (reopening) return this.activity.admitStart(ref, agent, sessionId, { reportPending: true, exclude: [sessionId] }).release;
       this.activity.validateAdmittedStart(ref, agent);
       return this.activity.admit(ref, agent, sessionId);
     };
@@ -656,7 +657,7 @@ export class OperationsCore {
     const roster = new Set(this.activity.roster(ref));
     const pending = this.activity.pending(ref);
     const knownRoles = new Set([...roster, ...(pending?.join ?? []), ...(pending?.leave ?? [])]);
-    const metadata = this.supervisor.allMetadata().filter(m => m.station?.station_id === ref.station_id && m.status !== "closed")
+    const metadata = this.supervisor.allMetadata().filter(m => m.station?.station_id === ref.station_id && this.supervisor.hasHistory(m.session_id))
       .sort((a, b) => b.updated_at - a.updated_at || a.session_id.localeCompare(b.session_id));
     const plans: { target: string; sessions: string[] }[] = [];
     const skipped: CueSkip[] = [];
@@ -669,7 +670,8 @@ export class OperationsCore {
         const selection = selectCueSessions(siblings.map((session_id) => this.supervisor.cueFacts(session_id)));
         if (selection.deliverable.length) {
           // §16.10.5: a target that was skipped for a peer in the same phase was not "undelivered".
-          plans.push({ target, sessions: selection.deliverable.map((facts) => facts.session_id) });
+          const online = selection.deliverable.filter(facts => facts.status !== "closed");
+          plans.push({ target, sessions: (online.length ? online : selection.deliverable).map(facts => facts.session_id) });
           continue;
         }
         if (selection.exhausted.length) {
@@ -754,6 +756,7 @@ export class OperationsCore {
             continue;
           }
           this.cues.append(ref, { ...cue, to: { target, session_id }, delivery: status.delivery,
+            ...("wake" in status ? { wake: status.wake, error_code: status.error_code } : {}),
             ...("turn_id" in status ? { woken_turn_id: status.turn_id } : {}),
             ...("steered_turn_id" in status ? { steered_turn_id: status.steered_turn_id } : {}) });
           cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
@@ -801,7 +804,7 @@ export class OperationsCore {
   private async applySourceToSessions(name: string, target: SessionSource, selection: "all" | "none" | string[]) {
     const sessions = [...this.supervisor.sessions.values()].filter((s) => s.meta.agent === name);
     let selected: typeof sessions;
-    if (selection === "all") selected = sessions.filter((s) => s.meta.status !== "closed");
+    if (selection === "all") selected = sessions;
     else if (selection === "none") selected = [];
     else {
       const byId = new Map(sessions.map((s) => [s.meta.session_id, s]));
@@ -868,7 +871,7 @@ export class OperationsCore {
     const meta = session.meta;
     const ref = meta.station ? this.stations.resolve(meta.station.station_id) : undefined;
     if (p.promote_turn_id !== undefined || p.promote !== undefined || front !== "master" || meta.agent === store.JAXON) {
-      const release = ref && meta.status !== "closed" ? this.activity.admit(ref, meta.agent, meta.session_id) : undefined;
+      const release = ref && this.supervisor.statusOf(meta.session_id) !== "closed" ? this.activity.admit(ref, meta.agent, meta.session_id) : undefined;
       const accepted = () => this.publishIntervention(meta, front === "human", previewLine(p.prompt));
       try { return await this.supervisor.sendToSession(p, rec, release, { master: front === "master", accepted, renderedPrompt }); }
       finally { release?.(); }
@@ -889,7 +892,7 @@ export class OperationsCore {
     const blocking = meta.station ? evaluation.blocking : [];
     const healing = healBlocking({ blocking, follows: options.follows !== undefined, proceed: options.proceed,
       quotas: this.supervisor.proceedQuotas(meta.session_id), quota: config.proceed_quota });
-    const lingering = evaluation.advice === "replace" && ["idle", "dormant"].includes(meta.status) &&
+    const lingering = evaluation.advice === "replace" && meta.status === "idle" &&
       (facts.load.idle_ms ?? 0) > config.linger_ms;
     const check = (via: string) => continuityLedger.record({ kind: "check", ...summary, via,
       follow_chain: facts.load.follow_chain, lingering });
@@ -925,7 +928,7 @@ export class OperationsCore {
 
   private async finishSend(session: any, p: any, rec: Rec, ref: StationRef | undefined, continuity: any,
     proceed: readonly string[], work: readonly { object: string; version?: string }[], renderedPrompt?: string, human = false) {
-    const release = ref && session.meta.status !== "closed" ? this.activity.admit(ref, session.meta.agent, session.meta.session_id) : undefined;
+    const release = ref && this.supervisor.statusOf(session.meta.session_id) !== "closed" ? this.activity.admit(ref, session.meta.agent, session.meta.session_id) : undefined;
     try {
       const accepted = () => this.publishIntervention(session.meta, human, previewLine(p.prompt));
       const result = await this.supervisor.sendToSession(p, rec, release, { master: true, accepted, renderedPrompt });
@@ -942,7 +945,7 @@ export class OperationsCore {
     rec: Rec, claimRevised?: (ref: StationRef) => void, work: readonly { object: string; version?: string }[] = [], renderedPrompt?: string) {
     const meta = session.meta;
     const ref = this.stations.resolve(meta.station.station_id);
-    const closeOld = mode === "start_new_close_old" && ["idle", "dormant", "failed"].includes(meta.status) && !(meta.queue ?? []).length;
+    const closeOld = mode === "start_new_close_old" && ["idle", "closed", "failed"].includes(meta.status) && !(meta.queue ?? []).length;
     const session_id = allocateSessionId();
     const admission = this.activity.admitStart(ref, meta.agent, session_id, { reportPending: false,
       exclude: closeOld ? [meta.session_id] : [] });

@@ -5,6 +5,20 @@ import { STATE, writeJson } from "../agents/directory-store.ts";
 import { fail } from "./errors.ts";
 
 type Saved = { tool: string; sha: string; alloc: Record<string, unknown>; result?: unknown; stationId?: string };
+const sessionTools = new Set(["session_start", "session_send", "session_close", "session_reply", "session_interrupt", "session_duplicate"]);
+function normalizeState(row: any, key: "status" | "state" = "status") {
+  const status = row?.[key];
+  if (["starting", "stopping", "waiting_input"].includes(status))
+    return { ...row, [key]: "running", ...(status === "waiting_input" ? { waiting_input: true } : {}) };
+  if (["dormant", "failed"].includes(status)) return { ...row, [key]: "closed" };
+  return row;
+}
+function compatibleReplay(name: string, result: any) {
+  if (!result || !sessionTools.has(name)) return result;
+  const current = normalizeState(result, name === "session_duplicate" && result.state ? "state" : "status");
+  if (!Array.isArray(current.same_role_sessions)) return current;
+  return { ...current, same_role_sessions: current.same_role_sessions.map((item: any) => normalizeState(item)) };
+}
 export type AllocationRecorder = (patch: Record<string, unknown>) => void;
 
 function requestDigest(name: string, params: Record<string, unknown>, scope: string) {
@@ -43,7 +57,7 @@ export class IdempotencyStore {
     if (saved && saved.sha !== sha) fail("REQUEST_ID_CONFLICT", key);
     const running = this.running.get(key);
     if (running) return running;
-    if (saved?.result !== undefined) return Promise.resolve(saved.result);
+    if (saved?.result !== undefined) return Promise.resolve(compatibleReplay(name, saved.result));
     if (saved && Object.keys(saved.alloc).length) {
       const sid = saved.alloc.session_id ?? params.session_id;
       saved.result = { ...saved.alloc, status: sid ? this.recoverStatus(sid) : "recovered", recovered: true };

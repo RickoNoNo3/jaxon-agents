@@ -32,7 +32,6 @@ function mountStationActivity() {
   const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
   const dates = value => Date.parse(value) || 0;
   const edgeKey = edge => [edge.from, edge.to, edge.kind].join('\0');
-  const running = new Set(['starting', 'running', 'stopping']);
   const hues = [204, 266, 172, 325, 218, 28];
   const hueFor = id => hues[[...id].reduce((hash, ch) => (31 * hash + ch.codePointAt(0)) >>> 0, 0) % hues.length];
   const tooltip = el('div', {className:'activity-tooltip', attrs:{'aria-hidden':'true'}});
@@ -116,11 +115,10 @@ function mountStationActivity() {
   resize.observe(stage);
 
   function sessionState(session) {
-    if (session.status === 'closed') return ['closed', 'Closed'];
-    if (session.status === 'waiting_input') return ['waiting_input', 'Waiting for input'];
-    if (running.has(session.status)) return ['running', 'Running'];
+    if (session.waiting_input) return ['waiting_input', 'Waiting for input'];
+    if (session.failed) return ['failed', 'Failed'];
+    if (session.status === 'running') return ['running', 'Running'];
     if (session.queued_turns > 0) return ['queued', 'Queued'];
-    if (session.status === 'failed') return ['failed', 'Failed'];
     return ['idle', 'Idle'];
   }
   const unread = count => count + ' unread cues';
@@ -176,7 +174,6 @@ function mountStationActivity() {
     const summary = topic?.state === 'generating' || topic?.stale ? 'Updating summary'
       : topic?.source === 'fallback' ? 'No model summary yet' : '';
     row.trigger.dataset.state = row.badge.dataset.state = state;
-    row.trigger.classList.toggle('closed', state === 'closed');
     row.trigger.classList.toggle('activity-fallback', topic?.source === 'fallback');
     row.trigger.dataset.topicSource = topic?.source ?? 'fallback';
     row.cueCount = cue?.count ?? 0;
@@ -283,17 +280,25 @@ function mountStationActivity() {
           else leave(row.trigger, () => fitSessions(view, clear));
         }
       }
-      for (const session of node.sessions) {
+      const focused = document.activeElement;
+      let next = view.more;
+      for (let i = node.sessions.length - 1; i >= 0; i--) {
+        const session = node.sessions[i];
         let row = view.rows.get(session.session_id);
         const fresh = !row;
         if (fresh) { row = sessionRow(session); view.rows.set(session.session_id, row); }
         revive(row.trigger);
         setChatTarget(row.trigger, node.id, session);
         if (!updateRow(row, session)) cueArrivals.get(session.session_id).view = view;
-        // Keep the relative order of existing rows; scrolling and focus stay in place.
-        if (fresh) { view.stack.insertBefore(row.trigger, view.more); fadeIn(row.trigger); measureTopic(row); }
-        else if (row.distance === undefined) measureTopic(row);
+        if (fresh || row.trigger.nextElementSibling !== next) {
+          if (!fresh && typeof view.stack.moveBefore === 'function') view.stack.moveBefore(row.trigger, next);
+          else view.stack.insertBefore(row.trigger, next);
+        }
+        if (fresh) fadeIn(row.trigger);
+        if (row.distance === undefined) measureTopic(row);
+        next = row.trigger;
       }
+      if (focused !== document.activeElement && view.stack.contains(focused)) focused.focus({preventScroll:true});
     }, first);
     cueCardActivity(view);
   }

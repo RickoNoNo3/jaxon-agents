@@ -107,8 +107,8 @@ function sessionRows(sessions: any[]) {
 }
 
 export function dashboardContent(data: { service: any; agents: any[]; sessions: any[] }, pages: PageQuery) {
-  const active = data.sessions.filter((s) => !["closed", "dormant"].includes(s.status));
-  const needsInput = active.filter((s) => s.status === "waiting_input");
+  const active = data.sessions.filter((s) => s.status !== "closed");
+  const needsInput = active.filter((s) => s.waiting_input);
   return `<div class="stats">
   <a href="/sessions"><strong>${active.length}</strong><span>Active sessions</span></a>
   <a href="/agents"><strong>${data.agents.length}</strong><span>Installed agents</span></a>
@@ -558,7 +558,7 @@ export function sessionsPage(sessions: any[], agents: any[], pages: PageQuery, f
   if (filters.agent) names.add(filters.agent);
   const choices = [...names].map(name => ({ name, detail: installed.has(name) ? undefined : "Not installed" }));
   const body = `<header class="page-heading"><h1>Sessions</h1><div class="actions"><a class="primary-link" href="?view=new">New session</a></div></header>
-  <details class="drawer filter-drawer"${Object.keys(filters).length ? " open" : ""}><summary>Filter sessions</summary><form class="filters filters-four" method="get">${agentSelect(choices, "filter", filters.agent)}<label>Status<select name="status"><option value="">All</option>${["starting", "running", "waiting_input", "stopping", "idle", "dormant", "failed", "closed"].map((s) => `<option ${filters.status === s ? "selected" : ""}>${s}</option>`).join("")}</select></label><label>Task ID<input name="task_id" value="${esc(filters.task_id)}"></label><label>Station<input name="station" value="${esc(filters.station)}"></label><div class="filter-actions">${submit("Filter", "secondary")}<a href="/sessions">Clear</a></div></form></details>
+  <details class="drawer filter-drawer"${Object.keys(filters).length ? " open" : ""}><summary>Filter sessions</summary><form class="filters filters-four" method="get">${agentSelect(choices, "filter", filters.agent)}<label>Status<select name="status"><option value="">All</option>${["running", "idle", "closed"].map((s) => `<option ${filters.status === s ? "selected" : ""}>${s}</option>`).join("")}</select></label><label>Task ID<input name="task_id" value="${esc(filters.task_id)}"></label><label>Station<input name="station" value="${esc(filters.station)}"></label><div class="filter-actions">${submit("Filter", "secondary")}<a href="/sessions">Clear</a></div></form></details>
   <div id="session-list">${pages.list("page", "Sessions", sessions, sessionRows, "session-list")}</div>`;
   return layout("Sessions", body, "sessions");
 }
@@ -660,7 +660,6 @@ export function sessionDetailPage(sessionId: string, read: any, screen: any, isJ
     redirect: "/sessions/{session_id}", open: duplicate?.open,
     primaryFields: `<p class="muted">${esc(scale)} Copied entries: ${esc(duplicate?.history.entries ?? 0)}.</p><label>First prompt (optional)<textarea name="prompt" rows="4"></textarea></label>`,
     moreOptions: '<label>Fork leaf<input name="at_leaf" placeholder="Latest settled leaf"></label><label>Absolute workspace<input name="workspace" placeholder="Inherit source"></label><label>Task ID<input name="task_id" placeholder="Inherit source"></label><label>Preset revision<select name="preset_revision"><option value="same">Same source snapshot</option><option value="latest">Latest CURRENT</option></select></label>' });
-  const closed = read.status === "closed";
   const body = `<a class="back" href="/sessions">← Sessions</a>
 ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href="/sessions/${encodeURIComponent(sessionId)}">Return to live session</a></p>` : ""}
 <header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${duplicatedFromTag(read.duplicated_from, `/sessions/${encodeURIComponent(read.duplicated_from?.session_id ?? "")}`)}</div><span id="session-status">${badge(read.status)}</span></header>
@@ -678,9 +677,9 @@ ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href=
   </div>
 </section>
 ${isJaXon ? `<button type="button" data-ask-jaxon="${esc(sessionId)}">Open in Ask JaXon</button>` : `<section class="card" id="pending-prompt"${read.pending_request ? "" : " hidden"}><h2>Pending prompt</h2><div id="pending-body" data-signature="${esc(JSON.stringify(read.pending_request || null))}">${pendingPromptHtml(read.pending_request, sessionId)}</div></section>
-${closed ? "" : `<div class="session-bar"><a href="#compose">Write a follow-up ↓</a></div>`}`}
+<div class="session-bar"><a href="#compose">Write a follow-up ↓</a></div>`}
 ${isJaXon ? "" : duplicateForm}
-${isJaXon || cueTurn ? "" : closed ? `<section id="compose" class="card editor"><h2>Send a follow-up</h2><p class="muted">This session is closed; the conversation is read-only.</p></section>` : `<section id="compose" class="card editor"><h2>Send a follow-up</h2>
+${isJaXon || cueTurn ? "" : `<section id="compose" class="card editor"><h2>Send a follow-up</h2>
 <div data-session-queue data-items="${attrJson(read.queue ?? [])}" hidden></div>
 <form method="post" action="/api/op" data-op="session_send" data-session-chat data-success="none" data-reset="prompt attachments">${hidden("session_id", sessionId)}${hidden("delivery", "steer")}
 <div class="jaxon-chat-composer"><textarea name="prompt" aria-label="Prompt" placeholder="Send a message (will steer if running)..." required rows="1"></textarea>
