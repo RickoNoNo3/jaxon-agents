@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { wireUpgrade } from "../src/upgrade/graph.ts";
 import { platform } from "../src/platform/index.ts";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -116,7 +117,7 @@ export async function registryCatalog(check, verify, out) {
       const baseline = await verify(path.join(reference, tarballName(name, version)), tag);
       const result = await npmBytes(verify, name, tag, dir, baseline);
       if (result) releases.push({ version, integrity: result.integrity, npm: `${name}@${version}`, runtime: result.runtime,
-        upgrade: result.upgrade, deprecated: result.deprecated });
+        upgrade: wireUpgrade(result.upgrade), deprecated: result.deprecated });
     } catch (error) { summary(`Catalog omitted ${tag}: ${error.message}`); }
     finally { fs.rmSync(dir, { force: true, recursive: true }); }
   }

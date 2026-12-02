@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { git, gitEnv, provenance, sourceUpgrade, validateVersions } from "./release-version.mjs";
+import { wireUpgrade } from "../src/upgrade/graph.ts";
 
 const checkout = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const roots = ["dist", "examples", "runtime"];
@@ -153,7 +154,7 @@ function packExport(flags, out, dir) {
   const { name, description, bin, os, engines, license, repository, type } = manifest;
   const { runtime } = json(path.join(dir, "dist/RELEASE_META.json"));
   writeJson(manifestFile, { name, version, description, type, bin, os, engines, license, repository,
-    files: [...roots.map((root) => `${root}/`), ...docs], jaxon: { packaged: true, runtime, upgrade }, publishConfig: { access: "public" } });
+    files: [...roots.map((root) => `${root}/`), ...docs], jaxon: { packaged: true, runtime, upgrade: wireUpgrade(upgrade) }, publishConfig: { access: "public" } });
   const included = ["package.json", ...roots, ...docs.filter((name) => fs.existsSync(path.join(dir, name)))];
   const names = included.flatMap((name) => walk(dir, name)).sort();
   audit(dir, names, digest(lock));

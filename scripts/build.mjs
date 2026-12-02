@@ -5,6 +5,7 @@ import { platform } from "../src/platform/index.ts";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runtimeFromLock, sourceUpgrade, validateVersions } from "./release-version.mjs";
+import { wireUpgrade } from "../src/upgrade/graph.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const src = path.join(root, "src");
@@ -55,8 +56,12 @@ function build() {
     const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8"));
     validateVersions(manifest, lock);
     const upgrade = sourceUpgrade(manifest);
+    for (const edge of upgrade.from) {
+      if (edge.kind === "script" && !fs.statSync(path.join(staging, "migrations", edge.script + ".mjs"), { throwIfNoEntry: false })?.isFile())
+        throw new Error("MIGRATION_SCRIPT_MISSING: " + edge.script);
+    }
     fs.writeFileSync(path.join(staging, "RELEASE_META.json"), JSON.stringify({
-      version: manifest.version, upgrade, runtime: runtimeFromLock(lock),
+      version: manifest.version, upgrade: wireUpgrade(upgrade), runtime: runtimeFromLock(lock),
     }, null, 2) + "\n", { flag: "wx" });
 
     const hash = createHash("sha256");

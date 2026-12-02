@@ -6,6 +6,7 @@ import { codeContext, installSelf, readCurrent, readJson, type ReleaseMarker, ty
 import { fail, OpError } from "../ops/errors.ts";
 import type { OperationsCore } from "../ops/core.ts";
 import { armHandoff, guardHandoff } from "./handoff.ts";
+import { MigrationError, runMigration, type MigrationFailure } from "./migration.ts";
 import { inspectPackage, installArchive, npmSelector } from "./download.ts";
 import { canonical, edges, plan, type Plan, type Release, type Hop } from "../upgrade/graph.ts";
 import { appVersion } from "../upgrade/semver.ts";
@@ -13,7 +14,7 @@ import { catalogSource, fileCatalog, fileTarget, httpsCatalog, localTarball, npm
 import { assertRestartable, releaseTier, versionOrder } from "./meta.ts";
 import { failures, file, pending, readOptional, releaseFor, releasePath, storeLock, writeAtomic } from "./store.ts";
 
-interface Choice { id: string; allowMajor: boolean; repair: boolean; hop?: Hop }
+interface Choice { id: string; allowMajor: boolean; repair: boolean; hop?: Hop; migrationFailure?: MigrationFailure }
 type Input = { self: string } | { tarball: string; integrity?: string } | { version: string; integrity?: string };
 interface Journey { id: string; target: string; remaining: number; consent: string[]; override?: { release: Release; input: Input } }
 const consentKey = (hop: Hop) => canonical({ edge: hop.edge, from: hop.from, declaration: hop.declaration });
@@ -110,6 +111,8 @@ export class UpdateService {
       this.dirty = advanced;
     }
     if (this.catalogError) this.update({ state: "blocked", blocked_reason: this.catalogError.message.split(":")[0] });
+    else if (this.choice?.migrationFailure || (saved?.owner === from.id && saved.blocked_reason === "UPGRADE_UNSUPPORTED"))
+      this.update({ state: "blocked", blocked_reason: this.choice?.migrationFailure ?? "UPGRADE_UNSUPPORTED", last_error: saved?.last_error ?? null });
     const failure = saved?.choice && failures(root).find(({ value }) => value.release === saved.choice!.id);
     if (failure && !this.choice && saved?.owner === from.id)
       this.update({ state: "failed", target: failure.value.release, last_error: failure.value.reason }, failure.value.version);
@@ -222,10 +225,12 @@ export class UpdateService {
     const result = plan(catalog, this.from, target, { channel: this.channel, failed, maxHops });
     const diagnostic = result.diagnostics.find(d => d.from === this.from.version && d.to === target && d.detail !== "farthest reachable version");
     const blocked = versionOrder(target, this.from.version) === 0 ? null : result.blocked_reason ?
-      (result.hops.some(h => h.kind === "migrate") ? "MIGRATION_UNAVAILABLE" : diagnostic?.detail ?? result.blocked_reason) :
+      (result.blocked_reason === "UPGRADE_UNSUPPORTED" ? result.blocked_reason :
+        result.hops.some(h => h.kind === "migrate") ? "MIGRATION_UNAVAILABLE" : diagnostic?.detail ?? result.blocked_reason) :
       result.hops.some(h => h.consent) ? "MAJOR_UPGRADE_REQUIRES_CONSENT" : null;
-    this.update({ plan: result, latest: target, last_check_at: Date.now(), state: this.choice ? "staged" : blocked ? "blocked" : "idle",
-      blocked_reason: this.choice ? null : blocked, details: blocked ? result.diagnostics : undefined });
+    const shownBlock = this.choice?.migrationFailure ?? (this.choice ? null : blocked);
+    this.update({ plan: result, latest: target, last_check_at: Date.now(), state: shownBlock ? "blocked" : this.choice ? "staged" : "idle",
+      blocked_reason: shownBlock, details: blocked ? result.diagnostics : undefined });
     return { catalog, result, target, blocked };
   }
 
@@ -333,7 +338,7 @@ export class UpdateService {
       if (message.startsWith("NODE_RUNTIME_CHANGED")) this.nodeChanged();
       if (message.startsWith("STATE_SCHEMA_UNSUPPORTED")) this.update({ state: "blocked", blocked_reason: "STATE_SCHEMA_UNSUPPORTED" });
       if (this.state.state !== "blocked") this.update({ state: "failed", last_error: message });
-      const code = /^(RELEASE_(?:VERIFY|INSTALL)_FAILED|STATE_SCHEMA_UNSUPPORTED|NODE_RUNTIME_(?:CHANGED|INCOMPATIBLE)|INVALID_UPGRADE_TARGET|UPDATE_CHECK_FAILED|CATALOG_INVALID|CATALOG_MISMATCH|CATALOG_SOURCE_UNSUPPORTED|NO_UPGRADE_PATH)(?::|$)/.exec(message)?.[1];
+      const code = /^(MIGRATION_SCRIPT_MISSING|RELEASE_(?:VERIFY|INSTALL)_FAILED|STATE_SCHEMA_UNSUPPORTED|NODE_RUNTIME_(?:CHANGED|INCOMPATIBLE)|INVALID_UPGRADE_TARGET|UPDATE_CHECK_FAILED|CATALOG_INVALID|CATALOG_MISMATCH|CATALOG_SOURCE_UNSUPPORTED|NO_UPGRADE_PATH)(?::|$)/.exec(message)?.[1];
       if (code && !(error instanceof OpError)) throw new OpError(code, message, { retryable: code === "NODE_RUNTIME_CHANGED" });
       throw error;
     } finally {
@@ -488,7 +493,7 @@ export class UpdateService {
       catch { this.retryAt = Date.now() + 30_000; }
       return;
     }
-    if (!this.choice || this.retryAt > Date.now()) { await this.persist(); return; }
+    if (!this.choice || this.choice.migrationFailure || this.retryAt > Date.now()) { await this.persist(); return; }
     const choice = this.choice;
     const blockers = this.blockers();
     if (blockers.length) {
@@ -523,12 +528,17 @@ export class UpdateService {
       this.update({ state: tier === "T2" || choice.repair ? "maintenance" : "handing_off", waiting_on: [], blocked_reason: null });
       await this.persist();
       await this.ops.supervisor.hibernateIdle();
+      if (choice.hop?.declaration.kind === "script")
+        await runMigration(this.root, this.from, target, choice.hop.declaration.script);
       await armHandoff(this.root, this.from, target, tier, choice.repair ? "none" : "from");
       this.stop();
     } catch (error) {
       this.ops.admission.reopen();
       this.retryAt = Date.now() + 30_000;
-      this.update({ state: "waiting_quiet", last_error: error instanceof Error ? error.message : String(error) });
+      if (error instanceof MigrationError) {
+        choice.migrationFailure = error.code;
+        this.update({ state: "blocked", blocked_reason: error.code, last_error: error.message });
+      } else this.update({ state: "waiting_quiet", last_error: error instanceof Error ? error.message : String(error) });
       await this.persist();
     }
   }
