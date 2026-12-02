@@ -7,8 +7,8 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { stationMemberLanguage } from './member-instructions.ts';
 
 const cueDescription = {
-  zh: `cue 是向同事提出的请求：先把内容写在你的看板上，再发 cue 指向它。cue 的文字（可选，≤ 100 字）写清请求本身，例如'请按看板上的 v3 评审意见更新实现'。`,
-  en: 'A cue is a request to a colleague: write the details on your board first, then send a cue pointing to them. The cue message (optional, ≤ 100 characters) should state the request itself, for example "Please update the implementation according to the v3 review notes on my board."',
+  zh: `cue 是向同事提出的请求：先把内容写在你的会话看板上，再发 cue 指向对方的 session_id（反 cue 直传发件方 session_id；首次 cue 先看目标角色大看板，目标全部 closed/看板为空时传 [NEW:<角色>]<工作目录> 开新会话）。cue 的文字（可选，≤ 100 字）写清请求本身，例如'请按看板上的 v3 评审意见更新实现'。`,
+  en: 'A cue is a request to a colleague: write the details on your session board first, then cue an explicit session_id (reply directly to the sender session_id; for a first cue inspect the role board, or use [NEW:<role>]<workdir> when all its sessions are closed and its board is empty). The optional message (≤ 100 characters) states the request itself, for example "Please update the implementation according to the v3 review notes on my board."',
 } as const;
 
 async function operation<T>(op: string, params: object, signal?: AbortSignal): Promise<T> {

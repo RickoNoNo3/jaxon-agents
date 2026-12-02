@@ -20,7 +20,7 @@ const DEFAULT_MAX_SESSIONS_PER_ROLE = 5;
 function maxSessionsPerRole() {
   try {
     const value = JSON.parse(fs.readFileSync(path.join(DATA_ROOT, 'config.json'), 'utf8'))?.sessions?.max_per_role;
-    if (Number.isInteger(value) && value >= 1) return value;
+    if (Number.isInteger(value) && value >= 0) return value;
   } catch { /* no config */ }
   return DEFAULT_MAX_SESSIONS_PER_ROLE;
 }

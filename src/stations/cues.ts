@@ -9,20 +9,22 @@ export interface Cue {
   at: number;
   hop?: number;
   message?: string;
-  board: { owner: string; version: number; session_id?: string };
+  board: { owner: string; session_id: string; version: number };
 }
 export const CUE_HOP_LIMIT = 5;
+export const MAX_STAGED_CUES_PER_TURN = 20;
 export const CUE_WAKES = ['scheduled', 'cooldown', 'rate_limited', 'deferred_cap', 'hop_limit', 'blocked', 'not_runnable'] as const;
 export type CueWake = typeof CUE_WAKES[number];
-export type CueDelivery = { delivery: 'woken'; turn_id: string }
-  | { delivery: 'steered'; turn_id: string; steered_turn_id: string };
+export type CueDelivery = { delivery: 'woken'; turn_id: string; new_session?: boolean }
+  | { delivery: 'steered'; turn_id: string; steered_turn_id: string; new_session?: boolean };
 type CueEventState = { woken_turn_id?: string; steered_turn_id?: string; delivered_at?: number; wake?: CueWake; error_code?: string };
-type DeliveredCueLog = Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] | 'pending' };
-type UndeliveredCueLog = Omit<Cue, 'cue_id'> & { to: { target: string; session_id?: string }; delivery: 'undelivered';
+type DeliveredCueLog = Cue & CueEventState & { to: { target: string; agent?: string; session_id: string }; delivery: CueDelivery['delivery'] | 'pending'; new_session?: boolean };
+type UndeliveredCueLog = Cue & { to: { target: string; agent?: string; session_id?: string }; delivery: 'undelivered';
   reason: string; error_code?: string; detail?: CueSkipDetail };
-export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'not_runnable' | 'context_exhausted' | 'hop_limit' | 'cue_turn_active' | 'blocked' | 'batch_full';
+export type CueSkipReason = 'self' | 'not_found' | 'not_runnable' | 'context_exhausted' | 'hop_limit' | 'reentrant' | 'blocked' | 'superseded';
 /** Why a target was refused (§16.10.1): the measured facts, never a resurrected older session. */
-export type CueSkipDetail = { session_id?: string; window_pct?: number; compactions?: number; stale_only?: boolean; idle_ms?: number };
+export type CueSkipDetail = { session_id?: string; window_pct?: number; compactions?: number; stale_only?: boolean; idle_ms?: number;
+  limit?: number; intent?: string; existing_session_ids?: string[] };
 export type CueSkip = { target: string; session_id?: string; reason: CueSkipReason; error_code?: string; detail?: CueSkipDetail };
 export type CueResult = CueDelivery | Omit<CueSkip, 'target' | 'session_id'>;
 export type CueExhaustion = Cue & {
@@ -38,44 +40,20 @@ export type CueExhaustion = Cue & {
 
 /** §16.10.1: a target is refused once its context window is this full. */
 export const CUE_CONTEXT_EXHAUSTED_PCT = 90;
-/** §16.10.1: an idle session older than this, or superseded by a newer live one, is history. */
-export const CUE_ACTIVE_RECENCY_MS = 1_800_000;
-/** Test benches override the recency window; anything that is not a finite non-negative number is ignored. */
-export function cueActiveRecencyMs(env: { JAXON_CUE_ACTIVE_RECENCY_MS?: string } = process.env) {
-  const override = Number(env.JAXON_CUE_ACTIVE_RECENCY_MS);
-  return env.JAXON_CUE_ACTIVE_RECENCY_MS !== undefined && Number.isFinite(override) && override >= 0
-    ? override : CUE_ACTIVE_RECENCY_MS;
-}
 
-/** What the daemon knows about one unclosed session when resolving `cue` targets (§16.10.1). */
+/** Explicit session IDs have no recency window; these facts only drive eligibility and exhaustion. */
 export interface CueSessionFacts {
   session_id: string;
   status: string;
   created_at: number;
   queued_turns: number;
-  /** The session already ran a turn, so it carries live work rather than being a fresh placeholder. */
   started: boolean;
-  /** When the session was last active; a never-run session falls back to its creation time. */
   last_activity?: number;
   idle_ms: number;
   window_pct?: number;
   compactions: number;
-  /** §22.9.2 `exhausted` signal (window 95, post-compaction 80, two failed recoveries). */
   exhausted_signal: boolean;
 }
-
-export interface CueSelection {
-  /** Recently active sessions below the upper bound: the only legal recipients. */
-  deliverable: CueSessionFacts[];
-  /** Recently active sessions already at the upper bound. */
-  exhausted: CueSessionFacts[];
-  /** Unclosed sessions excluded as stale history; they are never woken or steered. */
-  stale: CueSessionFacts[];
-}
-
-const BUSY_OR_PENDING = ['running'];
-const QUIET = ['idle', 'closed'];
-const busyOrPending = (facts: CueSessionFacts) => BUSY_OR_PENDING.includes(facts.status) || facts.queued_turns > 0;
 
 export function cueContextExhausted(facts: CueSessionFacts) {
   return (facts.window_pct !== undefined && facts.window_pct >= CUE_CONTEXT_EXHAUSTED_PCT) || facts.exhausted_signal;
@@ -85,29 +63,6 @@ export function cueExhaustedDetail(facts: CueSessionFacts): CueSkipDetail {
   return { session_id: facts.session_id,
     ...(facts.window_pct !== undefined ? { window_pct: Math.round(facts.window_pct) } : {}),
     compactions: facts.compactions };
-}
-
-/**
- * Two-step target resolution (§16.10.1): filter the recently active candidate set first, then apply the
- * upper bound inside it. A stale session never re-enters as a fallback when the live ones are spent.
- */
-export function selectCueSessions(facts: readonly CueSessionFacts[], recencyMs = cueActiveRecencyMs()): CueSelection {
-  const live = new Set(facts.filter((item) => item.started && (busyOrPending(item) || item.idle_ms <= recencyMs))
-    .map((item) => item.session_id));
-  const active: CueSessionFacts[] = [];
-  const stale: CueSessionFacts[] = [];
-  for (const item of facts) {
-    // A newer live session takes over only once this one went quiet before that session existed, so a
-    // parallel peer created later (still working) is never mistaken for the successor of an active one.
-    const lastActive = item.last_activity ?? item.created_at;
-    const superseded = facts.some((newer) => newer.session_id !== item.session_id &&
-      newer.created_at > item.created_at && lastActive <= newer.created_at && live.has(newer.session_id));
-    const recent = busyOrPending(item) ||
-      (QUIET.includes(item.status) && item.idle_ms <= recencyMs && !superseded);
-    (recent ? active : stale).push(item);
-  }
-  return { deliverable: active.filter((item) => !cueContextExhausted(item)),
-    exhausted: active.filter(cueContextExhausted), stale };
 }
 
 import { renderBlock, xml } from './context-blocks.ts';
@@ -121,6 +76,28 @@ export function cueWakeContent(cues: Cue[], turnId: string) {
     .concat('请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。', control).join('\n');
 }
 export type CueLog = DeliveredCueLog | UndeliveredCueLog | CueExhaustion;
+
+export type PersistedCue = Cue & {
+  to: { target: string; agent: string; session_id: string };
+  new_session?: boolean;
+};
+export type CueCommit = {
+  origin: 'cue';
+  turn_id: string;
+  delivery: 'woken' | 'steered';
+  steered_turn_id?: string;
+  new_session?: boolean;
+  cue_hop: number;
+  cues: PersistedCue[];
+};
+export type CueCreation = {
+  kind: 'session_created';
+  origin: 'cue_new';
+  session_id: string;
+  agent: string;
+  workspace: string;
+  at: number;
+};
 type LegacyCueLog = Omit<DeliveredCueLog, 'delivery'> & { delivery?: string; skipped?: string };
 type CueEvent = { cue_ids: string[]; session_id: string; at: number } &
   ({ reason: CueSkipReason; error_code?: string } | { woken_turn_id: string; steered_turn_id?: string } | { delivered_at: number } | { wake: CueWake; error_code?: string });
@@ -132,18 +109,50 @@ export class StationCueStore {
   constructor(root: string) { this.root = root; }
   private logFile(ref: StationRef) { return path.join(this.root, ref.station_id, 'cues.jsonl'); }
 
-  private write(ref: StationRef, row: CueLog | CueEvent) {
+  private write(ref: StationRef, row: CueLog | CueEvent | CueCreation, flush = false) {
     const file = this.logFile(ref);
     try {
       platform.createPrivateDirectory(path.dirname(file));
-      fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: platform.privateFileMode });
+      fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: platform.privateFileMode, flush });
       this.onChange?.(ref.station_id);
-    } catch (error) { console.error('Writing cue journal', ref.station_id, error); }
+    } catch (error) {
+      console.error('Writing cue journal', ref.station_id, error);
+      if (flush) throw error;
+    }
   }
 
-  append(ref: StationRef, row: (Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] }) |
+  private rows(ref: StationRef): any[] {
+    try { return [...this.parseRows(fs.readFileSync(this.logFile(ref), 'utf8'))]; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+  }
+
+  append(ref: StationRef, row: (Cue & CueEventState & { to: { target: string; agent?: string; session_id: string }; delivery: CueDelivery['delivery'] }) |
     (UndeliveredCueLog & { reason: CueSkipReason })) { this.write(ref, row); }
-  event(ref: StationRef, row: CueEvent) { this.write(ref, row); }
+
+  /** Flush-commit recovery is idempotent even when metadata was cleared before the journal write. */
+  ensureDelivery(ref: StationRef, row: Cue & CueEventState & {
+    to: { target: string; agent?: string; session_id: string }; delivery: CueDelivery['delivery']; new_session?: boolean;
+  }) {
+    if (this.rows(ref).some(item => item.cue_id === row.cue_id && item.to?.session_id === row.to.session_id &&
+        (item.delivery === 'woken' || item.delivery === 'steered'))) return;
+    this.write(ref, row, true);
+  }
+
+  ensureCreation(ref: StationRef, row: CueCreation) {
+    if (this.rows(ref).some(item => item.kind === 'session_created' && item.origin === 'cue_new' && item.session_id === row.session_id)) return;
+    this.write(ref, row, true);
+  }
+
+  event(ref: StationRef, row: CueEvent) {
+    const duplicate = this.rows(ref).some(item => {
+      if (!Array.isArray(item.cue_ids) || item.session_id !== row.session_id) return false;
+      if ('woken_turn_id' in row) return item.woken_turn_id === row.woken_turn_id &&
+        row.cue_ids.every(id => item.cue_ids.includes(id));
+      if ('delivered_at' in row) return item.delivered_at !== undefined && row.cue_ids.every(id => item.cue_ids.includes(id));
+      return JSON.stringify(item) === JSON.stringify(row);
+    });
+    if (!duplicate) this.write(ref, row, 'woken_turn_id' in row || 'delivered_at' in row);
+  }
 
   recordExhaustion(ref: StationRef, row: CueExhaustion) {
     const file = this.logFile(ref);
@@ -224,7 +233,7 @@ export class StationCueStore {
         else if ('cue_id' in row) {
           // Older journals recorded skips alongside cue IDs and used other delivery labels.
           const { skipped, cue_id, to, delivery, ...base } = row;
-          if (skipped) rows.push({ ...base, to: { target: to.target }, delivery: 'undelivered', reason: skipped });
+          if (skipped) rows.push({ ...base, cue_id, to: { target: to.target }, delivery: 'undelivered', reason: skipped });
           else if (to.session_id) rows.push({ ...base, cue_id, to, delivery: delivery === 'woken' || delivery === 'steered' ? delivery : 'pending' });
         }
       } else if ('cue_ids' in row && Array.isArray(row.cue_ids)) {

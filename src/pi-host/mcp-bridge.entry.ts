@@ -66,7 +66,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
   let pending: { turnId: string; matchKey: string; origin?: 'cue' | 'context_update'; context_baseline_ack?: ContextAck;
-    baseline_epoch?: number; dispatchProjection?: string } | null = null;
+    baseline_epoch?: number; dispatchProjection?: string; cueCommit?: Record<string, unknown> } | null = null;
   let syncTurn = false;
   let syncToolBlocked = false;
   let flushedSyncTurn: string | null = null;
@@ -365,7 +365,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
         ...(envelope.origin === 'cue' || syncTurn ? { origin: envelope.origin } : {}),
         ...(syncTurn ? { context_baseline_ack: envelope.context_baseline_ack, baseline_epoch: envelope.baseline_epoch } : {}),
-        ...(envelope.dispatchProjection !== undefined ? { dispatchProjection: envelope.dispatchProjection } : {}) };
+        ...(envelope.dispatchProjection !== undefined ? { dispatchProjection: envelope.dispatchProjection } : {}),
+        ...(envelope.origin === 'cue' && envelope.cue_commit ? { cueCommit: envelope.cue_commit } : {}) };
       try {
         pi.sendUserMessage(envelope.content, { expandPromptTemplates: false });
         emit("dispatched", {}, ctx);
@@ -550,9 +551,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
     // Only the user message carrying our envelope gets the anchor; Pi appends it right after this handler,
     // so the intent becomes its direct parent. The full hash covers what Pi actually persists.
     if (m.role !== "user" || !pending || contentSha256(m.content, false) !== pending.matchKey) return;
-    const { matchKey: _, turnId: turn_id, ...attributes } = pending;
+    const { matchKey: _, turnId: turn_id, cueCommit, ...attributes } = pending;
     pi.appendEntry("mcp_turn_intent", { ...attributes, turn_id, session_id: path.basename(sessionDir),
-      instance_id: instanceId, content_sha256: contentSha256(m.content) });
+      instance_id: instanceId, content_sha256: contentSha256(m.content), ...(cueCommit ? { cue_commit: cueCommit } : {}) });
     if (attributes.origin === 'context_update') emit('context_update_before_append', { turn_id }, ctx);
     pending = null;
     emit("user_message_appended", {}, ctx);
