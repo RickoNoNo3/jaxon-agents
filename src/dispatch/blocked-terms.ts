@@ -165,12 +165,14 @@ export function* blockedToolText(name: unknown, args: unknown): Generator<Output
   }
   for (const text of strings(args)) yield { source: "tool_call", text };
 }
-export function* blockedAssistantText(content: unknown, thinking = false): Generator<OutputText> {
+export function* blockedAssistantText(content: unknown, includeProjectedThinking = false): Generator<OutputText> {
   if (typeof content === "string") yield { source: "assistant_text", text: content };
   if (!Array.isArray(content)) return;
   for (const part of content) {
     if (part?.type === "text" && typeof part.text === "string") yield { source: "assistant_text", text: part.text };
     else if (part?.type === "toolCall") yield* blockedToolText(part.name, part.arguments);
-    else if (thinking && part?.type === "thinking" && typeof part.thinking === "string") yield { source: "assistant_text", text: part.thinking };
+    else if (includeProjectedThinking && part?.type === "thinking" && part.redacted !== true && part.omitted !== true && typeof part.text === "string") {
+      yield { source: "assistant_text", text: part.text };
+    }
   }
 }
