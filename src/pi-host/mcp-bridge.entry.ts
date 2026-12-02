@@ -404,9 +404,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
     if (stopForCue(ctx)) return;
     if (!syncTurn || !turnId || flushedSyncTurn === turnId) return;
     try {
-      if (!findPersistedUser(ctx.sessionManager.getEntries(), turnId)) throw new Error('CONTEXT_UPDATE_NOT_PERSISTED');
+      const user_entry_id = findPersistedUser(ctx.sessionManager.getEntries(), turnId);
+      if (!user_entry_id) throw new Error('CONTEXT_UPDATE_NOT_PERSISTED');
       flushHistory();
       flushedSyncTurn = turnId;
+      emit('context_update_flushed', { user_entry_id }, ctx);
     } catch (error) {
       ctx.abort();
       emit('submit_error', { error: String(error) }, ctx);
@@ -551,6 +553,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
     const { matchKey: _, turnId: turn_id, ...attributes } = pending;
     pi.appendEntry("mcp_turn_intent", { ...attributes, turn_id, session_id: path.basename(sessionDir),
       instance_id: instanceId, content_sha256: contentSha256(m.content) });
+    if (attributes.origin === 'context_update') emit('context_update_before_append', { turn_id }, ctx);
     pending = null;
     emit("user_message_appended", {}, ctx);
   });

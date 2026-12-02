@@ -1557,10 +1557,12 @@ export class SessionSupervisor {
       await s.host.type(`/jaxon-compact ${id}`);
       const file = s.file('inbox/context-compaction.json');
       const complete = await this.waitFor(s, () => s.host?.closed || readJson(file)?.id === id, 30 * 60_000);
-      if (!complete || s.host?.closed) {
+      const receipt = complete && !s.host?.closed ? readJson(file) : null;
+      if (!receipt || receipt.reason === 'history_flush_error') {
         await this.stopProcess(s);
-        s.set({ status: 'failed', error_code: 'CONTEXT_COMPACTION_FAILED', last_error: 'CONTEXT_COMPACTION_FAILED' });
-        fail('CONTEXT_COMPACTION_FAILED');
+        const code = receipt ? 'CONTEXT_HISTORY_FLUSH_FAILED' : 'CONTEXT_COMPACTION_FAILED';
+        s.set({ status: 'failed', error_code: code, last_error: code });
+        fail(code);
       }
       this.syncDisk(s);
       await this.drainContext(s);
