@@ -87,7 +87,7 @@ const activitySummary = object({
 });
 const turnProgress = object({
   started_at: num, elapsed_ms: num, assistant_messages: count, tool_calls: count, last_tool: nullableText,
-  last_activity_ago_ms: num, last_output_age_ms: num, queued_turns: count, origin: z.literal("cue").optional(),
+  last_activity_ago_ms: num, last_output_age_ms: num, queued_turns: count, origin: z.enum(['cue', 'context_update']).optional(),
   phase: z.enum(["exploring", "mutating", "communicating", "responding"]).optional(),
   recent_actions: z.array(object({ tool: str, target: str.optional(), status: z.enum(["running", "ok", "error"]) })).optional(),
   tool_calls_count: count.optional(), current_text_preview: str.optional(), turn_id: str.optional(),
@@ -103,7 +103,7 @@ const wakeDetail = object({ trigger: str, summary: str, tool_name: str.optional(
 const history = z.array(object({ id: str, type: str, timestamp: str.optional(), role: str.optional(),
   content: data.optional(), summary: nullableText.optional(), kind: z.literal("source_change").optional(),
   provider: nullableText.optional(), model: nullableText.optional(), at: nullableText.optional(),
-  origin: z.literal("cue").optional(), thinking_omitted: count.optional(), tool_name: nullableText.optional(),
+  origin: z.enum(['cue', 'context_update']).optional(), thinking_omitted: count.optional(), tool_name: nullableText.optional(),
   tool_call_id: nullableText.optional(), is_error: bool.optional(), stop_reason: nullableText.optional(),
 }));
 const usage = object({ usage_status: z.enum(["complete", "partial_or_unreported"]),
@@ -128,7 +128,7 @@ const sessionRead = object({
   blocked_term_warnings: blockedWarnings,
   status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice, signals,
   source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
-  queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.literal("cue").optional(),
+  queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.enum(['cue', 'context_update']).optional(),
     abort_reason: str.optional(), error_code: str.optional() })),
   unknown_turn: turnId.extend({ prompt_preview: str, state: str }).nullable(), leaf_id: nullableText, view_leaf_id: nullableText,
   pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional() }).nullable(),

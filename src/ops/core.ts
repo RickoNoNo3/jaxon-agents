@@ -13,7 +13,6 @@ import type { UsageBounds } from "../sessions/dashboard-usage.ts";
 import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
-import { stationMemberInstructions } from "../stations/member-instructions.ts";
 import { CUE_HOP_LIMIT, StationCueStore, cueContextExhausted, cueExhaustedDetail, selectCueSessions,
   type Cue, type CueDelivery, type CueExhaustion, type CueLog, type CueResult, type CueSkip } from "../stations/cues.ts";
 import type { WaitOptions } from "./wait.ts";
@@ -48,7 +47,7 @@ function samePiSettings(next: any, previous: any) {
 type Rec = (patch: Record<string, unknown>) => void;
 type Front = "master" | "human" | "jaxon";
 const jaxonOps = new Set([...operationDefs.filter(({ name }) => name.startsWith("agent_") || name.startsWith("station_")).map(({ name }) => name), "connection_list"]);
-const memberOps = new Set(["member_context", "board_read", "board_write", "cue"]);
+const memberOps = new Set(["board_read", "board_write", "cue"]);
 const stationParamOps = new Set(["session_start", "station_get", "station_update", "board_read", "board_write", "board_clear", "session_list"]);
 const stationSessionOps = new Set(["session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_duplicate"]);
 const stationColdOps = new Set(["session_start", "session_duplicate", "session_send", "station_update", "board_read", "board_write", "board_clear"]);
@@ -72,7 +71,10 @@ export class OperationsCore {
     this.stationListeners.add(listener);
     return () => { this.stationListeners.delete(listener); };
   }
-  private stationChanged(id: string) { for (const listener of this.stationListeners) listener(id); }
+  private stationChanged(id: string) {
+    this.supervisor.contextChanged(id);
+    for (const listener of this.stationListeners) listener(id);
+  }
 
   serviceInfo: (() => any) | null = null;
   private opSequence = 0;
@@ -112,8 +114,11 @@ export class OperationsCore {
     this.connections.onConnectionChanged = (id) => this.readiness.onConnectionChanged(id);
     this.activity.onChange = (id) => this.stationChanged(id);
     this.cues.onChange = (id) => this.stationChanged(id);
-    this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id, steered_turn_id) =>
-      this.cues.event(ref, { session_id, cue_ids, woken_turn_id, ...(steered_turn_id ? { steered_turn_id } : {}), at: Date.now() });
+    this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id, steered_turn_id) => {
+      const at = Date.now();
+      this.cues.event(ref, { session_id, cue_ids, woken_turn_id, ...(steered_turn_id ? { steered_turn_id } : {}), at });
+      this.cues.event(ref, { session_id, cue_ids, at, delivered_at: at });
+    };
     this.activity.advise = (sessionId) => {
       const session = this.supervisor.sessions.get(sessionId);
       return session ? this.supervisor.adviceOf(session).advice : undefined;
@@ -126,6 +131,26 @@ export class OperationsCore {
     };
     this.supervisor.beforeMemberLaunch = (ref) => this.activity.launching(ref);
     this.supervisor.onStationStatus = (ref, before, after) => this.activity.statusChanged(ref, before, after);
+    const descriptions = new Map<string, { revision: string; description: string; descriptionVersion: number }>();
+    this.supervisor.readContext = (ref, agent, sessionId) => {
+      const selected = this.stations.resolve(ref.station_id);
+      let previous = descriptions.get(ref.station_id);
+      if (previous?.revision !== selected.revision) {
+        const version = this.stations.version(selected);
+        const description = version.station_md;
+        let descriptionVersion = Number(version.revision.slice(4));
+        const revisions = this.stations.revisions(ref).filter(revision => Number(revision.slice(4)) < descriptionVersion);
+        for (const revision of revisions) {
+          if (this.stations.version(ref, revision).station_md !== description) break;
+          descriptionVersion = Number(revision.slice(4));
+        }
+        previous = { revision: selected.revision, description, descriptionVersion };
+        descriptions.set(ref.station_id, previous);
+      }
+      return { ...previous, master: this.boards.own(ref, 'master'),
+        own: this.boards.sessionEntry(ref, agent, sessionId) };
+    };
+    this.supervisor.readContextAck = (...args) => this.boards.selfWriteAck(...args);
     this.supervisor.recoverOnStartup();
     // Every finished turn and every blocking/failed transition is reported by the supervisor itself.
     this.supervisor.onCheckpointTurnEnd = (ref, sessionId, agent, status, outcome) =>
@@ -595,23 +620,12 @@ export class OperationsCore {
       const member = this.supervisor.memberIdentity(credentials);
       if (!memberOps.has(name)) fail("MEMBER_OP_FORBIDDEN", name, { op: name });
       const ref = member.station;
-      if (name === "member_context") {
-        const board = this.boards.sessionEntry(ref, member.agent, member.session_id);
-        const station = this.activity.effective(ref);
-        const master_board = this.boards.read(ref, "master").board!;
-        const { cues, dropped } = this.supervisor.consumeCues(member.session_id);
-        if (cues.length) {
-          const now = Date.now();
-          this.cues.event(ref, { session_id: member.session_id, cue_ids: cues.map(cue => cue.cue_id), at: now, delivered_at: now });
-        }
-        return { station, agent: member.agent, session_id: member.session_id,
-          member_instructions: stationMemberInstructions(member.agent), master_board, board, cues, dropped_cues: dropped };
-      }
       if (params?.station !== undefined || (name === "board_write" &&
         ((params?.session_id !== undefined && params.session_id !== member.session_id) || (params?.owner !== undefined && params.owner !== member.agent))))
         fail("BOARD_FORBIDDEN", "The board is outside the member's scope", { owner: params?.owner });
       if (name === "cue") return this.sendCue(member, params);
-      const parsed: any = this.parse(name, { ...params, station: ref.station_id });
+      const { tool_call_id, ...publicParams } = params;
+      const parsed: any = this.parse(name, { ...publicParams, station: ref.station_id });
       if (name === "board_read") {
         const result = this.boards.read(ref, parsed.owner, parsed.session_id);
         if (result.board) this.supervisor.noteBoardRead(member.session_id, parsed.owner ?? result.board.owner, result.board.version);
@@ -619,7 +633,8 @@ export class OperationsCore {
       }
       const run = async (rec?: Rec) => {
         const writer = { kind: "member" as const, session_id: member.session_id };
-        const result = this.boards.writeSession(ref, member.agent, parsed.content, writer, parsed.expected_version, rec);
+        const self = this.supervisor.contextSelfWrite(member.session_id, tool_call_id);
+        const result = this.boards.writeSession(ref, member.agent, parsed.content, writer, parsed.expected_version, rec, self);
         this.stationChanged(ref.station_id);
         this.supervisor.checkpointBoardWritten(member.session_id);
         this.publishBoardUpdate(ref.station_id, member.agent, result.version, writer, { session_id: member.session_id, agent: member.agent });
@@ -1216,7 +1231,7 @@ export class OperationsCore {
           this.publishBoardUpdate(ref.station_id, entry.owner, written.version, updatedBy);
           return written;
         }
-        if (owner !== "master") fail("BOARD_FORBIDDEN", owner, { owner });
+        if (owner !== "master" || p.session_id !== undefined) fail("BOARD_FORBIDDEN", owner, { owner });
         const written = this.boards.write(ref, owner, p.content, writer, p.expected_version, rec);
         this.stationChanged(ref.station_id);
         this.publishBoardUpdate(ref.station_id, owner, written.version, writer);

@@ -110,9 +110,15 @@ export function selectCueSessions(facts: readonly CueSessionFacts[], recencyMs =
     exhausted: active.filter(cueContextExhausted), stale };
 }
 
-export function cueWakeContent(cues: Cue[]) {
-  return cues.map(cue => `[cue] 来自 ${cue.from.agent}（${cue.from.session_id}，看板 v${cue.board.version}）：${cue.message || '（无文字）'}`)
-    .concat('请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。').join('\n');
+import { renderBlock, xml } from './context-blocks.ts';
+
+export function cueWakeContent(cues: Cue[], turnId: string) {
+  const encode = (value: string | number, attribute = false) =>
+    xml(String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ''), attribute);
+  const rows = cues.map(cue => `<cue from="${encode(cue.from.agent, true)}" session="${encode(cue.from.session_id, true)}" at="${encode(new Date(cue.at).toISOString(), true)}" board="${encode(cue.board.owner, true)}" version="${encode(cue.board.version, true)}" message="${encode(cue.message ?? '', true)}" />`);
+  const control = renderBlock({ id: `cues:${turnId}`, version: 1, payload: ['<cues>', ...rows, '</cues>'].join('\n') });
+  return cues.map(cue => `[cue] 来自 ${encode(cue.from.agent)}（${encode(cue.from.session_id)}，看板 v${encode(cue.board.version)}）：${encode(cue.message ?? '') || '（无文字）'}`)
+    .concat('请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。', control).join('\n');
 }
 export type CueLog = DeliveredCueLog | UndeliveredCueLog | CueExhaustion;
 type LegacyCueLog = Omit<DeliveredCueLog, 'delivery'> & { delivery?: string; skipped?: string };
