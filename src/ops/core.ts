@@ -657,7 +657,7 @@ export class OperationsCore {
     if (params.message !== undefined && typeof params.message !== "string") fail("CUE_MESSAGE_INVALID", "message must be a string");
     const raw = params.message as string | undefined;
     if (raw && /[\r\n\u2028\u2029]/.test(raw)) fail("CUE_MESSAGE_INVALID", "message must be one line");
-    const message = raw?.replace(/[\p{Cc}\p{Cf}]/gu, "");
+    const message = raw?.replace(/\p{Cc}/gu, "");
     if (message && [...message].length > 100) fail("CUE_MESSAGE_INVALID", "message exceeds 100 Unicode characters");
 
     const roster = new Set(this.activity.roster(ref));
