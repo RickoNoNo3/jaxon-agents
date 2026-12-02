@@ -831,7 +831,8 @@ export class SessionSupervisor {
             return { turn_id: null, status: "closed", leaf_id: s.meta.leaf_id, delivery: "not_delivered", recovered: false, error_code: code };
           }
           if (recovered) this.noteRecoverSuccess(s.meta.session_id);
-          return { turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, delivery: "started", ...(recovered ? { recovered: true } : {}) };
+          return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
+            delivery: "started", ...(recovered ? { recovered: true } : {}) };
         } catch (error) {
           if (!recovered) throw error;
           const code = (error as { code?: string })?.code ?? "START_FAILED";
