@@ -121,11 +121,6 @@ function mountStationActivity() {
     if (session.queued_turns > 0) return ['queued', 'Queued'];
     return ['idle', 'Idle'];
   }
-  const unread = count => count + ' unread cues';
-  function cueDescription(cue) {
-    if (!cue?.count) return '';
-    return [unread(cue.count), cue.senders?.join(', ')].filter(Boolean).join(' · ');
-  }
 
   function setChatTarget(trigger, agent, session) {
     trigger.href = '/sessions/' + encodeURIComponent(session.session_id);
@@ -136,14 +131,13 @@ function mountStationActivity() {
     const badge = el('span', {className:'activity-state-dot', attrs:{'aria-hidden':'true'}});
     const track = el('span', {className:'activity-topic-track'});
     const viewport = el('span', {className:'activity-topic-viewport'}, [track]);
-    const cueBadge = el('span', {className:'cue-badge activity-cue-count'}); cueBadge.hidden = true;
     const cueIcon = el('span', {className:'activity-cue-origin'}, [icon('cue')]); cueIcon.hidden = true;
     const exhaustedBadge = el('span', {className:'badge warning activity-context-exhausted', text:'!',
       attrs:{'aria-hidden':'true', 'data-cue-context-exhausted':''}});
     exhaustedBadge.hidden = true;
     const trigger = el('a', {className:'activity-session', attrs:{
-      'data-session-id':session.session_id, 'aria-haspopup':'dialog'}}, [badge, cueBadge, cueIcon, exhaustedBadge, viewport]);
-    const row = {trigger, badge, cueBadge, cueIcon, exhaustedBadge, track, viewport};
+      'data-session-id':session.session_id, 'aria-haspopup':'dialog'}}, [badge, cueIcon, exhaustedBadge, viewport]);
+    const row = {trigger, badge, cueIcon, exhaustedBadge, track, viewport};
     trigger.addEventListener('pointermove', event => {
       if (!row.over && event.pointerType !== 'touch') toggleTopic(row, true);
     });
@@ -158,13 +152,11 @@ function mountStationActivity() {
     resize.unobserve(row.viewport); watchTopics.delete(row.viewport);
     row.scroll?.cancel(); row.trigger.remove();
   }
-  function updateRow(row, session, arriving = false) {
+  function updateRow(row, session) {
     row.latestSession = session;
-    const cue = session.pending_cues;
-    const rise = (cue?.count ?? 0) > (row.cueCount ?? 0);
     const arrival = cueArrivals.get(session.session_id);
     const startingCue = session.origin === 'cue' && !row.cueOrigin;
-    if (arrival && row.text !== undefined && (rise || startingCue)) {
+    if (arrival && row.text !== undefined && startingCue) {
       arrival.startsTurn = startingCue;
       arrival.row = row;
       return false;
@@ -176,18 +168,13 @@ function mountStationActivity() {
     row.trigger.dataset.state = row.badge.dataset.state = state;
     row.trigger.classList.toggle('activity-fallback', topic?.source === 'fallback');
     row.trigger.dataset.topicSource = topic?.source ?? 'fallback';
-    row.cueCount = cue?.count ?? 0;
     row.cueOrigin = session.origin === 'cue';
-    row.cueBadge.hidden = !row.cueCount;
-    if (row.cueCount) setText(row.cueBadge, String(row.cueCount));
     row.cueIcon.hidden = !row.cueOrigin;
-    const cueText = cueDescription(cue);
     const origin = row.cueOrigin ? 'Woken by a cue' : '';
-    if (arriving && rise) animate(row.cueBadge, [{transform:'scale(1.22)', color:'#fff'}, {transform:'scale(1)'}], {duration:340, easing:'ease-out'});
     row.exhaustedBadge.hidden = !session.cue_context_exhausted;
     const exhausted = session.cue_context_exhausted ? ${JSON.stringify(CONTEXT_EXHAUSTED_LABEL)} : '';
-    row.description = [topicText, name, cueText, origin, exhausted, summary, session.session_id].filter(Boolean).join(' · ');
-    row.trigger.setAttribute('aria-label', ['Open chat', topicText, name, cueText, origin, exhausted].filter(Boolean).join(' · '));
+    row.description = [topicText, name, origin, exhausted, summary, session.session_id].filter(Boolean).join(' · ');
+    row.trigger.setAttribute('aria-label', ['Open chat', topicText, name, origin, exhausted].filter(Boolean).join(' · '));
     if (row.text !== topicText) {
       row.text = topicText;
       setText(row.track, topicText);
@@ -216,15 +203,14 @@ function mountStationActivity() {
     openSession.hidden = true;
     heading.append(openSession);
     const gear = el('a', {className:'activity-gear', attrs:{href:node.url}}, [icon('settings')]);
-    const cueCount = el('span', {className:'cue-badge'}); cueCount.hidden = true;
-    top.append(cueCount, gear);
+    top.append(gear);
     const list = el('div', {className:'activity-sessions'});
     const more = el('a', {className:'activity-more', attrs:{href:'/sessions?' + new URLSearchParams({station:snapshot.station_id, agent:node.id})}});
     const stack = el('div', {className:'activity-session-stack'}, [more]);
     list.append(stack); card.append(list);
     const lane = lanes[0].childElementCount <= lanes[1].childElementCount ? lanes[0] : lanes[1];
     lane.append(card);
-    return {card, name, openSession, count, cueCount, gear, list, stack, more, rows};
+    return {card, name, openSession, count, gear, list, stack, more, rows};
   }
   function fitSessions(view, change, first = false) {
     const before = view.list.getBoundingClientRect().height;
@@ -263,11 +249,6 @@ function mountStationActivity() {
     }
     view.gear.title = 'Open agent settings';
     view.gear.setAttribute('aria-label', view.gear.title + ': ' + node.id);
-    view.cueCount.hidden = !node.pending_cues;
-    if (node.pending_cues) {
-      setText(view.cueCount, String(node.pending_cues)); view.cueCount.title = unread(node.pending_cues);
-      view.cueCount.setAttribute('aria-label', view.cueCount.title);
-    }
     fitSessions(view, () => {
       const truncated = node.window_sessions - node.sessions.length;
       view.more.hidden = truncated <= 0;
@@ -389,12 +370,12 @@ function mountStationActivity() {
     view.flash = animate(view.card, [{outline:'2px solid ' + color, outlineOffset:'-1px'},
       {outline:'2px solid transparent', outlineOffset:'5px'}], {duration:490, easing:'ease-out'});
   }
-  function finishCueArrival(arrival, highlight = true) {
+  function finishCueArrival(arrival) {
     if (!arrival || cueArrivals.get(arrival.sessionId) !== arrival) return;
     cueArrivals.delete(arrival.sessionId);
     const { row, view } = arrival;
     if (row?.trigger.isConnected) {
-      updateRow(row, row.latestSession, highlight);
+      updateRow(row, row.latestSession);
       if (row.distance === undefined) measureTopic(row);
     }
     if (view?.card.isConnected) { cueCardActivity(view); decay(); }
@@ -402,7 +383,7 @@ function mountStationActivity() {
   function clearPulses() {
     for (const {point} of pulses) point.remove();
     pulses.clear();
-    for (const arrival of cueArrivals.values()) finishCueArrival(arrival, false);
+    for (const arrival of cueArrivals.values()) finishCueArrival(arrival);
   }
   function launch(item, count) {
     const edge = item.edge;
@@ -427,7 +408,7 @@ function mountStationActivity() {
       if (t < 0) continue;
       if (t >= 1 || !p || !item.path.isConnected) {
         point.remove(); pulses.delete(pulse);
-        finishCueArrival(arrival, t >= 1 && !!p);
+        finishCueArrival(arrival);
         if (t >= 1 && last) flash(target, kind);
         continue;
       }

@@ -493,8 +493,6 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:calc(max(54px,env(safe-are
 .activity-session.activity-fallback:not(:hover,:focus-visible) { color:#bdcbd5; }
 .activity-session:is(:hover,:focus-visible) { color:#fff; background:#203341; text-decoration:none; outline-offset:-2px; }
 .activity-more { padding:.14rem .35rem; color:#bdd0de; font-size:.7rem; }
-.cue-badge { display:inline-block; min-width:1.2em; padding:0 .28em; border:1px solid #8565b4; border-radius:5px; color:#ecd7ff; background:#34294c; font-size:.72rem; font-variant-numeric:tabular-nums; text-align:center; }
-.activity-cue-count { flex:none; font-size:.62rem; }
 .activity-cue-origin { flex:none; color:#ddbcff; }
 .activity-cue-origin .ui-icon { display:block; width:.73rem; height:.73rem; }
 .activity-state-dot { flex:none; width:.43rem; height:.43rem; border-radius:50%; color:#8195a7; background:currentColor; }

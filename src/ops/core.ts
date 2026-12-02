@@ -14,7 +14,7 @@ import { StationStore, lint, type StationRef } from "../stations/station-store.t
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
 import { stationMemberInstructions } from "../stations/member-instructions.ts";
-import { StationCueStore, cueContextExhausted, cueExhaustedDetail, selectCueSessions,
+import { CUE_HOP_LIMIT, StationCueStore, cueContextExhausted, cueExhaustedDetail, selectCueSessions,
   type Cue, type CueDelivery, type CueExhaustion, type CueLog, type CueResult, type CueSkip } from "../stations/cues.ts";
 import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
@@ -113,11 +113,6 @@ export class OperationsCore {
     this.connections.onConnectionChanged = (id) => this.readiness.onConnectionChanged(id);
     this.activity.onChange = (id) => this.stationChanged(id);
     this.cues.onChange = (id) => this.stationChanged(id);
-    this.supervisor.onCueChange = ref => this.stationChanged(ref.station_id);
-    this.supervisor.onCueRejected = (ref, session_id, cue_ids, reason, error_code) =>
-      this.cues.event(ref, { session_id, cue_ids, reason, ...(error_code ? { error_code } : {}), at: Date.now() });
-    this.supervisor.onCueHeld = (ref, session_id, cue_ids, wake, error_code) =>
-      this.cues.event(ref, { session_id, cue_ids, wake, ...(error_code ? { error_code } : {}), at: Date.now() });
     this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id, steered_turn_id) =>
       this.cues.event(ref, { session_id, cue_ids, woken_turn_id, ...(steered_turn_id ? { steered_turn_id } : {}), at: Date.now() });
     this.activity.advise = (sessionId) => {
@@ -622,7 +617,6 @@ export class OperationsCore {
           ? undefined : result.board?.version;
         if (parsed.owner !== undefined) this.supervisor.noteBoardRead(member.session_id, parsed.owner, version ?? 0);
         if (parsed.owner === member.agent) this.memberBoardVersions.set(member.session_id, result.board!.version);
-        if (parsed.owner === undefined) result.pending_cues = this.supervisor.pendingCues(member.session_id);
         return this.warnBoardRead(this.stations.resolve(ref.name), result);
       }
       const run = async (rec?: Rec) => {
@@ -705,10 +699,16 @@ export class OperationsCore {
 
     const board = this.boards.own(ref, member.agent);
     const from = { agent: member.agent, session_id: member.session_id };
-    const base = { from, at: Date.now(),
+    const base = { from, at: Date.now(), hop: this.supervisor.cueHop(member.session_id),
       ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
+    if (base.hop >= CUE_HOP_LIMIT) {
+      for (const { target, sessions } of plans.splice(0))
+        for (const session_id of sessions) skipped.push({ target, session_id, reason: "hop_limit" });
+      for (const [i, item] of skipped.entries())
+        if (item.reason === "context_exhausted") skipped[i] = { target: item.target, session_id: item.session_id, reason: "hop_limit" };
+    }
     const cueFeed = this.stationFeed(ref.station_id);
     const publishSkipped = ({ target, session_id, reason, error_code, detail }: CueSkip) => {
       const to = { target, ...(session_id ? { session_id } : {}) };
@@ -758,12 +758,10 @@ export class OperationsCore {
             continue;
           }
           this.cues.append(ref, { ...cue, to: { target, session_id }, delivery: status.delivery,
-            ...("wake" in status ? { wake: status.wake, error_code: status.error_code } : {}),
-            ...("turn_id" in status ? { woken_turn_id: status.turn_id } : {}),
+            woken_turn_id: status.turn_id,
             ...("steered_turn_id" in status ? { steered_turn_id: status.steered_turn_id } : {}) });
           cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
-            cue: { from, to: { agent: target, session_id }, delivery: status.delivery,
-              ...("wake" in status && status.wake ? { wake: status.wake } : {}), ...(message ? { message } : {}) } });
+            cue: { from, to: { agent: target, session_id }, delivery: status.delivery, ...(message ? { message } : {}) } });
         }
         return status;
       }));

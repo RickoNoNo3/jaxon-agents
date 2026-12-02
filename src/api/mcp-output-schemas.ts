@@ -114,7 +114,7 @@ const usage = object({ usage_status: z.enum(["complete", "partial_or_unreported"
 const sessionListItem = stationMember.extend({
   workspace: str, task_id: nullableText, duplicated_from: sessionOrigin.optional(), preset_revision: str, leaf_id: nullableText,
   waiting_input: bool.optional(), closed_at: num.nullable().optional(), has_pending_request: bool, updated_at: num, last_activity_at: num.nullable(), source: sourceView.optional(),
-  queue, queued_turns: count, pending_cues: object({ count, senders: names, wake: z.enum(CUE_WAKES).optional() }), last_turn_outcome: nullableText, abort_reason: nullableText,
+  queue, queued_turns: count, last_turn_outcome: nullableText, abort_reason: nullableText,
   station: stationRef.extend({ session_switch: sessionSwitch }).optional(), in_roster: bool.optional(),
   turn_progress: turnProgress, activity_summary: activitySummary, advice, signals: signals.optional(),
   window_pct: num.optional(), lingering: bool.optional(), error_code: nullableText.optional(), last_error: nullableText.optional(),
@@ -129,7 +129,7 @@ const sessionRead = object({
   status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice, signals,
   source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
   queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.literal("cue").optional(),
-    abort_reason: str.optional(), error_code: str.optional() })), pending_cues: count,
+    abort_reason: str.optional(), error_code: str.optional() })),
   unknown_turn: turnId.extend({ prompt_preview: str, state: str }).nullable(), leaf_id: nullableText, view_leaf_id: nullableText,
   pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional() }).nullable(),
   duplicated_from: sessionOrigin.optional(), preset_revision: str, history, history_reset: bool,

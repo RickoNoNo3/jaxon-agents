@@ -7,7 +7,7 @@ import { activityPanel } from "./activity-page.ts";
 import { topologyContent } from "./topology.ts";
 import { CONTEXT_EXHAUSTED_LABEL, exhaustedCueTargets } from "./cue-state.ts";
 import { consoleIcon } from "./icons.ts";
-import type { CueLog, CueWake, PendingCues } from "../stations/cues.ts";
+import type { CueLog, CueWake } from "../stations/cues.ts";
 import type { ContinuityEvent } from "../sessions/continuity.ts";
 import { duplicateDialog, duplicatedFromTag } from "./duplicate-forms.ts";
 import { blockedTermsEditor } from "./blocked-terms.ts";
@@ -31,7 +31,6 @@ interface MemberSession {
   in_roster: boolean;
   updated_at: number;
   turn_progress: { elapsed_ms: number; tool_calls: number; last_tool: string | null; origin?: "cue" } | null;
-  pending_cues?: PendingCues;
   station: { session_switch?: "strictly_eager" | "eager" | "balanced" | "conservative" };
   advice?: "continue" | "check" | "replace";
   signals?: { code: string; fact: string }[];
@@ -173,11 +172,6 @@ const cueWakeLabels: Record<CueWake, string> = {
   scheduled: "Next turn", cooldown: "Wake cooling down", rate_limited: "Wake limit reached", deferred_cap: "Wake deferred",
   hop_limit: "Relay limit — next turn only", blocked: "Wake blocked", not_runnable: "Session cannot run",
 };
-function pendingCueBadge(pending: PendingCues | undefined) {
-  if (!pending?.count) return "";
-  const title = [`${pending.count} unread cues`, pending.senders.join(", ")].filter(Boolean).join(" · ");
-  return `<span class="cue-badge" title="${esc(title)}" aria-label="${esc(title)}">${pending.count}</span>`;
-}
 
 function continuityBlocksContent(events: ContinuityEvent[], pages: PageQuery) {
   return pages.list("continuity_blocks_page", "Continuity blocks", events, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr><th scope="col">Time</th><th scope="col">Session</th><th scope="col">Signals</th><th scope="col" class="row-action-cell">Action</th></tr></thead><tbody>${rows.map(event => {
@@ -235,7 +229,7 @@ function memberSessionsContent(station: StationDetails, members: MemberSession[]
   return `<section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2><a href="/sessions?station=${encodeURIComponent(station.station_id)}">All sessions →</a></div>
     ${pages.list("members_page", "Member sessions", orderedMembers, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
     <th scope="col">Member session</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col">Turn progress</th></tr></thead>
-    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small>${m.source ? `<small>${esc(`${m.source.provider}/${m.source.model}`)} · ${esc(m.source.connection ?? "No bound connection")} · ${esc(m.source.preset_revision)}${m.source.source_differs ? " · differs from CURRENT" : ""}${m.source.confirmed === false ? " · unconfirmed" : ""}${m.source.switch ? ` · switch ${esc(m.source.switch.state)}` : ""}</small>` : ""}</td><td><div class="status-group">${badge(m.status)}${continuityAdviceBadge(m)}${m.window_pct !== undefined ? `<span class="badge" title="Current model context window use">${esc(Math.round(m.window_pct))}% window</span>` : ""}${m.loosened_after_block ? `<span class="badge warning" title="Tier was loosened within ten minutes of a continuity block">loosened_after_block</span>` : ""}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${pendingCueBadge(m.pending_cues)}${exhausted.has(m.session_id) ? `<span class="badge warning" data-cue-context-exhausted>${CONTEXT_EXHAUSTED_LABEL}</span>` : ""}</div>${windowHint(m) ? `<small>${esc(windowHint(m))}</small>` : ""}</td>
+    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small>${m.source ? `<small>${esc(`${m.source.provider}/${m.source.model}`)} · ${esc(m.source.connection ?? "No bound connection")} · ${esc(m.source.preset_revision)}${m.source.source_differs ? " · differs from CURRENT" : ""}${m.source.confirmed === false ? " · unconfirmed" : ""}${m.source.switch ? ` · switch ${esc(m.source.switch.state)}` : ""}</small>` : ""}</td><td><div class="status-group">${badge(m.status)}${continuityAdviceBadge(m)}${m.window_pct !== undefined ? `<span class="badge" title="Current model context window use">${esc(Math.round(m.window_pct))}% window</span>` : ""}${m.loosened_after_block ? `<span class="badge warning" title="Tier was loosened within ten minutes of a continuity block">loosened_after_block</span>` : ""}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${exhausted.has(m.session_id) ? `<span class="badge warning" data-cue-context-exhausted>${CONTEXT_EXHAUSTED_LABEL}</span>` : ""}</div>${windowHint(m) ? `<small>${esc(windowHint(m))}</small>` : ""}</td>
     <td>${esc(formatTime(m.updated_at))}</td><td>${m.turn_progress ? `${esc(m.turn_progress.elapsed_ms)} ms · ${esc(m.turn_progress.tool_calls)} tool calls${m.turn_progress.last_tool ? `<small>Last tool: ${esc(m.turn_progress.last_tool)}</small>` : ""}` : "—"}</td></tr>`).join("")}</tbody></table></div>` : empty("No open member sessions."), "member-sessions")}</section>`;
 }
 
