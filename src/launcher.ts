@@ -6,7 +6,6 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Bootstrap imports must run without installed third-party dependencies.
-import type { Upgrade } from "./upgrade/graph.ts";
 import type { NativeBuild } from "./release/install-runtime.ts";
 import { npmInvocation } from "./platform/commands.ts";
 import { assertSupportedPlatform, platform } from "./platform/index.ts";
@@ -242,7 +241,7 @@ export async function copyAndVerify(source: string, dest: string, packageName: s
   if (!["release", "candidate", "dev"].includes(provenance?.kind) || !/^[a-f0-9]{40,64}$/.test(provenance?.commit ?? "") ||
       typeof provenance?.tree_dirty !== "boolean" || (provenance.kind === "release" ? provenance.tag !== `v${version}` || provenance.tree_dirty : provenance.tag !== null))
     throw new Error("RELEASE_VERIFY_FAILED: invalid provenance");
-  readUpgrade(upgrade, version);
+  const routes = readUpgrade(upgrade, version);
   readUpgrade(fields(pkg.jaxon, ["packaged", "runtime", "upgrade"]).upgrade, version);
   const { content_hash } = readJson(path.join(dest, "dist/BUILD_INFO.json"));
   const lock = readJson(path.join(dest, "runtime/runtime-lock.json"));
@@ -267,10 +266,12 @@ export async function copyAndVerify(source: string, dest: string, packageName: s
     content.update(JSON.stringify([entry.slice("dist/".length), bytes.length]) + "\n").update(bytes);
   }
   if (content.digest("hex") !== content_hash) throw new Error("RELEASE_VERIFY_FAILED: content_hash mismatch");
-  return { version: version as string, runtime, content_hash: content_hash as string, upgrade: upgrade as Upgrade, provenance };
+  for (const edge of routes.from) if (edge.kind === "script" && !hashed.includes(`dist/migrations/${edge.script}.mjs`))
+    throw new Error(`MIGRATION_SCRIPT_MISSING: ${edge.script}`);
+  return { version: version as string, runtime, content_hash: content_hash as string, upgrade: routes, provenance };
 }
 
-function runChild(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, log: number, timeout: number) {
+export function runChild(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, log: number, timeout: number) {
   return new Promise<void>((resolve, reject) => {
     const child = platform.spawnDetached(command, args, { cwd, env, stdio: ["ignore", log, log] });
     let timedOut = false;
@@ -308,7 +309,7 @@ export async function installSelf(root: string, source: string, packageName: str
     let meta: Awaited<ReturnType<typeof copyAndVerify>>;
     try { meta = await copyAndVerify(source, pkg, packageName); }
     catch (error) {
-      if (error instanceof Error && /^(?:RELEASE_VERIFY_FAILED:|STATE_SCHEMA_UNSUPPORTED$)/.test(error.message)) throw error;
+      if (error instanceof Error && /^(?:RELEASE_VERIFY_FAILED:|MIGRATION_SCRIPT_MISSING:|STATE_SCHEMA_UNSUPPORTED$)/.test(error.message)) throw error;
       throw new Error("RELEASE_VERIFY_FAILED: could not read a complete installed package", { cause: error });
     }
     options.approve?.(meta, pkg);

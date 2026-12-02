@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { decision, tarballName, verdictExit } from "./ci-publish-check.mjs";
 import { ciBuild, ciGate, distTag, mirror, registryCatalog } from "./release-ci.mjs";
 import { appVersion, compare, isPre, parseVersion } from "../src/upgrade/semver.ts";
-import { canonical, edges, plan } from "../src/upgrade/graph.ts";
+import { canonical, edges, plan, wireUpgrade } from "../src/upgrade/graph.ts";
 import { fileCatalog, httpsCatalog, npmCatalog } from "../src/upgrade/catalog.ts";
 import { extractArchive, integrityOf } from "../src/release/download.ts";
 import { copyAndVerify } from "../src/launcher.ts";
@@ -65,7 +65,7 @@ function check({ ref, strict = false, build = true } = {}) {
   if (build) {
     let built;
     try { built = json(local("dist/RELEASE_META.json")); } catch { /* unbuilt */ }
-    if (built?.version !== version || canonical(built?.upgrade) !== canonical(upgrade) || canonical(built?.runtime) !== canonical(lockRuntime(lock)))
+    if (built?.version !== version || canonical(built?.upgrade) !== canonical(wireUpgrade(upgrade)) || canonical(built?.runtime) !== canonical(lockRuntime(lock)))
       warnings.push("dist is unbuilt or stale; rebuild before use");
   }
   const older = releases();
@@ -263,7 +263,7 @@ async function main() {
       const meta = await verify(path.join(dir, leaf));
       if (seen.has(meta.version)) throw new Error("Duplicate release version");
       seen.add(meta.version);
-      nodes.push({ version: meta.version, integrity: meta.integrity, runtime: meta.runtime, upgrade: meta.upgrade, tarball: path.join(prefix, leaf), deprecated: false });
+      nodes.push({ version: meta.version, integrity: meta.integrity, runtime: meta.runtime, upgrade: wireUpgrade(meta.upgrade), tarball: path.join(prefix, leaf), deprecated: false });
     }
     if (!nodes.length) throw new Error("No official release tarballs found");
     fs.writeFileSync(out, JSON.stringify({ format: "jaxon-upgrade-catalog/1", package: get("package.json").name, generated_at: new Date().toISOString(), source_commit: commitOf("HEAD"),
