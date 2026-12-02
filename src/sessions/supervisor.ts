@@ -17,6 +17,7 @@ import { JAXON, STATE } from "../agents/directory-store.ts";
 import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
+import { JAXON_LATENCY_KEY, type LatencyCall, type LatencyLearning } from "../latency/learning.ts";
 import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
@@ -65,6 +66,7 @@ const INPUT_TIMEOUT_MS = 72 * 60 * 60_000;
 const TICK_MS = 500;
 const START_TIMEOUT_MS = 60_000;
 const ACK_TIMEOUT_MS = 10_000;
+const TURN_DEADLINE_EXCEEDED = "TURN_DEADLINE_EXCEEDED";
 const REPLY_TIMEOUT_MS = 3_000;
 const STOP_TIMEOUT_MS = 20_000;
 const CONSOLE_HISTORY_SIZE = 30;
@@ -356,6 +358,8 @@ class ManagedSession {
   contextCompaction?: ContextBlock[];
   contextProjected?: Map<string, ContextAck>;
   lastStop: string | null = null;
+  latency?: { turnId: string; call: LatencyCall; timer: ReturnType<typeof setTimeout> };
+  deadlineCleanup?: Promise<void>;
   lastScreen?: string;
   // The PTY can echo and wrap the agent's full input; expose only the projected conversation in that case.
   privateTerminal = false;
@@ -428,6 +432,7 @@ export class SessionSupervisor {
   readContext?: (ref: StationRef, agent: string, session: string) => ContextSnapshot;
   readContextAck?: (ref: StationRef, agent: string, session: string, epoch: number, visible: ReadonlySet<string>) => ContextAck | undefined;
   private readonly admission: ActivityRegistry;
+  private readonly latency: LatencyLearning;
   private readonly activeLeases = new Map<string, () => void>();
   private readonly endpointProbes = new Map<string, { at: number; reachable: boolean }>();
   private onSave = (s: ManagedSession, before: string) => {
@@ -460,7 +465,9 @@ export class SessionSupervisor {
   /** Only one host may own state/: the lock is kernel-held and vanishes with its process. */
   private connections: ConnectionManager;
   private readiness: ReadinessService;
-  constructor(connections: ConnectionManager, readiness: ReadinessService, admission: ActivityRegistry) {
+  constructor(connections: ConnectionManager, readiness: ReadinessService, admission: ActivityRegistry,
+    latency: LatencyLearning) {
+    this.latency = latency;
     this.admission = admission;
     this.connections = connections;
     this.readiness = readiness;
@@ -987,6 +994,7 @@ export class SessionSupervisor {
         if (s.meta.turn_origin === "cue" && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome &&
             s.meta.delivery?.stage !== "sent_to_terminal")
           this.recordOutcome(s, s.meta.active_turn_id, "aborted", null, s.meta.abort_reason ?? null);
+        this.finishLatency(s, s.meta.active_turn_id, false);
         s.set({ status: "closed", pending_request: null });
         store.releaseOrphanCredentials(s.meta.preset_id);
       }
@@ -1374,6 +1382,7 @@ export class SessionSupervisor {
 
   private recordOutcome(s: ManagedSession, turnId: string | null, outcome: string, errorCode?: string | null, abortReason?: string | null) {
     if (!turnId) return;
+    this.finishLatency(s, turnId, outcome === "completed", errorCode === TURN_DEADLINE_EXCEEDED);
     const previous = s.meta.turn_outcomes?.[turnId];
     const state = readJson(s.turnState(turnId));
     const queued = Boolean(state?.queued || state?.state === "queued" || previous?.queued);
@@ -2071,14 +2080,66 @@ export class SessionSupervisor {
     catch (error) { console.error("Recording committed cue", s.meta.session_id, turnId, error); }
   }
 
+  private latencyKey(s: ManagedSession): string {
+    return s.meta.agent === JAXON ? JAXON_LATENCY_KEY : s.meta.preset_id;
+  }
+
+  private latencyRef(s: ManagedSession, turnId: string) { return `${s.meta.session_id}:${turnId}`; }
+
+  private finishLatency(s: ManagedSession, turnId: string, completed: boolean, deadline = false) {
+    const active = s.latency;
+    if (!active || active.turnId !== turnId) return;
+    s.latency = undefined;
+    clearTimeout(active.timer);
+    const end = performance.now();
+    void this.latency.finish(active.call, completed, end, deadline || (completed && end >= active.call.deadline))
+      .catch(() => console.error("LATENCY_FINALIZE_FAILED"));
+  }
+
+  private expireTurnBudget(s: ManagedSession) {
+    const active = s.latency;
+    if (!active || performance.now() < active.call.deadline) return false;
+    const { turnId } = active;
+    const done = this.admission.enter(`session_deadline:${s.meta.session_id}`);
+    try { killOwned(s.meta.instance_id, registeredChildren(STATE), s.meta.pids); }
+    catch { console.error("TURN_DEADLINE_STOP_FAILED"); }
+    const cleanup = this.stopProcess(s, "close_pty");
+    this.recordOutcome(s, turnId, "model_error", TURN_DEADLINE_EXCEEDED, null);
+    s.set({ status: s.meta.queue?.length ? "stopping" : "failed", last_turn_outcome: "failed", error_code: TURN_DEADLINE_EXCEEDED,
+      last_error: TURN_DEADLINE_EXCEEDED, abort_reason: null, pending_request: null });
+    s.deadlineCleanup = cleanup.then(() => {
+      this.syncDisk(s);
+      if (s.meta.active_turn_id === turnId && s.meta.error_code === TURN_DEADLINE_EXCEEDED)
+        s.set({ ...(s.meta.status === "stopping" ? { status: s.meta.queue?.length ? "idle" : "failed" } : {}), instance_id: null });
+    }).catch(() => console.error("TURN_DEADLINE_CLEANUP_FAILED")).finally(() => { s.deadlineCleanup = undefined; done(); });
+    return true;
+  }
+
   /**
    * Delivery has three recorded stages: sent_to_terminal (PTY got the command), accepted (bridge
    * dispatched it) and persisted (verified in session.jsonl on disk). An unacknowledged command is
    * cancelled while still staged, so it can never run later.
    */
   private async submit(s: ManagedSession, turnId: string, started?: () => void) {
+    await s.deadlineCleanup;
     const file = s.turnState(turnId);
     const state = readJson(file);
+    let call: LatencyCall;
+    try { call = await this.latency.admit(this.latencyKey(s), { path: "chat", turnRef: this.latencyRef(s, turnId) }); }
+    catch (error) {
+      this.recordOutcome(s, turnId, "not_delivered", "LATENCY_ADMISSION_FAILED", null);
+      s.set({ status: s.host ? "idle" : "failed", last_turn_outcome: "not_delivered", error_code: "LATENCY_ADMISSION_FAILED" });
+      throw error;
+    }
+    const tick = () => {
+      const active = s.latency;
+      if (!active || active.call !== call) return;
+      const remaining = call.deadline - performance.now();
+      if (remaining > 0) active.timer = setTimeout(tick, Math.ceil(remaining)).unref();
+      else this.expireTurnBudget(s);
+    };
+    const timer = setTimeout(tick, Math.max(1, Math.ceil(call.deadline - performance.now()))).unref();
+    s.latency = { turnId, call, timer };
     if (!s.privateTerminal && hasPrivateDispatch(readJson(s.file(`inbox/${turnId}.json`))?.content)) {
       s.privateTerminal = true;
       s.lastScreen = undefined;
@@ -2088,7 +2149,13 @@ export class SessionSupervisor {
       status: "running", active_turn_id: turnId, turn_started_at: Date.now(), turn_event_at: null, last_turn_outcome: null,
       abort_reason: null, error_code: null, last_error: null, pending_request: null, delivery: { turn_id: turnId, stage: "sent_to_terminal" } });
     started?.();
-    await s.host!.submit(turnId);
+    if (this.expireTurnBudget(s)) return;
+    try { await s.host!.submit(turnId); }
+    catch (error) {
+      if (s.meta.error_code === TURN_DEADLINE_EXCEEDED && s.meta.active_turn_id === turnId) return;
+      this.finishLatency(s, turnId, false);
+      throw error;
+    }
     if (await this.waitFor(s, () => s.meta.delivery.stage !== "sent_to_terminal" || s.meta.status !== "running", ACK_TIMEOUT_MS)) return;
     if (readJson(s.turnState(turnId))?.state !== "staged") {
       s.set({ delivery: { turn_id: turnId, stage: "accepted" } });
@@ -2224,7 +2291,9 @@ export class SessionSupervisor {
     if (sync) this.syncDisk(s);
     if (await this.expirePendingInput(s)) return undefined;
     if (!s.host || !LIVE.includes(s.meta.status) || s.meta.status === "starting") return undefined;
-    const scr = await s.host.screen().catch(() => null);
+    const host = s.host;
+    const scr = await host.screen().catch(() => null);
+    if (s.host !== host) return undefined;
     if (scr && !s.privateTerminal) s.lastScreen = scr.screen;
     if (scr ? !scr.alive : s.host.closed) {
       this.pump(s);
@@ -2263,12 +2332,13 @@ export class SessionSupervisor {
   }
 
   private pump(s: ManagedSession) {
+    if (this.expireTurnBudget(s)) return;
     const { events, offset } = readFromByteOffset(s.file("events.jsonl"), s.meta.event_offset);
     const m = s.meta;
     if (offset === m.event_offset) return;
     let changed = false;
     for (const ev of events) {
-      if (ev.instance_id !== m.instance_id) continue;
+      if (ev.instance_id !== m.instance_id || (ev.turn_id === m.active_turn_id && m.error_code === TURN_DEADLINE_EXCEEDED)) continue;
       // The heartbeat updates progress without advancing the history cursor or ending a change wait.
       if (ev.type === "stream_activity") {
         if (ev.turn_id && ev.turn_id === m.active_turn_id && BUSY.includes(m.status) && Number.isFinite(ev.ts) && ev.ts > (m.turn_event_at ?? 0)) {
@@ -2314,7 +2384,8 @@ export class SessionSupervisor {
         s.lastStop = ev.stop_reason;
         if (ev.error_message) m.last_error = ev.error_message;
         else if (ev.stop_reason !== "error") this.clearResumedTurnError(s);
-      } else if (ev.type === "settled" && BUSY.includes(m.status)) {
+      } else if (ev.type === "settled" && BUSY.includes(m.status) && !m.last_turn_outcome) {
+        if (this.expireTurnBudget(s)) break;
         m.last_turn_outcome = ev.aborted ? "aborted" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
         if (ev.compaction_due) m.context_compaction_due = true;
         if (m.last_turn_outcome !== "aborted") m.abort_reason = null;
@@ -2398,6 +2469,11 @@ export class SessionSupervisor {
       return;
     }
     if (state?.state === "staged") {
+      if (await this.latency.wasAdmitted(this.latencyKey(s), this.latencyRef(s, turnId))) {
+        this.recordOutcome(s, turnId, "not_delivered", reason, null);
+        return s.set({ status: s.meta.queue?.length ? "idle" : "failed", instance_id: null, pids: [],
+          pending_request: null, last_turn_outcome: "not_delivered", error_code: reason });
+      }
       if (state.origin === "cue") {
         // An unaccepted cue is still in the inbox; re-run admission and queue priority after boot.
         this.recordOutcome(s, turnId, "not_delivered", reason, null);
@@ -2426,6 +2502,7 @@ export class SessionSupervisor {
   }
 
   private markUnknown(s: ManagedSession, turnId: string, why: string) {
+    this.finishLatency(s, turnId, false);
     const env = readJson(path.join(s.dir, "inbox", `${turnId}.json`));
     const text = typeof env?.content === "string" ? env.content : env?.content?.find((c: any) => c.type === "text")?.text ?? "";
     s.set({ status: "failed", error_code: "DELIVERY_UNKNOWN", last_error: why, pending_request: null, last_turn_outcome: "not_delivered",

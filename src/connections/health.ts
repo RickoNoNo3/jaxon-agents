@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { platform } from "../platform/index.ts";
 import { scratchDirectory } from "../platform/temporary.ts";
+import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -38,21 +39,28 @@ export function runPi(
   extraEnv: Record<string, string> = {},
   onStdoutLine?: (line: string) => void,
   signal?: AbortSignal,
+  deadline?: number,
 ): Promise<PiRunResult> {
   if (!args.length) throw new Error("runPi requires an executable");
   platform.createPrivateDirectory(home);
   platform.createPrivateDirectory(cwd);
 
   return new Promise((resolve) => {
-    if (signal?.aborted) {
+    const expired = () => signal?.aborted || (deadline !== undefined && performance.now() >= deadline);
+    if (expired()) {
       resolve({ code: null, signal: null, stdout: "", stderr: "", timed_out: true });
       return;
     }
     let child;
     try {
+      const env = piEnvironment(agentDir, home, extraEnv);
+      if (expired()) {
+        resolve({ code: null, signal: null, stdout: "", stderr: "", timed_out: true });
+        return;
+      }
       child = spawn(args[0], args.slice(1), {
         cwd,
-        env: piEnvironment(agentDir, home, extraEnv),
+        env,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -87,7 +95,7 @@ export function runPi(
       }
     };
     signal?.addEventListener("abort", expire, { once: true });
-    const timer = setTimeout(expire, Math.max(1, timeout));
+    const timer = setTimeout(expire, Math.max(1, Math.min(timeout, deadline === undefined ? Infinity : deadline - performance.now())));
     child.once("close", (code, exitSignal) => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", expire);
