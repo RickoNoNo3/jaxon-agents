@@ -344,10 +344,13 @@ export class ReadinessPlanStore {
     const schedule = (fields: Partial<KeyPlan>, reason?: string, outcome: ProbeOutcome = "blocked") => {
       const { claim: _claim, ...rest } = plan;
       this.state.keys[key] = { ...rest, phase: "scheduled", claim: undefined, ...fields };
+      const successor = this.state.keys[key];
+      // The diagnostic reports the plan that was just stored: its mode and due time.
       this.diagnose({ ...base, ...(reason ? { reason } : {}), outcome,
-        consecutive_failures: this.state.keys[key].consecutive_failures,
-        window_failures: this.state.keys[key].window_failures,
-        ...(this.state.keys[key].next_attempt_at !== null ? { next_attempt_at: this.state.keys[key].next_attempt_at! } : {}) });
+        mode: successor.mode,
+        consecutive_failures: successor.consecutive_failures,
+        window_failures: successor.window_failures,
+        ...(successor.next_attempt_at !== null ? { next_attempt_at: successor.next_attempt_at } : {}) });
     };
     switch (decision.kind) {
       case "passed":
