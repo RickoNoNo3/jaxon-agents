@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
-import type { StationRef } from './station-store.ts';
+import { atomic, type StationRef } from './station-store.ts';
 
 export interface Cue {
   cue_id: string;
@@ -24,6 +24,16 @@ export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'hop_
 export type CueSkipDetail = { session_id?: string; window_pct?: number; compactions?: number; stale_only?: boolean; idle_ms?: number };
 export type CueSkip = { target: string; session_id?: string; reason: CueSkipReason; error_code?: string; detail?: CueSkipDetail };
 export type CueResult = CueDelivery | Omit<CueSkip, 'target' | 'session_id'>;
+export type CueExhaustion = Cue & {
+  kind: 'cue_context_exhausted';
+  station_id: string;
+  to: { target: string; agent: string; session_id?: string };
+  session_id?: string;
+  delivery: 'undelivered';
+  reason: 'context_exhausted';
+  detail: CueSkipDetail;
+  exhausted_sessions: CueSkipDetail[];
+};
 
 /** §16.10.1: a target is refused once its context window is this full. */
 export const CUE_CONTEXT_EXHAUSTED_PCT = 90;
@@ -103,12 +113,12 @@ export function cueWakeContent(cues: Cue[]) {
   return cues.map(cue => `[cue] 来自 ${cue.from.agent}（${cue.from.session_id}，看板 v${cue.board.version}）：${cue.message || '（无文字）'}`)
     .concat('请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。').join('\n');
 }
-export type CueLog = DeliveredCueLog | UndeliveredCueLog;
+export type CueLog = DeliveredCueLog | UndeliveredCueLog | CueExhaustion;
 type LegacyCueLog = Omit<DeliveredCueLog, 'delivery'> & { delivery?: string; skipped?: string };
 type CueEvent = { cue_ids: string[]; session_id: string; at: number } &
   ({ reason: CueSkipReason; error_code?: string } | { woken_turn_id: string; steered_turn_id?: string } | { delivered_at: number } | { wake: CueWake; error_code?: string });
 
-/** The journal is a read-only history for humans; the live inbox is session metadata. */
+/** Cue history and durable Station escalations; the live inbox is session metadata. */
 export class StationCueStore {
   onChange?: (stationId: string) => void;
   private readonly root: string;
@@ -127,17 +137,80 @@ export class StationCueStore {
   append(ref: StationRef, row: DeliveredCueLog | (UndeliveredCueLog & { reason: CueSkipReason })) { this.write(ref, row); }
   event(ref: StationRef, row: CueEvent) { this.write(ref, row); }
 
+  recordExhaustion(ref: StationRef, row: CueExhaustion) {
+    const file = this.logFile(ref);
+    platform.createPrivateDirectory(path.dirname(file));
+    fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: platform.privateFileMode, flush: true });
+    return fs.statSync(file).size;
+  }
+
+  // One byte watermark per Station, shared by all master reads; the journal itself is history.
+  private cursorFile(ref: StationRef) { return path.join(this.root, ref.station_id, 'cue-master-offset'); }
+
+  masterOffset(ref: StationRef): number {
+    let value: string;
+    try { value = fs.readFileSync(this.cursorFile(ref), 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
+    const offset = Number(value.trim());
+    if (!/^\d+\s*$/.test(value) || !Number.isSafeInteger(offset)) throw new Error('INVALID_CUE_MASTER_OFFSET');
+    return offset;
+  }
+
+  private *parseRows(content: string): Iterable<LegacyCueLog | UndeliveredCueLog | CueEvent | CueExhaustion> {
+    for (const line of content.split('\n')) {
+      if (!line) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row && typeof row === 'object') yield row;
+      } catch { continue; }
+    }
+  }
+
+  private unreadExhaustions(ref: StationRef) {
+    const start = this.masterOffset(ref);
+    let fd: number;
+    try { fd = fs.openSync(this.logFile(ref), 'r'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || start !== 0) throw error;
+      return { start, end: start, events: [] };
+    }
+    try {
+      const length = fs.fstatSync(fd).size - start;
+      if (length < 0) throw new Error('INVALID_CUE_MASTER_OFFSET');
+      if (!length) return { start, end: start, events: [] };
+      const data = Buffer.allocUnsafe(length);
+      let count = 0;
+      while (count < length) {
+        const n = fs.readSync(fd, data, count, length - count, start + count);
+        if (!n) break;
+        count += n;
+      }
+      const complete = data.subarray(0, count).lastIndexOf(10) + 1;
+      const events: CueExhaustion[] = [];
+      for (const row of this.parseRows(data.toString('utf8', 0, complete)))
+        if ('kind' in row && row.kind === 'cue_context_exhausted') events.push(row);
+      return { start, end: start + complete, events };
+    } finally { fs.closeSync(fd); }
+  }
+
+  hasUnreadExhaustions(ref: StationRef) { return this.unreadExhaustions(ref).events.length > 0; }
+
+  takeExhaustions(refs: readonly StationRef[]) {
+    // Both phases run synchronously under the daemon host lock.
+    const batches = refs.map(ref => ({ ref, ...this.unreadExhaustions(ref) }));
+    for (const { ref, start, end } of batches) {
+      if (end !== start) atomic(this.cursorFile(ref), `${end}\n`);
+    }
+    return batches.flatMap(({ events }) => events);
+  }
+
   list(ref: StationRef, limit = 100): CueLog[] {
     let content: string;
     try { content = fs.readFileSync(this.logFile(ref), 'utf8'); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
     const rows: CueLog[] = [];
     const events = new Map<string, CueEventState & { reason?: CueSkipReason }>();
-    for (const line of content.split('\n')) {
-      if (!line) continue;
-      let row: LegacyCueLog | UndeliveredCueLog | CueEvent;
-      try { row = JSON.parse(line); } catch { continue; }
-      if (!row || typeof row !== 'object') continue;
+    for (const row of this.parseRows(content)) {
       if ('from' in row && row.to) {
         if ('reason' in row && row.delivery === 'undelivered') rows.push(row);
         else if ('cue_id' in row) {

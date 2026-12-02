@@ -47,8 +47,11 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
         const result = JSON.parse(buffer.slice(0, index));
         if (result.id !== id) throw new Error('INVALID_CONTROL_RESPONSE');
         if (result.error) {
-          const { code, message, skipped } = result.error;
-          if (code === 'CUE_NOT_DELIVERED' && Array.isArray(skipped)) throw new Error(`${message}\nSkipped targets: ${JSON.stringify(skipped)}`);
+          const { code, message, skipped, cue_ids, escalated_to_master } = result.error;
+          if (code === 'CUE_NOT_DELIVERED' && Array.isArray(skipped)) {
+            const escalation = Array.isArray(escalated_to_master) ? '\n' + JSON.stringify({ cue_ids, escalated_to_master }) : '';
+            throw new Error(`${message}\nSkipped targets: ${JSON.stringify(skipped)}${escalation}`);
+          }
           throw new Error(`${code}: ${message}`);
         }
         close();
