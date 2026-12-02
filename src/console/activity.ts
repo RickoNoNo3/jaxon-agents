@@ -11,7 +11,7 @@ import type { StationRef } from '../stations/station-store.ts';
 import { ActivityTopicGenerator, activityLanguage, topicInput, type TopicCandidate, type TopicTense } from './activity-topics.ts';
 
 const WINDOWS: Record<string, number> = { '1m': 60_000, '10m': 600_000, '1h': 3_600_000, '1d': 86_400_000 };
-const BUSY = new Set(['starting', 'running', 'stopping', 'waiting_input']);
+const isRunning = (meta: { status: string }) => meta.status === 'running';
 const time = (value: unknown) => typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) || 0 : 0;
 const iso = (value: number) => value ? new Date(value).toISOString() : null;
 const intervalFor = (window: string) => window === '1m' || window === '10m' ? 5_000 : 30_000;
@@ -210,8 +210,8 @@ export class StationActivityGraph {
     const sessionsForStation = this.ops.supervisor.allMetadata().filter(meta => meta.station?.station_id === ref.station_id);
     let expiry = now + windowMs;
     for (const meta of sessionsForStation) {
-      const active = BUSY.has(meta.status) || (meta.queue?.length ?? 0) > 0;
-      const closedAt = meta.status === 'closed' ? time(meta.updated_at) : 0;
+      const active = isRunning(meta) || (meta.queue?.length ?? 0) > 0;
+      const closedAt = meta.status === 'closed' ? time(meta.closed_at ?? meta.updated_at) : 0;
       if (closedAt && now - closedAt >= windowMs) continue;
       const outcomes = Object.values(meta.turn_outcomes ?? {}).map((value: any) => time(value.at));
       const startedAt = time(meta.turn_started_at) || time(meta.turn_progress?.started_at);
@@ -221,10 +221,11 @@ export class StationActivityGraph {
       const entries = recentSessionEntries(meta.session_id);
       const tense: TopicTense = active ? 'progressive' : 'past';
       if (!boardCache.has(meta.agent)) boardCache.set(meta.agent, this.ops.boards.own(ref, meta.agent));
-      const input = topicInput(meta, entries, language, tense, boardCache.get(meta.agent)!);
+      const input = topicInput(meta, entries, language, tense, boardCache.get(meta.agent)!, this.ops.supervisor.topicInputInFlight(meta.session_id));
       rows.push({ meta, active, closedAt, startedAt, lastAt, language, tense, ...input });
     }
-    rows.sort((a, b) => Number(b.active) - Number(a.active) || b.lastAt - a.lastAt || a.meta.session_id.localeCompare(b.meta.session_id));
+    rows.sort((a, b) => Number(isRunning(b.meta)) - Number(isRunning(a.meta)) ||
+      b.lastAt - a.lastAt || a.meta.session_id.localeCompare(b.meta.session_id));
     const candidates: TopicCandidate[] = rows.map((row) => ({ session_id: row.meta.session_id, input: row.input, fp: row.fp,
       fallback: row.fallback, active: row.active, status: row.meta.status, language: row.language, tense: row.tense, last_activity_at: row.lastAt, empty: row.empty }));
     const topics = this.topics.present(ref, candidates, trigger);
@@ -239,11 +240,12 @@ export class StationActivityGraph {
         pending_cues: sessions.reduce((sum, row) => sum + row.pendingCues.count, 0),
         sessions: sessions.slice(0, 12).map((row) => {
           const meta = row.meta;
-          return { session_id: meta.session_id, status: meta.status, queued_turns: meta.queue?.length ?? 0,
+          return { session_id: meta.session_id, status: meta.status, waiting_input: meta.waiting_input,
+            failed: meta.status === 'closed' && ['failed', 'not_delivered'].includes(meta.last_turn_outcome) && !!(meta.error_code || meta.last_error), queued_turns: meta.queue?.length ?? 0,
             turn_started_at: iso(row.startedAt), last_activity_at: iso(row.lastAt), closed_at: iso(row.closedAt),
             pending_cues: row.pendingCues,
             ...(exhausted.has(meta.session_id) && !row.closedAt ? { cue_context_exhausted: true } : {}),
-            ...(row.active && BUSY.has(meta.status) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),
+            ...(row.active && isRunning(meta) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),
             topic: topics[meta.session_id], url: `/sessions/${encodeURIComponent(meta.session_id)}` };
         }) });
     }
@@ -316,7 +318,7 @@ export class StationActivityGraph {
       const cues = this.ops.cues.list(station, 1);
       const last = Math.max(0, ...sessions.map((meta) => Math.max(time(meta.updated_at), time(meta.turn_started_at),
         ...Object.values(meta.turn_outcomes ?? {}).map((outcome: any) => time(outcome.at)))), time(interactions.at(-1)?.at), time(cues.at(-1)?.at));
-      const active = sessions.some((meta) => BUSY.has(meta.status) || (meta.queue?.length ?? 0) > 0);
+      const active = sessions.some((meta) => isRunning(meta) || (meta.queue?.length ?? 0) > 0);
       let updated = 0;
       try { updated = fs.statSync(path.join(this.ops.stations.root, station.name, 'CURRENT')).mtimeMs; } catch {}
       return { station, last, active, updated };

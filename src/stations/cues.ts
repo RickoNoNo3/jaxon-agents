@@ -12,7 +12,7 @@ export interface Cue {
   board: { owner: string; version: number };
 }
 export type CueWake = 'scheduled' | 'cooldown' | 'rate_limited' | 'deferred_cap' | 'hop_limit' | 'blocked' | 'not_runnable';
-export type CueDelivery = { delivery: 'pending' } | { delivery: 'woken'; turn_id: string }
+export type CueDelivery = { delivery: 'pending'; wake?: CueWake; error_code?: string } | { delivery: 'woken'; turn_id: string }
   | { delivery: 'steered'; turn_id: string; steered_turn_id: string };
 export interface PendingCues { count: number; senders: string[] }
 type CueEventState = { woken_turn_id?: string; steered_turn_id?: string; delivered_at?: number; wake?: CueWake; error_code?: string };
@@ -72,8 +72,8 @@ export interface CueSelection {
   stale: CueSessionFacts[];
 }
 
-const BUSY_OR_PENDING = ['starting', 'running', 'stopping', 'waiting_input'];
-const QUIET = ['idle', 'dormant', 'failed'];
+const BUSY_OR_PENDING = ['running'];
+const QUIET = ['idle', 'closed'];
 const busyOrPending = (facts: CueSessionFacts) => BUSY_OR_PENDING.includes(facts.status) || facts.queued_turns > 0;
 
 export function cueContextExhausted(facts: CueSessionFacts) {

@@ -25,7 +25,7 @@ function maxSessionsPerRole() {
   return DEFAULT_MAX_SESSIONS_PER_ROLE;
 }
 export type MemberCredentials = { session_id?: string; instance_id?: string; member_token?: string };
-const busyStates = new Set(['starting', 'running', 'stopping', 'waiting_input']);
+const busyStates = new Set(['running']);
 const activeStates = new Set([...busyStates, 'idle']);
 export interface StationStatus {
   state: 'cold' | 'warm' | 'active' | 'queued';
@@ -104,13 +104,13 @@ export class StationActivity {
     if (existing.length >= limit) {
       const advice = existing.map((m) => ({ session_id: m.session_id, status: m.status, ...(this.advise ? { advice: this.advise(m.session_id) } : {}) }));
       const close_candidates = existing
-        .filter((m) => ['idle', 'dormant', 'failed'].includes(m.status) && this.advise?.(m.session_id) === 'replace')
+        .filter((m) => m.status === 'idle' && this.advise?.(m.session_id) === 'replace')
         .map((m) => m.session_id);
       fail('STATION_SESSION_LIMIT', `${agent} already has ${existing.length} open sessions`, {
         limit, sessions: advice, close_candidates,
       });
     }
-    const admission: MemberSession = { session_id, agent, status: 'pending', station: ref };
+    const admission: MemberSession = { session_id, agent, status: 'running', station: ref };
     this.admissions.add(admission);
     this.onChange?.(ref.station_id);
     return { release: () => this.release(ref, admission) };
@@ -118,7 +118,7 @@ export class StationActivity {
 
   admit(ref: StationRef, agent: string, session_id: string, start?: { reportPending: boolean }) {
     if (start) return this.admitStart(ref, agent, session_id, start).release;
-    const admission = { session_id, agent, status: 'pending', station: ref };
+    const admission = { session_id, agent, status: 'running', station: ref };
     this.admissions.add(admission);
     this.onChange?.(ref.station_id);
     return () => this.release(ref, admission);
