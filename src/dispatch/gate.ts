@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { ClerkRuntime, resolveClerk, type ClerkBinding } from "../clerk/runtime.ts";
 import { DISPATCH_PROMPT } from "../clerk/dispatch-prompt.ts";
@@ -17,6 +17,9 @@ import { checkReferences, DispatchOutputIndex, type SessionSources } from "./ref
 const DAY = 86_400_000;
 const WINDOW = 600_000;
 const RETENTION = 7 * DAY;
+const CLERK_TIMEOUT_MS = 3000;
+const CLERK_TOTAL_MS = 6500;
+const CLERK_MAX_ATTEMPTS = 2;
 const ALLOWED = "goal (text), user_mandates (explicit human instructions only), refs, done_when, limits (size needs an independent source).";
 const FIX = "state the outcome you want in text and observable criteria in done_when; put literal human-user mandates in user_mandates; the member chooses the method and writes it on its own board.";
 const MESSAGE = "this dispatch decides how the member should do the work.";
@@ -29,6 +32,8 @@ const files = {
 
 export type DispatchClient = { name: string; version: string };
 export type DispatchTarget = { agent: string; description: string; workspace: string; station?: StationRef; sessionId?: string };
+type Verdict = { rejected: boolean; findings: DispatchFinding[] };
+type ClerkDecision = { cached: boolean; result: Promise<Verdict> };
 type WindowItem = { sessionId: string; turnId: string; at: number; text: string; retry?: true };
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const BUSY = new Set(["starting", "running", "waiting_input", "stopping"]);
@@ -52,21 +57,37 @@ export const dispatchAudit = (stationId: string) => ({
   rejected: rows(files.rejected).filter(row => row.target?.station_id === stationId && row.at > Date.now() - RETENTION && row.kind !== "clerk_degraded"),
 });
 
-function verdict(text: string): DispatchFinding[] {
+function verdict(text: string): Verdict {
+  let passed = false;
   for (const value of parseJsonCandidates(text)) {
-    if (typeof value?.pass !== "boolean" || !Array.isArray(value.findings) || value.pass !== (value.findings.length === 0)) continue;
-    if (!value.findings.every((item: any) => item && typeof item.class === "string" && /^D[1-4]$/.test(item.class) &&
-      (item.rule === undefined || item.rule === `CLERK_${item.class}`) && typeof item.span === "string" && item.span.trim())) continue;
-    return value.findings.map(({ class: category, span, reason }: { class: ClerkClass; span: string; reason?: unknown }): DispatchFinding =>
-      ({ class: category, rule: `CLERK_${category}`, span, ...(typeof reason === "string" ? { reason } : {}) }));
+    if (typeof value?.pass !== "boolean" || !Array.isArray(value.findings) ||
+      !value.findings.every((item: any) => item && typeof item.class === "string" && /^D[1-4]$/.test(item.class) &&
+        (item.rule === undefined || item.rule === `CLERK_${item.class}`) && typeof item.span === "string" && item.span.trim())) continue;
+    if (!value.pass || value.findings.length) {
+      const findings = value.findings.map(({ class: category, span, reason }: { class: ClerkClass; span: string; reason?: unknown }): DispatchFinding =>
+        ({ class: category, rule: `CLERK_${category}`, span, ...(typeof reason === "string" ? { reason } : {}) }));
+      return { rejected: true, findings };
+    }
+    passed = true;
   }
-  return fail("invalid_json");
+  return passed ? { rejected: false, findings: [] } : fail("invalid_json");
+}
+
+function clerkFailureReason(error: unknown) {
+  const code = (error as { code?: unknown })?.code;
+  switch (code) {
+    case "NEEDS_HUMAN_AUTH": return "auth_required";
+    case "CLERK_NOT_READY": case "PRESET_NOT_FOUND": return "not_ready";
+    case "timeout": return "timeout";
+    case "invalid_json": return "invalid_output";
+    default: return "error";
+  }
 }
 
 export class DispatchGateService {
   private readonly outputs = new DispatchOutputIndex();
-  private readonly cache = new Map<string, DispatchFinding[]>();
-  private readonly deciding = new Map<string, Promise<DispatchFinding[]>>();
+  private readonly cache = new Map<string, Verdict>();
+  private readonly deciding = new Map<string, Promise<Verdict>>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private accepted?: WindowItem[];
   private lastSweep = -Infinity;
@@ -74,11 +95,15 @@ export class DispatchGateService {
   private readonly boards: BoardStore;
   private readonly sessions: SessionSources;
   private readonly clerk: ClerkRuntime;
+  private readonly recoveryUrl: (reason: "auth_required" | "not_ready") => string;
 
-  constructor(boards: BoardStore, sessions: SessionSources, clerk: ClerkRuntime) {
+  constructor(boards: BoardStore, sessions: SessionSources, clerk: ClerkRuntime,
+    recoveryUrl: (reason: "auth_required" | "not_ready") => string =
+      reason => reason === "auth_required" ? "/connections" : "/settings") {
     this.boards = boards;
     this.sessions = sessions;
     this.clerk = clerk;
+    this.recoveryUrl = recoveryUrl;
     const timer = setInterval(() => {
       try { this.sweep(Date.now()); }
       catch (error) { console.error("Unable to prune dispatch records:", error); }
@@ -133,7 +158,7 @@ export class DispatchGateService {
       (!item.retry || item.at > now - WINDOW) && this.unfinished(item));
   }
 
-  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget) {
+  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget): ClerkDecision {
     const cached = this.cache.get(fp);
     if (cached) {
       this.cache.delete(fp);
@@ -142,17 +167,34 @@ export class DispatchGateService {
     }
     const existing = this.deciding.get(fp);
     if (existing) return { cached: false, result: existing };
-    const result = this.clerk.run(binding, DISPATCH_PROMPT, JSON.stringify(payload), 160, 3000, (model, usage) => {
-      append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
-    }).then(response => {
-      const findings = verdict(response.text);
-      this.cache.set(fp, findings);
+    const result = this.runClerk(binding, JSON.stringify(payload), target).then(decision => {
+      this.cache.set(fp, decision);
       if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value!);
-      this.clerk.mark(binding, true);
-      return findings;
-    }).catch(error => { this.clerk.mark(binding, false); throw error; }).finally(() => this.deciding.delete(fp));
+      this.clerk.mark(true);
+      return decision;
+    }).finally(() => this.deciding.delete(fp));
     this.deciding.set(fp, result);
     return { cached: false, result };
+  }
+
+  private async runClerk(binding: ClerkBinding, payload: string, target: DispatchTarget): Promise<Verdict> {
+    const deadline = performance.now() + CLERK_TOTAL_MS;
+    const signal = AbortSignal.timeout(CLERK_TOTAL_MS);
+    for (let attempt = 1; ; attempt++) {
+      const budget = Math.min(CLERK_TIMEOUT_MS, Math.floor(deadline - performance.now()));
+      if (budget <= 0 || signal.aborted) fail("timeout");
+      try {
+        const response = await this.clerk.run(binding, DISPATCH_PROMPT, payload, 160, budget, (model, usage) => {
+          append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
+        }, signal);
+        const decision = verdict(response.text);
+        if (signal.aborted || performance.now() >= deadline) fail("timeout");
+        return decision;
+      } catch (error) {
+        const code = (error as { code?: unknown })?.code;
+        if (attempt === CLERK_MAX_ATTEMPTS || (code !== "timeout" && code !== "clerk_transport" && code !== "invalid_json")) throw error;
+      }
+    }
   }
 
   apply(input: DispatchInput & { attachments?: readonly { type: string }[]; client_request_id?: string }, target: DispatchTarget,
@@ -173,15 +215,18 @@ export class DispatchGateService {
     const rendered = renderDispatch(input);
     const prompt = target.station || input.user_mandates || input.refs?.length || input.done_when?.length || input.limits ? rendered : undefined;
     const original = { text: input.prompt, refs: input.refs, done_when: input.done_when, limits: input.limits };
-    const base = { at: now, source: "master", ...(client ? { client } : {}), op, ruleset_version: DISPATCH_RULESET_VERSION,
-      target: { agent: target.agent, station_id: target.station?.station_id, session_id: target.sessionId } };
+    const base = { at: now, decision_id: randomUUID(), source: "master", ...(client ? { client } : {}), op,
+      request_id: input.client_request_id, gate_mode: mode, ruleset_version: DISPATCH_RULESET_VERSION,
+      target: { agent: target.agent, station_id: target.station?.station_id, station_revision: target.station?.revision,
+        session_id: target.sessionId } };
     const summary = () => ({ ...base, check_ms: performance.now() - started });
     const prior = this.prior(target, now);
     const priorTexts = prior.map(row => row.text);
     const mandates = input.user_mandates ?? [];
     const doneWhen = input.done_when ?? [];
     const findings: DispatchFinding[] = [];
-    let clerkCached = false, degraded: string | undefined;
+    let clerkRejected = false, clerkCached = false, clerkFingerprint: string | undefined;
+    let clerkFailure: ReturnType<typeof clerkFailureReason> | undefined;
     if (mode !== "off") {
       findings.push(...inspectStructure({ text: input.prompt, doneWhen, mandates, rendered, priorTexts, corpus: () => target.station ? [
         ...this.boards.dispatchBoardTexts(target.station, target.agent, now - DAY),
@@ -189,8 +234,6 @@ export class DispatchGateService {
       ] : [] }));
       if (!findings.length && (input.refs?.length || input.limits?.size))
         findings.push(...await checkReferences(input, target.workspace, target.station, this.boards, this.sessions));
-      if (target.station && input.attachments?.some(item => item.type === "text_file"))
-        findings.push({ rule: "S4", span: "attachments.text_file", reason: "use_file_reference" });
       if (!findings.length) {
         try {
           const binding = resolveClerk();
@@ -198,35 +241,43 @@ export class DispatchGateService {
           const payload = { target_role: { agent: target.agent, description: target.description },
             active_turn_prior_texts: priorTexts.map(norm), dispatch: { text: norm(input.prompt), done_when: doneWhen.map(norm),
               user_mandates: mandates.map(norm), has_independent_size_limit: Boolean(input.limits?.size?.source) } };
-          const fp = sha(JSON.stringify([binding.id, payload]));
-          const decision = this.decide(binding, fp, payload, target);
+          clerkFingerprint = sha(JSON.stringify([binding.id, payload]));
+          const decision = this.decide(binding, clerkFingerprint, payload, target);
           clerkCached = decision.cached;
-          findings.push(...await decision.result);
+          const judged = await decision.result;
+          clerkRejected = judged.rejected;
+          findings.push(...judged.findings);
         } catch (error) {
-          const code = (error as { code?: string })?.code;
-          degraded = code && ["NEEDS_HUMAN_AUTH", "timeout", "invalid_json", "unparseable"].includes(code) ? code : "clerk_unavailable";
-          append(files.rejected, { ...summary(), kind: "clerk_degraded", clerk_degraded: true, reason: degraded, original });
+          this.clerk.mark(false);
+          clerkFailure = clerkFailureReason(error);
         }
       }
     }
-    const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" || item.span.startsWith("user_mandates "))
-      ? { ...item, span: "" } : item);
-    const advice = { findings, allowed: ALLOWED, fix: FIX };
-    if (findings.length && mode === "enforce" && target.station) {
-      append(files.rejected, { ...summary(), findings: auditedFindings, original, clerk_cached: clerkCached });
-      fail("DISPATCH_PRESCRIPTIVE", MESSAGE, advice);
+    const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" || item.rule.startsWith("CLERK_") ||
+      item.span.startsWith("user_mandates ")) ? { class: item.class, rule: item.rule, span: "" } : item);
+    const checked = { ...summary(), clerk_cached: clerkCached, clerk_fingerprint: clerkFingerprint };
+    const audit = { ...checked, original, active_turn_prior_texts: priorTexts, user_mandates_count: mandates.length };
+    if (clerkFailure) {
+      const code = "DISPATCH_GATE_UNAVAILABLE";
+      const reason = clerkFailure;
+      const needsHuman = reason === "auth_required" || reason === "not_ready";
+      append(files.rejected, { ...audit, code, clerk_degraded: true, reason });
+      fail(code, `semantic dispatch check failed because JaXon's clerk is unavailable (${reason}); the dispatch was not delivered.`,
+        { reason, retryable: !needsHuman, ...(needsHuman ? { console_url: this.recoveryUrl(reason) } : {}) });
     }
-    const advisory = degraded ? { clerk_degraded: true, reason: degraded } : findings.length ? { code: "DISPATCH_PRESCRIPTIVE", ...advice } : undefined;
-    const checked = summary();
+    if (clerkRejected || findings.length) {
+      const code = "DISPATCH_PRESCRIPTIVE";
+      append(files.rejected, { ...audit, code, findings: auditedFindings });
+      fail(code, MESSAGE, { findings, allowed: ALLOWED, fix: FIX });
+    }
     const result = await call(prompt);
-    if (result.delivery === "not_delivered") return advisory ? { ...result, advisory } : result;
+    if (result.delivery === "not_delivered") return result;
     const sessionId = result.session_id ?? target.sessionId;
     try {
       append(files.passed, { ...checked, target: { ...base.target, session_id: sessionId }, turn_id: result.turn_id,
         text_chars: Array.from(input.prompt).length, ref_count: input.refs?.length ?? 0,
         done_when_count: doneWhen.length, limit_count: Object.keys(input.limits ?? {}).length,
-        clerk_cached: clerkCached, clerk_degraded: Boolean(degraded),
-        ...(advisory ? { advisory: "findings" in advisory ? { ...advisory, findings: auditedFindings } : advisory } : {}) });
+        user_mandates_count: mandates.length, clerk_degraded: false });
       if (sessionId && result.turn_id) {
         const at = Date.now();
         this.saveWindow([...this.window().map((item): WindowItem =>
@@ -236,7 +287,7 @@ export class DispatchGateService {
       }
       this.sweep(Date.now());
     } catch (error) { console.error("Unable to persist dispatch acceptance:", error); }
-    return advisory ? { ...result, advisory } : result;
+    return result;
   }
 
   usage() {

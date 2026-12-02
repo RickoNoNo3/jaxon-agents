@@ -5,7 +5,7 @@ import { fail } from "../ops/errors.ts";
 import { platform } from "../platform/index.ts";
 import { atomic, json } from "../stations/station-store.ts";
 
-export type DispatchGate = "enforce" | "advisory" | "off";
+export type DispatchGate = "enforce" | "off";
 const DEFAULT_GATE: DispatchGate = "enforce";
 export const configFile = path.join(DATA_ROOT, "config.json");
 export const dispatchDirectory = path.join(STATE, "dispatch");
@@ -24,7 +24,7 @@ export function readConfig() {
 
 function mode(value: unknown): DispatchGate {
   if (value === undefined) return DEFAULT_GATE;
-  return value === "advisory" || value === "off" ? value : "enforce";
+  return value === "off" ? "off" : "enforce";
 }
 
 function lastObservedGate(): DispatchGate {
@@ -57,7 +57,7 @@ export function dispatchGate(): DispatchGate {
 
 /** Human console only; deliberately not an operation exposed by any tool registry. */
 export function setDispatchGate(next: DispatchGate): DispatchGate {
-  if (next !== "enforce" && next !== "advisory" && next !== "off") fail("INVALID_ARGUMENT", "Unknown dispatch gate mode");
+  if (next !== "enforce" && next !== "off") fail("INVALID_ARGUMENT", "Unknown dispatch gate mode");
   const config = readConfig();
   const previous = mode(config.dispatch?.gate);
   if (next !== previous) {

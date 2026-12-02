@@ -51,7 +51,7 @@ const stationFields = {
   station_pending: stationPending.optional(),
 };
 
-const gate = z.enum(["enforce", "advisory", "off"]);
+const gate = z.enum(["enforce", "off"]);
 const advice = z.enum(["continue", "check", "replace"]);
 const signal = object({ code: str, fact: str });
 const signals = z.array(signal);
@@ -67,8 +67,6 @@ const handoff = object({ board_written_by_session: bool, board_version: count.op
 const dispatchAdvice = object({
   findings: z.array(object({ rule: str, span: str, class: str.optional(), reason: str.optional() })), allowed: str, fix: str,
 });
-const advisory = z.union([dispatchAdvice.extend({ code: z.literal("DISPATCH_PRESCRIPTIVE") }),
-  object({ clerk_degraded: z.literal(true), reason: str })]);
 
 const source = object({ provider: str, model: str, thinking: str, connection: nullableText, preset_revision: str });
 const sourceFields = { target: source, reason: str.optional(), error_code: str.optional() };
@@ -140,11 +138,11 @@ const sessionStart = turnResult.extend({ session_id: str, workspace: str, preset
   station: stationRef.optional(),
   same_role_sessions: z.array(sessionId.extend({ status: str, last_activity_at: num.nullable(), advice })).optional(),
   reuse_candidates: z.array(sessionId.extend({ shared_objects: names })).max(3).optional(),
-  advisory: advisory.optional(), station_hint: object({ stations: z.array(object({ station_id: str, name: str })), advice: str }).optional(),
+  station_hint: object({ stations: z.array(object({ station_id: str, name: str })), advice: str }).optional(),
   ...stationFields,
 });
 const steerFields = { steered_turn_id: nullableText, steered_turn_outcome: nullableText.optional(), steer_forced: bool.optional() };
-const sendFields = { session_id: str.optional(), continuity: continuity.optional(), advisory: advisory.optional(), ...stationFields };
+const sendFields = { session_id: str.optional(), continuity: continuity.optional(), ...stationFields };
 const turnSend = turnResult.extend(sendFields);
 const sessionSend = z.union([
   turnSend.extend({ delivery: z.literal("started"), recovered: bool.optional(), promoted: bool.optional(),
@@ -157,7 +155,7 @@ const sessionSend = z.union([
 ]);
 const sessionFork = sessionId.extend({ duplicated_from: sessionOrigin, state: str, preset_revision: str, task_id: nullableText,
   workspace: str, station: stationRef.optional(), history: object({ entries: count, tokens_est: num.optional() }), turn_id: str.optional(),
-  advice: advice.optional(), advisory: advisory.optional(), ...stationFields });
+  advice: advice.optional(), ...stationFields });
 
 const preset = object({ name: str, preset_id: str, revision: str, readiness, session_switch: sessionSwitch });
 const stationLint = object({ missing_sections: names });
@@ -251,7 +249,7 @@ const recoverySchemas: Partial<Record<PublicOperationName, z.ZodType>> = {
 
 const error = object({ code: str, message: str,
   ...dispatchAdvice.partial().shape,
-  agent: str.optional(), readiness: str.optional(), hint: str.optional(), reason: str.nullable().optional(), diagnostic: data.optional(),
+  agent: str.optional(), readiness: str.optional(), hint: str.optional(), reason: str.nullable().optional(), diagnostic: data.optional(), retryable: bool.optional(),
   console_url: str.optional(), candidates: z.array(object({ connection_id: str, label: str })).optional(),
   signals: signals.optional(), blocking: signals.optional(), close_candidates: names.optional(),
   sessions: z.array(sessionId.extend({ status: str, advice: advice.optional() })).optional(), limit: count.optional(),

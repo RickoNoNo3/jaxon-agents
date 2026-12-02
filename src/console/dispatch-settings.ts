@@ -23,7 +23,6 @@ export interface ContinuityPolicyEntry {
 
 const modeDescriptions: [DispatchGate, string, string][] = [
   ["enforce", "Enforce (default)", "Reject prescriptive dispatches and return findings without starting a turn."],
-  ["advisory", "Advisory", "Deliver the dispatch, attach advisory findings, and write the audit log."],
   ["off", "Off", "Deliver without dispatch checks. The persistent warning remains visible on every console page."],
 ];
 
@@ -51,7 +50,7 @@ export function dispatchSettingsPage(current: DispatchGate, entries: DispatchPol
     <form method="post" action="/api/op" data-op="console_settings" data-success="reload" class="settings-row">
     <label>Open browser<select name="open_browser">${["auto", "on", "off"].map(value => `<option${value === (openBrowser === undefined ? "auto" : openBrowser ? "on" : "off") ? " selected" : ""}>${value}</option>`).join("")}</select></label>
     <button type="submit">Save</button></form></section>`;
-  const gates = `<section class="card editor"><div class="section-heading"><h2>Dispatch &amp; Continuity Gates</h2><span class="badge">${{ enforce: "Enforced", advisory: "Advisory", off: "Off" }[current]}</span></div>
+  const gates = `<section class="card editor"><div class="section-heading"><h2>Dispatch &amp; Continuity Gates</h2><span class="badge">${{ enforce: "Enforced", off: "Off" }[current]}</span></div>
     <div class="settings-grid">${form}${continuityForm}</div></section>`;
   return layout("Settings", `<header class="page-heading"><h1>Settings</h1></header><div class="settings-page">${clerkCard}${activity}${gates}${consoleUpdates}</div><section class="card" id="dispatch-policy-audit"><div class="section-heading"><h2>Dispatch policy audit</h2></div><p class="muted">Latest observed local configuration and console changes.</p>${audit}</section><section class="card" id="continuity-policy-audit"><div class="section-heading"><h2>Continuity policy audit</h2></div><p class="muted">Human gate changes recorded in the continuity ledger.</p>${continuityAudit}</section><section class="card" id="continuity-tier-loosened"><div class="section-heading"><h2>Tier loosened after a block</h2></div><p class="muted">Role-tier changes within ten minutes of a continuity block are marked for review.</p>${loosened}</section>`, "settings");
 }

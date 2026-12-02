@@ -58,7 +58,8 @@ export class OperationsCore {
   activity = new StationActivity(this.stations, () => this.supervisor.allMetadata(), undefined, this.admission);
   boards = new BoardStore(this.activity);
   readonly clerk = new ClerkRuntime();
-  private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions, this.clerk);
+  private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions, this.clerk,
+    reason => `${this.connections.consoleUrl}${reason === "auth_required" ? "/connections" : "/settings"}`);
   cues = new StationCueStore(this.activity.root);
   private stationListeners = new Set<(stationId: string) => void>();
   activityGraph = new StationActivityGraph(this);
@@ -447,12 +448,11 @@ export class OperationsCore {
               station: params.station === undefined ? undefined : ref ?? this.stations.resolve(params.station) };
           } else {
             const meta = this.supervisor.sessions.get(params.session_id ?? params.source)?.meta;
-            if (meta && (name !== "session_send" || meta.status !== "closed")) {
+            if (meta) {
               target = { agent: meta.agent, description: "", workspace: params.workspace ?? meta.workspace, station: ref ?? meta.station,
                 sessionId: name === "session_send" ? params.session_id : undefined };
             }
           }
-          if (target?.agent === store.JAXON) target = undefined;
           if (target) {
             try { target.description = store.getPresetRedacted(target.agent, false).description; }
             catch (error) { if (!(error instanceof OpError) || error.code !== "PRESET_NOT_FOUND") throw error; }
@@ -479,9 +479,14 @@ export class OperationsCore {
         }
         return result;
       };
-      const result: any = requestId
+      let result: any = requestId
         ? await this.idempotency.execute(name, params, execute, front, ref?.station_id)
         : await execute(() => {});
+      // A replay may come from an older daemon that attached a dispatch advisory.
+      if (dispatchOperation(name) && Object.hasOwn(result, "advisory")) {
+        const { advisory: _, ...current } = result;
+        result = current;
+      }
       if (front === "master" && name === "station_search") {
         options.signal?.throwIfAborted();
         return { ...result, ...this.stationEvents(result.stations) };
