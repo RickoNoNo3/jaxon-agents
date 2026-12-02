@@ -6,7 +6,7 @@ export type DispatchFinding = {
   reason?: string;
 };
 
-export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-4";
+export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-5";
 const ZERO_WIDTH = /[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/gu;
 interface Comparison { all: string[]; kept: string[]; at: number[] }
 interface Normalized { lines: string; flat: string; points: string[]; comparison?: Comparison }

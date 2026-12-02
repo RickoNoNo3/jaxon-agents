@@ -144,12 +144,13 @@ export function resolveClerk() {
   const credential = connection ? connectionMeta(connection) : null;
   const provider = inherited ? inherited.provider : credential?.provider;
   const model = inherited ? inherited.model : config.model;
-  if (!provider || !model) return fail("NEEDS_HUMAN_AUTH");
   if (connection) {
     let auth;
     try { auth = JSON.parse(fs.readFileSync(connectionAuthFile(connection), "utf8")); } catch {}
-    if (credential?.status !== "active" || !auth?.[provider]) fail("NEEDS_HUMAN_AUTH");
-  } else if (!inherited || !hasLocalModelEndpoint(inherited.rev.dir, provider, model)) fail("NEEDS_HUMAN_AUTH");
+    if (!provider || credential?.status !== "active" || !auth?.[provider]) fail("NEEDS_HUMAN_AUTH");
+  }
+  if (!provider || !model) return fail("CLERK_NOT_READY");
+  if (!connection && (!inherited || !hasLocalModelEndpoint(inherited.rev.dir, provider, model))) fail("NEEDS_HUMAN_AUTH");
   const modelData = inherited ? readModels(inherited.rev.dir) :
     connection ? independentModelData(connection, provider, model) : undefined;
   const id = createHash("sha256").update(JSON.stringify([connection, credential?.generation, provider, model, modelData])).digest("hex");
@@ -157,43 +158,31 @@ export function resolveClerk() {
 }
 
 export type ClerkBinding = ReturnType<typeof resolveClerk>;
-// All event timestamps are monotonic offsets from entry to run().
-export type ClerkTiming = {
-  budget_ms: number;
-  launch_ms?: number;
-  spawned_ms?: number;
-  agent_start_ms?: number;
-  first_text_ms?: number;
-  message_end_ms?: number;
-  deadline_ms?: number;
-  child_close_ms?: number;
-  total_ms?: number;
-};
+const TRANSIENT_TRANSPORT = /\b(?:ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET)\b/;
+const TRANSIENT_HTTP = /(?:^\s*|\b(?:HTTP|status(?: code)?)\s*[:=]?\s*)(?:429|5\d\d)\b/i;
 export class ClerkRuntime {
-  private failureBinding?: string;
+  private degraded = false;
 
   status(): "ready" | "degraded" {
-    try { return resolveClerk().id === this.failureBinding ? "degraded" : "ready"; }
+    if (this.degraded) return "degraded";
+    try { resolveClerk(); return "ready"; }
     catch { return "degraded"; }
   }
 
-  mark(binding: ClerkBinding, success: boolean) {
-    if (!success) this.failureBinding = binding.id;
-    else if (this.failureBinding === binding.id) this.failureBinding = undefined;
-  }
+  mark(success: boolean) { this.degraded = !success; }
 
   async run(binding: ClerkBinding, system: string, input: string, maxTokens: number, timeout: number,
-    onUsage: (model: string, usage: Record<string, any>) => void, timing?: ClerkTiming) {
+    onUsage: (model: string, usage: Record<string, any>) => void, signal?: AbortSignal) {
     const started = performance.now();
-    const elapsed = () => performance.now() - started;
-    let root: string | undefined;
+    if (signal?.aborted) fail("timeout");
+    const root = scratchDirectory("clerk");
     const { connection, provider, model } = binding;
     try {
-      root = scratchDirectory("clerk");
       const agentDir = path.join(root, "agent");
       platform.createPrivateDirectory(agentDir);
       if (connection) (platform.createCredentialLink ?? fs.symlinkSync)(connectionAuthFile(connection), path.join(agentDir, "auth.json"));
-      fs.writeFileSync(path.join(agentDir, "settings.json"), json({ defaultProvider: provider, defaultModel: model, defaultThinkingLevel: "off" }));
+      fs.writeFileSync(path.join(agentDir, "settings.json"), json({ defaultProvider: provider, defaultModel: model,
+        defaultThinkingLevel: "off", ...(signal ? { retry: { enabled: false } } : {}) }));
       const models = binding.modelData ? JSON.parse(binding.modelData) : {};
       const providers = (models.providers = Object.assign(Object.create(null), models.providers));
       const definition = providers[provider] ??= {};
@@ -206,36 +195,29 @@ export class ClerkRuntime {
         "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes", "--thinking", "off", "-e", HARNESS_EXTENSION,
         "--system-prompt", system, "--", input];
       let response: any;
-      if (timing) timing.launch_ms = elapsed();
-      const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), timeout, {
+      const remaining = signal ? timeout - (performance.now() - started) : timeout;
+      if (remaining <= 0 || signal?.aborted) fail("timeout");
+      const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), remaining, {
         JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model,
       }, line => {
         try {
           const event = JSON.parse(line);
-          if (timing) {
-            if (event.type === "agent_start") timing.agent_start_ms ??= elapsed();
-            if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta" &&
-                event.assistantMessageEvent.delta?.length) timing.first_text_ms ??= elapsed();
-          }
           if (event.type !== "message_end" || event.message?.role !== "assistant") return;
-          if (timing) timing.message_end_ms = elapsed();
           response = event.message;
           if (response.usage) onUsage(response.model ?? model, response.usage);
         } catch {}
-      }, timing ? {
-        onSpawn: () => { timing.spawned_ms = elapsed(); },
-        onDeadline: () => { timing.deadline_ms = elapsed(); },
-      } : undefined);
-      if (timing) timing.child_close_ms = elapsed();
-      if (run.timed_out) fail("timeout");
+      }, signal);
+      if (run.timed_out || signal?.aborted) fail("timeout");
       if (run.error || run.code !== 0 || !response || ["error", "aborted"].includes(response.stopReason)) {
         const reason = String(response?.errorMessage ?? run.stderr);
-        return fail(/(?:\b401\b|\b403\b|unauthori[sz]ed|invalid api key|no api key)/i.test(reason) ? "NEEDS_HUMAN_AUTH" : "clerk_unavailable");
+        if (/(?:\b401\b|\b403\b|unauthori[sz]ed|invalid api key|no api key)/i.test(reason)) return fail("NEEDS_HUMAN_AUTH");
+        if (/^(?:Configured model was not found|Pi did not select the configured model):/m.test(run.stderr)) return fail("CLERK_NOT_READY");
+        if (TRANSIENT_TRANSPORT.test(reason) || TRANSIENT_HTTP.test(reason) ||
+            (Array.isArray(response?.diagnostics) && response.diagnostics.some((diagnostic: any) =>
+              TRANSIENT_TRANSPORT.test(String(diagnostic?.error?.code ?? ""))))) return fail("clerk_transport");
+        return fail("clerk_unavailable");
       }
       return { text: assistantText(response), model: response.model ?? model };
-    } finally {
-      try { if (root) fs.rmSync(root, { recursive: true, force: true }); }
-      finally { if (timing) timing.total_ms = elapsed(); }
-    }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   }
 }

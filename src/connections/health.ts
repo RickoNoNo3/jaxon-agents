@@ -37,13 +37,17 @@ export function runPi(
   timeout: number,
   extraEnv: Record<string, string> = {},
   onStdoutLine?: (line: string) => void,
-  timing?: { onSpawn: () => void; onDeadline: () => void },
+  signal?: AbortSignal,
 ): Promise<PiRunResult> {
   if (!args.length) throw new Error("runPi requires an executable");
   platform.createPrivateDirectory(home);
   platform.createPrivateDirectory(cwd);
 
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ code: null, signal: null, stdout: "", stderr: "", timed_out: true });
+      return;
+    }
     let child;
     try {
       child = spawn(args[0], args.slice(1), {
@@ -64,7 +68,6 @@ export function runPi(
       return;
     }
 
-    if (timing) child.once("spawn", timing.onSpawn);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -74,14 +77,21 @@ export function runPi(
     child.stderr.on("data", (chunk: Buffer) => { stderr = boundedAppend(stderr, chunk); });
     child.once("error", (e) => { spawnError = e.message; });
 
-    const timer = setTimeout(() => {
+    const expire = () => {
+      if (timedOut) return;
       timedOut = true;
-      timing?.onDeadline();
       child.kill("SIGKILL");
-    }, Math.max(1, timeout));
-    child.once("close", (code, signal) => {
+      if (signal) {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }
+    };
+    signal?.addEventListener("abort", expire, { once: true });
+    const timer = setTimeout(expire, Math.max(1, timeout));
+    child.once("close", (code, exitSignal) => {
       clearTimeout(timer);
-      resolve({ code, signal, stdout, stderr, timed_out: timedOut, ...(spawnError ? { error: spawnError } : {}) });
+      signal?.removeEventListener("abort", expire);
+      resolve({ code, signal: exitSignal, stdout, stderr, timed_out: timedOut, ...(spawnError ? { error: spawnError } : {}) });
     });
   });
 }
