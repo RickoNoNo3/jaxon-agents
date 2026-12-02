@@ -2,13 +2,31 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
 import { displayText, verifiedTurn, type ContextAck } from '../stations/context-blocks.ts';
 import { getBlockedTerms } from "../dispatch/settings.ts";
 import { StationStore } from "../stations/station-store.ts";
 import { blockedAssistantText, blockedTermPolicy, blockedToolText, blockedWarningLine,
   uniqueBlockedWarnings, warnBlockedOutput, type BlockedTermWarning } from "../dispatch/blocked-terms.ts";
+
+// AgentSession exposes native retry events through subscribe(), while extensions do not receive
+// those events directly. Tap the public subscription point once so the harness can report Pi's
+// decisions without implementing a second retry policy.
+let nativeRetryEvent: ((event: any) => void) | undefined;
+const retryBridgedSessions = new WeakSet<object>();
+const sessionPrototype = AgentSession.prototype as any;
+if (!sessionPrototype.__jaxonRetryBridge) {
+  const subscribe = sessionPrototype.subscribe;
+  Object.defineProperty(sessionPrototype, "__jaxonRetryBridge", { value: true });
+  sessionPrototype.subscribe = function (this: object, listener: unknown) {
+    if (!retryBridgedSessions.has(this)) {
+      retryBridgedSessions.add(this);
+      subscribe.call(this, (event: any) => nativeRetryEvent?.(event));
+    }
+    return subscribe.call(this, listener);
+  };
+}
 
 /**
  * Injected by the harness into every Pi process. Reads prompt envelopes from the session inbox
@@ -59,6 +77,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
 
   let seq = 0;
   let turnId: string | null = null;
+  let retryWaiting: { attempt: number; maxAttempts: number; delayMs: number } | null = null;
   let lastStreamActivity = 0;
   let lastPreviewBucket = -1;
   let lastPreviewWrite = 0;
@@ -75,6 +94,15 @@ export default function mcpBridge(pi: ExtensionAPI) {
       const rec = { seq: ++seq, ts: Date.now(), instance_id: instanceId, turn_id: turnId, type, leaf_id: ctx?.sessionManager.getLeafId() ?? null, ...data };
       fs.appendFileSync(eventFile, JSON.stringify(rec) + "\n");
     } catch {}
+  };
+  nativeRetryEvent = (event: any) => {
+    if (event?.type === "auto_retry_start") {
+      retryWaiting = { attempt: event.attempt, maxAttempts: event.maxAttempts, delayMs: event.delayMs };
+      emit("auto_retry_start", { attempt: event.attempt, max_attempts: event.maxAttempts, delay_ms: event.delayMs });
+    } else if (event?.type === "auto_retry_end") {
+      retryWaiting = null;
+      emit("auto_retry_end", { success: Boolean(event.success), attempt: event.attempt });
+    }
   };
   const writeState = (p: string, rec: Record<string, unknown>) => {
     fs.writeFileSync(`${p}.tmp.${process.pid}`, JSON.stringify({ ...rec, instance_id: instanceId, updated_at: Date.now() }));
@@ -357,6 +385,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       await serialized(() => syncSource(ctx));
       writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
+      retryWaiting = null;
       lastStreamActivity = 0;
       lastPreviewBucket = -1;
       lastPreviewWrite = 0;
@@ -402,6 +431,12 @@ export default function mcpBridge(pi: ExtensionAPI) {
     emit("ui_prompt_end", {}, ctx);
   });
   pi.on('before_provider_request', (_event, ctx) => {
+    // This hook marks the real continuation after native backoff, not a provider/SDK retry.
+    if (retryWaiting) {
+      const attempt = retryWaiting.attempt;
+      retryWaiting = null;
+      emit("retry_attempt_start", { attempt }, ctx);
+    }
     if (stopForCue(ctx)) return;
     if (!syncTurn || !turnId || flushedSyncTurn === turnId) return;
     try {
@@ -425,6 +460,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
   });
   pi.on("agent_settled", async (e: any, ctx: any) => {
     latestCtx = ctx;
+    retryWaiting = null;
     if (activityPreview) try { fs.rmSync(activityPreview, { force: true }); } catch {}
     clearCheckpointPreview();
     runningTools.clear();

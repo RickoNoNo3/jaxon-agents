@@ -66,11 +66,11 @@ export class SessionCheckpoints {
     if (status === 'waiting_input' || status === 'failed' || status === 'closed') this.add({ wake: { reason: status } });
   }
 
-  finish(turnId: string) {
+  finish(turnId: string, failed = false) {
     if (this.exited.has(turnId)) return false;
     if (this.exited.size >= 2048) this.exited.delete(this.exited.values().next().value!);
     this.exited.add(turnId);
-    this.add({ wake: { reason: 'turn_end' } });
+    this.add({ wake: { reason: failed ? 'failed' : 'turn_end' } });
     return true;
   }
 

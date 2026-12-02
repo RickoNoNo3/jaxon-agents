@@ -10,7 +10,7 @@ export const CHAT_JS = String.raw`
   if (window.JaxonChat) return;
   var MOBILE = "(max-width: 767px), (pointer: coarse)";
   var MAX_WINDOWS = 4;
-  var POLL_MS = 5000;
+  var POLL_MS = 1000;
   var PREFIX = "jaxon-chat:";
   var GEOM = "jaxon-chat:geom";
   var NOTE = "Images and attachments are not supported yet. Put files in the workspace and tell it the path.";
@@ -146,22 +146,41 @@ export const CHAT_JS = String.raw`
 
   function showError(rec, code) { paintError(rec.error, code); }
 
+  function paintTurnFailure(target, failure) {
+    target.replaceChildren();
+    var summary = failure || { message: "The agent did not report a specific failure reason.", retries: null, retryable: false };
+    var text = summary.message;
+    if (summary.retries > 0) text += " Retried " + summary.retries + " time" + (summary.retries === 1 ? "" : "s") + ".";
+    text += summary.retryable
+      ? " This kind of failure can usually be retried, but this turn has stopped and will not continue automatically."
+      : " This failure is outside the automatic retry range.";
+    text += " Check existing output and actions before sending a new instruction.";
+    var message = h("span", { text: text, attrs: { role: "alert" } });
+    if (summary.console_url) message.appendChild(h("a", { href: summary.console_url, text: " Open settings", attrs: { target: "_blank", rel: "noopener" } }));
+    var dismiss = h("button", { class: "secondary", text: "×", attrs: { type: "button", "aria-label": "Dismiss" } });
+    dismiss.addEventListener("click", function () { target.hidden = true; });
+    target.append(message, dismiss);
+    target.hidden = false;
+  }
+
   function renderTurnFailure(target, read) {
     if (!target) return;
-    var failed = BUSY.indexOf(read.status) < 0 && read.last_turn_outcome !== "completed" &&
-      (read.status === "failed" || (["failed", "not_delivered"].indexOf(read.last_turn_outcome) >= 0 &&
-        (read.error_code || read.last_error)));
-    var key = failed ? JSON.stringify([read.turn_id, read.last_turn_outcome, read.error_code]) : null;
+    var failed = BUSY.indexOf(read.status) < 0 &&
+      (["failed", "not_delivered"].indexOf(read.last_turn_outcome) >= 0 || read.status === "failed");
+    var key = failed ? JSON.stringify([read.turn_id, read.last_turn_outcome, read.error_code, read.turn_failure]) : null;
     if (key === target._turnFailure) return;
     target._turnFailure = key;
     if (!key) { target.hidden = true; return; }
-    var code = read.error_code;
-    paintError(target, Object.hasOwn(MESSAGES, code) ? code : "TURN_FAILED");
+    paintTurnFailure(target, read.turn_failure);
+  }
+
+  function retryLabel(retry) {
+    return retry ? "Retrying (" + retry.attempt + "/" + retry.max_attempts + ")…" : null;
   }
 
   function updateControls(rec) {
     var status = rec.status || "unknown";
-    rec.badge.textContent = STATUS[status] || status.replace(/_/g, " ");
+    rec.badge.textContent = retryLabel(rec.retryProgress) || STATUS[status] || status.replace(/_/g, " ");
     rec.badge.dataset.status = status;
     rec.stop.disabled = rec.closed || !rec.busy || !rec.turnId || rec.interrupting;
     rec.send.disabled = rec.sending || (rec.transport.canSend && !rec.transport.canSend(rec));
@@ -197,6 +216,7 @@ export const CHAT_JS = String.raw`
     rec.closed = rec.status === "closed";
     rec.queue = read.queue || [];
     rec.queued = rec.queue.length;
+    rec.retryProgress = rec.busy && read.turn_progress ? read.turn_progress.retry : null;
     if (initial || read.history_reset) applyInitial(rec, read, html);
     else if (html) {
       var atBottom = rec.scroll.scrollHeight - rec.scroll.scrollTop - rec.scroll.clientHeight <= 48;
