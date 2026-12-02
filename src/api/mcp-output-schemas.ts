@@ -22,8 +22,12 @@ const presetOrigin = revision.extend({ name: str });
 const sessionOrigin = sessionId.extend({ leaf: nullableText });
 const sessionSwitch = z.enum(sessionSwitchValues).optional();
 const readiness = z.enum(["draft", "degraded", "testing", "ready", "test_failed"]);
+const readinessRetry = object({ reason: z.literal("network"), consecutive_failures: count, window_failures: count,
+  mode: z.enum(["normal", "hourly"]), last_failed_at: num, phase: z.enum(["scheduled", "in_flight"]),
+  next_attempt_at: num.optional() });
 const readinessStatus = object({ readiness, reason: str.optional(),
-  last_test: object({ passed: bool, error: str.optional(), tested_at: num, generation: count }).optional() });
+  last_test: object({ passed: bool, error: str.optional(), tested_at: num, generation: count }).optional(),
+  retry: readinessRetry.optional() });
 const sessionStatus = z.enum(['running', 'idle', 'closed']);
 const stationMember = sessionId.extend({ agent: str, status: sessionStatus });
 const boardWriter = z.union([

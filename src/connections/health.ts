@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { platform } from "../platform/index.ts";
 import { scratchDirectory } from "../platform/temporary.ts";
 import { performance } from "node:perf_hooks";
@@ -40,6 +40,7 @@ export function runPi(
   onStdoutLine?: (line: string) => void,
   signal?: AbortSignal,
   deadline?: number,
+  onSpawn?: (child: ChildProcess) => void,
 ): Promise<PiRunResult> {
   if (!args.length) throw new Error("runPi requires an executable");
   platform.createPrivateDirectory(home);
@@ -76,6 +77,7 @@ export function runPi(
       return;
     }
 
+    try { onSpawn?.(child); } catch { /* registration is best effort */ }
     let stdout = "";
     let stderr = "";
     let timedOut = false;
