@@ -30,6 +30,7 @@ import {
   ReadinessPlanStore,
   PROBE_BUDGET_MS,
   classifyProbeFailure,
+  type CommitDecision,
   type KeyPlan,
   type ProbeClaim,
   type ReadinessResult,
@@ -39,7 +40,11 @@ import {
 export type { ReadinessResult } from "./plan-store.ts";
 
 const READINESS = path.join(STATE, "readiness");
-/** How often due plans are started even when no client reads them (§26.3 "永不停止"). */
+/**
+ * Safety net for due plans that a hard gate refused or that an event, not a deadline,
+ * released. Deadlines themselves are started by an exact one-shot timer so that a due
+ * probe never waits for the next tick (§26.3).
+ */
 const PUMP_MS = 500;
 /** A hard gate that refuses to launch the probe is retried soon, without counting a failure. */
 const BLOCKED_RETRY_MS = 5_000;
@@ -136,6 +141,9 @@ export class ReadinessService {
   private readonly blockedNotes = new Map<string, { reason: string; at: number }>();
   private targetsCache: { at: number; byKey: Map<string, ReadyTarget[]> } | null = null;
   private readonly pumpTimer: NodeJS.Timeout;
+  private dueTimer: NodeJS.Timeout | null = null;
+  private dueAt: number | null = null;
+  private stopped = false;
 
   /** Supervisor hook: revisions of pending source switches waiting for readiness (§16.14). */
   pendingTargets?: () => ReadyTarget[];
@@ -155,7 +163,13 @@ export class ReadinessService {
     setImmediate(() => this.pump());
   }
 
-  stop() { clearInterval(this.pumpTimer); }
+  stop() {
+    this.stopped = true;
+    clearInterval(this.pumpTimer);
+    if (this.dueTimer) clearTimeout(this.dueTimer);
+    this.dueTimer = null;
+    this.dueAt = null;
+  }
 
   private killProbeChildren() {
     for (const child of this.probeChildren) {
@@ -289,7 +303,7 @@ export class ReadinessService {
     this.plans.ensureScheduled(key, preserveReady);
     if (preserveReady) this.plans.markPreserve(key, true);
     const leave = this.admission.tryEnter(`readiness:${key}`);
-    if (!leave) { this.noteBlocked(key, "admission"); return Promise.resolve(); }
+    if (!leave) { this.noteBlocked(key, "admission"); this.armDue(); return Promise.resolve(); }
     let claim: ProbeClaim;
     try { claim = this.plans.claim(key, target, preserveReady); }
     catch (error) {
@@ -297,6 +311,7 @@ export class ReadinessService {
       const orphan = this.plans.plan(key)?.claim;
       if (orphan) this.plans.commit(key, orphan.id, { kind: "discard", reason: "orphan_claim" });
       leave();
+      this.armDue();
       console.error("Claiming a readiness probe", error);
       return Promise.resolve();
     }
@@ -307,6 +322,8 @@ export class ReadinessService {
       .finally(() => {
         if (this.probes.get(key) === probe) this.probes.delete(key);
         leave();
+        // The decision persisted a successor plan: its deadline is what starts next.
+        this.armDue();
       });
     this.probes.set(key, probe);
     return probe.promise;
@@ -326,6 +343,33 @@ export class ReadinessService {
     catch (error) { console.error("Settling readiness switches", error); }
   }
 
+  /**
+   * Every valid target revision of a detection key, read from disk, bypassing the cache so
+   * a revision replaced a moment ago is already gone. An unreadable roster keeps the
+   * historical behaviour: the decision is committed and the next pump re-checks the key.
+   */
+  private hasLiveTargets(key: string): boolean {
+    try { return (this.targets(Date.now(), true).get(key)?.length ?? 0) > 0; }
+    catch { return true; }
+  }
+
+  /**
+   * Finalize only while the key still has a valid target (§26.3). A decision of a probe
+   * whose last target was replaced or removed must not reach the key at all: no result, no
+   * failure count, no successor plan, so a re-registered target cannot inherit it. The
+   * plan, the in-flight qualification and any stale result are dropped instead.
+   */
+  private decide(key: string, probe: RunningProbe, decision: CommitDecision): boolean {
+    if (this.hasLiveTargets(key)) return this.plans.commit(key, probe.claim.id, decision);
+    // Consume the claim first so the late decision is audited (a plan already gone reports
+    // the stale sequence), then drop the plan and any stale result of the key (§26.3).
+    this.plans.commit(key, probe.claim.id, { kind: "discard", reason: "no_targets" });
+    this.blockedUntil.delete(key);
+    this.blockedNotes.delete(key);
+    this.plans.purge(key, "no_targets");
+    return false;
+  }
+
   /** The revision still has to be the one that asked: a key changed mid-run is discarded. */
   private async execute(target: ReadyTarget, key: string, probe: RunningProbe): Promise<void> {
     let runDir: string | undefined;
@@ -337,13 +381,13 @@ export class ReadinessService {
       const generation = frozen.connection ? this.connections.get(frozen.connection).generation : 0;
       if (this.detectionKey(snapshot, frozen.connection) !== key) {
         this.blockedUntil.set(key, Date.now() + BLOCKED_RETRY_MS);
-        this.plans.commit(key, probe.claim.id, { kind: "discard", reason: "detection_key_changed" });
+        this.decide(key, probe, { kind: "discard", reason: "detection_key_changed" });
         return;
       }
       const settings = settingsOf(snapshot);
       if (this.degradedReason(snapshot, settings, frozen.connection)) {
         this.blockedUntil.set(key, Date.now() + BLOCKED_RETRY_MS);
-        this.plans.commit(key, probe.claim.id, { kind: "discard", reason: "degraded" });
+        this.decide(key, probe, { kind: "discard", reason: "degraded" });
         return;
       }
       // The claim exists before this point; the launch time is durable before the process exists.
@@ -358,12 +402,12 @@ export class ReadinessService {
         // The probe never physically started: a hard gate, not a probe result.
         this.noteBlocked(key, "probe_start_failed");
         this.blockedUntil.set(key, now + BLOCKED_RETRY_MS);
-        this.plans.commit(key, probe.claim.id, { kind: "blocked", reason: "probe_start_failed", retry_at: now + BLOCKED_RETRY_MS });
+        this.decide(key, probe, { kind: "blocked", reason: "probe_start_failed", retry_at: now + BLOCKED_RETRY_MS });
         return;
       }
       if (passed) {
-        this.plans.commit(key, probe.claim.id, { kind: "passed", result: { passed: true, tested_at: now, generation } });
-        this.notifySettled();
+        if (this.decide(key, probe, { kind: "passed", result: { passed: true, tested_at: now, generation } }))
+          this.notifySettled();
         return;
       }
       const error = boundedError(
@@ -371,20 +415,20 @@ export class ReadinessService {
           || `Pi exited with ${run.signal ? `signal ${run.signal}` : `code ${String(run.code)}`}`,
       );
       if (classifyProbeFailure(run) === "network") {
-        this.plans.commit(key, probe.claim.id, {
+        this.decide(key, probe, {
           kind: "network",
           mono_started_at: probe.monoStartedAt,
           mono_now: performance.now(),
         });
         return;
       }
-      this.plans.commit(key, probe.claim.id, { kind: "failed", result: { passed: false, error, tested_at: now, generation } });
-      this.notifySettled();
+      if (this.decide(key, probe, { kind: "failed", result: { passed: false, error, tested_at: now, generation } }))
+        this.notifySettled();
     } catch (error) {
       // An unexpected snapshot or start error is not a network failure and not a verdict.
       this.noteBlocked(key, "probe_error");
       this.blockedUntil.set(key, Date.now() + BLOCKED_RETRY_MS);
-      this.plans.commit(key, probe.claim.id, { kind: "blocked", reason: "probe_error", retry_at: Date.now() + BLOCKED_RETRY_MS });
+      this.decide(key, probe, { kind: "blocked", reason: "probe_error", retry_at: Date.now() + BLOCKED_RETRY_MS });
       throw error;
     } finally {
       if (registration) {
@@ -485,6 +529,36 @@ export class ReadinessService {
       if (!target) continue;
       void this.startProbe(target, key, plan.preserve_ready);
     }
+    this.armDue();
+  }
+
+  /**
+   * Arm the exact deadline of the earliest planned start (§26.3). A timer already armed for
+   * the same deadline is kept, and a deadline that is already due never cancels an armed
+   * timer: a probe settling at the deadline must not postpone the start it asked for.
+   */
+  private armDue() {
+    if (this.stopped) return;
+    const now = Date.now();
+    let due: number | null = null;
+    for (const key of this.plans.planKeys()) {
+      const plan = this.plans.plan(key);
+      if (!plan || plan.phase !== "scheduled" || plan.next_attempt_at === null) continue;
+      const at = Math.max(plan.next_attempt_at, this.blockedUntil.get(key) ?? 0);
+      if (due === null || at < due) due = at;
+    }
+    if (due === null) {
+      if (this.dueTimer) { clearTimeout(this.dueTimer); this.dueTimer = null; this.dueAt = null; }
+      return;
+    }
+    // A plan that is already due was just refused by a pump (hard gate, no usable target):
+    // the safety-net interval retries it, a zero-delay timer would only spin.
+    if (due <= now) return;
+    if (this.dueTimer && this.dueAt === due) return;
+    if (this.dueTimer) clearTimeout(this.dueTimer);
+    this.dueAt = due;
+    this.dueTimer = setTimeout(() => { this.dueTimer = null; this.dueAt = null; this.pump(); }, due - now);
+    this.dueTimer.unref?.();
   }
 
   private targetUsable(target: ReadyTarget): boolean {
