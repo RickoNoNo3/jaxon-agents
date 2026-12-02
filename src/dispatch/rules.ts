@@ -1,12 +1,14 @@
+import { inspectDirectEdit } from "./edit-rules.ts";
+
 export type ClerkClass = "D1" | "D2" | "D3" | "D4";
 export type DispatchFinding = {
   class?: ClerkClass | "D5" | "D6";
-  rule: "S1" | "S2" | "S3" | "S4" | `CLERK_${ClerkClass}`;
+  rule: "S1" | "S2" | "S3" | "S4" | "S5" | `CLERK_${ClerkClass}`;
   span: string;
   reason?: string;
 };
 
-export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-2";
+export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-3";
 const ZERO_WIDTH = /[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/gu;
 interface Comparison { all: string[]; kept: string[]; at: number[] }
 interface Normalized { lines: string; flat: string; points: string[]; comparison?: Comparison }
@@ -177,9 +179,11 @@ export function inspectStructure(input: { text: string; doneWhen: string[]; mand
   const excess = lengths.filter(([, n, max]) => n > max).map(([key, n, max]): DispatchFinding => ({ class: "D6", rule: "S1", span: `${key} ${n}/${max}` }));
   if (excess.length) return excess;
   for (const field of [text, ...doneWhen]) {
-    const lines = normalizeDispatchText(field).lines;
+    const { lines, flat } = normalizeDispatchText(field);
     const block = /\x60{3,}|(?:^|\n) *>[^\n]*\n *>/u.exec(lines);
     if (block) return [{ class: "D2", rule: "S3", span: block[0] }];
+    const edit = inspectDirectEdit(lines, flat);
+    if (edit) return [edit];
   }
   const current = normalizeDispatchText(text).flat;
   const prior = priorTexts.map(row => normalizeDispatchText(row).flat);

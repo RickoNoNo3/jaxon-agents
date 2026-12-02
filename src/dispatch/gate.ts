@@ -1,10 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { ClerkRuntime, resolveClerk, type ClerkBinding } from "../clerk/runtime.ts";
 import { DISPATCH_PROMPT } from "../clerk/dispatch-prompt.ts";
-import { parseJsonCandidates } from "../clerk/json-output.ts";
 import { fail } from "../ops/errors.ts";
 import { platform } from "../platform/index.ts";
 import type { BoardStore } from "../stations/boards.ts";
@@ -23,6 +22,7 @@ const MESSAGE = "this dispatch decides how the member should do the work.";
 const files = {
   rejected: path.join(dispatchDirectory, "rejections.jsonl"),
   passed: path.join(dispatchDirectory, "dispatches.jsonl"),
+  approved: path.join(dispatchDirectory, "approvals.jsonl"),
   window: path.join(dispatchDirectory, "window.json"),
   usage: path.join(dispatchDirectory, "clerk-usage.jsonl"),
 };
@@ -53,14 +53,17 @@ export const dispatchAudit = (stationId: string) => ({
 });
 
 function verdict(text: string): DispatchFinding[] {
-  for (const value of parseJsonCandidates(text)) {
-    if (typeof value?.pass !== "boolean" || !Array.isArray(value.findings) || value.pass !== (value.findings.length === 0)) continue;
-    if (!value.findings.every((item: any) => item && typeof item.class === "string" && /^D[1-4]$/.test(item.class) &&
-      (item.rule === undefined || item.rule === `CLERK_${item.class}`) && typeof item.span === "string" && item.span.trim())) continue;
-    return value.findings.map(({ class: category, span, reason }: { class: ClerkClass; span: string; reason?: unknown }): DispatchFinding =>
-      ({ class: category, rule: `CLERK_${category}`, span, ...(typeof reason === "string" ? { reason } : {}) }));
-  }
-  return fail("invalid_json");
+  const body = text.trim();
+  const fenced = /^```(?:json)?[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/i.exec(body);
+  let value: any;
+  try { value = JSON.parse(fenced?.[1] ?? body); }
+  catch { return fail("invalid_json"); }
+  if (typeof value?.pass !== "boolean" || !Array.isArray(value.findings) || value.pass !== (value.findings.length === 0) ||
+    !value.findings.every((item: any) => item && typeof item.class === "string" && /^D[1-4]$/.test(item.class) &&
+      (item.rule === undefined || item.rule === `CLERK_${item.class}`) && typeof item.span === "string" && item.span.trim()))
+    return fail("invalid_json");
+  return value.findings.map(({ class: category, span, reason }: { class: ClerkClass; span: string; reason?: unknown }): DispatchFinding =>
+    ({ class: category, rule: `CLERK_${category}`, span, ...(typeof reason === "string" ? { reason } : {}) }));
 }
 
 export class DispatchGateService {
@@ -102,7 +105,7 @@ export class DispatchGateService {
 
   private sweep(now: number) {
     if (now - this.lastSweep < 3_600_000) return;
-    for (const filename of [files.rejected, files.passed]) {
+    for (const filename of [files.rejected, files.passed, files.approved]) {
       const old = read(filename);
       if (!old) continue;
       const kept = old.split("\n").filter(line => {
@@ -146,8 +149,10 @@ export class DispatchGateService {
       append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
     }).then(response => {
       const findings = verdict(response.text);
-      this.cache.set(fp, findings);
-      if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value!);
+      if (findings.length) {
+        this.cache.set(fp, findings);
+        if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value!);
+      }
       this.clerk.mark(binding, true);
       return findings;
     }).catch(error => { this.clerk.mark(binding, false); throw error; }).finally(() => this.deciding.delete(fp));
@@ -173,15 +178,17 @@ export class DispatchGateService {
     const rendered = renderDispatch(input);
     const prompt = target.station || input.user_mandates || input.refs?.length || input.done_when?.length || input.limits ? rendered : undefined;
     const original = { text: input.prompt, refs: input.refs, done_when: input.done_when, limits: input.limits };
-    const base = { at: now, source: "master", ...(client ? { client } : {}), op, ruleset_version: DISPATCH_RULESET_VERSION,
-      target: { agent: target.agent, station_id: target.station?.station_id, session_id: target.sessionId } };
+    const base = { at: now, decision_id: randomUUID(), source: "master", ...(client ? { client } : {}), op,
+      request_id: input.client_request_id, mode, ruleset_version: DISPATCH_RULESET_VERSION,
+      target: { agent: target.agent, station_id: target.station?.station_id, station_revision: target.station?.revision,
+        session_id: target.sessionId } };
     const summary = () => ({ ...base, check_ms: performance.now() - started });
     const prior = this.prior(target, now);
     const priorTexts = prior.map(row => row.text);
     const mandates = input.user_mandates ?? [];
     const doneWhen = input.done_when ?? [];
     const findings: DispatchFinding[] = [];
-    let clerkCached = false, degraded: string | undefined;
+    let clerkCached = false, clerkFingerprint: string | undefined, clerkFailure: string | undefined;
     if (mode !== "off") {
       findings.push(...inspectStructure({ text: input.prompt, doneWhen, mandates, rendered, priorTexts, corpus: () => target.station ? [
         ...this.boards.dispatchBoardTexts(target.station, target.agent, now - DAY),
@@ -189,7 +196,7 @@ export class DispatchGateService {
       ] : [] }));
       if (!findings.length && (input.refs?.length || input.limits?.size))
         findings.push(...await checkReferences(input, target.workspace, target.station, this.boards, this.sessions));
-      if (target.station && input.attachments?.some(item => item.type === "text_file"))
+      if (input.attachments?.some(item => item.type === "text_file"))
         findings.push({ rule: "S4", span: "attachments.text_file", reason: "use_file_reference" });
       if (!findings.length) {
         try {
@@ -197,36 +204,41 @@ export class DispatchGateService {
           const norm = (value: string) => normalizeDispatchText(value).flat;
           const payload = { target_role: { agent: target.agent, description: target.description },
             active_turn_prior_texts: priorTexts.map(norm), dispatch: { text: norm(input.prompt), done_when: doneWhen.map(norm),
-              user_mandates: mandates.map(norm), has_independent_size_limit: Boolean(input.limits?.size?.source) } };
-          const fp = sha(JSON.stringify([binding.id, payload]));
-          const decision = this.decide(binding, fp, payload, target);
+              user_mandates: [], has_independent_size_limit: Boolean(input.limits?.size?.source) } };
+          clerkFingerprint = sha(JSON.stringify([binding.id, payload]));
+          const decision = this.decide(binding, clerkFingerprint, payload, target);
           clerkCached = decision.cached;
           findings.push(...await decision.result);
         } catch (error) {
           const code = (error as { code?: string })?.code;
-          degraded = code && ["NEEDS_HUMAN_AUTH", "timeout", "invalid_json", "unparseable"].includes(code) ? code : "clerk_unavailable";
-          append(files.rejected, { ...summary(), kind: "clerk_degraded", clerk_degraded: true, reason: degraded, original });
+          clerkFailure = code && ["NEEDS_HUMAN_AUTH", "timeout", "invalid_json", "unparseable"].includes(code) ? code : "clerk_unavailable";
         }
       }
     }
     const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" || item.span.startsWith("user_mandates "))
       ? { ...item, span: "" } : item);
-    const advice = { findings, allowed: ALLOWED, fix: FIX };
-    if (findings.length && mode === "enforce" && target.station) {
-      append(files.rejected, { ...summary(), findings: auditedFindings, original, clerk_cached: clerkCached });
-      fail("DISPATCH_PRESCRIPTIVE", MESSAGE, advice);
+    const checked = { ...summary(), clerk_cached: clerkCached, clerk_fingerprint: clerkFingerprint };
+    const audit = { ...checked, original, active_turn_prior_texts: priorTexts,
+      attachment_types: input.attachments?.map(item => item.type), mandate_count: mandates.length,
+      mandate_sha256: mandates.length ? sha(JSON.stringify(mandates)) : undefined };
+    if (clerkFailure) {
+      const code = "DISPATCH_CLERK_UNAVAILABLE";
+      append(files.rejected, { ...audit, code, clerk_degraded: true, reason: clerkFailure });
+      fail(code, clerkFailure, { reason: clerkFailure, retryable: true });
     }
-    const advisory = degraded ? { clerk_degraded: true, reason: degraded } : findings.length ? { code: "DISPATCH_PRESCRIPTIVE", ...advice } : undefined;
-    const checked = summary();
+    if (findings.length) {
+      const code = "DISPATCH_PRESCRIPTIVE";
+      append(files.rejected, { ...audit, code, findings: auditedFindings });
+      fail(code, MESSAGE, { findings, allowed: ALLOWED, fix: FIX });
+    }
+    append(files.approved, audit);
     const result = await call(prompt);
-    if (result.delivery === "not_delivered") return advisory ? { ...result, advisory } : result;
+    if (result.delivery === "not_delivered") return result;
     const sessionId = result.session_id ?? target.sessionId;
     try {
       append(files.passed, { ...checked, target: { ...base.target, session_id: sessionId }, turn_id: result.turn_id,
         text_chars: Array.from(input.prompt).length, ref_count: input.refs?.length ?? 0,
-        done_when_count: doneWhen.length, limit_count: Object.keys(input.limits ?? {}).length,
-        clerk_cached: clerkCached, clerk_degraded: Boolean(degraded),
-        ...(advisory ? { advisory: "findings" in advisory ? { ...advisory, findings: auditedFindings } : advisory } : {}) });
+        done_when_count: doneWhen.length, limit_count: Object.keys(input.limits ?? {}).length, clerk_degraded: false });
       if (sessionId && result.turn_id) {
         const at = Date.now();
         this.saveWindow([...this.window().map((item): WindowItem =>
@@ -236,7 +248,7 @@ export class DispatchGateService {
       }
       this.sweep(Date.now());
     } catch (error) { console.error("Unable to persist dispatch acceptance:", error); }
-    return advisory ? { ...result, advisory } : result;
+    return result;
   }
 
   usage() {

@@ -424,7 +424,7 @@ export class OperationsCore {
               station: params.station === undefined ? undefined : ref ?? this.stations.resolve(params.station) };
           } else {
             const meta = this.supervisor.sessions.get(params.session_id ?? params.source)?.meta;
-            if (meta && (name !== "session_send" || meta.status !== "closed")) {
+            if (meta) {
               target = { agent: meta.agent, description: "", workspace: params.workspace ?? meta.workspace, station: ref ?? meta.station,
                 sessionId: name === "session_send" ? params.session_id : undefined };
             }
@@ -456,9 +456,14 @@ export class OperationsCore {
         }
         return result;
       };
-      const result: any = requestId
+      let result: any = requestId
         ? await this.idempotency.execute(name, params, execute, front, ref?.station_id)
         : await execute(() => {});
+      // A replay may come from an older daemon that attached a dispatch advisory.
+      if (dispatchOperation(name) && Object.hasOwn(result, "advisory")) {
+        const { advisory: _, ...current } = result;
+        result = current;
+      }
       if (!stationParamOps.has(name) && !stationSessionOps.has(name)) return result;
       const id = (requestId ? this.idempotency.stationFor(requestId) : undefined)
         ?? result.station?.station_id ?? result.station_id ?? ref?.station_id;
