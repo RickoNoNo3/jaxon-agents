@@ -235,17 +235,20 @@ function memberSessionsContent(station: StationDetails, members: MemberSession[]
 
 function boardsContent(station: StationDetails, boards: Boards, pages: PageQuery) {
   const id = field("station", station.station_id);
-  return pages.list("boards_page", "Boards", boards, rows => `<div data-board-list>${rows.length ? rows.map(b => {
+  const entries = boards.flatMap((board): (Boards[number] & { session_id?: string; key: string })[] => board.owner === "master"
+    ? [{ ...board, key: board.owner }]
+    : board.sessions.map(session => ({ ...board, ...session, key: session.session_id })));
+  return pages.list("boards_page", "Boards", entries, rows => `<div data-board-list>${rows.length ? rows.map(b => {
     const by = b.updated_by ? ` · ${b.updated_by.kind}${b.updated_by.kind === "member" ? ` (${b.updated_by.session_id})` : ""}` : "";
-    return `<details class="card station-board" id="board-${esc(b.owner)}" data-board="${esc(b.owner)}" data-version="${b.version}">
-      <summary class="board-summary"><span class="section-heading" data-board-title><strong>${esc(b.owner)}</strong><span class="status-group">${b.active_sessions.length ? badge(`${b.active_sessions.length} active session${b.active_sessions.length === 1 ? "" : "s"}`) : ""}${b.in_roster ? "" : badge("Former member")}${badge(b.owner_active ? "Active owner" : "No active owner")}</span></span>
+    return `<details class="card station-board" id="board-${esc(b.key)}" data-board="${esc(b.key)}" data-version="${b.version}">
+      <summary class="board-summary"><span class="section-heading" data-board-title><strong>${esc(b.owner)}</strong>${b.session_id ? `<code>${esc(b.session_id)}</code>` : ""}<span class="status-group">${b.in_roster ? "" : badge("Former member")}${badge(b.owner_active ? "Active owner" : "No active owner")}</span></span>
       <span class="muted board-version" data-board-meta>Version ${b.version}${esc(by)}${b.updated_at ? ` · ${esc(formatTime(b.updated_at))}` : ""}</span></summary>
       <div class="board-detail"><p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><pre data-board-content>\n${esc(b.content || "(empty)")}</pre>
       <details class="form-advanced"><summary>Edit board</summary>
-      ${form("board_write", 'data-success="none"')}${id}${field("owner", b.owner)}<input type="hidden" name="expected_version" value="${b.version}" data-number>
+      ${form("board_write", 'data-success="none"')}${id}${field("owner", b.owner)}${b.session_id ? field("session_id", b.session_id) : ""}<input type="hidden" name="expected_version" value="${b.version}" data-number>
       <label>Content<textarea name="content" rows="5" data-keep-empty>\n${esc(b.content)}</textarea></label>
       <div class="actions"><button type="submit">Save board</button><button type="button" class="secondary" data-board-load>Load latest into editor</button></div></form>
-      ${form("board_clear", 'data-success="none" data-confirm="Clear this board?"')}${id}<input type="hidden" name="owners" value="${esc(JSON.stringify([b.owner]))}" data-json><button type="submit" class="secondary">Clear board</button></form></details></div></details>`;
+      ${b.session_id ? "" : `${form("board_clear", 'data-success="none" data-confirm="Clear this board?"')}${id}<input type="hidden" name="owners" value="${esc(JSON.stringify([b.owner]))}" data-json><button type="submit" class="secondary">Clear board</button></form>`}</details></div></details>`;
   }).join("") : empty("No boards available.")}</div>`, "station-boards");
 }
 
@@ -285,7 +288,7 @@ function cueLogRow(cue: CueLog) {
     : cue.woken_turn_id ? `<a href="${sessionUrl(cue.to.session_id)}?turn=${encodeURIComponent(cue.woken_turn_id)}">${cue.delivery === 'steered' ? `<code>${cue.delivery}</code>` : 'Woken'} · ${esc(cue.woken_turn_id)}</a>`
     : cue.delivered_at ? "Delivered on a turn" : cue.wake ? `Pending · ${esc(cueWakeLabels[cue.wake])}` : "Pending";
   return `<tr><td>${esc(formatTime(cue.at))}</td><td>${esc(cue.from.agent)} <small><code>${esc(cue.from.session_id)}</code></small> → ${to}</td>
-    <td><a href="?view=boards#${esc(encodeURIComponent(`board-${cue.board.owner}`))}">${esc(cue.board.owner)} · v${esc(cue.board.version)}</a></td>
+    <td><a href="?view=boards#${esc(encodeURIComponent(`board-${cue.board.session_id ?? cue.board.owner}`))}">${esc(cue.board.owner)} · v${esc(cue.board.version)}</a></td>
     <td>${esc(cue.message ?? "—")}</td><td>${outcome}</td></tr>`;
 }
 
