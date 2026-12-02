@@ -1498,7 +1498,7 @@ export class SessionSupervisor {
   }
 
   private cueExhaustion(s: ManagedSession): Omit<CueSkip, "target" | "session_id"> | undefined {
-    const facts = this.cueFacts(s.meta.session_id);
+    const facts = this.cueFacts(s.meta.session_id, true);
     if (cueContextExhausted(facts)) return { reason: "context_exhausted", detail: cueExhaustedDetail(facts) };
   }
 
@@ -2253,8 +2253,8 @@ export class SessionSupervisor {
    * Target facts for `cue` (§16.10.1): recency, staleness and window usage of one unclosed session.
    * A session that never ran has no `last_activity`, so its age is measured from creation.
    */
-  cueFacts(sessionId: string): CueSessionFacts {
-    const s = this.get(sessionId);
+  cueFacts(sessionId: string, includeCueNewPending = false): CueSessionFacts {
+    const s = this.get(sessionId, includeCueNewPending);
     const { load } = this.factsOf(s);
     return {
       session_id: s.meta.session_id,
