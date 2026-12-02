@@ -71,7 +71,8 @@ export function buildLaunchSpec(sessionDir: string, agent: string, workspace: st
   const args = piArguments(snapshot, agent, spec.sessionFile, Boolean(member));
   const mcpServerEnv = piEnvironment(snapshot, home, {
     ...(member ? { MCP_SESSION_ID: member.session_id, MCP_MEMBER_TOKEN: member.token,
-      MCP_STATION_MEMBER_LANGUAGE: stationMemberLanguage() } : {}),
+      MCP_STATION_MEMBER_LANGUAGE: stationMemberLanguage(),
+      ...(process.env.JAXON_CONTEXT_COMPACTION_RATIO !== undefined ? { JAXON_CONTEXT_COMPACTION_RATIO: process.env.JAXON_CONTEXT_COMPACTION_RATIO } : {}) } : {}),
     MCP_EVENT_FILE: spec.eventFile,
     MCP_INBOX_DIR: spec.inboxDir,
     MCP_INSTANCE_ID: instanceId,

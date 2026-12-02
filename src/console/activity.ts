@@ -204,7 +204,6 @@ export class StationActivityGraph {
     }
 
     const language = activityLanguage();
-    const boardCache = new Map<string, { content: string; version: number }>();
     const roster = new Set(this.ops.activity.roster(ref));
     const rows: any[] = [];
     const sessionsForStation = this.ops.supervisor.allMetadata().filter(meta => meta.station?.station_id === ref.station_id);
@@ -220,8 +219,8 @@ export class StationActivityGraph {
       if (!active) expiry = Math.min(expiry, (closedAt || lastAt) + windowMs);
       const entries = recentSessionEntries(meta.session_id);
       const tense: TopicTense = active ? 'progressive' : 'past';
-      if (!boardCache.has(meta.agent)) boardCache.set(meta.agent, this.ops.boards.own(ref, meta.agent));
-      const input = topicInput(meta, entries, language, tense, boardCache.get(meta.agent)!, this.ops.supervisor.topicInputInFlight(meta.session_id));
+      const board = this.ops.boards.sessionEntry(ref, meta.agent, meta.session_id);
+      const input = topicInput(meta, entries, language, tense, board, this.ops.supervisor.topicInputInFlight(meta.session_id));
       rows.push({ meta, active, closedAt, startedAt, lastAt, language, tense, ...input });
     }
     rows.sort((a, b) => Number(isRunning(b.meta)) - Number(isRunning(a.meta)) ||
@@ -267,7 +266,7 @@ export class StationActivityGraph {
     }
     for (const row of cues) {
       if (row.delivery === 'undelivered' || row.to.target === 'master' || row.from.agent === 'master') continue;
-      const to = (row.to.session_id && sessionAgents.get(row.to.session_id)) || row.to.target;
+      const to = row.to.agent || (row.to.session_id && sessionAgents.get(row.to.session_id)) || row.to.target;
       addEdge(row.from.agent, to, 'cue', time(row.at), { cue_id: row.cue_id, from_session: row.from.session_id,
         to_session: row.to.session_id, delivery: row.delivery ?? 'pending', wake: row.wake ?? null,
         woken_turn_id: row.woken_turn_id ?? null, message: row.message ?? null, board: row.board }, row.cue_id ? `${row.cue_id}:${row.from.agent}:${to}:cue` : undefined);

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
+import { displayText, verifiedTurn, type ContextAck } from '../stations/context-blocks.ts';
 import { getBlockedTerms } from "../dispatch/settings.ts";
 import { StationStore } from "../stations/station-store.ts";
 import { blockedAssistantText, blockedTermPolicy, blockedToolText, blockedWarningLine,
@@ -64,7 +65,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let lastCheckpointPreview = 0;
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
-  let pending: { turnId: string; matchKey: string; origin?: 'cue' } | null = null;
+  let pending: { turnId: string; matchKey: string; origin?: 'cue' | 'context_update'; context_baseline_ack?: ContextAck;
+    baseline_epoch?: number; dispatchProjection?: string; cueCommit?: Record<string, unknown> } | null = null;
+  let syncTurn = false;
+  let syncToolBlocked = false;
+  let flushedSyncTurn: string | null = null;
   const emit = (type: string, data: Record<string, unknown> = {}, ctx?: any) => {
     try {
       const rec = { seq: ++seq, ts: Date.now(), instance_id: instanceId, turn_id: turnId, type, leaf_id: ctx?.sessionManager.getLeafId() ?? null, ...data };
@@ -91,6 +96,10 @@ export default function mcpBridge(pi: ExtensionAPI) {
   };
 
   const sessionDir = path.dirname(eventFile);
+  const flushHistory = () => {
+    const fd = fs.openSync(path.join(sessionDir, 'session.jsonl'), 'r+');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  };
   const desired = (source: any) => ({ provider: source.provider, model: source.model, thinking: source.thinking ?? "", connection: source.connection ?? null });
 
   // ---- source layer: model and connection (PLAN §16.14) ----
@@ -101,15 +110,99 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const metaFile = path.join(sessionDir, "meta.json");
   let latestCtx: any = null;
   const cueSteerFile = path.join(inboxDir, 'cue-steer.json');
+  const contextSteerFile = path.join(inboxDir, 'context-steer.json');
+  const memberId = process.env.MCP_SESSION_ID;
+  const compactRatio = Number(process.env.JAXON_CONTEXT_COMPACTION_RATIO ?? '0.55');
+  const needsCompaction = (ctx: ExtensionContext) => Boolean(memberId && Number.isFinite(compactRatio) && compactRatio > 0 &&
+    (ctx.getContextUsage()?.percent ?? 0) >= compactRatio * 100);
+  if (memberId) {
+    const systemPrompt = fs.readFileSync(path.join(sessionDir, 'embedded-system.txt'), 'utf8');
+    pi.on('before_agent_start', () => ({ systemPrompt }));
+    let manual = false;
+    pi.on('session_before_compact', () => manual ? undefined : { cancel: true });
+    pi.registerCommand('jaxon-compact', {
+      description: 'Internal',
+      async handler(id, ctx) {
+        const result = path.join(inboxDir, 'context-compaction.json');
+        const finish = (state: string, reason?: string) => writeState(result, { id, state, reason });
+        if (manual || !ctx.isIdle()) return finish('skipped', 'host_busy');
+        if (!needsCompaction(ctx)) return finish('skipped', 'below_threshold');
+        manual = true;
+        const failed = () => { manual = false; finish('failed', 'compaction_error'); };
+        try {
+          ctx.compact({ onComplete: () => {
+            manual = false;
+            try { flushHistory(); }
+            catch { return finish('failed', 'history_flush_error'); }
+            finish('committed');
+          }, onError: failed });
+        } catch { failed(); }
+      },
+    });
+  }
+  pi.on('context', (event, ctx) => {
+    if (!process.env.MCP_INSTANCE_ID) return;
+    const entries = ctx.sessionManager.getBranch();
+    let duplicate: { session_id: string; leaf: string } | undefined;
+    try { duplicate = JSON.parse(fs.readFileSync(metaFile, 'utf8')).duplicated_from; } catch { /* no copied history */ }
+    const copied = duplicate ? entries.findIndex(entry => entry.id === duplicate!.leaf) : -1;
+    const copiedBoardCalls = new Set<string>();
+    for (const entry of entries.slice(0, copied + 1)) {
+      if (entry.type !== 'message' || entry.message.role !== 'assistant') continue;
+      for (const part of entry.message.content) if (part.type === 'toolCall' && part.name === 'board_write') copiedBoardCalls.add(part.id);
+    }
+    const reset = entries.findLastIndex(entry => entry.type === 'compaction');
+    const byKey = new Map<string, any>();
+    const key = (message: any) => `${message.timestamp}:${contentSha256(message.content)}`;
+    for (let i = 1; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry.type !== 'message' || entry.message.role !== 'user') continue;
+      const k = key(entry.message);
+      const parent = entries[i - 1];
+      const data = verifiedTurn(entry, parent, i <= copied ? duplicate!.session_id : path.basename(sessionDir)) && parent.type === 'custom'
+        ? parent.data : null;
+      byKey.set(k, byKey.has(k) ? null : data && { data, visible: i > reset && i > copied });
+    }
+    const mapText = (content: any, project: (value: string) => string) => typeof content === 'string' ? project(content)
+      : Array.isArray(content) ? content.map(part => part.type === 'text' ? { ...part, text: project(part.text) } : part) : content;
+    return { messages: event.messages.flatMap((message): typeof event.messages => {
+      if (message.role === 'custom' && message.customType === 'jaxon.station_delta') return [];
+      if (message.role === 'user') {
+        const record = byKey.get(key(message));
+        if (record?.visible && (record.data.origin === 'context_update' ||
+            (record.data.origin === 'cue' && record.data.turn_id === turnId))) return [message];
+        const content = mapText(message.content, record?.data.dispatchProjection !== undefined
+          ? () => record.data.dispatchProjection : displayText);
+        return [{ ...message, content }];
+      }
+      const copiedText = (value: unknown): typeof event.messages => [{ role: 'user', timestamp: message.timestamp,
+        content: [{ type: 'text', text: displayText(JSON.stringify({ session_id: duplicate?.session_id, board_write: value })) }] }];
+      if (message.role === 'toolResult' && message.toolName === 'board_write' && copiedBoardCalls.has(message.toolCallId))
+        return copiedText(message.content);
+      if (message.role === 'toolResult' || message.role === 'custom') return [{ ...message, content: mapText(message.content, displayText) }];
+      if (message.role === 'branchSummary' || message.role === 'compactionSummary') return [{ ...message, summary: displayText(message.summary) }];
+      if (message.role === 'assistant') {
+        const archived = message.content.filter(part => part.type === 'toolCall' && part.name === 'board_write' && copiedBoardCalls.has(part.id));
+        const content = message.content.filter(part => !archived.includes(part)).map(part =>
+          part.type === 'text' && !part.textSignature ? { ...part, text: displayText(part.text) } : part);
+        return [...(content.length ? [{ ...message, content }] : []), ...(archived.length ? copiedText(archived) : [])];
+      }
+      return [message];
+    }) };
+  });
   const runningTools = new Set<string>();
   let stoppedForCue: string | null = null;
   let waitingForInput = false;
   const stopForCue = (ctx: ExtensionContext) => {
-    if (!turnId || waitingForInput || runningTools.size || stoppedForCue === turnId || !fs.existsSync(cueSteerFile)) return false;
+    if (!turnId || waitingForInput || runningTools.size || stoppedForCue === turnId || ctx.isIdle()) return false;
     try {
-      if (ctx.isIdle()) return false;
-      const request = JSON.parse(fs.readFileSync(cueSteerFile, 'utf8'));
-      if (request.instance_id !== instanceId || request.turn_id !== turnId) return false;
+      const matches = [contextSteerFile, cueSteerFile].some(file => {
+        try {
+          const request = JSON.parse(fs.readFileSync(file, 'utf8'));
+          return request.instance_id === instanceId && request.turn_id === turnId;
+        } catch { return false; }
+      });
+      if (!matches) return false;
       ctx.abort();
       stoppedForCue = turnId;
       return true;
@@ -267,8 +360,13 @@ export default function mcpBridge(pi: ExtensionAPI) {
       lastStreamActivity = 0;
       lastPreviewBucket = -1;
       lastPreviewWrite = 0;
+      syncTurn = envelope.origin === 'context_update';
+      syncToolBlocked = false;
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
-        ...(envelope.origin === "cue" ? { origin: "cue" as const } : {}) };
+        ...(envelope.origin === 'cue' || syncTurn ? { origin: envelope.origin } : {}),
+        ...(syncTurn ? { context_baseline_ack: envelope.context_baseline_ack, baseline_epoch: envelope.baseline_epoch } : {}),
+        ...(envelope.dispatchProjection !== undefined ? { dispatchProjection: envelope.dispatchProjection } : {}),
+        ...(envelope.origin === 'cue' && envelope.cue_commit ? { cueCommit: envelope.cue_commit } : {}) };
       try {
         pi.sendUserMessage(envelope.content, { expandPromptTemplates: false });
         emit("dispatched", {}, ctx);
@@ -303,8 +401,26 @@ export default function mcpBridge(pi: ExtensionAPI) {
     waitingForInput = false;
     emit("ui_prompt_end", {}, ctx);
   });
-  pi.on('before_provider_request', (_event, ctx) => { stopForCue(ctx); });
+  pi.on('before_provider_request', (_event, ctx) => {
+    if (stopForCue(ctx)) return;
+    if (!syncTurn || !turnId || flushedSyncTurn === turnId) return;
+    try {
+      const user_entry_id = findPersistedUser(ctx.sessionManager.getEntries(), turnId);
+      if (!user_entry_id) throw new Error('CONTEXT_UPDATE_NOT_PERSISTED');
+      flushHistory();
+      flushedSyncTurn = turnId;
+      emit('context_update_flushed', { user_entry_id }, ctx);
+    } catch (error) {
+      ctx.abort();
+      emit('submit_error', { error: String(error) }, ctx);
+    }
+  });
   pi.on('tool_call', (_event, ctx) => {
+    if (syncTurn) {
+      syncToolBlocked = true;
+      ctx.abort();
+      return { block: true };
+    }
     if ((turnId !== null && stoppedForCue === turnId) || stopForCue(ctx)) return { block: true };
   });
   pi.on("agent_settled", async (e: any, ctx: any) => {
@@ -312,7 +428,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
     if (activityPreview) try { fs.rmSync(activityPreview, { force: true }); } catch {}
     clearCheckpointPreview();
     runningTools.clear();
-    emit("settled", { aborted: Boolean(e.aborted) }, ctx);
+    emit("settled", { aborted: Boolean(e.aborted) && !syncToolBlocked,
+      compaction_due: !syncTurn && needsCompaction(ctx) }, ctx);
+    syncTurn = syncToolBlocked = false;
   });
   pi.on("tool_execution_start", (e, ctx) => {
     runningTools.add(e.toolCallId);
@@ -433,7 +551,10 @@ export default function mcpBridge(pi: ExtensionAPI) {
     // Only the user message carrying our envelope gets the anchor; Pi appends it right after this handler,
     // so the intent becomes its direct parent. The full hash covers what Pi actually persists.
     if (m.role !== "user" || !pending || contentSha256(m.content, false) !== pending.matchKey) return;
-    pi.appendEntry("mcp_turn_intent", { turn_id: pending.turnId, instance_id: instanceId, content_sha256: contentSha256(m.content), ...(pending.origin ? { origin: pending.origin } : {}) });
+    const { matchKey: _, turnId: turn_id, cueCommit, ...attributes } = pending;
+    pi.appendEntry("mcp_turn_intent", { ...attributes, turn_id, session_id: path.basename(sessionDir),
+      instance_id: instanceId, content_sha256: contentSha256(m.content), ...(cueCommit ? { cue_commit: cueCommit } : {}) });
+    if (attributes.origin === 'context_update') emit('context_update_before_append', { turn_id }, ctx);
     pending = null;
     emit("user_message_appended", {}, ctx);
   });

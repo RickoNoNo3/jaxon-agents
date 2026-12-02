@@ -48,16 +48,16 @@ export function folded(value: string) {
   return value.normalize("NFKC").replace(/[\p{Cf}\s]+/gu, " ").trim();
 }
 
-export function renderDispatch(input: DispatchInput) {
-  const lines = ["[dispatch from master]", `Goal: ${folded(input.prompt)}`];
+export function renderDispatch(input: DispatchInput, project: (text: string) => string = text => text) {
+  const lines = ["[dispatch from master]", `Goal: ${project(folded(input.prompt))}`];
   if (input.user_mandates?.length) lines.push(MANDATE_HEADER, ...input.user_mandates.map(item => `- ${item}`));
-  if (input.refs?.length) lines.push("Read:", ...input.refs.map(item => `- ${referenceLabel(item)}`));
-  if (input.done_when?.length) lines.push("Done when:", ...input.done_when.map(item => `- ${folded(item)}`));
+  if (input.refs?.length) lines.push("Read:", ...input.refs.map(item => `- ${project(referenceLabel(item))}`));
+  if (input.done_when?.length) lines.push("Done when:", ...input.done_when.map(item => `- ${project(folded(item))}`));
   const values: string[] = [];
   const { time_ms, budget, size } = input.limits ?? {};
   if (time_ms !== undefined) values.push(`time: ${time_ms} ms`);
   if (budget !== undefined) values.push(`budget: ${budget}`);
   if (size) values.push(`size: ${size.value} ${size.unit}${size.source ? ` (${referenceLabel(size.source)})` : ""}`);
-  if (values.length) lines.push(`Limits: ${values.join("; ")}`);
+  if (values.length) lines.push(`Limits: ${project(values.join("; "))}`);
   return lines.join("\n");
 }

@@ -27,8 +27,8 @@ const readinessStatus = object({ readiness, reason: str.optional(),
 const sessionStatus = z.enum(['running', 'idle', 'closed']);
 const stationMember = sessionId.extend({ agent: str, status: sessionStatus });
 const boardWriter = z.union([
+  sessionId.extend({ kind: z.enum(["member", "human"]) }),
   object({ kind: z.enum(["master", "human", "duplicate"]) }),
-  sessionId.extend({ kind: z.literal("member") }),
 ]);
 const stationPending = object({
   current_revision: str, target_revision: str, join: names, leave: names, rules_changed: bool,
@@ -42,7 +42,7 @@ const cueSkipDetail = object({ session_id: str.optional(), window_pct: num.optio
   stale_only: bool.optional(), idle_ms: num.optional() });
 const cueExhaustion = cueActivity.extend({
   kind: z.literal("cue_context_exhausted"), station_id: str, cue_id: str, at: num,
-  board: object({ owner: str, version: count }), to: cueEndpoint.extend({ target: str }),
+  board: object({ owner: str, session_id: str, version: count }), to: cueEndpoint.extend({ target: str }),
   delivery: z.literal("undelivered"), reason: z.literal("context_exhausted"),
   detail: cueSkipDetail, exhausted_sessions: z.array(cueSkipDetail),
 });
@@ -87,7 +87,7 @@ const activitySummary = object({
 });
 const turnProgress = object({
   started_at: num, elapsed_ms: num, assistant_messages: count, tool_calls: count, last_tool: nullableText,
-  last_activity_ago_ms: num, last_output_age_ms: num, queued_turns: count, origin: z.literal("cue").optional(),
+  last_activity_ago_ms: num, last_output_age_ms: num, queued_turns: count, origin: z.enum(['cue', 'context_update']).optional(),
   phase: z.enum(["exploring", "mutating", "communicating", "responding"]).optional(),
   recent_actions: z.array(object({ tool: str, target: str.optional(), status: z.enum(["running", "ok", "error"]) })).optional(),
   tool_calls_count: count.optional(), current_text_preview: str.optional(), turn_id: str.optional(),
@@ -103,7 +103,7 @@ const wakeDetail = object({ trigger: str, summary: str, tool_name: str.optional(
 const history = z.array(object({ id: str, type: str, timestamp: str.optional(), role: str.optional(),
   content: data.optional(), summary: nullableText.optional(), kind: z.literal("source_change").optional(),
   provider: nullableText.optional(), model: nullableText.optional(), at: nullableText.optional(),
-  origin: z.literal("cue").optional(), thinking_omitted: count.optional(), tool_name: nullableText.optional(),
+  origin: z.enum(['cue', 'context_update']).optional(), thinking_omitted: count.optional(), tool_name: nullableText.optional(),
   tool_call_id: nullableText.optional(), is_error: bool.optional(), stop_reason: nullableText.optional(),
 }));
 const usage = object({ usage_status: z.enum(["complete", "partial_or_unreported"]),
@@ -128,7 +128,7 @@ const sessionRead = object({
   blocked_term_warnings: blockedWarnings,
   status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice, signals,
   source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
-  queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.literal("cue").optional(),
+  queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.enum(['cue', 'context_update']).optional(),
     abort_reason: str.optional(), error_code: str.optional() })),
   unknown_turn: turnId.extend({ prompt_preview: str, state: str }).nullable(), leaf_id: nullableText, view_leaf_id: nullableText,
   pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional() }).nullable(),
@@ -170,6 +170,8 @@ const stationLint = object({ missing_sections: names });
 const stationActivation = { active: bool, active_revision: str.optional(), state: z.enum(["cold", "warm", "active", "queued"]),
   delivery_state: z.enum(["cold", "delivered", "revised"]) };
 const boardVersion = object({ owner: str, version: count });
+const sessionBoardEntry = sessionId.extend({ status: z.enum(["running", "idle"]), version: count, updated_at: num.nullable(),
+  updated_by: boardWriter.nullable() });
 const boardMeta = boardVersion.extend({ updated_at: num.nullable(), updated_by: boardWriter.nullable() });
 const updateTier = z.enum(["T1", "T2", "T3"]).nullable();
 const updateNotice = object({ current: str, latest: str, state: str, tier: updateTier, blocked_reason: nullableText });
@@ -239,9 +241,12 @@ const successSchemas = {
   station_update: stationOrigin.extend({ blocked_terms: stationTerms, takes_effect: z.enum(["now", "switched", "queued", "no_change"]), lint: stationLint, ...stationFields }),
   station_delete: object({ deleted: z.literal(true), station_id: str }),
   board_read: z.union([
-    object({ board: boardMeta.extend({ content: str }), blocked_term_warnings: blockedWarnings, ...stationFields }),
+    object({ board: z.union([
+      sessionBoardEntry.extend({ owner: str, content: str }),
+      boardMeta.extend({ content: str, sessions: z.array(sessionBoardEntry.extend({ content: str })).optional(), is_empty: bool.optional() }),
+    ]), blocked_term_warnings: blockedWarnings, ...stationFields }),
     object({ boards: z.array(boardMeta.extend({ bytes: count, owner_active: bool, owner_session_id: str.optional(),
-      active_sessions: z.array(sessionId), in_roster: bool })), blocked_term_warnings: blockedWarnings, ...stationFields }),
+      active_sessions: z.array(sessionBoardEntry), in_roster: bool })), blocked_term_warnings: blockedWarnings, ...stationFields }),
   ]),
   board_write: boardVersion.extend({ warning: object({ code: z.literal("BOARD_SOFT_LIMIT"), bytes: count, soft_limit_bytes: count, message: str }).optional(), ...stationFields }),
   board_clear: object({ cleared: names, skipped: z.array(object({ owner: str, reason: z.literal("owner_active") })), ...stationFields }),

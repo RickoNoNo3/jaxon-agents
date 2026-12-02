@@ -149,12 +149,12 @@ export function stationWake(event: CheckpointEvent, target: string, watch: boole
   if (event.kind === 'external_intervention' && own) return selected('external_intervention', 'external_intervention');
   if (own && mode !== 'turn_end') {
     if (event.kind === 'board_update') return selected('checkpoint', 'board_update');
-    if (event.kind === 'cue' && !['no_session', 'context_exhausted'].includes(event.cue.reason ?? ''))
+    if (event.kind === 'cue' && event.cue.reason !== 'context_exhausted')
       return selected('checkpoint', 'cue_sent');
   }
   if (!watch) return;
   const high = event.kind === 'cue_exhaustion' || event.kind === 'external_intervention' && event.human ||
-    event.kind === 'cue' && ['no_session', 'context_exhausted'].includes(event.cue.reason ?? '') ||
+    event.kind === 'cue' && event.cue.delivery === 'undelivered' ||
     event.kind === 'session_change' && !own && ['failed', 'waiting_input'].includes(event.status);
   const regular = event.kind === 'board_update' || event.kind === 'cue' || event.kind === 'session_change' && !own && event.turnEnd;
   if (high || mode !== 'turn_end' && regular) return selected('station_event', 'station_event');
