@@ -6,12 +6,15 @@ import { z } from 'zod';
 import { JAXON, current, listPresets } from '../agents/directory-store.ts';
 import { DATA_ROOT } from '../root.ts';
 import { fail, OpError } from '../ops/errors.ts';
+import { normalizeBlockedTerms, readBlockedTerms } from '../dispatch/blocked-terms.ts';
 
 const namePattern = /^[A-Za-z0-9_-]+$/;
 const idPattern = /^stn_[a-f0-9]{32}$/;
 const revisionPattern = /^rev_\d{4,}$/;
 export const TEXT_LIMIT = 16 * 1024;
-const roster = z.strictObject({ agents: z.array(z.string().regex(namePattern)).min(1) })
+// station.json also carries blocked_terms; unknown or malformed extras must not
+// make a published revision unreadable, so only the roster is validated here.
+const roster = z.object({ agents: z.array(z.string().regex(namePattern)).min(1) })
   .refine(({ agents }) => new Set(agents).size === agents.length, 'Agent names must be unique')
   .refine(({ agents }) => !agents.includes('master'), 'master is reserved for the caller board');
 const sections = ['角色编制与职责边界', '预期正向流转', '异常处理与回环准则', '放行与停手条件', '看板约定'];
@@ -31,8 +34,8 @@ export function atomic(file: string, value: string) {
 const read = (file: string) => fs.readFileSync(file, 'utf8');
 export interface StationRef { station_id: string; name: string; revision: string }
 export interface DuplicatedFromStation { station_id: string; revision: string }
-export interface StationVersion extends StationRef { description: string; station_md: string; agents: string[]; duplicated_from?: DuplicatedFromStation }
-export interface StationCreate { name: string; description: string; station_md: string; agents: string[]; duplicated_from?: DuplicatedFromStation }
+export interface StationVersion extends StationRef { description: string; station_md: string; agents: string[]; blocked_terms: string[]; duplicated_from?: DuplicatedFromStation }
+export interface StationCreate { name: string; description: string; station_md: string; agents: string[]; blocked_terms?: string[]; duplicated_from?: DuplicatedFromStation }
 export interface Snapshot extends StationRef { agents: string[]; description: string }
 
 function parseRoster(value: unknown, publishing = false) {
@@ -56,8 +59,11 @@ function validate(description: string, md: string, config: unknown) {
   if (Buffer.byteLength(md) > TEXT_LIMIT) invalid('STATION.md exceeds 16 KiB');
   return parseRoster(config, true);
 }
-function parseConfig(text: string): unknown {
-  try { return JSON.parse(text); } catch { return invalid('station.json is not valid JSON'); }
+function parseConfig(text: string): Record<string, unknown> {
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return invalid('station.json is not valid JSON'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid('station.json is not valid JSON');
+  return value as Record<string, unknown>;
 }
 
 /** Called only under the daemon host lock. Publication is synchronous (no interleaving writers). */
@@ -95,8 +101,10 @@ export class StationStore {
     const description = path.join(rev, 'DESCRIPTION');
     const originFile = path.join(dir, 'DUPLICATED_FROM');
     const duplicated_from = fs.existsSync(originFile) ? JSON.parse(read(originFile)) as DuplicatedFromStation : undefined;
+    const config = parseConfig(read(path.join(rev, 'station.json')));
     return { ...ref, revision, station_md, description: read(fs.existsSync(description) ? description : path.join(dir, 'DESCRIPTION')).trim(),
-      agents: parseRoster(parseConfig(read(path.join(rev, 'station.json')))), ...(duplicated_from ? { duplicated_from } : {}) };
+      agents: parseRoster(config), blocked_terms: readBlockedTerms(config.blocked_terms),
+      ...(duplicated_from ? { duplicated_from } : {}) };
   }
 
   all() { return this.names().map((name) => this.version(this.resolve(name))); }
@@ -117,53 +125,55 @@ export class StationStore {
     ].join('\n') };
   }
 
-  private publish(dir: string, revision: string, description: string, md: string, agents: string[]) {
+  private publish(dir: string, revision: string, description: string, md: string, agents: string[], blocked_terms: string[]) {
     const revisions = path.join(dir, 'revisions');
     const temp = path.join(revisions, `.tmp-${randomUUID()}`);
     fs.mkdirSync(temp, { recursive: true });
     try {
       fs.writeFileSync(path.join(temp, 'DESCRIPTION'), description + '\n');
       fs.writeFileSync(path.join(temp, 'STATION.md'), md);
-      fs.writeFileSync(path.join(temp, 'station.json'), json({ agents }));
+      fs.writeFileSync(path.join(temp, 'station.json'), json({ agents, blocked_terms }));
       fs.renameSync(temp, path.join(revisions, revision));
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   }
 
-  private createVersion(name: string, description: string, md: string, agents: string[], record?: (value: StationRef) => void,
-    duplicated_from?: DuplicatedFromStation) {
+  private createVersion(name: string, description: string, md: string, agents: string[], blocked_terms: string[],
+    record?: (value: StationRef) => void, duplicated_from?: DuplicatedFromStation) {
     const station_id = `stn_${randomUUID().replaceAll('-', '')}`;
     const revision = 'rev_0001';
     record?.({ station_id, name, revision });
     const temp = this.dir(`.tmp-${station_id}`);
     try {
-      this.publish(temp, revision, description, md, agents);
+      this.publish(temp, revision, description, md, agents, blocked_terms);
       atomic(path.join(temp, 'STATION_ID'), station_id + '\n');
       atomic(path.join(temp, 'DESCRIPTION'), description + '\n');
       if (duplicated_from) atomic(path.join(temp, 'DUPLICATED_FROM'), json(duplicated_from));
       atomic(path.join(temp, 'CURRENT'), revision + '\n');
       fs.renameSync(temp, this.dir(name));
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
-    return { station_id, name, revision, lint: lint(md) };
+    return { station_id, name, revision, blocked_terms, lint: lint(md) };
   }
 
   create(p: StationCreate, record?: (value: StationRef) => void) {
     if (!namePattern.test(p.name) || idPattern.test(p.name)) invalid('Invalid Station name');
     if (fs.existsSync(this.dir(p.name))) fail('STATION_EXISTS', p.name);
-    return this.createVersion(p.name, p.description, p.station_md, validate(p.description, p.station_md, { agents: p.agents }), record,
-      p.duplicated_from);
+    return this.createVersion(p.name, p.description, p.station_md, validate(p.description, p.station_md, { agents: p.agents }),
+      normalizeBlockedTerms(p.blocked_terms ?? []), record, p.duplicated_from);
   }
 
   checkRevision(ref: StationRef, expected?: string) {
     if (expected !== undefined && expected !== ref.revision) fail('REVISION_CONFLICT', `current is ${ref.revision}`, { current_revision: ref.revision });
   }
 
-  update(ref: StationRef, p: { from_revision?: string; expected_rev?: string; station_md?: string; agents?: string[]; description?: string },
+  update(ref: StationRef, p: { from_revision?: string; expected_rev?: string; station_md?: string; agents?: string[]; description?: string; blocked_terms?: string[] },
     record?: (value: StationRef) => void) {
     this.checkRevision(ref, p.expected_rev);
     const base = this.version(ref, p.from_revision);
     const md = p.station_md ?? base.station_md;
     const description = p.description ?? base.description;
     const agents = validate(description, md, { agents: p.agents ?? base.agents });
+    // Omitted blocked_terms inherit the base revision of this update (from_revision, else CURRENT).
+    const blocked_terms = p.blocked_terms === undefined ? base.blocked_terms : normalizeBlockedTerms(p.blocked_terms);
     const revisions = this.revisions(ref);
     const revision = 'rev_' + String(Number(revisions[0]!.slice(4)) + 1).padStart(4, '0');
     const dir = this.dir(ref.name);
@@ -175,10 +185,10 @@ export class StationStore {
       const file = path.join(dir, 'revisions', old, 'DESCRIPTION');
       if (!fs.existsSync(file)) atomic(file, legacy);
     }
-    this.publish(dir, revision, description, md, agents);
+    this.publish(dir, revision, description, md, agents, blocked_terms);
     atomic(path.join(dir, 'CURRENT'), revision + '\n');
     if (legacy.trim() !== description) atomic(path.join(dir, 'DESCRIPTION'), description + '\n');
-    return { station_id: ref.station_id, revision, lint: lint(md) };
+    return { station_id: ref.station_id, revision, blocked_terms, lint: lint(md) };
   }
 
   delete(ref: StationRef) {

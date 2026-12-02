@@ -10,6 +10,7 @@ import { consoleIcon } from "./icons.ts";
 import type { CueLog, CueWake, PendingCues } from "../stations/cues.ts";
 import type { ContinuityEvent } from "../sessions/continuity.ts";
 import { duplicateDialog, duplicatedFromTag } from "./duplicate-forms.ts";
+import { blockedTermsEditor } from "./blocked-terms.ts";
 
 export interface StationSummary extends StationStatus {
   station_id: string;
@@ -19,6 +20,7 @@ export interface StationSummary extends StationStatus {
   active_revision?: string;
   agents: string[];
   duplicated_from?: { station_id: string; revision: string };
+  blocked_terms: string[];
 }
 
 interface MemberPreset { name: string; readiness?: string; session_switch?: string }
@@ -74,7 +76,7 @@ export const matchesStationStatus = (station: StationStatus, filter: string) => 
 const stateBadge = (state: StationStatus["state"]) => `<span class="badge ${state}">${stateLabels[state]}</span>`;
 const stateBadges = ({ state, delivery_state }: StationStatus) => `${stateBadge(state)}${badge(deliveryLabels[delivery_state])}`;
 
-function stationFields(description = "", agents: string[] = [], md = "", presetNames: string[] = []) {
+function stationFields(description = "", agents: string[] = [], md = "", presetNames: string[] = [], pages = new PageQuery(), blockedTerms: readonly string[] = []) {
   const names = [...new Set([...presetNames, ...agents])].sort((a, b) => a.localeCompare(b));
   const chosen = agents.filter((name) => names.includes(name));
   const summary = chosen.length ? `${chosen.length} selected: ${chosen.join(", ")}` : "No presets selected";
@@ -84,7 +86,9 @@ function stationFields(description = "", agents: string[] = [], md = "", presetN
     : `<label>Member presets <small>(comma separated)</small><input name="agents" required data-comma value="${esc(agents.join(", "))}" placeholder="coder, reviewer"></label>`;
   return `<label>One-line description<input name="description" required value="${esc(description)}" placeholder="Coordinate implementation and review"></label>
     ${picker}
-    <label>Rules (STATION.md)<textarea name="station_md" rows="12" data-keep-empty>\n${esc(md)}</textarea></label>`;
+    <label>Rules (STATION.md)<textarea name="station_md" rows="12" data-keep-empty>\n${esc(md)}</textarea></label>
+    ${blockedTermsEditor({ terms: blockedTerms, pages, pageKey: "station_blocked_terms_page", title: "Blocked Terms (Station)", anchor: "station-blocked-terms",
+      description: "Block matching master tool-call input in this Station, in addition to global blocked terms. Changes apply immediately after saving." })}`;
 }
 
 export function stationsPage(stations: StationSummary[], agentNames: string[], filters: StationFilters, pages: PageQuery, creating: boolean) {
@@ -92,7 +96,7 @@ export function stationsPage(stations: StationSummary[], agentNames: string[], f
     return layout("New station", `<a class="back" href="/stations">← Stations</a><header class="page-heading"><h1>New station</h1></header>
       <section class="card editor">${form("station_create", 'data-redirect="/stations/{station_id}" class="grid-form"')}
       <label>Station name<input name="name" required pattern="(?:[A-Za-z0-9_]|-)+" placeholder="project-team"></label>
-      ${stationFields("", [], "", agentNames)}<button type="submit">Create station</button></form></section>`, "stations");
+      ${stationFields("", [], "", agentNames, pages)}<button type="submit">Create station</button></form></section>`, "stations");
   }
   const options = (values: readonly (readonly [string, string])[], selected: string) => values.map(([value, label]) =>
     `<option value="${esc(value)}"${value === selected ? " selected" : ""}>${esc(label)}</option>`).join("");
@@ -300,6 +304,13 @@ function cueActivityContent(station: StationDetails, pages: PageQuery) {
     : empty("No cues sent yet."), "cue-activity");
 }
 
+function stationBlockedTermsCard(station: StationDetails, pages: PageQuery) {
+  return `<section class="card editor station-blocked-terms-card">${form("station_update", 'data-success="reload"')}${revisionTarget(station)}
+    ${blockedTermsEditor({ terms: station.blocked_terms, pages, pageKey: "station_blocked_terms_page", title: "Blocked Terms (Station)", anchor: "station-blocked-terms",
+      description: "Block matching master tool-call input in this Station, in addition to global blocked terms. Changes apply immediately after saving without restarting sessions." })}
+    <button type="submit">Save blocked terms</button></form></section>`;
+}
+
 function overviewContent(station: StationDetails) {
   return `<section class="card"><h2>Station details</h2><dl class="details"><dt>Station ID</dt><dd><code>${esc(station.station_id)}</code></dd>
     <dt>Station state</dt><dd>${stateBadge(station.state)}</dd><dt>Delivery state</dt><dd>${esc(deliveryLabels[station.delivery_state])}</dd>
@@ -350,13 +361,14 @@ export function stationDetailPage(station: StationDetails, members: MemberSessio
     case "revisions": content = `<div id="station-revisions-content">${regions["station-revisions-content"]}</div>`; break;
     case "settings": content = `<section class="card editor"><h2>Edit Station</h2><p class="muted">Based on revision <code>${esc(revision)}</code>.</p>
       ${lint.missing_sections.length ? `<p class="warning">Missing recommended sections: ${esc(lint.missing_sections.join(", "))}</p>` : ""}
-      ${form("station_update", 'class="grid-form"')}${target}${stationFields(station.description, agents.map(a => a.name), station.station_md, presetNames)}<button type="submit">Publish revision</button></form></section>
+      ${form("station_update", 'class="grid-form"')}${target}${stationFields(station.description, agents.map(a => a.name), station.station_md, presetNames, pages, station.blocked_terms)}<button type="submit">Publish revision</button></form></section>
       ${duplicateStationForm(station, pages, presetNames, openDuplicate)}
       <details class="drawer destructive"><summary>Delete Station</summary><section class="card danger-zone"><p>Permanently delete this Station and its boards.</p>
       ${form("station_delete", 'data-redirect="/stations" data-confirm="Delete this Station and its boards?"')}${target}<button class="danger" type="submit">Delete Station</button></form></section></details>`; break;
     default: content = `<div id="station-member-sessions">${regions["station-member-sessions"]}</div>
       <details class="drawer" id="continuity-blocks"><summary>Continuity blocks</summary><p class="muted">Rejected reuse dispatches. Only a human can send one again when it is not exhausted.</p><div id="continuity-blocks-content">${regions["continuity-blocks-content"]}</div></details>
       <div id="station-overview">${regions["station-overview"]}</div>
+      ${stationBlockedTermsCard(station, pages)}
       <details class="drawer" id="cue-activity">
         <summary>Cue activity</summary>
         <p class="muted">Recent reminders, including ones that couldn’t be delivered or woke a member.</p>

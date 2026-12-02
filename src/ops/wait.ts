@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks';
+import type { BlockedWarningObserver } from '../dispatch/blocked-observation.ts';
 
 /** Node timers above signed 32-bit range fire after 1 ms instead. */
 export function deadline(ms: number, done: () => void) {
@@ -24,6 +25,7 @@ export type CheckpointEvent = { seq: number; sessionId?: string; agent?: string 
 export interface WaitOptions {
   /** Identifies the MCP connection for per-caller activity watermarks and dispatch provenance. */
   callerId?: string;
+  blockedWarningObserver?: BlockedWarningObserver;
   checkpointFeed?: { cursor(): number; subscribe(notify: () => void): () => void; since(cursor: number): readonly CheckpointEvent[] };
   /** Covers unread durable Station events that predate the current wait/feed. */
   hasPendingStationEvents?: () => boolean;

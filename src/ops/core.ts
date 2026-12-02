@@ -22,7 +22,9 @@ import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation } from "./catalog.ts";
 import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
-import { dispatchGate } from "../dispatch/settings.ts";
+import { dispatchGate, getBlockedTerms } from "../dispatch/settings.ts";
+import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
+import { blockedTermPolicy, normalizeBlockedTerms, uniqueBlockedWarnings, warnBlockedOutput } from "../dispatch/blocked-terms.ts";
 import { ClerkRuntime } from "../clerk/runtime.ts";
 import { renderDispatch } from "../dispatch/envelope.ts";
 import { fail, OpError } from "./errors.ts";
@@ -33,6 +35,9 @@ import { ActivityRegistry } from "../daemon/activity.ts";
 import { StationActivityGraph } from "../console/activity.ts";
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
+const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
+const isTermsOnlyUpdate = (p: Record<string, unknown>) => p.blocked_terms !== undefined && p.description === undefined &&
+  p.station_md === undefined && p.agents === undefined && p.from_revision === undefined;
 function samePiSettings(next: any, previous: any) {
   if (!next || !previous || typeof next !== "object" || typeof previous !== "object" || Array.isArray(next) || Array.isArray(previous)) return false;
   if (!Object.hasOwn(next, sessionSwitchKey) && !Object.hasOwn(previous, sessionSwitchKey)) return false;
@@ -195,7 +200,7 @@ export class OperationsCore {
     const def = operationDefs.find((d) => d.name === name);
     if (!def) return params;
     const parsed = operationSchema(def).safeParse(params);
-    if (!parsed.success) fail(dispatchOperation(name) || parsed.error.issues.some(issue => ["session_switch", "turn_ids"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
+    if (!parsed.success) fail(dispatchOperation(name) || parsed.error.issues.some(issue => ["session_switch", "turn_ids", "blocked_terms"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
       : stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
       parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
     return parsed.data;
@@ -257,14 +262,56 @@ export class OperationsCore {
     return station_events.length ? { station_events } : {};
   }
 
-  private stationResult(name: string, result: any, front: Front, ref?: StationRef, cold?: ReturnType<StationActivity['cold']>, claimed?: RevisedDelivery) {
+  private currentBlockedTerms(ref: StationRef, revision?: string) {
+    return this.stations.version(ref, revision).blocked_terms;
+  }
+
+  private checkBlockedInput(name: string, params: any, fields: ReturnType<typeof blockedInputFields>, ref?: StationRef) {
+    const meta = this.supervisor.sessions.get(params.session_id ?? (name === "session_duplicate" ? params.source : undefined))?.meta;
+    if (meta?.agent === store.JAXON) return;
+    if (name === "station_duplicate") ref = this.stations.resolve(params.source);
+    const list = params.blocked_terms === undefined ? undefined : normalizeBlockedTerms(params.blocked_terms);
+    const station = name === "station_duplicate"
+      ? [...this.currentBlockedTerms(ref!), ...(list ?? this.currentBlockedTerms(ref!, params.from_revision))]
+      : list ?? (ref ? this.currentBlockedTerms(ref, name === "station_update" ? params.from_revision : undefined) : []);
+    if (name === "session_start" || name === "session_send") {
+      const workspace = name === "session_start" ? params.workspace : meta?.workspace;
+      if (workspace && params.attachments?.some((a: any) => a.type === "text_file")) {
+        const snapshots = this.supervisor.snapshotTextAttachments(params.attachments, workspace);
+        params[checkedTextAttachments] = snapshots;
+        for (const [i, { value }] of snapshots) {
+          const field = `attachments[${i}]`;
+          fields.push([field, value]);
+          for (const inline of [params.attachments[i].text, params.attachments[i].content])
+            if (typeof inline === "string") fields.push([field, inline]);
+        }
+      }
+    }
+    const stationId = ref?.station_id ?? meta?.station?.station_id ?? null;
+    rejectBlockedInput(name, stationId, fields, blockedTermPolicy(getBlockedTerms(), stationId, station));
+  }
+
+  private warnBoardRead(ref: StationRef, result: { board?: { owner: string; content: string }; boards?: { owner: string }[] }) {
+    if (result.board?.owner === "master" || result.board?.owner === store.JAXON) return result;
+    const terms = blockedTermPolicy(getBlockedTerms(), ref.station_id, this.currentBlockedTerms(ref));
+    if (!terms.length) return result;
+    const boards = result.board ? [result.board] : (result.boards ?? []).flatMap(({ owner }) =>
+      owner === "master" ? [] : [this.boards.own(ref, owner)]);
+    const warnings = uniqueBlockedWarnings(boards.flatMap(({ owner, content }) =>
+      owner === "master" || owner === store.JAXON ? [] : warnBlockedOutput(
+        { session_id: null, turn_id: null, station_id: ref.station_id, agent: owner }, "board_content", content, terms)));
+    return warnings.length ? { ...result, blocked_term_warnings: warnings } : result;
+  }
+
+  private stationResult(name: string, result: any, front: Front, ref?: StationRef, cold?: ReturnType<StationActivity['cold']>,
+    claimed?: RevisedDelivery, preserveDelivery = false) {
     // Decorate only after successful execution (including idempotency replay).
     // Legacy cached writes may carry an obsolete cold-start context.
     const { station_pending: _, station_context: originalContext, ...base } = result;
     const projection = ref && name === "station_get" ? this.activity.projection(ref) : undefined;
     const pending = ref && front === "master" && name !== "station_get" ? this.activity.pending(ref) : undefined;
     let context = name === "station_get" ? originalContext : undefined;
-    if (front === "master" && ref) {
+    if (front === "master" && ref && !preserveDelivery) {
       const revised = (claimed ?? this.activity.claimRevised(ref))?.consume();
       if (revised) context = revised;
       else if (name === "station_get") this.activity.delivered(ref);
@@ -359,8 +406,31 @@ export class OperationsCore {
       const observed = name === "session_read"
         ? [this.supervisor.sessions.get(params.session_id)?.meta].filter(Boolean)
         : outcome.sessions.map((row: any) => this.supervisor.sessions.get(row.session_id)?.meta).filter(Boolean);
-      reply.result = this.counted(() => this.withActivitySummary(outcome, observed,
-        options.callerId ?? front, name === "session_list" ? outcome.snapshot_at : Date.now()));
+      reply.result = this.counted(() => {
+        const result = this.withActivitySummary(outcome, observed, options.callerId ?? front,
+          name === "session_list" ? outcome.snapshot_at : Date.now());
+        const observer = front === "master" ? options.blockedWarningObserver : undefined;
+        if (!observer) return result;
+        if (!observed.some((meta: any) => meta.agent !== store.JAXON)) return result;
+        const global = getBlockedTerms();
+        const policies = new Map<string | null, ReturnType<typeof blockedTermPolicy>>();
+        const warnings = observed.flatMap((meta: any) => {
+          if (meta.agent === store.JAXON) return [];
+          const station_id = meta.station?.station_id ?? null;
+          let policy = policies.get(station_id);
+          if (!policy) {
+            const current = station_id ? this.findStation(meta.station.name) : undefined;
+            policy = blockedTermPolicy(global, station_id, current?.station_id === station_id && current
+              ? this.currentBlockedTerms(current) : []);
+            policies.set(station_id, policy);
+          }
+          const author = { session_id: meta.session_id, agent: meta.agent, station_id };
+          const window = this.supervisor.blockedOutputWindow(meta.session_id, name === "session_read" ? outcome.view_leaf_id : undefined);
+          return name === "session_read" ? observer.read(author, window.branch, outcome, window.running, policy, params.include_thinking === true)
+            : observer.list(author, window.branch, window.active, window.running, window.preview, policy);
+        });
+        return warnings.length ? { ...result, blocked_term_warnings: warnings } : result;
+      });
       if (ref && name === "session_read" && front === "master") this.activityGraph.recordReports(ref, params.session_id, reply.result);
       if (name === "session_read" && params.wait_ms !== undefined && "waited_ms" in outcome) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
         waited_ms: outcome.waited_ms, return_reason: outcome.return_reason }));
@@ -421,6 +491,17 @@ export class OperationsCore {
       for (const forbidden of ["force", "bypass", "skip_check"])
         if (params && Object.hasOwn(params, forbidden)) fail("INVALID_ARGUMENT", `${forbidden} is not a dispatch parameter`, { field: forbidden });
     params = this.parse(name, params);
+    const fields = front === "master" ? blockedInputFields(name, params) : [];
+    // Keep supplied aliases in the request identity; dispatch uses only the canonical value.
+    const identityParams = params;
+    if (dispatchOperation(name) && params.text !== undefined) {
+      const { text, ...rest } = params;
+      params = { ...rest, prompt: rest.prompt ?? text };
+    }
+    if (name === "session_reply" && (params.text !== undefined || params.reply !== undefined)) {
+      const { text, reply, ...rest } = params;
+      params = { ...rest, answer: { ...rest.answer, text: rest.answer?.text ?? text ?? reply } };
+    }
     if (name === "session_duplicate" && params.prompt === undefined &&
         (params.refs !== undefined || params.done_when !== undefined || params.limits !== undefined || params.user_mandates !== undefined))
       fail("INVALID_ARGUMENT", "A dispatch envelope requires a prompt");
@@ -437,8 +518,15 @@ export class OperationsCore {
     try {
       const requestId = !nonIdempotent.has(name) ? params?.client_request_id : undefined;
       const ref = this.stationFor(name, params);
-      const cold = ref && front === "master" && stationColdOps.has(name) ? this.activity.cold(ref) : undefined;
+      const hasTextAttachments = (name === "session_start" || name === "session_send") &&
+        params.attachments?.some((a: any) => a.type === "text_file");
+      const preflight = front === "master" && (fields.length || hasTextAttachments)
+        ? () => this.checkBlockedInput(name, params, fields, ref) : undefined;
+      const preserveDelivery = name === "station_update" && isTermsOnlyUpdate(params);
+      const canDeliverCold = ref && front === "master" && stationColdOps.has(name) && !preserveDelivery;
+      let cold: ReturnType<StationActivity["cold"]>;
       const execute = async (rec: Rec) => {
+        if (canDeliverCold) cold = this.activity.cold(ref);
         const send = (rendered?: string) => this.dispatch(name, params, rec, front, claim, rendered);
         let target: DispatchTarget | undefined;
         const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
@@ -480,8 +568,8 @@ export class OperationsCore {
         return result;
       };
       let result: any = requestId
-        ? await this.idempotency.execute(name, params, execute, front, ref?.station_id)
-        : await execute(() => {});
+        ? await this.idempotency.execute(name, identityParams, execute, front, ref?.station_id, preflight)
+        : (preflight?.(), await execute(() => {}));
       // A replay may come from an older daemon that attached a dispatch advisory.
       if (dispatchOperation(name) && Object.hasOwn(result, "advisory")) {
         const { advisory: _, ...current } = result;
@@ -496,7 +584,7 @@ export class OperationsCore {
       const id = (requestId ? this.idempotency.stationFor(requestId) : undefined)
         ?? result.station?.station_id ?? result.station_id ?? ref?.station_id;
       const current = id ? this.findStation(id) : undefined;
-      return this.stationResult(name, result, front, current, id === ref?.station_id ? cold : undefined, claimed);
+      return this.stationResult(name, result, front, current, id === ref?.station_id ? cold : undefined, claimed, preserveDelivery);
     } finally {
       try { claimed?.release(); } finally { done(); }
     }
@@ -532,7 +620,7 @@ export class OperationsCore {
         if (parsed.owner !== undefined) this.supervisor.noteBoardRead(member.session_id, parsed.owner, version ?? 0);
         if (parsed.owner === member.agent) this.memberBoardVersions.set(member.session_id, result.board!.version);
         if (parsed.owner === undefined) result.pending_cues = this.supervisor.pendingCues(member.session_id);
-        return result;
+        return this.warnBoardRead(this.stations.resolve(ref.name), result);
       }
       const run = async (rec?: Rec) => {
         const hasPeers = this.activity.members(ref.station_id).some((m) => m.agent === member.agent && m.session_id !== member.session_id);
@@ -861,7 +949,7 @@ export class OperationsCore {
     let created: any;
     try {
       created = await this.supervisor.startSession({ agent: meta.agent, workspace: meta.workspace, prompt: p.prompt,
-        attachments: p.attachments, task_id: meta.task_id ?? undefined }, rec, {
+        attachments: p.attachments, [checkedTextAttachments]: p[checkedTextAttachments], task_id: meta.task_id ?? undefined }, rec, {
         ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
         validate: () => this.activity.validateAdmittedStart(ref, meta.agent), started: admission.release,
       }, { master: true, renderedPrompt });
@@ -1030,7 +1118,7 @@ export class OperationsCore {
           const active_members = this.activity.activeMembers(station_id).map(({ agent, session_id, status }) => ({ agent, session_id, status }));
           const { station_pending, ...activation } = this.activity.projection(version, version);
           const status = this.activity.status(version, { ...activation, station_pending });
-          return { station_id, name, description, agents, revision, ...(duplicated_from ? { duplicated_from } : {}),
+          return { station_id, name, description, agents, revision, blocked_terms: version.blocked_terms, ...(duplicated_from ? { duplicated_from } : {}),
             ...activation, ...status, active_members, has_pending: Boolean(station_pending) };
         }) };
       }
@@ -1067,6 +1155,7 @@ export class OperationsCore {
             content: this.boards.contentForDuplicate(sourceRef, owner) }));
         const created = this.stations.create({ name: p.name, description: p.description ?? source.description,
           station_md: p.station_md ?? source.station_md, agents,
+          blocked_terms: p.blocked_terms ?? source.blocked_terms,
           duplicated_from: { station_id: source.station_id, revision: source.revision } });
         try {
           this.boards.ensure(created);
@@ -1085,12 +1174,17 @@ export class OperationsCore {
         return result;
       }
       case "station_update": {
-        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.from_revision === undefined)
-          fail("INVALID_PARAMS", "Specify a description, station_md, agents, or from_revision");
+        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.from_revision === undefined && p.blocked_terms === undefined)
+          fail("INVALID_PARAMS", "Specify a description, station_md, agents, blocked_terms, or from_revision");
         const ref = this.stations.resolve(p.station);
+        // A pure blocked_terms edit is live on the next call. It must not run the Station
+        // switch, which would consume a queued revision notice or close a pending change.
+        const termsOnly = isTermsOnlyUpdate(p);
         this.activity.frozen(ref); // Materialize the old snapshot before publishing a new CURRENT.
+        const previous = this.stations.version(ref).blocked_terms; // LIVE list before this update, not the from_revision base.
         const result = this.stations.update(ref, p, (allocated) => rec({ ...allocated }));
-        const takes_effect = this.activity.trySwitch(ref);
+        const switched = termsOnly ? "now" : this.activity.trySwitch(ref);
+        const takes_effect = switched === "no_change" && !sameBlockedTerms(previous, result.blocked_terms) ? "now" : switched;
         if (takes_effect === "switched") claimRevised?.(ref);
         this.stationChanged(ref.station_id);
         return { ...result, takes_effect };
@@ -1113,7 +1207,10 @@ export class OperationsCore {
         const ref = this.stations.resolve(p.station);
         const writer = { kind: front === "human" ? "human" as const : "master" as const };
         const owner = p.owner ?? "master";
-        if (name === "board_read") return this.boards.read(ref, p.owner);
+        if (name === "board_read") {
+          const result = this.boards.read(ref, p.owner);
+          return front === "master" ? this.warnBoardRead(ref, result) : result;
+        }
         if (name === "board_clear") {
           const cleared = this.boards.clear(ref, p.owners, writer, rec);
           this.stationChanged(ref.station_id);
@@ -1165,7 +1262,7 @@ export class OperationsCore {
         const tierBefore = p.session_switch !== undefined ? store.sessionSwitchFields(p.name).session_switch : undefined;
         // Applying an existing revision's source does not publish anything (16.14.3).
         if (p.source_revision !== undefined) {
-          if (p.patch !== undefined || p.description !== undefined || p.connection !== undefined ||
+          if (p.patch !== undefined || p.description !== undefined || p.instructions !== undefined || p.connection !== undefined ||
               p.from_revision !== undefined || p.session_switch !== undefined)
             fail("INVALID_ARGUMENT", "source_revision cannot be combined with patch, description, connection, from_revision or session_switch",
               { field: "source_revision" });
@@ -1179,6 +1276,7 @@ export class OperationsCore {
         // Whole-call validation happens before publishing, so a bad selection changes nothing.
         if (Array.isArray(applyTo)) this.validateApplySelection(p.name, applyTo);
         const files: store.Patch = { ...(p.patch ?? {}) };
+        if (p.instructions !== undefined) files["APPEND_SYSTEM.md"] = p.instructions + "\n";
         if (!Object.keys(files).length && p.description === undefined && p.connection === undefined && p.from_revision === undefined && p.session_switch === undefined)
           fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, from_revision, or session_switch");
         const before = sourceOfRevision(p.name);
@@ -1214,7 +1312,7 @@ export class OperationsCore {
       }
       case "connection_list": return { connections: this.connections.list() };
       case "service_status": return { ...(this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() }),
-        dispatch_gate: dispatchGate(), dispatch_gate_clerk: this.clerk.status(), continuity_gate: continuityGate() };
+        dispatch_gate: dispatchGate(), dispatch_gate_clerk: this.clerk.status(), continuity_gate: continuityGate(), blocked_terms: getBlockedTerms() };
       case "connection_create": return this.connections.startCreate(p);
       case "connection_relogin": return this.connections.startRelogin(p.connection_id, p);
       case "connection_test": return this.connections.checkConnection(p.connection_id);

@@ -4,6 +4,10 @@ import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
+import { getBlockedTerms } from "../dispatch/settings.ts";
+import { StationStore } from "../stations/station-store.ts";
+import { blockedAssistantText, blockedTermPolicy, blockedToolText, blockedWarningLine,
+  uniqueBlockedWarnings, warnBlockedOutput, type BlockedTermWarning } from "../dispatch/blocked-terms.ts";
 
 /**
  * Injected by the harness into every Pi process. Reads prompt envelopes from the session inbox
@@ -351,9 +355,76 @@ export default function mcpBridge(pi: ExtensionAPI) {
     emit("stream_activity", {}, ctx);
   });
 
+  const stations = new StationStore();
+  let outputTurn: string | null = null;
+  let outputs: unknown[] = [];
+  let scanned = 0;
+  let lastPolicy = "";
+  let warned = new Set<string>();
+  const refreshOutputTurn = () => {
+    if (outputTurn !== turnId) {
+      outputTurn = turnId;
+      outputs = [];
+      scanned = 0;
+      lastPolicy = "";
+      warned = new Set();
+    }
+  };
+  pi.on("tool_result", (event) => {
+    if (!turnId) return;
+    refreshOutputTurn();
+    let meta: { session_id: string; agent: string; station?: { name: string; station_id: string } };
+    try { meta = JSON.parse(fs.readFileSync(metaFile, "utf8")); } catch { return; }
+    if (!meta?.agent || meta.agent === "JaXon") return;
+    let local: string[] = [];
+    if (meta.station) {
+      try {
+        const ref = stations.resolve(meta.station.name);
+        if (ref.station_id === meta.station.station_id) local = stations.version(ref).blocked_terms;
+      } catch { /* A vanished Station must not block the tool result. */ }
+    }
+    const author = { session_id: meta.session_id, agent: meta.agent, station_id: meta.station?.station_id ?? null, turn_id: turnId };
+    // The daemon owns policy change logging; session hosts only read the current list.
+    const global = getBlockedTerms({ audit: false });
+    const signature = JSON.stringify([global, local]);
+    if (signature !== lastPolicy) {
+      scanned = 0;
+      lastPolicy = signature;
+    }
+    const policy = blockedTermPolicy(global, author.station_id, local);
+    const details = event.details && typeof event.details === "object" ? event.details : {};
+    const boardWarnings = event.toolName === "board_read"
+      ? (details as { blocked_term_warnings?: BlockedTermWarning[] }).blocked_term_warnings ?? []
+      : [];
+    const selfWarnings: BlockedTermWarning[] = [];
+    if (policy.length) {
+      for (; scanned < outputs.length; scanned++) {
+        for (const { source, text } of blockedAssistantText(outputs[scanned])) selfWarnings.push(...warnBlockedOutput(author, source, text, policy));
+      }
+      for (const { source, text } of blockedToolText(event.toolName, event.input))
+        selfWarnings.push(...warnBlockedOutput(author, source, text, policy));
+    }
+    const warnings = uniqueBlockedWarnings([...selfWarnings, ...boardWarnings], warned);
+    if (!warnings.length) {
+      if (boardWarnings.length) {
+        const { blocked_term_warnings: _, ...rest } = details as Record<string, unknown>;
+        return { details: rest };
+      }
+      return;
+    }
+    return {
+      details: { ...details, blocked_term_warnings: warnings },
+      content: [...event.content, ...warnings.map(warning => ({ type: "text" as const,
+        text: blockedWarningLine(warning, warning.session_id === author.session_id) }))],
+      ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
+    };
+  });
+
   pi.on("message_end", async (e: any, ctx: any) => {
     const m = e.message;
     if (m.role === "assistant") {
+      refreshOutputTurn();
+      if (turnId) outputs.push(m.content);
       clearCheckpointPreview();
       writePreview(m);
       return void emit("assistant_message_end", { stop_reason: m.stopReason ?? null, error_message: m.errorMessage ?? null,

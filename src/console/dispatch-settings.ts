@@ -3,8 +3,9 @@ import type { ContinuityEvent, ContinuityGate } from "../sessions/continuity.ts"
 import { esc, formatTime } from "./util.ts";
 import { layout } from "./pages.ts";
 import { PageQuery } from "./pagination.ts";
-import { readConfig, configFile } from "../dispatch/settings.ts";
+import { readConfig, configFile, getBlockedTerms } from "../dispatch/settings.ts";
 import { atomic, json } from "../stations/station-store.ts";
+import { blockedTermsEditor } from "./blocked-terms.ts";
 import { fail } from "../ops/errors.ts";
 
 export interface DispatchPolicyEntry {
@@ -52,7 +53,11 @@ export function dispatchSettingsPage(current: DispatchGate, entries: DispatchPol
     <button type="submit">Save</button></form></section>`;
   const gates = `<section class="card editor"><div class="section-heading"><h2>Dispatch &amp; Continuity Gates</h2><span class="badge">${{ enforce: "Enforced", off: "Off" }[current]}</span></div>
     <div class="settings-grid">${form}${continuityForm}</div></section>`;
-  return layout("Settings", `<header class="page-heading"><h1>Settings</h1></header><div class="settings-page">${clerkCard}${activity}${gates}${consoleUpdates}</div><section class="card" id="dispatch-policy-audit"><div class="section-heading"><h2>Dispatch policy audit</h2></div><p class="muted">Latest observed local configuration and console changes.</p>${audit}</section><section class="card" id="continuity-policy-audit"><div class="section-heading"><h2>Continuity policy audit</h2></div><p class="muted">Human gate changes recorded in the continuity ledger.</p>${continuityAudit}</section><section class="card" id="continuity-tier-loosened"><div class="section-heading"><h2>Tier loosened after a block</h2></div><p class="muted">Role-tier changes within ten minutes of a continuity block are marked for review.</p>${loosened}</section>`, "settings");
+  const blockedTerms = `<section class="card editor"><form method="post" action="/api/op" data-op="blocked_terms_settings" data-success="reload">
+    ${blockedTermsEditor({ terms: getBlockedTerms(), pages, pageKey: "global_blocked_terms_page", title: "Blocked Terms (Global)", anchor: "global-blocked-terms",
+      description: "Block matching master tool-call input everywhere. Station rules add their own terms. Ask JaXon is exempt. Changes apply immediately after saving." })}
+    <button type="submit">Save blocked terms</button></form></section>`;
+  return layout("Settings", `<header class="page-heading"><h1>Settings</h1></header><div class="settings-page">${clerkCard}${activity}${gates}${blockedTerms}${consoleUpdates}</div><section class="card" id="dispatch-policy-audit"><div class="section-heading"><h2>Dispatch policy audit</h2></div><p class="muted">Latest observed local configuration and console changes.</p>${audit}</section><section class="card" id="continuity-policy-audit"><div class="section-heading"><h2>Continuity policy audit</h2></div><p class="muted">Human gate changes recorded in the continuity ledger.</p>${continuityAudit}</section><section class="card" id="continuity-tier-loosened"><div class="section-heading"><h2>Tier loosened after a block</h2></div><p class="muted">Role-tier changes within ten minutes of a continuity block are marked for review.</p>${loosened}</section>`, "settings");
 }
 
 const toggleSelect = (name: string, label: string, checked: boolean) => `<label>${label}<select name="${name}"><option value="on"${checked ? " selected" : ""}>On</option><option value="off"${checked ? "" : " selected"}>Off</option></select></label>`;

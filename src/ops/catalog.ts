@@ -11,7 +11,7 @@ const expected_version = z.number().int().min(0).optional();
 const attachments = z.array(z.union([
   z.object({ type: z.literal("image_file"), path: z.string() }),
   z.object({ type: z.literal("image_base64"), mime_type: z.string(), data: z.string() }),
-  z.object({ type: z.literal("text_file"), path: z.string() }),
+  z.object({ type: z.literal("text_file"), path: z.string(), text: z.string().optional(), content: z.string().optional() }),
 ])).optional();
 const patch = z.record(z.string(), z.string().nullable()).optional();
 const resolveUnknown = z.object({ turn_id: z.string(), action: z.enum(["retry", "abandon"]) }).optional();
@@ -38,10 +38,10 @@ export const initJaxonSchema = {
 
 const defs = [
   { name: "session_start", description: "Start a ready preset as a new member session. Starting a role that already has sessions creates another equal session and returns the others in same_role_sessions; to continue an existing session use session_send.", write: true, schema: {
-    agent: z.string(), workspace: z.string(), prompt: goal, ...dispatchFields, attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
+    agent: z.string(), workspace: z.string(), prompt: goal.optional().describe(goal.description!), text: goal.optional().describe(goal.description!), ...dispatchFields, attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
   } },
   { name: "session_duplicate", description: "Fork a session's byte-exact history through a settled leaf into an equal independent session. Without prompt it stays idle with a fresh usage ledger; preset_revision selects the source snapshot or CURRENT.", write: true, schema: {
-    source: z.string(), at_leaf: z.string().optional(), prompt: goal.optional().describe(goal.description!), ...dispatchFields, workspace: z.string().optional(), task_id: z.string().optional(),
+    source: z.string(), at_leaf: z.string().optional(), prompt: goal.optional().describe(goal.description!), text: goal.optional().describe(goal.description!), ...dispatchFields, workspace: z.string().optional(), task_id: z.string().optional(),
     preset_revision: z.enum(["same", "latest"]).optional(), client_request_id: requestId,
   } },
   { name: "session_read", description: "Read a session after cursor (with interval activity_summary) and wait with event-driven checkpoints (default wait_until=\"checkpoint\", wait_ms capped at 240000). Wakes immediately on board/cue updates, write-phase entry, 3-step budget, drift/tool errors, or same-station events; start with wait_ms 20000–30000 and progressively lengthen (60000 -> 120000 -> 240000) during healthy long steps.", write: false, schema: {
@@ -52,7 +52,7 @@ const defs = [
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
   { name: "session_send", description: "Continue a session; it adapts to the session state. idle/dormant start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed session recovers first (recovered: true).", write: true, schema: {
-    session_id: z.string(), prompt: goal.optional().describe(goal.description!), ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
+    session_id: z.string(), prompt: goal.optional().describe(goal.description!), text: goal.optional().describe(goal.description!), ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
     promote_turn_id: z.string().min(1).optional(), promote: z.string().min(1).optional(),
     resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
     follows: z.string().optional()
@@ -64,7 +64,8 @@ const defs = [
   } },
   { name: "session_reply", description: "Answer a blocking TUI prompt using the field required by its kind.", write: true, schema: {
     session_id: z.string(), request_id: z.string(),
-    answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }), client_request_id: requestId,
+    answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }).optional(),
+    text: z.string().optional(), reply: z.string().optional(), client_request_id: requestId,
   } },
   { name: "session_interrupt", description: "Stop the session's live turn and clear its queue, or cancel only the queued turns named by turn_ids without affecting the live turn. Use session_send delivery=steer to redirect instead.", write: true, schema: {
     session_id: z.string(), turn_ids: z.array(z.string().min(1)).min(1).max(8).optional(), client_request_id: requestId,
@@ -91,7 +92,7 @@ const defs = [
     tools, thinking: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, session_switch, client_request_id: requestId,
   } },
   { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision. apply_to_sessions pushes the revision's source (provider, model, thinking, connection) to the preset's live sessions; source_revision applies an existing revision's source without publishing.", write: true, schema: {
-    name: z.string(), patch, description: z.string().optional(), connection: z.string().nullable().optional(), session_switch,
+    name: z.string(), patch, description: z.string().optional(), instructions: z.string().optional(), connection: z.string().nullable().optional(), session_switch,
     from_revision: z.string().optional(), expected_rev: z.string().optional(), client_request_id: requestId,
     apply_to_sessions: z.union([z.literal("all"), z.literal("none"), z.array(z.string())]).optional()
       .describe("Which live sessions of this preset take the new source: all, none, or explicit session_ids. Defaults to all when the revision's source fields change, otherwise none."),
@@ -106,15 +107,17 @@ const defs = [
   { name: "service_status", description: "Show daemon version, fingerprint, update state, console URL and session/request counts.", write: false, schema: {} },
   { name: "station_search", description: "Find Stations by name, ID, description or rules.", write: false, schema: { query: z.string().optional() } },
   { name: "station_get", description: "Read Station rules, roster, activation, revisions and any pending changes.", write: false, schema: { station, revision: z.string().optional() } },
-  { name: "station_create", description: "Publish a Station with shared Markdown rules and a member roster, not a workflow graph.", write: true, schema: {
-    name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), client_request_id: requestId,
+  { name: "station_create", description: "Publish a Station with shared Markdown rules and a member roster, not a workflow graph. Optional blocked_terms apply to the master's tool calls and member output inside this Station.", write: true, schema: {
+    name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), blocked_terms: z.array(z.string()).optional(), client_request_id: requestId,
   } },
   { name: "station_duplicate", description: "Duplicate Station configuration from CURRENT or a selected revision, optionally mapping roles and copying boards. The new Station is inactive and has no sessions.", write: true, schema: {
     source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), station_md: z.string().optional(),
+    blocked_terms: z.array(z.string()).optional(),
     agent_map: z.record(z.string(), z.string()).optional(), include_boards: z.enum(["none", "master", "all"]).optional(), client_request_id: requestId,
   } },
   { name: "station_update", description: "Publish a new Station revision or roll back from a previous revision. An active Station switches when all in-flight turns finish and leaving members' sessions are closed.", write: true, schema: {
     station, description: z.string().optional(), station_md: z.string().optional(), agents: z.array(z.string()).optional(),
+    blocked_terms: z.array(z.string()).optional().describe("Replace this Station's blocked terms; the new list applies immediately without queueing a Station switch. Omit to keep CURRENT, or to inherit the from_revision list."),
     from_revision: z.string().optional(), expected_rev, client_request_id: requestId,
   } },
   { name: "station_delete", description: "Delete a Station and its boards if it has no unclosed member sessions.", write: true, schema: { station, expected_rev, client_request_id: requestId } },
@@ -141,7 +144,12 @@ export const initJaxonInput = z.strictObject(initJaxonSchema)
     else: { not: { anyOf: [{ required: ["protocol"] }, { required: ["provider"] }] } },
   });
 export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "schema">) =>
-  name === "init_jaxon" ? initJaxonInput : strictOperation(name) ? z.strictObject(schema) : z.object(schema);
+  name === "init_jaxon" ? initJaxonInput
+    : name === "session_start" ? z.strictObject(schema).refine(p => p.prompt !== undefined || p.text !== undefined, { path: ["prompt"] })
+      .meta({ anyOf: [{ required: ["prompt"] }, { required: ["text"] }] })
+    : name === "session_reply" ? z.object(schema).refine(p => p.answer !== undefined || p.text !== undefined || p.reply !== undefined, { path: ["answer"] })
+      .meta({ anyOf: [{ required: ["answer"] }, { required: ["text"] }, { required: ["reply"] }] })
+    : strictOperation(name) ? z.strictObject(schema) : z.object(schema);
 export const operationNames = new Set([
   ...defs.map((d) => d.name),
   "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
