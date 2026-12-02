@@ -16,7 +16,8 @@ import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
-import { cueWakeContent, type Cue, type CueDelivery, type CueResult, type CueSessionFacts, type CueSkipReason, type PendingCues } from "../stations/cues.ts";
+import { cueContextExhausted, cueExhaustedDetail, cueWakeContent, type Cue, type CueDelivery, type CueResult,
+  type CueSessionFacts, type CueSkip, type CueSkipReason, type PendingCues } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { PiTerminalHost } from "../pi-host/interactive-client.ts";
@@ -1380,6 +1381,11 @@ export class SessionSupervisor {
       return { reason: "not_runnable", ...(error_code ? { error_code } : {}) };
   }
 
+  private cueExhaustion(s: ManagedSession): Omit<CueSkip, "target" | "session_id"> | undefined {
+    const facts = this.cueFacts(s.meta.session_id);
+    if (cueContextExhausted(facts)) return { reason: "context_exhausted", detail: cueExhaustedDetail(facts) };
+  }
+
   private cueMustQueue(s: ManagedSession) {
     const m = s.meta;
     return ["starting", "stopping", "waiting_input"].includes(m.status) ||
@@ -1493,7 +1499,7 @@ export class SessionSupervisor {
           ? { delivery: "steered", turn_id, steered_turn_id: steeredTurnId } : { delivery: "woken", turn_id };
         try {
           await this.refresh(s);
-          const unavailable = this.cueRefusal(s);
+          const unavailable = this.cueRefusal(s) ?? this.cueExhaustion(s);
           if (unavailable) return unavailable;
           if (controller.signal.aborted) return refused();
           if (cue && this.cueMustQueue(s)) return this.queueCue(s, cue);
@@ -1526,6 +1532,8 @@ export class SessionSupervisor {
           await this.confirmSourceBeforeTurn(s, "session_send", params);
           if (controller.signal.aborted || !this.cueConfigEnabled() || this.cueWakePaused?.()) return refused();
           this.gateSnapshot(s, "session_send", params);
+          const exhausted = this.cueExhaustion(s);
+          if (exhausted) return exhausted;
           const content = cueWakeContent(cues);
           const hop = Math.max(...cues.map(cue => cue.hop ?? 0), 0);
           turnId = `turn_${++s.meta.turn_seq}`;

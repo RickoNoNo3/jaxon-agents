@@ -24,6 +24,16 @@ export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'hop_
 export type CueSkipDetail = { session_id?: string; window_pct?: number; compactions?: number; stale_only?: boolean; idle_ms?: number };
 export type CueSkip = { target: string; session_id?: string; reason: CueSkipReason; error_code?: string; detail?: CueSkipDetail };
 export type CueResult = CueDelivery | Omit<CueSkip, 'target' | 'session_id'>;
+export type CueExhaustion = Cue & {
+  kind: 'cue_context_exhausted';
+  station_id: string;
+  to: { target: string; agent: string; session_id?: string };
+  session_id?: string;
+  delivery: 'undelivered';
+  reason: 'context_exhausted';
+  detail: CueSkipDetail;
+  exhausted_sessions: CueSkipDetail[];
+};
 
 /** §16.10.1: a target is refused once its context window is this full. */
 export const CUE_CONTEXT_EXHAUSTED_PCT = 90;
@@ -103,12 +113,12 @@ export function cueWakeContent(cues: Cue[]) {
   return cues.map(cue => `[cue] 来自 ${cue.from.agent}（${cue.from.session_id}，看板 v${cue.board.version}）：${cue.message || '（无文字）'}`)
     .concat('请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。').join('\n');
 }
-export type CueLog = DeliveredCueLog | UndeliveredCueLog;
+export type CueLog = DeliveredCueLog | UndeliveredCueLog | CueExhaustion;
 type LegacyCueLog = Omit<DeliveredCueLog, 'delivery'> & { delivery?: string; skipped?: string };
 type CueEvent = { cue_ids: string[]; session_id: string; at: number } &
   ({ reason: CueSkipReason; error_code?: string } | { woken_turn_id: string; steered_turn_id?: string } | { delivered_at: number } | { wake: CueWake; error_code?: string });
 
-/** The journal is a read-only history for humans; the live inbox is session metadata. */
+/** Cue history and durable Station escalations; the live inbox is session metadata. */
 export class StationCueStore {
   onChange?: (stationId: string) => void;
   private readonly root: string;
@@ -127,17 +137,35 @@ export class StationCueStore {
   append(ref: StationRef, row: DeliveredCueLog | (UndeliveredCueLog & { reason: CueSkipReason })) { this.write(ref, row); }
   event(ref: StationRef, row: CueEvent) { this.write(ref, row); }
 
-  list(ref: StationRef, limit = 100): CueLog[] {
+  recordExhaustion(ref: StationRef, row: CueExhaustion) {
+    const file = this.logFile(ref);
+    platform.createPrivateDirectory(path.dirname(file));
+    fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: platform.privateFileMode, flush: true });
+  }
+
+  private *rows(ref: StationRef): Iterable<LegacyCueLog | UndeliveredCueLog | CueEvent | CueExhaustion> {
     let content: string;
     try { content = fs.readFileSync(this.logFile(ref), 'utf8'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
-    const rows: CueLog[] = [];
-    const events = new Map<string, CueEventState & { reason?: CueSkipReason }>();
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
     for (const line of content.split('\n')) {
       if (!line) continue;
-      let row: LegacyCueLog | UndeliveredCueLog | CueEvent;
-      try { row = JSON.parse(line); } catch { continue; }
-      if (!row || typeof row !== 'object') continue;
+      try {
+        const row = JSON.parse(line);
+        if (row && typeof row === 'object') yield row;
+      } catch { continue; }
+    }
+  }
+
+  exhaustions(ref: StationRef): CueExhaustion[] {
+    const events: CueExhaustion[] = [];
+    for (const row of this.rows(ref)) if ('kind' in row && row.kind === 'cue_context_exhausted') events.push(row);
+    return events;
+  }
+
+  list(ref: StationRef, limit = 100): CueLog[] {
+    const rows: CueLog[] = [];
+    const events = new Map<string, CueEventState & { reason?: CueSkipReason }>();
+    for (const row of this.rows(ref)) {
       if ('from' in row && row.to) {
         if ('reason' in row && row.delivery === 'undelivered') rows.push(row);
         else if ('cue_id' in row) {

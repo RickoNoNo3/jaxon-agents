@@ -32,7 +32,21 @@ const stationPending = object({
   current_revision: str, target_revision: str, join: names, leave: names, rules_changed: bool,
   blocked_by: z.array(stationMember.extend({ reason: z.enum(["busy_turn", "must_close_to_leave"]) })),
 });
+const cueEndpoint = object({ agent: str, session_id: str.optional() });
+const cueActivity = object({
+  from: cueEndpoint, to: cueEndpoint, session_id: str.optional(), delivery: str, reason: str.optional(), message: str.optional(),
+});
+const cueSkipDetail = object({ session_id: str.optional(), window_pct: num.optional(), compactions: count.optional(),
+  stale_only: bool.optional(), idle_ms: num.optional() });
+const cueExhaustion = cueActivity.extend({
+  kind: z.literal("cue_context_exhausted"), station_id: str, cue_id: str, at: num, hop: count.optional(),
+  board: object({ owner: str, version: count }), to: cueEndpoint.extend({ target: str }),
+  delivery: z.literal("undelivered"), reason: z.literal("context_exhausted"),
+  detail: cueSkipDetail, exhausted_sessions: z.array(cueSkipDetail),
+});
+const stationEvents = { station_events: z.array(cueExhaustion).optional() };
 const stationFields = {
+  ...stationEvents,
   station_context: stationRef.extend({ reason: z.enum(["cold_start", "requested", "revised"]), description: str }).optional(),
   station_pending: stationPending.optional(),
 };
@@ -78,10 +92,9 @@ const turnProgress = object({
   recent_actions: z.array(object({ tool: str, target: str.optional(), status: z.enum(["running", "ok", "error"]) })).optional(),
   tool_calls_count: count.optional(), current_text_preview: str.optional(), turn_id: str.optional(),
 }).nullable();
-const cueEndpoint = object({ agent: str, session_id: str.optional() });
 const stationDigest = object({
   board_updates: z.array(object({ owner: str, version: count, updated_by: boardWriter })).optional(),
-  cues: z.array(object({ from: cueEndpoint, to: cueEndpoint, session_id: str.optional(), delivery: str, reason: str.optional(), message: str.optional() })).optional(),
+  cues: z.array(z.union([cueExhaustion, cueActivity])).optional(),
   session_changes: z.array(stationMember.extend({ last_turn_outcome: nullableText.optional() })).optional(),
   external_interventions: z.array(sessionId.extend({ agent: str, count, previews: names })).optional(),
 });
@@ -207,7 +220,7 @@ const successSchemas = {
     last_check: object({ result: z.enum(["ready", "not_ready", "invalid"]), at: num, detail: str.optional() }).optional(), used_by: names })) }),
   service_status: serviceStatus,
   station_search: object({ stations: z.array(stationRef.extend({ description: str, agents: names, duplicated_from: stationOrigin.optional(),
-    ...stationActivation, active_members: z.array(stationMember), has_pending: bool })) }),
+    ...stationActivation, active_members: z.array(stationMember), has_pending: bool })), ...stationEvents }),
   station_get: stationRef.extend({ description: str, duplicated_from: stationOrigin.optional(), ...stationActivation, revisions: names,
     agents: z.array(object({ name: str, readiness: z.union([readiness, z.literal("missing")]), session_switch: sessionSwitch })),
     members: z.array(stationMember.extend({ in_roster: bool })), station_md: str, ...stationFields,
