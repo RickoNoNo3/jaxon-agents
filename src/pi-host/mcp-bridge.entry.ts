@@ -96,6 +96,10 @@ export default function mcpBridge(pi: ExtensionAPI) {
   };
 
   const sessionDir = path.dirname(eventFile);
+  const flushHistory = () => {
+    const fd = fs.openSync(path.join(sessionDir, 'session.jsonl'), 'r+');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  };
   const desired = (source: any) => ({ provider: source.provider, model: source.model, thinking: source.thinking ?? "", connection: source.connection ?? null });
 
   // ---- source layer: model and connection (PLAN §16.14) ----
@@ -120,12 +124,19 @@ export default function mcpBridge(pi: ExtensionAPI) {
       description: 'Internal',
       async handler(id, ctx) {
         const result = path.join(inboxDir, 'context-compaction.json');
-        const finish = (state: string) => writeState(result, { id, state });
-        if (manual || !ctx.isIdle() || !needsCompaction(ctx)) return finish('skipped');
+        const finish = (state: string, reason?: string) => writeState(result, { id, state, reason });
+        if (manual || !ctx.isIdle()) return finish('skipped', 'host_busy');
+        if (!needsCompaction(ctx)) return finish('skipped', 'below_threshold');
         manual = true;
-        const done = (state: string) => { manual = false; finish(state); };
-        try { ctx.compact({ onComplete: () => done('committed'), onError: () => done('skipped') }); }
-        catch { done('skipped'); }
+        const failed = () => { manual = false; finish('failed', 'compaction_error'); };
+        try {
+          ctx.compact({ onComplete: () => {
+            manual = false;
+            try { flushHistory(); }
+            catch { return finish('failed', 'history_flush_error'); }
+            finish('committed');
+          }, onError: failed });
+        } catch { failed(); }
       },
     });
   }
@@ -394,8 +405,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
     if (!syncTurn || !turnId || flushedSyncTurn === turnId) return;
     try {
       if (!findPersistedUser(ctx.sessionManager.getEntries(), turnId)) throw new Error('CONTEXT_UPDATE_NOT_PERSISTED');
-      const fd = fs.openSync(path.join(sessionDir, 'session.jsonl'), 'r+');
-      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      flushHistory();
       flushedSyncTurn = turnId;
     } catch (error) {
       ctx.abort();
