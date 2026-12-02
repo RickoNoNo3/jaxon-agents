@@ -1638,7 +1638,8 @@ export class SessionSupervisor {
     if (!turnId || !BUSY.includes(s.meta.status) || s.meta.last_turn_outcome || s.meta.cue_context_turn_id === turnId)
       return { cues: [], dropped: 0 };
     const state = readJson(s.turnState(turnId));
-    const cues: Cue[] = state?.cues ?? [];
+    if (state?.origin !== 'cue') return { cues: [], dropped: 0 };
+    const cues: Cue[] = state.cues ?? [];
     const dropped: number = state?.dropped ?? 0;
     if (!cues.length && !dropped) return { cues, dropped };
     s.set({ cue_context_turn_id: turnId });

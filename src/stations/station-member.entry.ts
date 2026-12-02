@@ -61,27 +61,14 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
   });
 }
 
-interface Board { version: number; content: string }
+interface Board { version: number; content: string; updated_by?: { kind: string; session_id?: string } | null }
+const deltaType = 'jaxon.station_delta';
+interface Cursor { session: string; revision: string; own: number; master: number }
 interface Cue { cue_id: string; from: { agent: string; session_id: string }; at: number; message?: string; board: { owner: string; version: number } }
-interface MemberContext { station: Snapshot; agent: string; session_id: string; member_instructions?: string; master_board?: Board; board: Board; cues?: Cue[]; dropped_cues?: number }
+interface MemberContext { station: Snapshot; agent: string; session_id: string; member_instructions?: string; master_board: Board; board: Board; cues?: Cue[]; dropped_cues?: number }
 
-function boardBlock(tag: 'master_board' | 'your_board', board: Board) {
-  return `<${tag}>\n${board.content}\n</${tag}>`;
-}
-
-function stationBlock(station: Snapshot) {
-  // Persisted snapshots and the station_get description retain their existing format.
-  // Strip only the generated opening tag's revision, never matching in STATION.md.
-  const opening = `<station id="${station.station_id}" name="${station.name}"`;
-  const versioned = `${opening} revision="${station.revision}">\n`;
-  return station.description.startsWith(versioned)
-    ? `${opening}>\n${station.description.slice(versioned.length)}`
-    : station.description;
-}
-
-function metadataBlock(station: Snapshot, master: Board, own: Board) {
-  // Keep version references usable without shifting the fixed portion on a metadata-only write.
-  return `<station_metadata station_revision="${station.revision}" master_board_version="${master.version}" your_board_version="${own.version}" />`;
+function boardBlock(tag: 'master_board' | 'your_board', board: Board, session?: string) {
+  return `<${tag}${session ? ` session="${session}"` : ''} version="${board.version}">\n${board.content}\n</${tag}>`;
 }
 
 function cueBlock(cues: Cue[] = [], dropped = 0) {
@@ -97,20 +84,32 @@ function cueBlock(cues: Cue[] = [], dropped = 0) {
 export default function stationMember(pi: ExtensionAPI) {
   const language = process.env.MCP_STATION_MEMBER_LANGUAGE === 'zh' ? 'zh'
     : process.env.MCP_STATION_MEMBER_LANGUAGE === 'en' ? 'en' : stationMemberLanguage();
-  pi.on('before_agent_start', async (event, ctx) => {
+  pi.on('before_agent_start', async (_event, ctx) => {
     const { station, agent, session_id, member_instructions, master_board, board, cues, dropped_cues } = await operation<MemberContext>('member_context', {}, ctx.signal);
-    // An old daemon can load this extension before it has had a chance to restart.
-    const master = master_board ?? (await operation<{ board: Board }>('board_read', { owner: 'master' }, ctx.signal)).board;
-    const instructions = member_instructions ?? stationMemberInstructions(agent, language);
-    // Fixed ordering and delimiters; preserve Markdown and the pending inbox order as-is.
-    const prompt = [stationBlock(station), `<station_member agent="${agent}" session="${session_id}">`,
-      instructions, '</station_member>', boardBlock('master_board', master), boardBlock('your_board', board),
-      metadataBlock(station, master, board), cueBlock(cues, dropped_cues)].filter(Boolean).join('\n');
-    return { systemPrompt: event.systemPrompt + '\n\n' + prompt };
+    let previous: Cursor | undefined;
+    for (const entry of ctx.sessionManager.getBranch().reverse()) {
+      if (entry.type === 'compaction') break;
+      if (entry.type !== 'custom_message' || entry.customType !== deltaType) continue;
+      const candidate = entry.details as Cursor | undefined;
+      if (candidate?.session === session_id) { previous = candidate; break; }
+    }
+    const selfWrite = board.updated_by?.kind === 'member' && board.updated_by.session_id === session_id;
+    const tail = [
+      previous?.revision !== station.revision ? station.description : '',
+      !previous ? [`<station_member agent="${agent}" session="${session_id}">`,
+        member_instructions ?? stationMemberInstructions(agent, language), '</station_member>'].join('\n') : '',
+      previous?.master !== master_board.version ? boardBlock('master_board', master_board) : '',
+      !previous || (!selfWrite && previous.own !== board.version) ? boardBlock('your_board', board, session_id) : '',
+      cueBlock(cues, dropped_cues),
+    ].filter(Boolean).join('\n');
+    if (!tail) return;
+    const cursor: Cursor = { session: session_id, revision: station.revision, own: board.version, master: master_board.version };
+    // Pi appends this record after the opening user message and projects it as user data.
+    return { message: { customType: deltaType, display: false, content: tail, details: cursor } };
   });
   const toolResult = (result: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }], details: result });
-  pi.registerTool({ name: 'board_read', label: 'Read Station board', description: 'List Station boards or read another member’s board as needed. The master board and your own board are already in your system prompt.',
-    parameters: Type.Object({ owner: Type.Optional(Type.String()) }, { additionalProperties: false }),
+  pi.registerTool({ name: 'board_read', label: 'Read Station board', description: 'List Station boards or read another member’s board as needed.',
+    parameters: Type.Object({ owner: Type.Optional(Type.String()), session_id: Type.Optional(Type.String()) }, { additionalProperties: false }),
     async execute(_id, params, signal) {
       const result = await operation<Record<string, unknown>>('board_read', params, signal);
       const { blocked_term_warnings: _, ...body } = result;
@@ -118,7 +117,7 @@ export default function stationMember(pi: ExtensionAPI) {
     },
   });
   pi.registerTool({ name: 'board_write', label: 'Write your Station board', description: 'Replace your board (up to 16 KiB). Keep conclusions and references, not thinking.',
-    parameters: Type.Object({ content: Type.String(), expected_version: Type.Optional(Type.Integer({ minimum: 0 })) }, { additionalProperties: false }),
+    parameters: Type.Object({ content: Type.String(), owner: Type.Optional(Type.String()), session_id: Type.Optional(Type.String()), expected_version: Type.Optional(Type.Integer({ minimum: 0 })) }, { additionalProperties: false }),
     async execute(_id, params, signal) { return toolResult(await operation('board_write', params, signal)); },
   });
   pi.registerTool({ name: 'cue', label: 'Cue Station colleagues', description: cueDescription[language],

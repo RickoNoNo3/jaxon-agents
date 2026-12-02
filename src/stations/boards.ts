@@ -8,6 +8,8 @@ import { type MemberSession, type StationActivity } from './activity.ts';
 
 export type Writer = { kind: 'master' | 'human' | 'duplicate' } | { kind: 'member'; session_id: string };
 interface Metadata { version: number; updated_at: number | null; updated_by: Writer | null; sha256: string }
+type SessionWriter = Extract<Writer, { kind: 'member' }> | { kind: 'human'; session_id: string };
+type SessionEntry = { session_id: string; content: string; version: number; updated_at: number | null; updated_by: SessionWriter | null };
 const BOARD_SOFT_LIMIT = 8 * 1024;
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 
@@ -82,35 +84,106 @@ export class BoardStore {
 
   own(ref: StationRef, owner: string) { return this.stored(ref, owner); }
 
+  private entryDirectory(ref: StationRef, owner: string) {
+    return path.join(this.directory(ref), 'sessions', owner);
+  }
+
+  private entryFile(ref: StationRef, owner: string, session_id: string) {
+    if (!/^[A-Za-z0-9_-]+$/.test(owner) || !/^ses_[A-Za-z0-9_-]+$/.test(session_id))
+      fail('BOARD_FORBIDDEN', owner, { owner });
+    return path.join(this.entryDirectory(ref, owner), `${session_id}.json`);
+  }
+
+  sessionEntry(ref: StationRef, owner: string, session_id: string, legacy?: ReturnType<BoardStore['stored']>): SessionEntry {
+    try { return JSON.parse(fs.readFileSync(this.entryFile(ref, owner, session_id), 'utf8')); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    legacy ??= this.stored(ref, owner);
+    if (legacy.updated_by?.kind === 'member' && legacy.updated_by.session_id === session_id)
+      return { session_id, content: legacy.content, version: legacy.version, updated_at: legacy.updated_at, updated_by: legacy.updated_by };
+    return { session_id, content: '', version: 0, updated_at: null, updated_by: null };
+  }
+
+  private roleView(ref: StationRef, owner: string, members: MemberSession[], repair = true) {
+    const legacy = this.stored(ref, owner, repair);
+    const sessions = members.map(({ session_id, status }) => ({
+      ...this.sessionEntry(ref, owner, session_id, legacy), status: status === 'running' ? 'running' as const : 'idle' as const,
+    })).sort((a, b) => (a.updated_at ?? 0) - (b.updated_at ?? 0) || a.session_id.localeCompare(b.session_id));
+    const content = owner === 'master' ? legacy.content :
+      sessions.map(entry => `[${entry.session_id}]\n${entry.content}`).join('\n\n');
+    const latest = sessions.at(-1);
+    const metadata = owner === 'master' ? legacy :
+      { owner, version: 0, updated_at: latest?.updated_at ?? null, updated_by: latest?.updated_by ?? null };
+    return { ...metadata, content, sessions, is_empty: owner === 'master' ? !content : !sessions.length };
+  }
+
+  private entryHistory(ref: StationRef, owner: string, sessionId: string) {
+    return this.entryFile(ref, owner, sessionId).slice(0, -'.json'.length);
+  }
+
+  activeEntry(ref: StationRef, sessionId: string, owner?: string) {
+    const session = this.activity.activeMembers(ref.station_id).find(member => member.session_id === sessionId &&
+      (owner === undefined || member.agent === owner));
+    if (!session) return fail('BOARD_NOT_FOUND', sessionId, { session_id: sessionId, owner });
+    return { owner: session.agent, status: session.status === 'running' ? 'running' as const : 'idle' as const,
+      ...this.sessionEntry(ref, session.agent, sessionId) };
+  }
+
+  writeSession(ref: StationRef, owner: string, content: string, writer: SessionWriter, expected?: number,
+    record?: (result: { owner: string; version: number; session_id: string }) => void) {
+    const { session_id } = writer;
+    const bytes = this.checkSize(content);
+    const current = this.sessionEntry(ref, owner, session_id);
+    if (expected !== undefined && expected !== current.version)
+      fail('BOARD_VERSION_CONFLICT', owner, { owner, session_id, current_version: current.version, current_content: current.content });
+    const version = current.version + 1;
+    const result = { owner, session_id, version, ...this.sizeWarning(bytes) };
+    record?.(result);
+    const file = this.entryFile(ref, owner, session_id);
+    platform.createPrivateDirectory(path.dirname(file));
+    if (current.version > 0) {
+      const history = this.entryHistory(ref, owner, session_id);
+      platform.createPrivateDirectory(history);
+      atomic(path.join(history, `${current.version}.json`), json(current));
+    }
+    atomic(file, json({ session_id, version, content, updated_at: Date.now(), updated_by: writer }));
+    return result;
+  }
+
   /** Pure source read for duplication: no repair, cleanup, metadata update, or .prev removal. */
   contentForDuplicate(ref: StationRef, owner: string) {
     const file = `${this.file(ref, owner)}.md`;
     return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   }
 
-  read(ref: StationRef, owner?: string) {
+  read(ref: StationRef, owner?: string, sessionId?: string) {
+    if (sessionId !== undefined) return { board: this.activeEntry(ref, sessionId, owner) };
     const roster = this.roster(ref);
     if (owner !== undefined) {
       const versioned = /^([A-Za-z0-9_-]+)@(\d{1,15})$/.exec(owner);
       if (versioned) {
         const board = this.dispatchBoard(ref, versioned[1]!, Number(versioned[2]));
-        return board ? { board } : fail('BOARD_NOT_FOUND', owner, { owner });
+        const writer = board?.updated_by;
+        if (!board || (writer?.kind === 'member' && !this.activity.activeMembers(ref.station_id)
+          .some(member => member.agent === versioned[1] && member.session_id === writer.session_id)))
+          return fail('BOARD_NOT_FOUND', owner, { owner });
+        return { board };
       }
       this.check(ref, roster, owner);
-      return { board: this.stored(ref, owner) };
+      if (owner === 'master') return { board: this.stored(ref, owner) };
+      return { board: this.roleView(ref, owner, this.activeOwners(ref.station_id).get(owner) ?? []) };
     }
-    return { boards: this.snapshot(ref, roster).map(({ content, ...meta }) => meta) };
+    return { boards: this.snapshot(ref, roster).map(({ content, sessions, is_empty, ...meta }) => meta) };
   }
 
   /** Read indices and bodies together for the console's live projection. */
   snapshot(ref: StationRef, roster = this.roster(ref)) {
     const active = this.activeOwners(ref.station_id);
     return this.knownOwners(ref, roster).map((owner) => {
-      const board = this.stored(ref, owner);
       const sessions = active.get(owner) ?? [];
+      const board = this.roleView(ref, owner, sessions);
       return { ...board, bytes: Buffer.byteLength(board.content), in_roster: roster.has(owner), owner_active: sessions.length > 0,
-        active_sessions: sessions.map((member) => ({ session_id: member.session_id })),
-        ...(sessions[0] ? { owner_session_id: sessions[0].session_id } : {}) };
+        active_sessions: board.sessions.map(({ content, ...entry }) => entry),
+        ...(board.sessions[0] ? { owner_session_id: board.sessions[0].session_id } : {}) };
     });
   }
 
@@ -120,6 +193,12 @@ export class BoardStore {
   dispatchBoard(ref: StationRef, owner: string, version?: number) {
     if (!/^[A-Za-z0-9_-]+$/.test(owner)) return;
     const live = this.stored(ref, owner, false);
+    if (version === undefined && owner !== 'master') {
+      const sessions = this.activeOwners(ref.station_id).get(owner) ?? [];
+      if (sessions.length || this.roster(ref).has(owner) || live.version)
+        return this.roleView(ref, owner, sessions, false);
+      return;
+    }
     if (version === undefined || live.version === version) {
       if (live.version || this.roster(ref).has(owner) || this.activeOwners(ref.station_id).has(owner)) return live;
       return;
@@ -141,9 +220,28 @@ export class BoardStore {
       ...names.flatMap(name => /^([A-Za-z0-9_-]+)\.meta\.json$/.exec(name)?.[1] ?? []),
     ]);
     const texts: string[] = [];
+    const sessionRoot = path.join(dir, 'sessions');
+    if (fs.existsSync(sessionRoot)) {
+      for (const owner of fs.readdirSync(sessionRoot)) if (/^[A-Za-z0-9_-]+$/.test(owner)) owners.add(owner);
+    }
     for (const owner of owners) {
       if (owner === 'master' || owner === target) continue;
       const current = this.stored(ref, owner, false);
+      const directory = this.entryDirectory(ref, owner);
+      const collect = (file: string) => {
+        if ((fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? -Infinity) < since) return;
+        const entry: SessionEntry = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (entry.content && (entry.updated_at ?? 0) >= since) texts.push(entry.content);
+      };
+      if (fs.existsSync(directory)) {
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+          if (entry.isFile() && /^ses_[A-Za-z0-9_-]+\.json$/.test(entry.name)) collect(path.join(directory, entry.name));
+          if (entry.isDirectory() && /^ses_[A-Za-z0-9_-]+$/.test(entry.name)) {
+            const history = path.join(directory, entry.name);
+            for (const name of fs.readdirSync(history)) if (/^\d+\.json$/.test(name)) collect(path.join(history, name));
+          }
+        }
+      }
       if (current.content && (current.updated_at ?? 0) >= since) texts.push(current.content);
       if (!fs.existsSync(versions) || !fs.existsSync(this.versions(ref, owner))) continue;
       const candidates = fs.readdirSync(this.versions(ref, owner)).filter(name => /^\d+\.json$/.test(name));
@@ -157,21 +255,29 @@ export class BoardStore {
     return texts;
   }
 
-  private replace(ref: StationRef, owner: string, content: string, writer: Writer, expected?: number,
-    record?: (result: { owner: string; version: number }) => void) {
+  private checkSize(content: string) {
     const bytes = Buffer.byteLength(content);
     if (bytes > TEXT_LIMIT) fail('BOARD_TOO_LARGE', 'Board content exceeds 16 KiB', { bytes, limit: TEXT_LIMIT });
-    const current = this.stored(ref, owner);
-    if (expected !== undefined && expected !== current.version)
-      fail('BOARD_VERSION_CONFLICT', owner, { owner, current_version: current.version, current_content: current.content });
-    const version = current.version + 1;
-    const warning = bytes > BOARD_SOFT_LIMIT ? {
+    return bytes;
+  }
+
+  private sizeWarning(bytes: number) {
+    return bytes > BOARD_SOFT_LIMIT ? { warning: {
       code: 'BOARD_SOFT_LIMIT',
       bytes,
       soft_limit_bytes: BOARD_SOFT_LIMIT,
       message: 'Board saved. It exceeds the 8 KiB recommended size; keep conclusions and links, and move lengthy detail elsewhere.',
-    } : undefined;
-    const result = { owner, version, ...(warning ? { warning } : {}) };
+    } } : {};
+  }
+
+  private replace(ref: StationRef, owner: string, content: string, writer: Writer, expected?: number,
+    record?: (result: { owner: string; version: number }) => void) {
+    const bytes = this.checkSize(content);
+    const current = this.stored(ref, owner);
+    if (expected !== undefined && expected !== current.version)
+      fail('BOARD_VERSION_CONFLICT', owner, { owner, current_version: current.version, current_content: current.content });
+    const version = current.version + 1;
+    const result = { owner, version, ...this.sizeWarning(bytes) };
     record?.(result);
     const file = this.file(ref, owner);
     platform.createPrivateDirectory(path.dirname(file));
@@ -186,11 +292,9 @@ export class BoardStore {
     return result;
   }
 
-  write(ref: StationRef, owner: string, content: string, writer: Writer, expected?: number,
+  write(ref: StationRef, owner: string, content: string, writer: Exclude<Writer, { kind: 'member' }>, expected?: number,
     record?: (result: { owner: string; version: number }) => void) {
-    // Member identity and board ownership have already been bound in OperationsCore.
-    // A legacy member may write its own board even if an empty one is not indexed.
-    if (writer.kind !== 'member') this.check(ref, this.roster(ref), owner);
+    this.check(ref, this.roster(ref), owner);
     return this.replace(ref, owner, content, writer, expected, record);
   }
 
@@ -203,13 +307,16 @@ export class BoardStore {
     const cleared: string[] = [];
     const skipped: { owner: string; reason: 'owner_active' }[] = [];
     for (const owner of targets) {
-      if (writer.kind === 'master' && active.has(owner)) skipped.push({ owner, reason: 'owner_active' });
+      if (active.has(owner)) skipped.push({ owner, reason: 'owner_active' });
       else cleared.push(owner);
     }
     for (const owner of cleared) this.stored(ref, owner); // Validate all existing bodies before allocating the write.
     const result = { cleared, skipped };
     record?.(result);
-    for (const owner of cleared) this.replace(ref, owner, '', writer);
+    for (const owner of cleared) {
+      this.replace(ref, owner, '', writer);
+      fs.rmSync(this.entryDirectory(ref, owner), { recursive: true, force: true });
+    }
     return result;
   }
 }

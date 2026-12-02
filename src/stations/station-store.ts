@@ -27,7 +27,7 @@ export const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
 export function atomic(file: string, value: string) {
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(temp, value, { mode: platform.privateFileMode });
+    fs.writeFileSync(temp, value, { mode: platform.privateFileMode, flush: true });
     fs.renameSync(temp, file);
   } finally { fs.rmSync(temp, { force: true }); }
 }

@@ -121,9 +121,9 @@ const defs = [
     from_revision: z.string().optional(), expected_rev, client_request_id: requestId,
   } },
   { name: "station_delete", description: "Delete a Station and its boards if it has no unclosed member sessions.", write: true, schema: { station, expected_rev, client_request_id: requestId } },
-  { name: "board_read", description: "Read one Station board in full or list all board metadata.", write: false, schema: { station, owner } },
+  { name: "board_read", description: "Read one Station board in full or list all board metadata.", write: false, schema: { station, owner, session_id: z.string().optional() } },
   { name: "board_write", description: "Replace a Station board with Markdown (up to 16 KiB). The MCP caller can only write master.", write: true, schema: {
-    station, owner, content: z.string(), expected_version, client_request_id: requestId,
+    station, owner, session_id: z.string().optional(), content: z.string(), expected_version, client_request_id: requestId,
   } },
   { name: "board_clear", description: "Reset Station boards. MCP callers skip members with active sessions.", write: true, schema: {
     station, owners: z.array(z.string()).optional(), client_request_id: requestId,

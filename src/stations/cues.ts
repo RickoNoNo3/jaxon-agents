@@ -9,7 +9,7 @@ export interface Cue {
   at: number;
   hop?: number;
   message?: string;
-  board: { owner: string; version: number };
+  board: { owner: string; version: number; session_id?: string };
 }
 export const CUE_HOP_LIMIT = 5;
 export const CUE_WAKES = ['scheduled', 'cooldown', 'rate_limited', 'deferred_cap', 'hop_limit', 'blocked', 'not_runnable'] as const;

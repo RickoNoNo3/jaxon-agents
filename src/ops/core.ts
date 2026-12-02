@@ -78,7 +78,6 @@ export class OperationsCore {
   private opSequence = 0;
   private begin(name: string) { return this.admission.enter(`op:${name}:${++this.opSequence}`); }
   private idempotency = new IdempotencyStore((id) => this.supervisor.statusOf(id));
-  private memberBoardVersions = new Map<string, number>();
   private checkpointFeeds = new Map<string, CheckpointFeed>();
   private cueWaits = new Map<string, Map<string, number>>();
   private activityWatermarks = new Map<string, number>();
@@ -289,15 +288,16 @@ export class OperationsCore {
     rejectBlockedInput(name, stationId, fields, blockedTermPolicy(getBlockedTerms(), stationId, station));
   }
 
-  private warnBoardRead(ref: StationRef, result: { board?: { owner: string; content: string }; boards?: { owner: string }[] }) {
+  private warnBoardRead(ref: StationRef, result: { board?: { owner: string; content: string; session_id?: string; sessions?: { session_id: string; content: string }[] }; boards?: { owner: string }[] }) {
     if (result.board?.owner === "master" || result.board?.owner === store.JAXON) return result;
     const terms = blockedTermPolicy(getBlockedTerms(), ref.station_id, this.currentBlockedTerms(ref));
     if (!terms.length) return result;
-    const boards = result.board ? [result.board] : (result.boards ?? []).flatMap(({ owner }) =>
-      owner === "master" ? [] : [this.boards.own(ref, owner)]);
-    const warnings = uniqueBlockedWarnings(boards.flatMap(({ owner, content }) =>
-      owner === "master" || owner === store.JAXON ? [] : warnBlockedOutput(
-        { session_id: null, turn_id: null, station_id: ref.station_id, agent: owner }, "board_content", content, terms)));
+    const boards: NonNullable<typeof result.board>[] = result.board ? [result.board] : (result.boards ?? []).flatMap(({ owner }) =>
+      owner === "master" ? [] : [this.boards.read(ref, owner).board!]);
+    const warnings = uniqueBlockedWarnings(boards.flatMap(({ owner, content, session_id, sessions }) =>
+      owner === "master" || owner === store.JAXON ? [] :
+        (sessions ?? [{ session_id: session_id ?? null, content }]).flatMap(({ session_id, content }) => warnBlockedOutput(
+          { session_id, turn_id: null, station_id: ref.station_id, agent: owner }, "board_content", content, terms))));
     return warnings.length ? { ...result, blocked_term_warnings: warnings } : result;
   }
 
@@ -507,7 +507,8 @@ export class OperationsCore {
         params.promote_turn_id === undefined && params.promote === undefined)
       fail("INVALID_ARGUMENT", "session_send requires prompt unless promote_turn_id is provided");
     if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
-    if (front === "master" && name === "board_write" && params.owner !== undefined && params.owner !== "master")
+    if (front === "master" && name === "board_write" &&
+      (params.session_id !== undefined || (params.owner !== undefined && params.owner !== "master")))
       fail("BOARD_FORBIDDEN", params.owner, { owner: params.owner });
     if (name === "service_status") return this.dispatch(name, params, () => {}, front);
     const done = this.begin(name);
@@ -595,8 +596,7 @@ export class OperationsCore {
       if (!memberOps.has(name)) fail("MEMBER_OP_FORBIDDEN", name, { op: name });
       const ref = member.station;
       if (name === "member_context") {
-        const board = this.boards.own(ref, member.agent);
-        this.memberBoardVersions.set(member.session_id, board.version);
+        const board = this.boards.sessionEntry(ref, member.agent, member.session_id);
         const station = this.activity.effective(ref);
         const master_board = this.boards.read(ref, "master").board!;
         const { cues, dropped } = this.supervisor.consumeCues(member.session_id);
@@ -607,23 +607,19 @@ export class OperationsCore {
         return { station, agent: member.agent, session_id: member.session_id,
           member_instructions: stationMemberInstructions(member.agent), master_board, board, cues, dropped_cues: dropped };
       }
-      if (params?.station !== undefined || (name === "board_write" && params?.owner !== undefined && params.owner !== member.agent))
+      if (params?.station !== undefined || (name === "board_write" &&
+        ((params?.session_id !== undefined && params.session_id !== member.session_id) || (params?.owner !== undefined && params.owner !== member.agent))))
         fail("BOARD_FORBIDDEN", "The board is outside the member's scope", { owner: params?.owner });
       if (name === "cue") return this.sendCue(member, params);
       const parsed: any = this.parse(name, { ...params, station: ref.station_id });
       if (name === "board_read") {
-        const result: any = this.boards.read(ref, parsed.owner);
-        const version = parsed.owner === undefined && Array.isArray(result.boards)
-          ? undefined : result.board?.version;
-        if (parsed.owner !== undefined) this.supervisor.noteBoardRead(member.session_id, parsed.owner, version ?? 0);
-        if (parsed.owner === member.agent) this.memberBoardVersions.set(member.session_id, result.board!.version);
+        const result = this.boards.read(ref, parsed.owner, parsed.session_id);
+        if (result.board) this.supervisor.noteBoardRead(member.session_id, parsed.owner ?? result.board.owner, result.board.version);
         return this.warnBoardRead(this.stations.resolve(ref.name), result);
       }
       const run = async (rec?: Rec) => {
-        const hasPeers = this.activity.members(ref.station_id).some((m) => m.agent === member.agent && m.session_id !== member.session_id);
-        const expected = parsed.expected_version ?? (hasPeers ? this.memberBoardVersions.get(member.session_id) ?? -1 : undefined);
         const writer = { kind: "member" as const, session_id: member.session_id };
-        const result = this.boards.write(ref, member.agent, parsed.content, writer, expected, rec);
+        const result = this.boards.writeSession(ref, member.agent, parsed.content, writer, parsed.expected_version, rec);
         this.stationChanged(ref.station_id);
         this.supervisor.checkpointBoardWritten(member.session_id);
         this.publishBoardUpdate(ref.station_id, member.agent, result.version, writer, { session_id: member.session_id, agent: member.agent });
@@ -631,7 +627,6 @@ export class OperationsCore {
       };
       const result: any = parsed.client_request_id
         ? await this.idempotency.execute(name, parsed, run, `member:${member.session_id}`) : await run();
-      this.memberBoardVersions.set(member.session_id, result.version);
       this.supervisor.noteBoardWrite(member.session_id);
       return { ...result, content: parsed.content };
     } finally { done(); }
@@ -697,10 +692,10 @@ export class OperationsCore {
       skipped.push({ target, reason: "not_found" });
     }
 
-    const board = this.boards.own(ref, member.agent);
+    const board = this.boards.sessionEntry(ref, member.agent, member.session_id);
     const from = { agent: member.agent, session_id: member.session_id };
     const base = { from, at: Date.now(), hop: this.supervisor.cueHop(member.session_id),
-      ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
+      ...(message ? { message } : {}), board: { owner: member.agent, session_id: member.session_id, version: board.version } };
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
     if (base.hop >= CUE_HOP_LIMIT) {
@@ -963,7 +958,6 @@ export class OperationsCore {
         try { await this.supervisor.closeSession(session_id, claimRevised ? () => claimRevised(ref) : undefined); }
         catch (cleanupError) { console.error("Closing failed replacement session", session_id, cleanupError); }
       }
-      this.memberBoardVersions.delete(session_id);
       throw error;
     } finally { admission.release(); }
 
@@ -973,7 +967,6 @@ export class OperationsCore {
     if (closeOld) {
       try {
         await this.supervisor.closeSession(meta.session_id, claimRevised ? () => claimRevised(ref) : undefined);
-        this.memberBoardVersions.delete(meta.session_id);
         old_closed = true;
         handoff = this.handoffFor(session);
       } catch (error) { console.error("Closing the replaced session", meta.session_id, error); }
@@ -994,7 +987,7 @@ export class OperationsCore {
     const facts = this.supervisor.handoffOf(session.meta.session_id);
     let board_version: number | undefined;
     if (session.meta.station) {
-      try { board_version = this.boards.own(this.stations.resolve(session.meta.station.station_id), session.meta.agent).version; }
+      try { board_version = this.boards.sessionEntry(this.stations.resolve(session.meta.station.station_id), session.meta.agent, session.meta.session_id).version; }
       catch { /* board vanished with the Station */ }
     }
     const warning = !facts.board_written_by_session && facts.dispatches >= 1 ? "no_board_write_by_session" : undefined;
@@ -1063,7 +1056,6 @@ export class OperationsCore {
             try { await this.supervisor.closeSession(session_id, claimRevised ? () => claimRevised(ref) : undefined); }
             catch (cleanupError) { console.error("Closing failed session start", session_id, cleanupError); }
           }
-          this.memberBoardVersions.delete(session_id);
           throw error;
         } finally { admission.release(); }
       }
@@ -1091,9 +1083,6 @@ export class OperationsCore {
             ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
             validate: () => this.activity.validateAdmittedStart(ref, source.agent), started: admission.release,
           }, { master: front === "master", renderedPrompt }));
-        } catch (error) {
-          this.memberBoardVersions.delete(session_id);
-          throw error;
         } finally { admission.release(); }
       }
       case "session_send": return this.sendWithContinuity(p, rec, front, claimRevised, renderedPrompt);
@@ -1109,7 +1098,6 @@ export class OperationsCore {
         const session = this.supervisor.sessions.get(p.session_id);
         const ref = session?.meta.station;
         const result = await this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined);
-        this.memberBoardVersions.delete(p.session_id);
         this.checkpointFeeds.delete(`session:${p.session_id}`);
         const handoff = this.handoffFor(session);
         return { ...result, ...(handoff ? { handoff } : {}) };
@@ -1154,16 +1142,14 @@ export class OperationsCore {
           if (!source.agents.includes(role)) fail("INVALID_ARGUMENT", `Unknown source role: ${role}`, { role });
         const agents = source.agents.map(agent => mapping[agent] ?? agent);
         const include = p.include_boards ?? "none";
-        const copies = (include === "none" ? [] : include === "master" ? ["master"] : ["master", ...source.agents])
-          .map(owner => ({ owner, target: owner === "master" ? owner : mapping[owner] ?? owner,
-            content: this.boards.contentForDuplicate(sourceRef, owner) }));
+        const copies = include === "none" ? [] : [{ owner: "master", content: this.boards.contentForDuplicate(sourceRef, "master") }];
         const created = this.stations.create({ name: p.name, description: p.description ?? source.description,
           station_md: p.station_md ?? source.station_md, agents,
           blocked_terms: p.blocked_terms ?? source.blocked_terms,
           duplicated_from: { station_id: source.station_id, revision: source.revision } });
         try {
           this.boards.ensure(created);
-          for (const copy of copies) this.boards.write(created, copy.target, copy.content, { kind: "duplicate" });
+          for (const copy of copies) this.boards.write(created, copy.owner, copy.content, { kind: "duplicate" });
         } catch (error) {
           this.stations.delete(created);
           this.activity.remove(created);
@@ -1171,8 +1157,8 @@ export class OperationsCore {
           throw error;
         }
         this.stationChanged(created.station_id);
-        const result = { ...created, agents, copied_boards: copies.map(copy => copy.target),
-          left_in_source: ["sessions", "cues", "activity", "topics", "active_state", "revision_history"],
+        const result = { ...created, agents, copied_boards: copies.map(copy => copy.owner),
+          left_in_source: ["sessions", "session_boards", "cues", "activity", "topics", "active_state", "revision_history"],
           duplicated_from: { station_id: source.station_id, revision: source.revision } };
         rec(result);
         return result;
@@ -1212,7 +1198,7 @@ export class OperationsCore {
         const writer = { kind: front === "human" ? "human" as const : "master" as const };
         const owner = p.owner ?? "master";
         if (name === "board_read") {
-          const result = this.boards.read(ref, p.owner);
+          const result = this.boards.read(ref, p.owner, p.session_id);
           return front === "master" ? this.warnBoardRead(ref, result) : result;
         }
         if (name === "board_clear") {
@@ -1222,6 +1208,15 @@ export class OperationsCore {
           for (const target of cleared.cleared) this.publishBoardUpdate(ref.station_id, target, this.boards.own(ref, target).version, writer);
           return cleared;
         }
+        if (front === "human" && p.session_id !== undefined) {
+          const entry = this.boards.activeEntry(ref, p.session_id, p.owner);
+          const updatedBy = { kind: "human" as const, session_id: entry.session_id };
+          const written = this.boards.writeSession(ref, entry.owner, p.content, updatedBy, p.expected_version, rec);
+          this.stationChanged(ref.station_id);
+          this.publishBoardUpdate(ref.station_id, entry.owner, written.version, updatedBy);
+          return written;
+        }
+        if (owner !== "master") fail("BOARD_FORBIDDEN", owner, { owner });
         const written = this.boards.write(ref, owner, p.content, writer, p.expected_version, rec);
         this.stationChanged(ref.station_id);
         this.publishBoardUpdate(ref.station_id, owner, written.version, writer);
