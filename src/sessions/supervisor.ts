@@ -17,7 +17,7 @@ import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import { cueContextExhausted, cueExhaustedDetail, cueWakeContent, type Cue, type CueDelivery, type CueResult,
-  type CueSessionFacts, type CueSkip, type CueSkipReason, type PendingCues } from "../stations/cues.ts";
+  type CueSessionFacts, type CueSkip, type CueSkipReason, type CueWake, type PendingCues } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import { PiTerminalHost } from "../pi-host/interactive-client.ts";
@@ -92,9 +92,10 @@ function probeEndpoint(url: URL, timeoutMs = ENDPOINT_PROBE_TIMEOUT_MS): Promise
 }
 const MAX_QUEUED_TURNS = 8;
 const MAX_PENDING_CUES = 20;
+const CUE_WAKE_COOLDOWN_MS = 30_000;
 
-// v3.4: a continuous cue chain wakes at most 5 hops; the 5th only queues, never wakes or spawns.
-export const CUE_HOP_LIMIT = 5;
+type PendingCueDelivery = Extract<CueDelivery, { delivery: "pending" }>;
+type CueHold = { wake: CueWake; retryAt?: number; error_code?: string };
 const BUSY = ["starting", "running", "stopping", "waiting_input"];
 const LIVE = [...BUSY, "idle"];
 const publicStatus = (meta: any): "running" | "idle" | "closed" =>
@@ -340,6 +341,7 @@ class ManagedSession {
   drainScheduled = false;
   sourceSwitchScheduled = false;
   cueWaking = false;
+  cueRetryAt?: number;
   cueSteer?: AbortController;
   lastStop: string | null = null;
   lastScreen?: string;
@@ -407,6 +409,7 @@ export class SessionSupervisor {
   onCueChange?: (ref: StationRef) => void;
   onCueRejected?: (ref: StationRef, sessionId: string, cueIds: string[], reason: CueSkipReason, errorCode?: string) => void;
   onCueWoken?: (ref: StationRef, sessionId: string, cueIds: string[], turnId: string, steeredTurnId?: string) => void;
+  onCueHeld?: (ref: StationRef, sessionId: string, cueIds: string[], wake: CueWake, errorCode?: string) => void;
   admitCueWake?: (ref: StationRef, agent: string, sessionId: string, reopening: boolean) => () => void;
   cueWakePaused?: () => boolean;
   private cueDrainEnabled = false;
@@ -433,14 +436,7 @@ export class SessionSupervisor {
       publicStatus({ status: before }), publicStatus(s.meta));
     this.scheduleDrain(s);
     if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
-    if (before !== after) {
-      this.drainCuesAtIdle(s);
-      if (after === "failed" && !s.cueWaking && s.meta.pending_cues?.length) {
-        queueMicrotask(() => {
-          if (s.meta.status === "failed" && !s.cueWaking) this.rejectPendingCues(s, s.meta.pending_cues, "not_runnable", s.meta.error_code);
-        });
-      }
-    }
+    if (before !== after && ["idle", "closed", "failed"].includes(after)) this.drainCues(s);
   };
 
   /** Only one host may own state/: the lock is kernel-held and vanishes with its process. */
@@ -491,7 +487,7 @@ export class SessionSupervisor {
       }
       if (typeof meta.cue_launch_pending === "number") meta.cue_starting = true;
       for (const key of ["cue_wake_starts", "cue_wake_finished_at", "cue_deferred_until", "cue_retry_at",
-        "cue_wake_error", "cue_wake_paused", "cue_launch_pending"]) {
+        "cue_wake_error", "cue_wake_paused", "cue_launch_pending", "turn_cue_hop"]) {
         if (Object.hasOwn(meta, key)) { delete meta[key]; migrated = true; }
       }
       if (meta.source?.switch?.state === "applying") {
@@ -926,7 +922,11 @@ export class SessionSupervisor {
         await this.stopProcess(s, s.meta.pending_request ? "close_pty" : "graceful");
         this.pump(s); // events written while the process was shutting down
         this.syncDisk(s);
-        s.set({ status: "closed", pending_request: null, pending_cues: [], dropped_cues: 0 });
+        if (s.meta.turn_origin === "cue" && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome &&
+            s.meta.delivery?.stage !== "sent_to_terminal")
+          this.recordOutcome(s, s.meta.active_turn_id, "aborted", null, s.meta.abort_reason ?? null);
+        s.set({ status: "closed", pending_request: null, pending_cues: [], dropped_cues: 0,
+          pending_cue_wake: null });
         store.releaseOrphanCredentials(s.meta.preset_id);
       }
       const result = { closed: true, status: "closed" as const, leaf_id: s.meta.leaf_id, total_usage: sumUsage(this.ownEntries(s)) };
@@ -1214,7 +1214,11 @@ export class SessionSupervisor {
 
   /** Background: consume events without waiting for callers, then put long-idle sessions to sleep. */
   private tick() {
-    for (const s of this.sessions.values()) if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
+    const now = Date.now();
+    for (const s of this.sessions.values()) {
+      if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
+      if (s.cueRetryAt !== undefined && s.cueRetryAt <= now) this.drainCues(s, true);
+    }
     for (const s of this.sessions.values()) {
       if ((!s.host && !this.idleExpired(s)) || s.ticking) continue;
       const done = this.admission.tryEnter(`session_tick:${s.meta.session_id}`);
@@ -1317,6 +1321,8 @@ export class SessionSupervisor {
     const keep = new Set(ordered.slice(-32).map(([id]) => id));
     for (const [id, value] of ordered) if ((value as any).queued && !(value as any).read) keep.add(id);
     s.meta.turn_outcomes = Object.fromEntries(ordered.filter(([id]) => keep.has(id)));
+    if (origin === "cue" && outcome !== "not_delivered" && (!previous || previous.outcome === "not_delivered"))
+      s.meta.cue_trigger_finished_at = now;
     writeJson(s.turnState(turnId), { ...state, state: "finished", outcome,
       error_code: errorCode ?? previous?.error_code ?? null, abort_reason: abortReason ?? s.meta.abort_reason ?? null, updated_at: Date.now() });
     if (["completed", "aborted", "model_error", "failed", "max_tokens"].includes(outcome)) s.checkpointOutcomes.push({ turnId, outcome });
@@ -1368,7 +1374,7 @@ export class SessionSupervisor {
           s.drainScheduled = false;
           try {
             this.scheduleDrain(s);
-            this.drainCuesAtIdle(s);
+            this.drainCues(s);
           } finally { done(); }
         });
     });
@@ -1468,33 +1474,29 @@ export class SessionSupervisor {
       ...(forced ? { steer_forced: true } : {}) };
   }
 
-  private cueConfigEnabled() {
-    try { return JSON.parse(fs.readFileSync(path.join(DATA_ROOT, "config.json"), "utf8"))?.cue?.wake !== "off"; }
-    catch { return true; }
-  }
-
-  private cueRefusal(s: ManagedSession): { reason: CueSkipReason; error_code?: string } | undefined {
-    const { status, error_code } = s.meta;
-    if (status === "closed" && !fs.existsSync(s.file("session.jsonl"))) return { reason: "not_found" };
-    if (status === "failed" || error_code === "DELIVERY_UNKNOWN" || !this.cueConfigEnabled() || this.admission.closed || this.cueWakePaused?.())
-      return { reason: "not_runnable", ...(error_code ? { error_code } : {}) };
-  }
-
   private cueExhaustion(s: ManagedSession): Omit<CueSkip, "target" | "session_id"> | undefined {
     const facts = this.cueFacts(s.meta.session_id);
     if (cueContextExhausted(facts)) return { reason: "context_exhausted", detail: cueExhaustedDetail(facts) };
   }
 
-  private cueMustQueue(s: ManagedSession) {
+  private cueHold(s: ManagedSession, now = Date.now()): CueHold | undefined {
     const m = s.meta;
-    return ["starting", "stopping", "waiting_input"].includes(m.status) ||
-      (m.status === "running" && m.turn_origin === "cue") ||
-      (m.status === "idle" && Boolean(m.queue?.length));
+    if (m.status === "failed" || m.error_code === "DELIVERY_UNKNOWN" || (m.status === "closed" &&
+        (m.error_code || ["failed", "not_delivered"].includes(m.last_turn_outcome))))
+      return { wake: "not_runnable", error_code: m.error_code ?? undefined };
+    if (m.status === "waiting_input") return { wake: "blocked" };
+    if (BUSY.includes(m.status) && m.turn_origin === "cue") return { wake: "cooldown" };
+    const cooldown = (m.cue_trigger_finished_at ?? -Infinity) + CUE_WAKE_COOLDOWN_MS;
+    if (now < cooldown) return { wake: "cooldown", retryAt: cooldown };
+    if (this.admission.closed || this.cueWakePaused?.() || ["starting", "stopping"].includes(m.status) ||
+        (m.status === "idle" && m.queue?.length))
+      return { wake: "blocked" };
   }
 
   pendingCueSummary(meta: any): PendingCues {
     const cues: Cue[] = meta.pending_cues ?? [];
-    return { count: cues.length, senders: [...new Set(cues.map(cue => cue.from.agent))] };
+    return { count: cues.length, senders: [...new Set(cues.map(cue => cue.from.agent))],
+      ...(cues.length && meta.pending_cue_wake ? { wake: meta.pending_cue_wake } : {}) };
   }
 
   pendingCues(sessionId: string) {
@@ -1502,38 +1504,38 @@ export class SessionSupervisor {
     return { count, from: senders };
   }
 
-  cueHop(sessionId: string) {
-    const m = this.get(sessionId).meta;
-    return m.turn_origin === "cue" && BUSY.includes(m.status) && !m.last_turn_outcome ? (m.turn_cue_hop ?? 0) + 1 : 0;
-  }
-
-  private queueCue(s: ManagedSession, cue: Cue): Extract<CueDelivery, { delivery: "pending" }> {
-    const pending: Cue[] = (s.meta.pending_cues ?? []).filter((item: Cue) => item.from.session_id !== cue.from.session_id);
-    pending.push(cue);
-    const remove = Math.max(0, pending.length - MAX_PENDING_CUES);
-    if (remove) pending.splice(0, remove);
-    s.set({ pending_cues: pending, dropped_cues: (s.meta.dropped_cues ?? 0) + remove, cue_inbox_version: 1 });
-    this.onCueChange?.(s.meta.station);
-    return { delivery: "pending" };
+  private holdCue(s: ManagedSession, hold: CueHold, cue?: Cue, preserveNewer = false): PendingCueDelivery {
+    const { wake, retryAt, error_code } = hold;
+    if (retryAt !== undefined) s.cueRetryAt = Math.min(s.cueRetryAt ?? Infinity, retryAt);
+    if (cue) {
+      const existing: Cue[] = s.meta.pending_cues ?? [];
+      const pending = preserveNewer && existing.some(item => item.from.session_id === cue.from.session_id && item.at >= cue.at)
+        ? [...existing] : [...existing.filter(item => item.from.session_id !== cue.from.session_id), cue];
+      const remove = Math.max(0, pending.length - MAX_PENDING_CUES);
+      if (remove) pending.splice(0, remove);
+      s.set({ pending_cues: pending, dropped_cues: (s.meta.dropped_cues ?? 0) + remove, cue_inbox_version: 1,
+        pending_cue_wake: wake });
+      this.onCueChange?.(s.meta.station);
+    } else if (s.meta.pending_cues?.length && s.meta.pending_cue_wake !== wake) {
+      s.set({ pending_cue_wake: wake });
+      this.onCueHeld?.(s.meta.station, s.meta.session_id, s.meta.pending_cues.map((item: Cue) => item.cue_id), wake, error_code);
+    }
+    return { delivery: "pending", wake, ...(error_code ? { error_code } : {}) };
   }
 
   triggerCueWake(sessionId: string, cue: Cue, cyclic: boolean): { waits: boolean; result: Promise<CueResult> } {
     const s = this.get(sessionId);
     const immediate = (result: CueResult) => ({ waits: false, result: Promise.resolve(result) });
-    if ((cue.hop ?? 0) >= CUE_HOP_LIMIT) return immediate({ reason: "hop_limit" });
-    const refused = this.cueRefusal(s);
-    if (refused) return immediate(refused);
-    if (s.cueWaking || cyclic || this.cueMustQueue(s)) return immediate(s.meta.status === "waiting_input"
-      ? { ...this.queueCue(s, cue), wake: "blocked" } : this.queueCue(s, cue));
+    if (s.meta.status === "closed" && !this.hasHistory(sessionId)) return immediate({ reason: "not_found" });
+    const hold: CueHold | undefined = s.cueWaking && s.meta.status !== "waiting_input" ? { wake: "cooldown" }
+      : this.cueHold(s) ?? (cyclic ? { wake: "blocked" } : undefined);
+    if (hold) return immediate(this.holdCue(s, hold, cue));
     return { waits: true, result: this.wakeCue(s, cue) };
   }
 
   enableCueDrain() {
     this.cueDrainEnabled = true;
-    for (const s of this.sessions.values()) {
-      if (s.meta.status === "failed") this.rejectPendingCues(s, s.meta.pending_cues, "not_runnable", s.meta.error_code);
-      else this.drainCuesAtIdle(s);
-    }
+    for (const s of this.sessions.values()) this.drainCues(s, true);
   }
 
   private rejectPendingCues(s: ManagedSession, batch: Cue[] | undefined, reason: CueSkipReason, errorCode?: string) {
@@ -1543,14 +1545,20 @@ export class SessionSupervisor {
     const rejected = pending.filter(cue => batchIds.has(cue.cue_id));
     if (!rejected.length) return;
     const remaining = pending.filter(cue => !batchIds.has(cue.cue_id));
-    s.set({ pending_cues: remaining, dropped_cues: remaining.length ? (s.meta.dropped_cues ?? 0) : 0 });
+    s.set({ pending_cues: remaining, dropped_cues: remaining.length ? (s.meta.dropped_cues ?? 0) : 0,
+      ...(!remaining.length ? { pending_cue_wake: null } : {}) });
     this.onCueRejected?.(s.meta.station, s.meta.session_id, rejected.map(cue => cue.cue_id), reason, errorCode);
     this.onCueChange?.(s.meta.station);
   }
 
-  private drainCuesAtIdle(s: ManagedSession) {
-    if (!this.cueDrainEnabled || s.cueWaking || !s.meta.station || !s.meta.pending_cues?.length ||
-        s.meta.queue?.length || s.meta.status !== "idle" || this.admission.closed) return;
+  private drainCues(s: ManagedSession, allowRunning = false) {
+    if (!this.cueDrainEnabled || s.cueWaking) return;
+    s.cueRetryAt = undefined;
+    if (!s.meta.station || !s.meta.pending_cues?.length) return;
+    if (!allowRunning && BUSY.includes(s.meta.status)) return;
+    if (s.meta.status === "closed" && !this.hasHistory(s.meta.session_id)) return;
+    const hold = this.cueHold(s);
+    if (hold) { this.holdCue(s, hold); return; }
     void this.wakeCue(s).catch(console.error);
   }
 
@@ -1565,7 +1573,7 @@ export class SessionSupervisor {
     s.set({ abort_reason: "steer" });
     try {
       writeJson(file, { instance_id: s.meta.instance_id, turn_id: turnId });
-      while (!signal.aborted && this.cueConfigEnabled() && !this.admission.closed && !this.cueWakePaused?.() &&
+      while (!signal.aborted && !this.admission.closed && !this.cueWakePaused?.() &&
           s.meta.active_turn_id === turnId && s.meta.status === "running") {
         await sleep(100);
         this.pump(s);
@@ -1580,77 +1588,78 @@ export class SessionSupervisor {
   }
 
   private async wakeCue(s: ManagedSession, cue?: Cue): Promise<CueResult> {
-    let batch: Cue[] = cue ? [] : [...(s.meta.pending_cues ?? [])];
-    const refused = (error_code?: string): CueResult => ({ reason: "not_runnable", ...(error_code ? { error_code } : {}) });
     s.cueWaking = true;
     const controller = new AbortController();
-    if (pollBusy(s.meta.status)) s.cueSteer = controller;
+    s.cueSteer = controller;
+    let started = false;
     try {
       const result: CueResult = await s.run(async (): Promise<CueResult> => {
         const ref: StationRef = s.meta.station;
         const params = { session_id: s.meta.session_id };
+        const holdPending = (hold: CueHold) => this.holdCue(s, hold, cue, true);
+        const blocked = (error_code?: string) => holdPending({ wake: "blocked", error_code });
         const done = this.admission.tryEnter(`cue_wake:${params.session_id}`);
-        if (!done) return cue ? refused() : { delivery: "pending" };
+        if (!done) return blocked();
         let release: (() => void) | undefined;
         let turnId: string | undefined;
         let steeredTurnId: string | undefined;
         let submitted = false;
+        let reopening = false;
         const delivery = (turn_id: string): CueResult => steeredTurnId
           ? { delivery: "steered", turn_id, steered_turn_id: steeredTurnId } : { delivery: "woken", turn_id };
         try {
           await this.refresh(s);
-          const unavailable = this.cueRefusal(s) ?? this.cueExhaustion(s);
-          if (unavailable) return unavailable;
-          if (controller.signal.aborted) return refused();
-          if (cue && this.cueMustQueue(s)) return this.queueCue(s, cue);
+          const exhausted = this.cueExhaustion(s);
+          if (exhausted) return exhausted;
+          if (controller.signal.aborted) return blocked();
+          const hold = this.cueHold(s);
+          if (hold) return holdPending(hold);
+          if (!cue && !s.meta.pending_cues?.length)
+            return { delivery: "pending" };
           const busy = s.meta.status === "running";
-          if (!cue && (s.meta.status !== "idle" || s.meta.queue?.length)) return { delivery: "pending" };
           const interrupted = busy ? s.meta.active_turn_id : undefined;
-          if (busy && !interrupted) return refused();
-
-          // Snapshot only the accepted batch for this attempt; arrivals during launch belong to the next turn.
-          if (cue && !busy) batch = [...(s.meta.pending_cues ?? [])];
-          const cues = cue ? [...batch, cue] : batch;
-          if (!cues.length) return refused();
-          const reopening = s.meta.status === "closed";
+          if (busy && !interrupted) return blocked();
+          reopening = s.meta.status === "closed";
           release = this.admitCueWake?.(ref, s.meta.agent, params.session_id, reopening);
           if (reopening) this.gatePreset(s.meta.agent, "session_send", params);
           if (!busy && s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
           this.gateSnapshot(s, "session_send", params);
           if (interrupted) {
-            s.cueSteer = controller;
-            if (!await this.stopAtCueBoundary(s, interrupted, controller.signal)) {
-              if (cue && !controller.signal.aborted && s.meta.status === "waiting_input") return this.queueCue(s, cue);
-              return refused();
-            }
-            steeredTurnId = interrupted;
+            if (!await this.stopAtCueBoundary(s, interrupted, controller.signal)) return blocked();
+            if (s.meta.turn_outcomes?.[interrupted]?.abort_reason === "steer") steeredTurnId = interrupted;
+            else if (s.meta.queue?.length) return blocked();
             if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
-            if (controller.signal.aborted) return refused();
+            if (controller.signal.aborted) return blocked();
           }
           if (!s.host) {
             s.set({ cue_starting: true });
             await this.launch(s);
           }
           await this.confirmSourceBeforeTurn(s, "session_send", params);
-          if (controller.signal.aborted || !this.cueConfigEnabled() || this.cueWakePaused?.()) return refused();
+          if (controller.signal.aborted || this.admission.closed || this.cueWakePaused?.()) return blocked();
           this.gateSnapshot(s, "session_send", params);
-          const exhausted = this.cueExhaustion(s);
-          if (exhausted) return exhausted;
-          const content = cueWakeContent(cues);
-          const hop = Math.max(...cues.map(cue => cue.hop ?? 0), 0);
+          const lateExhaustion = this.cueExhaustion(s);
+          if (lateExhaustion) return lateExhaustion;
+          const batch: Cue[] = [...(s.meta.pending_cues ?? [])];
+          if (cue && !batch.some(item => item.from.session_id === cue.from.session_id && item.at >= cue.at)) {
+            const replaced = batch.findIndex(item => item.from.session_id === cue.from.session_id);
+            if (replaced >= 0) batch.splice(replaced, 1);
+            batch.push(cue);
+          }
+          if (!batch.length) return { delivery: "pending" };
           turnId = `turn_${++s.meta.turn_seq}`;
-          writeJson(s.file(path.join("inbox", `${turnId}.json`)), { turn_id: turnId, content, origin: "cue" });
-          writeJson(s.turnState(turnId), { state: "staged", updated_at: Date.now(), origin: "cue", hop, cues,
-            ...(steeredTurnId ? { steered_turn_id: steeredTurnId } : {}), dropped: batch.length ? s.meta.dropped_cues ?? 0 : 0 });
+          const now = Date.now();
+          writeJson(s.file(path.join("inbox", `${turnId}.json`)), { turn_id: turnId, content: cueWakeContent(batch), origin: "cue" });
+          writeJson(s.turnState(turnId), { state: "staged", updated_at: now, origin: "cue", cues: batch,
+            ...(steeredTurnId ? { steered_turn_id: steeredTurnId } : {}), dropped: s.meta.dropped_cues ?? 0 });
           submitted = true;
           await this.submit(s, turnId);
           if (s.meta.turn_outcomes?.[turnId]?.outcome === "not_delivered" || s.meta.error_code === "DELIVERY_UNKNOWN")
-            return refused(s.meta.error_code ?? s.meta.turn_outcomes?.[turnId]?.error_code);
-          return s.meta.delivery?.stage === "sent_to_terminal" ? refused() : delivery(turnId);
+            return holdPending({ wake: "not_runnable", error_code: s.meta.error_code ?? s.meta.turn_outcomes?.[turnId]?.error_code });
+          if (s.meta.delivery?.stage === "sent_to_terminal") return blocked();
+          return delivery(turnId);
         } catch (error) {
           const code = (error as { code?: string })?.code ?? "START_FAILED";
-          if (["STATION_SESSION_LIMIT", "AGENT_NOT_READY", "NEEDS_HUMAN_AUTH", "AUTH_EXPIRED"].includes(code) && !submitted)
-            return { ...(cue ? this.queueCue(s, cue) : { delivery: "pending" as const }), wake: "blocked", error_code: code };
           if (submitted && turnId) {
             const state = readJson(s.turnState(turnId));
             if (state?.state === "staged") {
@@ -1663,32 +1672,51 @@ export class SessionSupervisor {
               return delivery(turnId);
             } else if (!s.meta.turn_outcomes?.[turnId]) this.markUnknown(s, turnId, code);
           }
-          return refused(code);
+          return s.meta.status === "failed" ? holdPending({ wake: "not_runnable", error_code: code }) : blocked(code);
         } finally {
-          if (s.meta.cue_starting) {
-            s.set({ cue_starting: false, ...(s.meta.status === "starting" && s.ready && s.host ? { status: "idle" } : {}) });
+          try {
+            if (s.meta.cue_starting) {
+              if (reopening && s.meta.status !== "failed") {
+                await this.stopProcess(s).catch(console.error);
+                s.set({ cue_starting: false, status: "closed", instance_id: null });
+              } else {
+                s.set({ cue_starting: false, ...(s.meta.status === "starting" && s.ready && s.host ? { status: "idle" } : {}) });
+              }
+            }
+          } finally {
+            try { release?.(); }
+            finally { done(); }
           }
-          try { release?.(); }
-          finally { done(); }
         }
       });
-      if (!("delivery" in result)) this.rejectPendingCues(s, batch, result.reason, result.error_code);
+      if (!("delivery" in result)) this.rejectPendingCues(s, s.meta.pending_cues, result.reason, result.error_code);
+      else started = result.delivery !== "pending";
       return result;
     } finally {
       s.cueSteer = undefined;
       s.cueWaking = false;
-      if (s.meta.status === "failed") this.rejectPendingCues(s, s.meta.pending_cues, "not_runnable", s.meta.error_code);
-      else this.drainCuesAtIdle(s);
+      if (started) this.drainCues(s);
     }
   }
 
   consumeCues(sessionId: string) {
     const s = this.get(sessionId);
     const turnId = s.meta.active_turn_id;
-    const state = s.meta.turn_origin === "cue" && BUSY.includes(s.meta.status) ? readJson(s.turnState(turnId)) : null;
-    if (state?.origin !== "cue" || s.meta.cue_context_turn_id === turnId) return { cues: [], dropped: 0 };
-    s.set({ cue_context_turn_id: turnId });
-    return { cues: (state.cues ?? []) as Cue[], dropped: state.dropped ?? 0 };
+    if (!turnId || !BUSY.includes(s.meta.status) || s.meta.last_turn_outcome || s.meta.cue_context_turn_id === turnId)
+      return { cues: [], dropped: 0 };
+    const state = readJson(s.turnState(turnId));
+    const cues: Cue[] = state?.cues ?? [];
+    const dropped: number = state?.dropped ?? 0;
+    if (!cues.length && !dropped) return { cues, dropped };
+    const patch: Record<string, unknown> = { cue_context_turn_id: turnId };
+    if (state?.origin !== "cue") {
+      const ids = new Set(cues.map(item => item.cue_id));
+      const remaining: Cue[] = (s.meta.pending_cues ?? []).filter((item: Cue) => !ids.has(item.cue_id));
+      Object.assign(patch, { pending_cues: remaining, dropped_cues: Math.max(0, (s.meta.dropped_cues ?? 0) - dropped),
+        ...(!remaining.length ? { pending_cue_wake: null } : {}) });
+    }
+    s.set(patch);
+    return { cues, dropped };
   }
 
   /** Starts a new turn; handles busy rejection, wake-up and explicit DELIVERY_UNKNOWN resolution. */
@@ -1776,7 +1804,9 @@ export class SessionSupervisor {
     const cueIds: string[] = (state.cues ?? []).map((cue: Cue) => cue.cue_id);
     const ids = new Set(cueIds);
     const pending: Cue[] = s.meta.pending_cues ?? [];
-    s.set({ cue_recorded_turn_id: turnId, pending_cues: pending.filter(cue => !ids.has(cue.cue_id)),
+    const remaining = pending.filter(cue => !ids.has(cue.cue_id));
+    s.set({ cue_recorded_turn_id: turnId, pending_cues: remaining,
+      ...(!remaining.length ? { pending_cue_wake: null } : {}),
       dropped_cues: Math.max(0, (s.meta.dropped_cues ?? 0) - (state.dropped ?? 0)) });
     this.onCueChange?.(s.meta.station);
     this.onCueWoken?.(s.meta.station, s.meta.session_id, cueIds, turnId, state.steered_turn_id);
@@ -1788,13 +1818,18 @@ export class SessionSupervisor {
    * cancelled while still staged, so it can never run later.
    */
   private async submit(s: ManagedSession, turnId: string, started?: () => void) {
-    const state = readJson(s.turnState(turnId));
+    const file = s.turnState(turnId);
+    let state = readJson(file);
+    if (state?.origin !== "cue" && state?.cues === undefined && s.meta.pending_cues?.length) {
+      state = { ...state, cues: s.meta.pending_cues, dropped: s.meta.dropped_cues ?? 0 };
+      writeJson(file, state);
+    }
     if (!s.privateTerminal && hasPrivateDispatch(readJson(s.file(`inbox/${turnId}.json`))?.content)) {
       s.privateTerminal = true;
       s.lastScreen = undefined;
     }
     s.lastStop = null;
-    s.set({ turn_origin: state?.origin ?? null, turn_cue_hop: state?.hop ?? null, cue_starting: false,
+    s.set({ turn_origin: state?.origin ?? null, cue_starting: false,
       status: "running", active_turn_id: turnId, turn_started_at: Date.now(), turn_event_at: null, last_turn_outcome: null,
       abort_reason: null, error_code: null, last_error: null, pending_request: null, delivery: { turn_id: turnId, stage: "sent_to_terminal" } });
     started?.();

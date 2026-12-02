@@ -292,7 +292,7 @@ function cueLogRow(cue: CueLog) {
     : cue.delivered_at ? "Delivered on a turn" : cue.wake ? `Pending · ${esc(cueWakeLabels[cue.wake])}` : "Pending";
   return `<tr><td>${esc(formatTime(cue.at))}</td><td>${esc(cue.from.agent)} <small><code>${esc(cue.from.session_id)}</code></small> → ${to}</td>
     <td><a href="?view=boards#${esc(encodeURIComponent(`board-${cue.board.owner}`))}">${esc(cue.board.owner)} · v${esc(cue.board.version)}</a></td>
-    <td>${esc(cue.message ?? "—")}</td><td>${outcome}<small>Hop ${esc(cue.hop ?? 0)}</small></td></tr>`;
+    <td>${esc(cue.message ?? "—")}</td><td>${outcome}</td></tr>`;
 }
 
 function cueActivityContent(station: StationDetails, pages: PageQuery) {

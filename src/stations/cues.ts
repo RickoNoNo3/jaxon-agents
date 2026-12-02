@@ -8,18 +8,18 @@ export interface Cue {
   from: { agent: string; session_id: string };
   at: number;
   message?: string;
-  hop?: number; // Old journals and pending inboxes predate hops.
   board: { owner: string; version: number };
 }
-export type CueWake = 'scheduled' | 'cooldown' | 'rate_limited' | 'deferred_cap' | 'hop_limit' | 'blocked' | 'not_runnable';
+export const CUE_WAKES = ['scheduled', 'cooldown', 'rate_limited', 'deferred_cap', 'hop_limit', 'blocked', 'not_runnable'] as const;
+export type CueWake = typeof CUE_WAKES[number];
 export type CueDelivery = { delivery: 'pending'; wake?: CueWake; error_code?: string } | { delivery: 'woken'; turn_id: string }
   | { delivery: 'steered'; turn_id: string; steered_turn_id: string };
-export interface PendingCues { count: number; senders: string[] }
+export interface PendingCues { count: number; senders: string[]; wake?: CueWake }
 type CueEventState = { woken_turn_id?: string; steered_turn_id?: string; delivered_at?: number; wake?: CueWake; error_code?: string };
 type DeliveredCueLog = Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] };
 type UndeliveredCueLog = Omit<Cue, 'cue_id'> & { to: { target: string; session_id?: string }; delivery: 'undelivered';
   reason: string; error_code?: string; detail?: CueSkipDetail };
-export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'hop_limit' | 'not_runnable' | 'context_exhausted';
+export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'not_runnable' | 'context_exhausted';
 /** Why a target was refused (§16.10.1): the measured facts, never a resurrected older session. */
 export type CueSkipDetail = { session_id?: string; window_pct?: number; compactions?: number; stale_only?: boolean; idle_ms?: number };
 export type CueSkip = { target: string; session_id?: string; reason: CueSkipReason; error_code?: string; detail?: CueSkipDetail };
@@ -225,6 +225,8 @@ export class StationCueStore {
           const details = events.get(key) ?? {};
           if ('woken_turn_id' in row) {
             details.woken_turn_id = row.woken_turn_id;
+            delete details.wake;
+            delete details.error_code;
             if (row.steered_turn_id) details.steered_turn_id = row.steered_turn_id;
           } else if ('delivered_at' in row) details.delivered_at = row.delivered_at;
           else if ('reason' in row) { details.reason = row.reason; details.error_code = row.error_code; }
