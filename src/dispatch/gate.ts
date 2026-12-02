@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { within } from "../latency/deadline.ts";
 import { ClerkRuntime, resolveClerk, type ClerkBinding } from "../clerk/runtime.ts";
 import { DISPATCH_PROMPT } from "../clerk/dispatch-prompt.ts";
 import { parseJsonCandidates } from "../clerk/json-output.ts";
@@ -19,6 +20,7 @@ const WINDOW = 600_000;
 const RETENTION = 7 * DAY;
 const CLERK_TIMEOUT_MS = 3000;
 const CLERK_TOTAL_MS = 6500;
+const CLERK_RETURN_MARGIN_MS = 100;
 const CLERK_MAX_ATTEMPTS = 2;
 const ALLOWED = "goal (text), user_mandates (explicit human instructions only), refs, done_when, limits (size needs an independent source).";
 const FIX = "state the outcome you want in text and observable criteria in done_when; put literal human-user mandates in user_mandates; the member chooses the method and writes it on its own board.";
@@ -158,7 +160,8 @@ export class DispatchGateService {
       (!item.retry || item.at > now - WINDOW) && this.unfinished(item));
   }
 
-  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget): ClerkDecision {
+  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget, deadline: number): ClerkDecision {
+    if (performance.now() >= deadline) fail("timeout");
     const cached = this.cache.get(fp);
     if (cached) {
       this.cache.delete(fp);
@@ -167,7 +170,8 @@ export class DispatchGateService {
     }
     const existing = this.deciding.get(fp);
     if (existing) return { cached: false, result: existing };
-    const result = this.runClerk(binding, JSON.stringify(payload), target).then(decision => {
+    const result = within(deadline - CLERK_RETURN_MARGIN_MS, signal => this.runClerk(binding, JSON.stringify(payload), target, deadline, signal)).then(decision => {
+      if (performance.now() >= deadline) fail("timeout");
       this.cache.set(fp, decision);
       if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value!);
       this.clerk.mark(true);
@@ -177,16 +181,13 @@ export class DispatchGateService {
     return { cached: false, result };
   }
 
-  private async runClerk(binding: ClerkBinding, payload: string, target: DispatchTarget): Promise<Verdict> {
-    const deadline = performance.now() + CLERK_TOTAL_MS;
-    const signal = AbortSignal.timeout(CLERK_TOTAL_MS);
+  private async runClerk(binding: ClerkBinding, payload: string, target: DispatchTarget, deadline: number, signal: AbortSignal): Promise<Verdict> {
     for (let attempt = 1; ; attempt++) {
-      const budget = Math.min(CLERK_TIMEOUT_MS, Math.floor(deadline - performance.now()));
-      if (budget <= 0 || signal.aborted) fail("timeout");
+      if (performance.now() >= deadline || signal.aborted) fail("timeout");
       try {
-        const response = await this.clerk.run(binding, DISPATCH_PROMPT, payload, 160, budget, (model, usage) => {
+        const response = await this.clerk.run(binding, DISPATCH_PROMPT, payload, 160, CLERK_TIMEOUT_MS, (model, usage) => {
           append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
-        }, signal);
+        }, { deadline, totalTimeout: CLERK_TOTAL_MS, signal });
         const decision = verdict(response.text);
         if (signal.aborted || performance.now() >= deadline) fail("timeout");
         return decision;
@@ -237,15 +238,17 @@ export class DispatchGateService {
         findings.push(...await checkReferences(input, target.workspace, target.station, this.boards, this.sessions));
       if (!findings.length) {
         try {
+          const deadline = performance.now() + CLERK_TOTAL_MS;
           const binding = resolveClerk();
           const norm = (value: string) => normalizeDispatchText(value).flat;
           const payload = { target_role: { agent: target.agent, description: target.description },
             active_turn_prior_texts: priorTexts.map(norm), dispatch: { text: norm(input.prompt), done_when: doneWhen.map(norm),
               user_mandates: mandates.map(norm), has_independent_size_limit: Boolean(input.limits?.size?.source) } };
           clerkFingerprint = sha(JSON.stringify([binding.id, payload]));
-          const decision = this.decide(binding, clerkFingerprint, payload, target);
+          const decision = this.decide(binding, clerkFingerprint, payload, target, deadline);
           clerkCached = decision.cached;
           const judged = await decision.result;
+          if (performance.now() >= deadline) fail("timeout");
           clerkRejected = judged.rejected;
           findings.push(...judged.findings);
         } catch (error) {
