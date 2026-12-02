@@ -7,19 +7,20 @@ export interface Cue {
   cue_id: string;
   from: { agent: string; session_id: string };
   at: number;
+  hop?: number;
   message?: string;
   board: { owner: string; version: number };
 }
+export const CUE_HOP_LIMIT = 5;
 export const CUE_WAKES = ['scheduled', 'cooldown', 'rate_limited', 'deferred_cap', 'hop_limit', 'blocked', 'not_runnable'] as const;
 export type CueWake = typeof CUE_WAKES[number];
-export type CueDelivery = { delivery: 'pending'; wake?: CueWake; error_code?: string } | { delivery: 'woken'; turn_id: string }
+export type CueDelivery = { delivery: 'woken'; turn_id: string }
   | { delivery: 'steered'; turn_id: string; steered_turn_id: string };
-export interface PendingCues { count: number; senders: string[]; wake?: CueWake }
 type CueEventState = { woken_turn_id?: string; steered_turn_id?: string; delivered_at?: number; wake?: CueWake; error_code?: string };
-type DeliveredCueLog = Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] };
+type DeliveredCueLog = Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] | 'pending' };
 type UndeliveredCueLog = Omit<Cue, 'cue_id'> & { to: { target: string; session_id?: string }; delivery: 'undelivered';
   reason: string; error_code?: string; detail?: CueSkipDetail };
-export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'not_runnable' | 'context_exhausted';
+export type CueSkipReason = 'no_session' | 'not_found' | 'not_in_roster' | 'not_runnable' | 'context_exhausted' | 'hop_limit' | 'cue_turn_active' | 'blocked' | 'batch_full';
 /** Why a target was refused (§16.10.1): the measured facts, never a resurrected older session. */
 export type CueSkipDetail = { session_id?: string; window_pct?: number; compactions?: number; stale_only?: boolean; idle_ms?: number };
 export type CueSkip = { target: string; session_id?: string; reason: CueSkipReason; error_code?: string; detail?: CueSkipDetail };
@@ -118,7 +119,7 @@ type LegacyCueLog = Omit<DeliveredCueLog, 'delivery'> & { delivery?: string; ski
 type CueEvent = { cue_ids: string[]; session_id: string; at: number } &
   ({ reason: CueSkipReason; error_code?: string } | { woken_turn_id: string; steered_turn_id?: string } | { delivered_at: number } | { wake: CueWake; error_code?: string });
 
-/** Cue history and durable Station escalations; the live inbox is session metadata. */
+/** Cue history and durable Station escalations. */
 export class StationCueStore {
   onChange?: (stationId: string) => void;
   private readonly root: string;
@@ -134,7 +135,8 @@ export class StationCueStore {
     } catch (error) { console.error('Writing cue journal', ref.station_id, error); }
   }
 
-  append(ref: StationRef, row: DeliveredCueLog | (UndeliveredCueLog & { reason: CueSkipReason })) { this.write(ref, row); }
+  append(ref: StationRef, row: (Cue & CueEventState & { to: { target: string; session_id: string }; delivery: CueDelivery['delivery'] }) |
+    (UndeliveredCueLog & { reason: CueSkipReason })) { this.write(ref, row); }
   event(ref: StationRef, row: CueEvent) { this.write(ref, row); }
 
   recordExhaustion(ref: StationRef, row: CueExhaustion) {

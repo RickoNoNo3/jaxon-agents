@@ -233,17 +233,14 @@ export class StationActivityGraph {
     const agents = new Set([...roster, ...rows.map((row) => row.meta.agent)]);
     const nodes: any[] = [{ id: 'master', kind: 'master', url: `/stations/${encodeURIComponent(ref.station_id)}` }];
     for (const agent of [...agents].sort()) {
-      const sessions = rows.filter((row) => row.meta.agent === agent)
-        .map(row => ({ ...row, pendingCues: this.ops.supervisor.pendingCueSummary(row.meta) }));
+      const sessions = rows.filter((row) => row.meta.agent === agent);
       nodes.push({ id: agent, kind: 'agent', in_roster: roster.has(agent), url: `/agents/${encodeURIComponent(agent)}`,
         active_sessions: sessions.filter((row) => row.active).length, window_sessions: sessions.length, last_activity_at: iso(Math.max(0, ...sessions.map(row => row.lastAt))),
-        pending_cues: sessions.reduce((sum, row) => sum + row.pendingCues.count, 0),
         sessions: sessions.slice(0, 12).map((row) => {
           const meta = row.meta;
           return { session_id: meta.session_id, status: meta.status, waiting_input: meta.waiting_input,
             failed: meta.status === 'closed' && ['failed', 'not_delivered'].includes(meta.last_turn_outcome) && !!(meta.error_code || meta.last_error), queued_turns: meta.queue?.length ?? 0,
             turn_started_at: iso(row.startedAt), last_activity_at: iso(row.lastAt), closed_at: iso(row.closedAt),
-            pending_cues: row.pendingCues,
             ...(exhausted.has(meta.session_id) && !row.closedAt ? { cue_context_exhausted: true } : {}),
             ...(row.active && isRunning(meta) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),
             topic: topics[meta.session_id], url: `/sessions/${encodeURIComponent(meta.session_id)}` };
