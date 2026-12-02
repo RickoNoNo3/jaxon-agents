@@ -19,7 +19,7 @@ import {
   type StationSummary,
 } from "./station-pages.ts";
 import { PageQuery } from "./pagination.ts";
-import { dispatchGate, dispatchDirectory, setDispatchGate } from "../dispatch/settings.ts";
+import { dispatchGate, dispatchDirectory, setBlockedTerms, setDispatchGate } from "../dispatch/settings.ts";
 import { dispatchSettingsPage, setActivitySettings, setConsoleSettings, type DispatchPolicyEntry } from "./dispatch-settings.ts";
 import { clerkSettingsCard } from "./clerk-settings.ts";
 import { setClerkConfig } from "../clerk/runtime.ts";
@@ -47,7 +47,7 @@ const MIME: Record<string, string> = {
 const ALLOWED_OPERATIONS = new Set([
   "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
-  "connection_list", "service_status", "dispatch_settings", "clerk_settings", "activity_settings", "console_settings", "continuity_settings", "continuity_release", "connection_create", "connection_relogin", "connection_test", "connection_delete",
+  "connection_list", "service_status", "dispatch_settings", "blocked_terms_settings", "clerk_settings", "activity_settings", "console_settings", "continuity_settings", "continuity_release", "connection_create", "connection_relogin", "connection_test", "connection_delete",
   "connection_rename", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
   "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
@@ -177,6 +177,7 @@ export class WebConsole {
     if (name === "activity_settings") return setActivitySettings(params);
     if (name === "console_settings") return setConsoleSettings(params);
     if (name === "dispatch_settings") return sanitize({ dispatch_gate: setDispatchGate(params?.gate) });
+    if (name === "blocked_terms_settings") return { blocked_terms: setBlockedTerms(params?.blocked_terms) };
     if (name === "continuity_settings") return sanitize({ continuity_gate: setContinuityGate(params?.gate, "human_console") });
     if (name === "continuity_release") {
       const blockedAt = Number(params?.blocked_at);

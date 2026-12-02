@@ -9,6 +9,8 @@ import { consoleInfoFrom, consoleUrl } from "../console/console-info.ts";
 import type { OperationsCore } from "../ops/core.ts";
 import type { UpdateNotice } from "../release/update.ts";
 import { operationOutputSchema } from "./mcp-output-schemas.ts";
+import { blockedWarningLine, type BlockedTermWarning } from "../dispatch/blocked-terms.ts";
+import { BlockedWarningObserver } from "../dispatch/blocked-observation.ts";
 
 export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start, follow up with session_send, answer blocking prompts with session_reply, and close sessions you no longer need.
 Dispatch goals, not methods: a prompt to a Station member states the goal (\`text\`), \`refs\`, \`done_when\` and independently sourced \`limits\`, and the member decides how. If the human user explicitly mandates specific wording, locations, or commands, pass them verbatim in \`user_mandates\`; the daemon rejects master-authored prescriptions of edit locations, wording, structure, size, or another member's text (\`DISPATCH_PRESCRIPTIVE\`).
@@ -36,7 +38,8 @@ Stations
 - *_duplicate copies configuration or session context; runtime state belongs to the new object.`;
 
 const ok = (data: any, images: any[] = []) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }, ...images],
+  content: [{ type: "text" as const, text: [JSON.stringify(data, null, 2),
+    ...(data.blocked_term_warnings ?? []).map((warning: BlockedTermWarning) => blockedWarningLine(warning))].join("\n") }, ...images],
   structuredContent: data,
 });
 const err = (e: unknown) => {
@@ -47,6 +50,7 @@ const err = (e: unknown) => {
 /** The agent front door: only operations marked public in the shared catalog. */
 export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal, availableUpdate?: () => UpdateNotice | undefined) {
   const callerId = randomUUID();
+  const blockedWarningObserver = new BlockedWarningObserver();
   const notifiedVersions = new Set<string>();
   const withUpdateNotice = (name: string, result: Record<string, unknown>) => {
     const notice = availableUpdate?.();
@@ -76,7 +80,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const client = server.server.getClientVersion();
       const options = {
         dispatchClient: client ? { name: client.name, version: client.version } : undefined,
-        callerId,
+        callerId, blockedWarningObserver,
         signal: connectionSignal ? AbortSignal.any([connectionSignal, extra.signal]) : extra.signal,
         progress: token === undefined ? undefined : (progress: number, summary: unknown) => {
           void extra.sendNotification({ method: "notifications/progress", params: {

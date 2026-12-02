@@ -366,6 +366,16 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 .settings-row .clerk-custom { flex:1 1 16rem; min-width:0; }
 .clerk-inherited .details { margin:0; }
 .settings-row :is(select, input:not([type=checkbox]), button) { box-sizing:border-box; height:2.5rem; min-height:2.5rem; margin:0; border-radius:.55rem; }
+.blocked-terms-editor { min-width:0; margin:.75rem 0 1rem; padding:.85rem; border:1px solid var(--line); border-radius:.65rem; }
+.grid-form > .blocked-terms-editor { grid-column:1/-1; }
+.blocked-terms-editor > legend { padding:0 .3rem; font-size:1.05rem; font-weight:650; }
+.blocked-terms-editor > .muted { margin-top:.25rem; }
+.blocked-term-add > label { flex:1 1 16rem; }
+.blocked-term-status { margin:.55rem 0 0; color:var(--muted); }
+.blocked-term-status:empty { display:none; }
+.blocked-term-status.warning { color:var(--yellow); }
+.blocked-term-list { margin-bottom:0; }
+.blocked-term-list code { min-width:0; overflow-wrap:anywhere; }
 label.settings-check { display:flex; align-items:center; gap:.55rem; }
 .settings-check input { width:auto; margin:0; }
 .session-queue-row { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; }
@@ -703,6 +713,99 @@ for (const form of document.querySelectorAll("[data-clerk-config]")) {
   });
   refresh();
 }
+for (const editor of document.querySelectorAll("[data-blocked-terms]")) {
+  const value = editor.querySelector("[data-blocked-terms-value]");
+  const input = editor.querySelector("[data-blocked-term-input]");
+  const addButton = editor.querySelector("[data-blocked-term-add]");
+  const list = editor.querySelector("[data-blocked-term-list]");
+  const empty = editor.querySelector("[data-blocked-terms-empty]");
+  const nav = editor.querySelector("[data-blocked-terms-pagination]");
+  const status = editor.querySelector("[data-blocked-terms-status]");
+  let terms = [];
+  try {
+    const parsed = JSON.parse(value.value);
+    if (Array.isArray(parsed)) terms = parsed.filter(term => typeof term === "string");
+  } catch { /* The server always supplies a JSON array. */ }
+  const size = Number(editor.dataset.pageSize) || 10;
+  let page = Number(editor.dataset.page) || 1;
+  const clean = text => text.normalize("NFKC").replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu, "").trim().replace(/\s+/gu, " ");
+  const key = text => clean(text).toLowerCase();
+  const note = (message, isError = false) => {
+    status.textContent = message;
+    status.classList.toggle("warning", isError);
+  };
+  const pageButton = (number, text, label = "") => {
+    const button = el("button", {className:"secondary", text, attrs:{type:"button", "data-blocked-terms-page":number}});
+    if (label) button.setAttribute("aria-label", label);
+    return button;
+  };
+  const render = () => {
+    const count = Math.max(1, Math.ceil(terms.length / size));
+    page = Math.min(Math.max(1, page), count);
+    const start = (page - 1) * size;
+    const rows = terms.slice(start, start + size);
+    value.value = JSON.stringify(terms);
+    editor.dataset.page = String(page);
+    list.replaceChildren(...rows.map((term, offset) => {
+      const index = start + offset;
+      const remove = el("button", {className:"secondary", text:"Remove", attrs:{type:"button", "data-blocked-term-remove":index, "aria-label":"Remove " + term}});
+      return el("li", {}, [el("code", {text:term}), remove]);
+    }));
+    list.hidden = !terms.length;
+    empty.hidden = terms.length > 0;
+    const range = el("span", {className:"pagination-range", text:terms.length ? (start + 1) + "–" + (start + rows.length) + " of " + terms.length : "0 items"});
+    nav.replaceChildren(range);
+    if (count > 1) {
+      const links = el("div", {className:"pagination-links"});
+      const disabled = text => el("span", {text, attrs:{"aria-disabled":"true"}});
+      links.append(page > 1 ? pageButton(page - 1, "Previous") : disabled("Previous"));
+      const numbers = [...new Set([1, ...[page - 1, page, page + 1].filter(n => n > 0 && n <= count), count])].sort((a, b) => a - b);
+      numbers.forEach((number, index) => {
+        if (index > 0 && number > numbers[index - 1] + 1) links.append(el("span", {className:"pagination-gap", text:"…", attrs:{"aria-hidden":"true"}}));
+        links.append(number === page ? el("span", {text:number, attrs:{"aria-current":"page", "aria-label":"Page " + number}}) : pageButton(number, String(number), "Page " + number));
+      });
+      links.append(page < count ? pageButton(page + 1, "Next") : disabled("Next"));
+      nav.append(links);
+    }
+  };
+  const add = () => {
+    const term = clean(input.value);
+    if (!term) { note("Enter a nonempty blocked term.", true); input.focus(); return; }
+    if ([...term].length > 120) { note("A blocked term can contain at most 120 Unicode characters.", true); input.focus(); return; }
+    if (terms.some(existing => key(existing) === key(term))) { note("This blocked term is already configured.", true); input.focus(); return; }
+    if (terms.length >= 200) { note("At most 200 blocked terms can be configured in one scope.", true); return; }
+    terms.push(term);
+    page = Math.ceil(terms.length / size);
+    input.value = "";
+    note("Added. Save blocked terms to apply this change.");
+    render();
+    input.focus();
+  };
+  addButton.addEventListener("click", add);
+  input.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    add();
+  });
+  editor.addEventListener("click", event => {
+    const remove = event.target.closest("[data-blocked-term-remove]");
+    if (remove && editor.contains(remove)) {
+      const index = Number(remove.dataset.blockedTermRemove);
+      if (!Number.isInteger(index) || index < 0 || index >= terms.length) return;
+      terms.splice(index, 1);
+      note("Removed. Save blocked terms to apply this change.");
+      render();
+      return;
+    }
+    const target = event.target.closest("[data-blocked-terms-page]");
+    if (!target || !editor.contains(target)) return;
+    page = Number(target.dataset.blockedTermsPage) || 1;
+    note("");
+    render();
+  });
+  render();
+}
+
 const agentSettingsDefaults = new WeakMap();
 const chatRequests = new WeakMap();
 function paramsFor(form) {

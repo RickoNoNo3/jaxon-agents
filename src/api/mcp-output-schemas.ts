@@ -106,7 +106,13 @@ const sessionListItem = stationMember.extend({
   turn_progress: turnProgress, activity_summary: activitySummary, advice, signals: signals.optional(),
   window_pct: num.optional(), lingering: bool.optional(),
 });
+const blockedWarnings = z.array(object({
+  code: z.literal("AGENT_OUTPUT_BLOCKED_TERM"), session_id: nullableText, agent: str, station_id: nullableText, turn_id: nullableText,
+  term: str, scope: z.enum(["global", "station"]), source: z.enum(["assistant_text", "tool_call", "board_content", "cue_message"]),
+  span: str, message: str,
+})).optional();
 const sessionRead = object({
+  blocked_term_warnings: blockedWarnings,
   status: str, turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice, signals,
   source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
   queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.literal("cue").optional(),
@@ -158,8 +164,9 @@ const update = object({ state: str, target: nullableText, latest: nullableText, 
   waiting_on: names, blocked_reason: nullableText,
   hold: bool, last_error: nullableText, last_check_at: num.nullable(), mode: z.enum(["auto", "notify", "off"]), channel: str,
   details: data.optional(), plan: data.optional() });
+const stationTerms = z.array(str);
 const serviceFields = { console_url: str, sessions: counts, dispatch_gate: gate, dispatch_gate_clerk: z.enum(["ready", "degraded"]),
-  continuity_gate: gate };
+  continuity_gate: gate, blocked_terms: stationTerms };
 const daemonFields = { version: str, fingerprint: str, port: count, bind: str, daemon_instance: str };
 const serviceStatus = z.union([
   z.strictObject({ ...serviceFields, ...daemonFields, mode: z.literal("source") }),
@@ -184,7 +191,7 @@ const successSchemas = {
     turnId.extend({ interrupted: z.literal(true), outcome: nullableText, status: str, abort_reason: nullableText, ...stationFields }),
   ]),
   session_close: object({ status: z.literal("closed"), leaf_id: nullableText, total_usage: usage, handoff: handoff.optional(), ...stationFields }),
-  session_list: object({ sessions: z.array(sessionListItem), snapshot_at: num, ...stationFields }),
+  session_list: object({ sessions: z.array(sessionListItem), snapshot_at: num, blocked_term_warnings: blockedWarnings, ...stationFields }),
   init_jaxon: object({ initialized: z.literal(true), agent: z.literal("JaXon"), revision: str, connection: nullableText,
     provider: str, model: str, thinking: str, readiness: object({ state: z.literal("ready"), tested_at: str }),
     clerk: object({ same_as_jaxon: bool, connection: nullableText, model: nullableText }) }),
@@ -206,22 +213,22 @@ const successSchemas = {
     model_id: str.optional(), status: z.enum(["active", "expired"]), generation: count, created_at: num, updated_at: num,
     last_check: object({ result: z.enum(["ready", "not_ready", "invalid"]), at: num, detail: str.optional() }).optional(), used_by: names })) }),
   service_status: serviceStatus,
-  station_search: object({ stations: z.array(stationRef.extend({ description: str, agents: names, duplicated_from: stationOrigin.optional(),
+  station_search: object({ stations: z.array(stationRef.extend({ description: str, agents: names, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(),
     ...stationActivation, active_members: z.array(stationMember), has_pending: bool })) }),
-  station_get: stationRef.extend({ description: str, duplicated_from: stationOrigin.optional(), ...stationActivation, revisions: names,
+  station_get: stationRef.extend({ description: str, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(), ...stationActivation, revisions: names,
     agents: z.array(object({ name: str, readiness: z.union([readiness, z.literal("missing")]), session_switch: sessionSwitch })),
     members: z.array(stationMember.extend({ in_roster: bool })), station_md: str, ...stationFields,
     station_context: stationFields.station_context.unwrap(), lint: stationLint }),
-  station_create: stationRef.extend({ lint: stationLint, ...stationFields }),
-  station_duplicate: stationRef.extend({ lint: stationLint, agents: names, copied_boards: names,
+  station_create: stationRef.extend({ blocked_terms: stationTerms, lint: stationLint, ...stationFields }),
+  station_duplicate: stationRef.extend({ blocked_terms: stationTerms, lint: stationLint, agents: names, copied_boards: names,
     left_in_source: z.tuple([z.literal("sessions"), z.literal("cues"), z.literal("activity"), z.literal("topics"), z.literal("active_state"), z.literal("revision_history")]),
     duplicated_from: stationOrigin, ...stationFields }),
-  station_update: stationOrigin.extend({ takes_effect: z.enum(["now", "switched", "queued", "no_change"]), lint: stationLint, ...stationFields }),
+  station_update: stationOrigin.extend({ blocked_terms: stationTerms, takes_effect: z.enum(["now", "switched", "queued", "no_change"]), lint: stationLint, ...stationFields }),
   station_delete: object({ deleted: z.literal(true), station_id: str }),
   board_read: z.union([
-    object({ board: boardMeta.extend({ content: str }), ...stationFields }),
+    object({ board: boardMeta.extend({ content: str }), blocked_term_warnings: blockedWarnings, ...stationFields }),
     object({ boards: z.array(boardMeta.extend({ bytes: count, owner_active: bool, owner_session_id: str.optional(),
-      active_sessions: z.array(sessionId), in_roster: bool })), ...stationFields }),
+      active_sessions: z.array(sessionId), in_roster: bool })), blocked_term_warnings: blockedWarnings, ...stationFields }),
   ]),
   board_write: boardVersion.extend({ warning: object({ code: z.literal("BOARD_SOFT_LIMIT"), bytes: count, soft_limit_bytes: count, message: str }).optional(), ...stationFields }),
   board_clear: object({ cleared: names, skipped: z.array(object({ owner: str, reason: z.literal("owner_active") })), ...stationFields }),
@@ -246,7 +253,12 @@ const error = object({ code: str, message: str,
   resume: object({ operation: str, arguments: data }).optional(),
   user_action: str.optional(), message_for_user: str.optional(),
 });
-const errorResult = object({ error });
+const blockedInputError = object({
+  code: z.literal("BLOCKED_TERM_REJECTED"), message: str, tool: str, station_id: nullableText,
+  findings: z.array(object({ term: str, scope: z.enum(["global", "station"]), station_id: nullableText, field: str, span: str })),
+  exempt_field: z.literal("user_mandates"), fix: str,
+});
+const errorResult = object({ error: z.union([blockedInputError, error]) });
 
 type OutputSchema = z.core.JSONSchema.JSONSchema & { type: "object" };
 function jsonSchema(schema: z.ZodType) {

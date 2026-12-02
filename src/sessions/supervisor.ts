@@ -44,6 +44,7 @@ import {
 } from "./source.ts";
 import { readHistoryFork } from "./history-fork.ts";
 import { dispatchHasPrivateSection, publicDispatchText } from "../dispatch/presentation.ts";
+import { checkedTextAttachments } from "../dispatch/blocked-input.ts";
 
 function hasPrivateDispatch(content: unknown): boolean {
   return Array.isArray(content)
@@ -579,7 +580,7 @@ export class SessionSupervisor {
     this.gatePreset(p.agent, "session_start", p);
     if (!path.isAbsolute(p.workspace)) fail("WORKSPACE_MUST_BE_ABSOLUTE");
     if (!fs.statSync(p.workspace, { throwIfNoEntry: false })?.isDirectory()) fail("INVALID_WORKSPACE");
-    return this.buildContent(renderedPrompt ?? p.prompt, p.attachments, p.workspace);
+    return this.buildContent(renderedPrompt ?? p.prompt, p.attachments, p.workspace, p[checkedTextAttachments]);
   }
 
   async startSession(p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string } = {}) {
@@ -751,7 +752,7 @@ export class SessionSupervisor {
       });
     }
     if (p.prompt === undefined) fail("INVALID_ARGUMENT", "session_send requires prompt unless promote_turn_id is provided");
-    const content = this.buildContent(options.renderedPrompt ?? p.prompt, p.attachments, s.meta.workspace);
+    const content = this.buildContent(options.renderedPrompt ?? p.prompt, p.attachments, s.meta.workspace, p[checkedTextAttachments]);
     if (p.delivery === "steer") s.cueSteer?.abort();
     return s.run(async () => {
       await this.refresh(s);
@@ -914,6 +915,20 @@ export class SessionSupervisor {
   private subscribe(sessions: ManagedSession[], notify: () => void) {
     for (const s of sessions) s.listeners.add(notify);
     return () => { for (const s of sessions) s.listeners.delete(notify); };
+  }
+
+  blockedOutputWindow(sessionId: string, leaf?: string | null) {
+    const s = this.get(sessionId);
+    const entries = s.entries();
+    const running = pollBusy(this.effectiveStatus(s.meta)) || s.meta.status === "waiting_input";
+    const active = s.meta.active_turn_id as string | null;
+    const preview = running ? readJson(s.file("checkpoint-preview.json")) : null;
+    const timeline = branch(entries, leaf === undefined ? entries.at(-1)?.id ?? null : leaf);
+    // A fork carries its source's bytes, not authorship of the source's messages.
+    const ownIds = s.meta.duplicated_from ? new Set(this.ownEntries(s, entries).map(entry => entry.id)) : undefined;
+    return { branch: ownIds ? timeline.filter(entry => ownIds.has(entry.id)) : timeline,
+      active, running, preview: preview?.instance_id === s.meta.instance_id && preview?.turn_id === active && typeof preview?.text === "string"
+        ? preview.text : "" };
   }
 
   /** A pure collective snapshot: it always returns immediately; waiting lives in readSession. */
@@ -2673,13 +2688,50 @@ export class SessionSupervisor {
       ...(omitted ? { thinking_omitted: omitted } : {}) };
   }
 
+  snapshotTextAttachments(attachments: any[] = [], workspace: string) {
+    const text = new Map<number, { value: string; size: number }>();
+    let total = 0;
+    for (const [index, attachment] of attachments.entries()) {
+      if (attachment.type !== "text_file") continue;
+      try {
+        if (!path.isAbsolute(workspace)) throw new Error();
+        const file = this.resolveAttachment(attachment.path, workspace);
+        const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        try {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile() || stat.size > MB) throw new Error();
+          const bytes = Buffer.allocUnsafe(MB + 1);
+          let size = 0;
+          while (size <= MB) {
+            const count = fs.readSync(fd, bytes, size, bytes.length - size, null);
+            if (!count) break;
+            size += count;
+          }
+          total += size;
+          if (size > MB || total > 25 * MB) throw new Error();
+          text.set(index, { value: bytes.toString("utf8", 0, size), size });
+        } finally { fs.closeSync(fd); }
+      } catch {
+        fail("INVALID_ARGUMENT", "attachments", { field: `attachments[${index}]` });
+      }
+    }
+    return text;
+  }
+
   /** Turns prompt + attachments into one envelope. workspace=null (JaXon) accepts only absolute paths. */
-  private buildContent(prompt: string, attachments: any[] = [], workspace: string | null): Content {
+  private buildContent(prompt: string, attachments: any[] = [], workspace: string | null,
+    checked?: ReturnType<SessionSupervisor["snapshotTextAttachments"]>): Content {
     let text = prompt;
     const images: Exclude<Content, string> = [];
     let total = 0;
-    for (const a of attachments) {
+    for (const [index, a] of attachments.entries()) {
       try {
+        const snapshot = checked?.get(index);
+        if (snapshot) {
+          total += snapshot.size;
+          text += `\n\n<attachment path="${a.path}">\n${snapshot.value}\n</attachment>`;
+          continue;
+        }
         const file = a.type === "image_base64" ? null : this.resolveAttachment(a.path, workspace);
         if (a.type === "text_file") {
           const size = fs.statSync(file!).size;

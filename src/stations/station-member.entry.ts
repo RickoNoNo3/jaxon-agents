@@ -108,7 +108,11 @@ export default function stationMember(pi: ExtensionAPI) {
   const toolResult = (result: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }], details: result });
   pi.registerTool({ name: 'board_read', label: 'Read Station board', description: 'List Station boards or read another member’s board as needed. The master board and your own board are already in your system prompt.',
     parameters: Type.Object({ owner: Type.Optional(Type.String()) }, { additionalProperties: false }),
-    async execute(_id, params, signal) { return toolResult(await operation('board_read', params, signal)); },
+    async execute(_id, params, signal) {
+      const result = await operation<Record<string, unknown>>('board_read', params, signal);
+      const { blocked_term_warnings: _, ...body } = result;
+      return { ...toolResult(body), details: result };
+    },
   });
   pi.registerTool({ name: 'board_write', label: 'Write your Station board', description: 'Replace your board (up to 16 KiB). Keep conclusions and references, not thinking.',
     parameters: Type.Object({ content: Type.String(), expected_version: Type.Optional(Type.Integer({ minimum: 0 })) }, { additionalProperties: false }),

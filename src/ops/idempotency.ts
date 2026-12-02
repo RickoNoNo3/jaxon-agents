@@ -35,7 +35,7 @@ export class IdempotencyStore {
 
   stationFor(key: string) { return this.records[key]?.stationId; }
 
-  execute(name: string, params: any, action: (rec: AllocationRecorder) => Promise<unknown>, scope = "master", stationId?: string) {
+  execute(name: string, params: any, action: (rec: AllocationRecorder) => Promise<unknown>, scope = "master", stationId?: string, preflight?: () => void) {
     const key = params.client_request_id as string;
     // Other principals may not replay a result generated with different permissions.
     const sha = requestDigest(name, params, scope);
@@ -50,6 +50,7 @@ export class IdempotencyStore {
       this.save();
       return Promise.resolve(saved.result);
     }
+    preflight?.();
     const entry: Saved = (this.records[key] = { tool: name, sha, alloc: {}, stationId });
     this.save();
     const rec: AllocationRecorder = (patch) => {
