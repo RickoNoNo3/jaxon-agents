@@ -116,6 +116,8 @@ export class OperationsCore {
     this.supervisor.onCueChange = ref => this.stationChanged(ref.station_id);
     this.supervisor.onCueRejected = (ref, session_id, cue_ids, reason, error_code) =>
       this.cues.event(ref, { session_id, cue_ids, reason, ...(error_code ? { error_code } : {}), at: Date.now() });
+    this.supervisor.onCueHeld = (ref, session_id, cue_ids, wake, error_code) =>
+      this.cues.event(ref, { session_id, cue_ids, wake, ...(error_code ? { error_code } : {}), at: Date.now() });
     this.supervisor.onCueWoken = (ref, session_id, cue_ids, woken_turn_id, steered_turn_id) =>
       this.cues.event(ref, { session_id, cue_ids, woken_turn_id, ...(steered_turn_id ? { steered_turn_id } : {}), at: Date.now() });
     this.activity.advise = (sessionId) => {
@@ -703,7 +705,7 @@ export class OperationsCore {
 
     const board = this.boards.own(ref, member.agent);
     const from = { agent: member.agent, session_id: member.session_id };
-    const base = { hop: this.supervisor.cueHop(member.session_id), from, at: Date.now(),
+    const base = { from, at: Date.now(),
       ...(message ? { message } : {}), board: { owner: member.agent, version: board.version } };
     const cueId = `cue_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const cue: Cue = { cue_id: cueId, ...base };
@@ -760,7 +762,8 @@ export class OperationsCore {
             ...("turn_id" in status ? { woken_turn_id: status.turn_id } : {}),
             ...("steered_turn_id" in status ? { steered_turn_id: status.steered_turn_id } : {}) });
           cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent,
-            cue: { from, to: { agent: target, session_id }, delivery: status.delivery, ...(message ? { message } : {}) } });
+            cue: { from, to: { agent: target, session_id }, delivery: status.delivery,
+              ...("wake" in status && status.wake ? { wake: status.wake } : {}), ...(message ? { message } : {}) } });
         }
         return status;
       }));

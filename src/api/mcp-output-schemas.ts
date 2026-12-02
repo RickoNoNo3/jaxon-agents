@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { sessionSwitchValues } from "../agents/session-switch.ts";
 import type { PublicOperationName } from "../ops/catalog.ts";
+import { CUE_WAKES } from "../stations/cues.ts";
 
 const str = z.string();
 const num = z.number();
@@ -35,12 +36,12 @@ const stationPending = object({
 });
 const cueEndpoint = object({ agent: str, session_id: str.optional() });
 const cueActivity = object({
-  from: cueEndpoint, to: cueEndpoint, session_id: str.optional(), delivery: str, reason: str.optional(), message: str.optional(),
+  from: cueEndpoint, to: cueEndpoint, session_id: str.optional(), delivery: str, wake: z.enum(CUE_WAKES).optional(), reason: str.optional(), message: str.optional(),
 });
 const cueSkipDetail = object({ session_id: str.optional(), window_pct: num.optional(), compactions: count.optional(),
   stale_only: bool.optional(), idle_ms: num.optional() });
 const cueExhaustion = cueActivity.extend({
-  kind: z.literal("cue_context_exhausted"), station_id: str, cue_id: str, at: num, hop: count.optional(),
+  kind: z.literal("cue_context_exhausted"), station_id: str, cue_id: str, at: num,
   board: object({ owner: str, version: count }), to: cueEndpoint.extend({ target: str }),
   delivery: z.literal("undelivered"), reason: z.literal("context_exhausted"),
   detail: cueSkipDetail, exhausted_sessions: z.array(cueSkipDetail),
@@ -113,7 +114,7 @@ const usage = object({ usage_status: z.enum(["complete", "partial_or_unreported"
 const sessionListItem = stationMember.extend({
   workspace: str, task_id: nullableText, duplicated_from: sessionOrigin.optional(), preset_revision: str, leaf_id: nullableText,
   waiting_input: bool.optional(), closed_at: num.nullable().optional(), has_pending_request: bool, updated_at: num, last_activity_at: num.nullable(), source: sourceView.optional(),
-  queue, queued_turns: count, pending_cues: object({ count, senders: names }), last_turn_outcome: nullableText, abort_reason: nullableText,
+  queue, queued_turns: count, pending_cues: object({ count, senders: names, wake: z.enum(CUE_WAKES).optional() }), last_turn_outcome: nullableText, abort_reason: nullableText,
   station: stationRef.extend({ session_switch: sessionSwitch }).optional(), in_roster: bool.optional(),
   turn_progress: turnProgress, activity_summary: activitySummary, advice, signals: signals.optional(),
   window_pct: num.optional(), lingering: bool.optional(), error_code: nullableText.optional(), last_error: nullableText.optional(),
