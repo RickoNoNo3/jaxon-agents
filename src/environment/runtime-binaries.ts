@@ -52,5 +52,11 @@ export function runtimeNode() {
 }
 
 export function piExec() {
-  return [runtimeNode(), runtimeBin("@earendil-works/pi-coding-agent", "pi")];
+  const bundled = runtimeBin("@earendil-works/pi-coding-agent", "pi");
+  // The bundle keeps its own AgentSession class, inaccessible to an out-of-process extension.
+  // The equivalent modular entry shares the public subscribe() API with our harness extension,
+  // which lets us report native auto_retry_start/end decisions without duplicating retry policy.
+  const modular = path.resolve(path.dirname(bundled), "../cli.js");
+  if (!fs.existsSync(modular)) throw new Error("Missing modular Pi CLI entry");
+  return [runtimeNode(), modular];
 }

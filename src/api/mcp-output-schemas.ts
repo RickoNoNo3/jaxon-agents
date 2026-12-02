@@ -22,8 +22,12 @@ const presetOrigin = revision.extend({ name: str });
 const sessionOrigin = sessionId.extend({ leaf: nullableText });
 const sessionSwitch = z.enum(sessionSwitchValues).optional();
 const readiness = z.enum(["draft", "degraded", "testing", "ready", "test_failed"]);
+const readinessRetry = object({ reason: z.literal("network"), consecutive_failures: count, window_failures: count,
+  mode: z.enum(["normal", "hourly"]), last_failed_at: num, phase: z.enum(["scheduled", "in_flight"]),
+  next_attempt_at: num.optional() });
 const readinessStatus = object({ readiness, reason: str.optional(),
-  last_test: object({ passed: bool, error: str.optional(), tested_at: num, generation: count }).optional() });
+  last_test: object({ passed: bool, error: str.optional(), tested_at: num, generation: count }).optional(),
+  retry: readinessRetry.optional() });
 const sessionStatus = z.enum(['running', 'idle', 'closed']);
 const stationMember = sessionId.extend({ agent: str, status: sessionStatus });
 const boardWriter = z.union([
@@ -85,9 +89,11 @@ const activitySummary = object({
   cues: object({ sent: z.array(object({ to: str, count })), received: z.array(object({ from: str, count })) }),
   user_segments: object({ count, omitted: count, items: z.array(turnId.extend({ at: str, source: z.enum(["human", "other_master"]), text: str })) }),
 });
+const turnFailure = object({ reason: str, message: str, retries: count.nullable(), retryable: bool, console_url: str.optional() });
 const turnProgress = object({
   started_at: num, elapsed_ms: num, assistant_messages: count, tool_calls: count, last_tool: nullableText,
   last_activity_ago_ms: num, last_output_age_ms: num, queued_turns: count, origin: z.enum(['cue', 'context_update']).optional(),
+  retry: object({ attempt: count, max_attempts: count, delay_ms: count }).optional(),
   phase: z.enum(["exploring", "mutating", "communicating", "responding"]).optional(),
   recent_actions: z.array(object({ tool: str, target: str.optional(), status: z.enum(["running", "ok", "error"]) })).optional(),
   tool_calls_count: count.optional(), current_text_preview: str.optional(), turn_id: str.optional(),
@@ -116,7 +122,7 @@ const sessionListItem = stationMember.extend({
   waiting_input: bool.optional(), closed_at: num.nullable().optional(), has_pending_request: bool, updated_at: num, last_activity_at: num.nullable(), source: sourceView.optional(),
   queue, queued_turns: count, last_turn_outcome: nullableText, abort_reason: nullableText,
   station: stationRef.extend({ session_switch: sessionSwitch }).optional(), in_roster: bool.optional(),
-  turn_progress: turnProgress, activity_summary: activitySummary, advice, signals: signals.optional(),
+  turn_progress: turnProgress, activity_summary: activitySummary, advice, signals: signals.optional(), turn_failure: turnFailure.optional(),
   window_pct: num.optional(), lingering: bool.optional(), error_code: nullableText.optional(), last_error: nullableText.optional(),
 });
 const blockedWarnings = z.array(object({
@@ -128,8 +134,9 @@ const sessionRead = object({
   blocked_term_warnings: blockedWarnings,
   status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice, signals,
   source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
+  turn_failure: turnFailure.optional(),
   queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.enum(['cue', 'context_update']).optional(),
-    abort_reason: str.optional(), error_code: str.optional() })),
+    abort_reason: str.optional(), error_code: str.optional(), turn_failure: turnFailure.optional() })),
   unknown_turn: turnId.extend({ prompt_preview: str, state: str }).nullable(), leaf_id: nullableText, view_leaf_id: nullableText,
   pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional() }).nullable(),
   duplicated_from: sessionOrigin.optional(), preset_revision: str, history, history_reset: bool,

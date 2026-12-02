@@ -1608,10 +1608,16 @@ if (document.body.dataset.page === "session") {
         if (followLatest) jumpToLatest();
         else updateLatestButton();
       }
-      const status = document.getElementById("session-status"); status.replaceChildren(badgeNode(read.status));
+      const retry = read.turn_progress && read.turn_progress.retry;
+      const status = document.getElementById("session-status");
+      const statusBadge = badgeNode(read.status);
+      if (retry) statusBadge.textContent = "Retrying (" + retry.attempt + "/" + retry.max_attempts + ")…";
+      status.replaceChildren(statusBadge);
+      const retryText = document.getElementById("session-retry");
+      if (retryText) retryText.textContent = retry ? "Native retry backoff: " + retry.delay_ms + " ms" : "";
       const text = (elementId, value) => { const node = document.getElementById(elementId); if (node) node.textContent = value ?? "—"; };
       text("session-turn", read.turn_id); text("session-outcome", read.last_turn_outcome); text("session-leaf", read.leaf_id);
-      text("session-error", read.error_code || read.last_error || "—");
+      text("session-error", read.error_code || (read.turn_failure && read.turn_failure.reason) || "—");
       window.JaxonChat?.renderTurnFailure(document.getElementById("session-failure"), read);
       const queue = document.querySelector("[data-session-queue]");
       if (queue) window.JaxonChat?.renderQueue(queue, id, read.queue ?? []);
@@ -1626,7 +1632,8 @@ if (document.body.dataset.page === "session") {
         pendingPanel.hidden = !read.pending_request;
         renderPending(read.pending_request, id, document.getElementById("pending-body"));
       }
-      document.getElementById("terminal-screen").textContent = screen.screen || read.screen || "";
+      document.getElementById("terminal-screen").textContent = read.turn_failure
+        ? "Terminal output is hidden for the failed turn." : screen.screen || read.screen || "";
       text("terminal-alive", screen.alive ? "Process alive" : "No live process");
       renderUsage(read.usage);
     } catch (e) { toast("Session refresh: " + e.message, true); }
@@ -1646,7 +1653,7 @@ if (document.body.dataset.page === "session") {
       window.JaxonChat?.notify("session_interrupt", id, result);
     } catch (e) { stop.disabled = false; toast(e.message, true); }
   });
-  setInterval(poll, 2000);
+  setInterval(poll, 1000);
   document.addEventListener("console-operation", event => {
     if (!["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation) || event.detail.sessionId !== id) return;
     if (running) refreshQueued = true;

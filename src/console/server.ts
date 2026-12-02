@@ -224,6 +224,12 @@ export class WebConsole {
     }
     if (method === "GET" && pathname === "/favicon.ico") { send(response, 204); return; }
 
+    if (pathname === "/api/diagnostics/agent-latency") {
+      if (method !== "GET") { sendJson(response, 405, { error: { code: "METHOD_NOT_ALLOWED" } }); return; }
+      sendJson(response, 200, { agents: await this.ops.latency.diagnostics() });
+      return;
+    }
+
     if (pathname === "/api/overview/activity") {
       if (method !== "GET") { sendJson(response, 405, { error: { code: "METHOD_NOT_ALLOWED" } }); return; }
       const abort = new AbortController();

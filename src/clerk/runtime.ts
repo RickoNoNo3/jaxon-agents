@@ -2,6 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { within } from "../latency/deadline.ts";
+import { CLERK_LATENCY_KEY, type LatencyLearning } from "../latency/learning.ts";
 import { JAXON, connectionAuthFile, connectionMeta, current, harnessOf, listPresets, revisionForConnection, settingsOf } from "../agents/directory-store.ts";
 import { runPi } from "../connections/health.ts";
 import { hasLocalModelEndpoint, isLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -163,6 +165,10 @@ const TRANSIENT_HTTP = /(?:^\s*|\b(?:HTTP|status(?: code)?)\s*[:=]?\s*)(?:429|5\
 export class ClerkRuntime {
   private degraded = false;
 
+  private readonly latency: LatencyLearning;
+
+  constructor(latency: LatencyLearning) { this.latency = latency; }
+
   status(): "ready" | "degraded" {
     if (this.degraded) return "degraded";
     try { resolveClerk(); return "ready"; }
@@ -172,8 +178,32 @@ export class ClerkRuntime {
   mark(success: boolean) { this.degraded = !success; }
 
   async run(binding: ClerkBinding, system: string, input: string, maxTokens: number, timeout: number,
-    onUsage: (model: string, usage: Record<string, any>) => void, signal?: AbortSignal) {
-    const started = performance.now();
+    onUsage: (model: string, usage: Record<string, any>) => void,
+    dispatch?: { deadline: number; totalTimeout: number; signal: AbortSignal }) {
+    const deadline = dispatch?.deadline ?? performance.now() + timeout;
+    const run = async (signal: AbortSignal) => {
+      const call = await this.latency.admit(CLERK_LATENCY_KEY, { path: dispatch ? "dispatch" : "topic",
+        hardTimeout: timeout, totalTimeout: dispatch?.totalTimeout, deadline, signal });
+      let completed = false;
+      let timedOut = false;
+      try {
+        const result = await within(call.deadline, attempt => this.execute(binding, system, input, maxTokens, onUsage,
+          call.deadline, AbortSignal.any([signal, attempt])));
+        if (signal.aborted || performance.now() >= call.deadline) fail("timeout");
+        completed = true;
+        return result;
+      } catch (error) {
+        timedOut = (error as { code?: string })?.code === "timeout";
+        throw error;
+      } finally {
+        void this.latency.finish(call, completed, performance.now(), timedOut).catch(() => console.error("LATENCY_FINALIZE_FAILED"));
+      }
+    };
+    return dispatch ? run(dispatch.signal) : within(deadline, run);
+  }
+
+  private async execute(binding: ClerkBinding, system: string, input: string, maxTokens: number,
+    onUsage: (model: string, usage: Record<string, any>) => void, deadline: number, signal: AbortSignal) {
     if (signal?.aborted) fail("timeout");
     const root = scratchDirectory("clerk");
     const { connection, provider, model } = binding;
@@ -182,7 +212,7 @@ export class ClerkRuntime {
       platform.createPrivateDirectory(agentDir);
       if (connection) (platform.createCredentialLink ?? fs.symlinkSync)(connectionAuthFile(connection), path.join(agentDir, "auth.json"));
       fs.writeFileSync(path.join(agentDir, "settings.json"), json({ defaultProvider: provider, defaultModel: model,
-        defaultThinkingLevel: "off", ...(signal ? { retry: { enabled: false } } : {}) }));
+        defaultThinkingLevel: "off", retry: { enabled: false } }));
       const models = binding.modelData ? JSON.parse(binding.modelData) : {};
       const providers = (models.providers = Object.assign(Object.create(null), models.providers));
       const definition = providers[provider] ??= {};
@@ -195,19 +225,19 @@ export class ClerkRuntime {
         "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes", "--thinking", "off", "-e", HARNESS_EXTENSION,
         "--system-prompt", system, "--", input];
       let response: any;
-      const remaining = signal ? timeout - (performance.now() - started) : timeout;
-      if (remaining <= 0 || signal?.aborted) fail("timeout");
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0 || signal.aborted) fail("timeout");
       const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), remaining, {
         JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model,
       }, line => {
         try {
           const event = JSON.parse(line);
-          if (event.type !== "message_end" || event.message?.role !== "assistant") return;
+          if (event.type !== "message_end" || event.message?.role !== "assistant" || signal.aborted || performance.now() >= deadline) return;
           response = event.message;
           if (response.usage) onUsage(response.model ?? model, response.usage);
         } catch {}
-      }, signal);
-      if (run.timed_out || signal?.aborted) fail("timeout");
+      }, signal, deadline);
+      if (run.timed_out || signal.aborted || performance.now() >= deadline) fail("timeout");
       if (run.error || run.code !== 0 || !response || ["error", "aborted"].includes(response.stopReason)) {
         const reason = String(response?.errorMessage ?? run.stderr);
         if (/(?:\b401\b|\b403\b|unauthori[sz]ed|invalid api key|no api key)/i.test(reason)) return fail("NEEDS_HUMAN_AUTH");
@@ -218,6 +248,6 @@ export class ClerkRuntime {
         return fail("clerk_unavailable");
       }
       return { text: assistantText(response), model: response.model ?? model };
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    } finally { void fs.promises.rm(root, { recursive: true, force: true }).catch(() => {}); }
   }
 }

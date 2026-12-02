@@ -6,6 +6,8 @@ import { platform, type ProcessIdentity } from "./index.ts";
 
 type ChildInfo =
   { kind: "pi" | "interactive-cli-mcp"; instance_id: string; handoff_id?: never } |
+  // A readiness probe is registered only so a restart can make sure the old probe exits (§26.3).
+  { kind: "readiness-probe"; instance_id: string; handoff_id?: never } |
   { kind: "candidate"; instance_id: string; handoff_id: string };
 export type ChildRegistration = ProcessIdentity & ChildInfo;
 const directory = (state: string) => path.join(state, "children");
@@ -49,7 +51,8 @@ export function registeredChildren(state: string): ChildRegistration[] {
         if (Number.isSafeInteger(row?.pid) && row.pid > 1 && typeof row.starttime === "string" && /^\d+$/.test(row.starttime) &&
             filename(row) === entry.name && typeof row.instance_id === "string" && row.instance_id &&
             (row.kind === "candidate" ? row.handoff_id === row.instance_id :
-              (row.kind === "pi" || row.kind === "interactive-cli-mcp") && row.handoff_id === undefined)) return [row as ChildRegistration];
+              (row.kind === "pi" || row.kind === "interactive-cli-mcp" || row.kind === "readiness-probe") &&
+                row.handoff_id === undefined)) return [row as ChildRegistration];
         console.warn(`Ignoring invalid child registration (${entry.name})`);
       } catch (error) { if (!missing(error)) console.warn(`Could not read child registration (${entry.name}):`, error); }
       return [];
@@ -79,10 +82,13 @@ export function childMismatch(child: ChildRegistration) {
   const live = platform.processIdentity(child.pid);
   if (!live) return "identity_unavailable";
   if (live.starttime !== child.starttime) return "starttime_mismatch";
-  const marker = child.kind === "candidate" ? handoffEnvironmentEntry(child.handoff_id) : `MCP_INSTANCE_ID=${child.instance_id}`;
+  // A readiness probe carries no instance marker; its PID identity is the only claim it makes.
+  const marker = child.kind === "candidate" ? handoffEnvironmentEntry(child.handoff_id)
+    : child.kind === "readiness-probe" ? null : `MCP_INSTANCE_ID=${child.instance_id}`;
   let environmentMatches: boolean;
-  try { environmentMatches = platform.processEnvironmentHas?.(child.pid, marker) ?? true; }
-  catch { return "environment_unreadable"; }
+  try {
+    environmentMatches = marker === null ? true : (platform.processEnvironmentHas?.(child.pid, marker) ?? true);
+  } catch { return "environment_unreadable"; }
   const after = platform.processIdentity(child.pid);
   if (!after) return "identity_unavailable";
   if (after.starttime !== child.starttime) return "starttime_mismatch";
