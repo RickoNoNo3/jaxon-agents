@@ -23,9 +23,10 @@ const limits = z.strictObject({
 
 export const goal = z.string().describe("State the goal: the outcome you want and why. The member decides how; put explicit human-user mandates in user_mandates, and everything else in refs, done_when and limits.");
 export const dispatchFields = {
-  user_mandates: z.array(z.string().refine(value => Boolean(folded(value)) && Array.from(value).length <= 240)).min(1).max(6)
-    .refine(items => items.reduce((sum, item) => sum + Array.from(item).length, 0) <= 800).optional()
-    .describe("Direct instructions, exact wording, locations, or commands explicitly mandated by the human user (1-6 items, <=240 chars each). Exempt from D1-D4 prescriptive checks; NEVER put your own implementation ideas here."),
+  user_mandates: z.array(z.string().min(1).superRefine((value, context) => {
+    if (value && !folded(value)) context.addIssue({ code: "too_small", origin: "string", minimum: 1, inclusive: true });
+  })).min(1).max(6).optional()
+    .describe("Direct instructions, exact wording, locations, or commands explicitly mandated by the human user (1-6 non-empty items, no character length limit). Exempt from D1-D4 prescriptive checks and S1 length limits; NEVER put your own implementation ideas here."),
   refs: z.array(ref).max(12).optional().describe("Pointers the member should read: boards, files (with sha256), sessions. Reference, do not paste."),
   done_when: z.array(z.string().refine(value => Array.from(value).length <= 160, "Use at most 160 characters")).max(6)
     .optional().describe("Observable conditions that make the result acceptable. Describe the result, not the steps."),

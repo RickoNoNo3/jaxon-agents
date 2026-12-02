@@ -6,7 +6,7 @@ export type DispatchFinding = {
   reason?: string;
 };
 
-export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-5";
+export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-6";
 const ZERO_WIDTH = /[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/gu;
 interface Comparison { all: string[]; kept: string[]; at: number[] }
 interface Normalized { lines: string; flat: string; points: string[]; comparison?: Comparison }
@@ -165,15 +165,13 @@ function comparisonFor(text: string): Comparison {
   return comparison;
 }
 
-export function inspectStructure(input: { text: string; doneWhen: string[]; mandates: string[]; rendered: string;
+export function inspectStructure(input: { text: string; doneWhen: string[]; mandates: string[]; renderedWithoutMandates: string;
   priorTexts: string[]; corpus: () => readonly string[] }): DispatchFinding[] {
-  const { text, doneWhen, mandates, rendered, priorTexts } = input;
-  const lengths: Array<[string, number, number]> = [["text", size(text), 500], ["envelope", size(rendered), 2000],
+  const { text, doneWhen, mandates, renderedWithoutMandates, priorTexts } = input;
+  const lengths: Array<[string, number, number]> = [["text", size(text), 500], ["envelope", size(renderedWithoutMandates), 2000],
     ["active_turn_prior_texts", size(text) + priorTexts.reduce((sum, row) => sum + size(row), 0), 1500],
     ["done_when", doneWhen.length, 6], ["user_mandates", mandates.length, 6],
-    ["user_mandates", mandates.reduce((sum, row) => sum + size(row), 0), 800],
-    ...doneWhen.map((row): [string, number, number] => ["done_when", size(row), 160]),
-    ...mandates.map((row): [string, number, number] => ["user_mandates", size(row), 240])];
+    ...doneWhen.map((row): [string, number, number] => ["done_when", size(row), 160])];
   const excess = lengths.filter(([, n, max]) => n > max).map(([key, n, max]): DispatchFinding => ({ class: "D6", rule: "S1", span: `${key} ${n}/${max}` }));
   if (excess.length) return excess;
   for (const field of [text, ...doneWhen]) {
@@ -187,6 +185,7 @@ export function inspectStructure(input: { text: string; doneWhen: string[]; mand
   const eligible = fields.filter(field => normalizeDispatchText(field).points.length >= COPY_MIN_CODE_POINTS);
   if (eligible.length) {
     const corpus = input.corpus();
+    if (!corpus.length) return [];
     const exact = sharedFragment(eligible, corpus);
     if (exact) return [{ class: "D5", rule: "S2", span: exact }];
     const dispatches = eligible.map(comparisonFor).filter(row => row.kept.length >= COPY_HASH_WINDOW);
