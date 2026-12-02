@@ -228,7 +228,8 @@ export class DispatchGateService {
     let clerkRejected = false, clerkCached = false, clerkFingerprint: string | undefined;
     let clerkFailure: ReturnType<typeof clerkFailureReason> | undefined;
     if (mode !== "off") {
-      findings.push(...inspectStructure({ text: input.prompt, doneWhen, mandates, rendered, priorTexts, corpus: () => target.station ? [
+      const renderedWithoutMandates = mandates.length ? renderDispatch({ ...input, user_mandates: undefined }) : rendered;
+      findings.push(...inspectStructure({ text: input.prompt, doneWhen, mandates, renderedWithoutMandates, priorTexts, corpus: () => target.station ? [
         ...this.boards.dispatchBoardTexts(target.station, target.agent, now - DAY),
         ...this.outputs.otherRoleTexts(target.station, target.agent, this.sessions),
       ] : [] }));
