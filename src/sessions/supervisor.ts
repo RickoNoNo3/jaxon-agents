@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { waitForChange, type WaitOptions } from "../ops/wait.ts";
 import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitMode, type Wake } from "./checkpoint.ts";
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
-import type { StationRef } from "../stations/station-store.ts";
+import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
 import { ackBlock, displayText, needsBlock, renderBlock, snapshotBlocks, verifiedTurn, xml,
   type ContextAck, type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
@@ -719,7 +719,18 @@ export class SessionSupervisor {
       };
       if (membership) this.bindEmbeddedPrompt(temp, source.meta.agent, id);
       const initial = membership && this.readContext ? this.readContext(membership.ref, source.meta.agent, id) : undefined;
-      if (initial) this.recordContextReset(path.join(temp, 'context-baseline.json'), 1, undefined, snapshotBlocks(initial, id, 1));
+      if (initial) {
+        const blocks = snapshotBlocks(initial, id, 1);
+        const data = { session_id: id, baseline_epoch: 1, reason: 'duplicate',
+          deleted: blocks.filter(block => block.payload === null).map(ackBlock) };
+        const resetId = randomUUID();
+        fs.appendFileSync(path.join(temp, 'session.jsonl'), (fork.bytes.at(-1) === 10 ? '' : '\n') + JSON.stringify({
+          type: 'custom', customType: 'context_baseline_reset', id: resetId, parentId: fork.leaf,
+          timestamp: new Date(now).toISOString(), data,
+        }) + '\n', { flush: true });
+        meta.leaf_id = resetId;
+        this.recordContextReset(path.join(temp, 'context-baseline.json'), 1, undefined, blocks);
+      }
       writeJson(path.join(temp, "meta.json"), { ...meta, ...(initial && p.prompt === undefined ? { context_deferred: this.contextFingerprint(initial) } : {}) });
       fs.renameSync(temp, dir);
       s = new ManagedSession(dir, meta, this.onSave);
@@ -1522,10 +1533,12 @@ export class SessionSupervisor {
     const previous = readJson(file);
     if (previous?.context_baseline_reset?.baseline_epoch === epoch) return;
     const reason = reset ? 'compaction' : 'duplicate';
-    writeJson(file, { context_baseline_reset: { baseline_epoch: epoch, reason, compaction_entry: reset?.id,
+    const summaryTokens = reset ? Math.ceil(Buffer.byteLength(reset.summary) / 4) : 0;
+    const rebuiltTokens = Math.ceil(blocks.reduce((bytes, block) => bytes + (block.payload === null ? 0 : Buffer.byteLength(renderBlock(block))), 0) / 4);
+    atomic(file, JSON.stringify({ context_baseline_reset: { baseline_epoch: epoch, reason, compaction_entry: reset?.id,
       deleted: blocks.filter(block => block.payload === null).map(ackBlock) },
       history_baseline_events: [...(previous?.history_baseline_events ?? []), { reason, baseline_epoch: epoch,
-        ...(reset ? { prev_context_tokens: reset.tokensBefore, summary_tokens: Math.ceil(Buffer.byteLength(reset.summary) / 4) } : {}) }] });
+        ...(reset ? { prev_context_tokens: reset.tokensBefore, summary_tokens: summaryTokens, cache_write_est: summaryTokens + rebuiltTokens } : {}) }] }));
   }
 
   private async alignContext(s: ManagedSession) {
@@ -1539,7 +1552,7 @@ export class SessionSupervisor {
     const seq = readJson(s.file('context-sequence.json')).seq;
     s.contextCompaction = snapshotBlocks(current, s.meta.session_id, seq);
     const resetIntent = s.file('context-compaction-intent.json');
-    writeJson(resetIntent, { baseline_epoch: (oldEpoch ?? 0) + 1, blocks: s.contextCompaction });
+    atomic(resetIntent, JSON.stringify({ baseline_epoch: (oldEpoch ?? 0) + 1, blocks: s.contextCompaction }));
     try {
       await s.host.type(`/jaxon-compact ${id}`);
       const file = s.file('inbox/context-compaction.json');
@@ -2002,6 +2015,25 @@ export class SessionSupervisor {
     return cond();
   }
 
+  private configureMemberCompaction(s: ManagedSession) {
+    const window = this.continuityMeta(s).window;
+    if (!Number.isFinite(window) || window <= 0) return;
+    const file = s.file('preset-snapshot/settings.json');
+    const settings = readJson(file) ?? {};
+    const source = sourceOfMeta(s.meta);
+    if (!source) return;
+    const key = `${source.provider}/${source.model}`;
+    const compaction = settings.compaction ?? {};
+    const overrides = compaction.modelOverrides ?? {};
+    if (compaction.keepRecentTokens !== undefined || overrides[key]?.keepRecentTokens !== undefined) return;
+    // Pi's default retained token budget can exceed the entire window of a small model.
+    const ratio = Number(process.env.JAXON_CONTEXT_COMPACTION_RATIO ?? '0.55');
+    if (!Number.isFinite(ratio) || ratio <= 0) return;
+    writeJson(file, { ...settings, compaction: { ...compaction, modelOverrides: { ...overrides,
+      [key]: { ...overrides[key], keepRecentTokens: Math.max(1, Math.min(20_000, Math.floor(window * ratio / 4))) },
+    } } });
+  }
+
   private async launch(s: ManagedSession, started?: () => void) {
     const instanceId = `inst_${randomUUID().slice(0, 8)}`;
     const member = s.meta.station ? { session_id: s.meta.session_id, token: randomBytes(32).toString("base64url") } : undefined;
@@ -2016,6 +2048,7 @@ export class SessionSupervisor {
     }
     await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s.meta.session_id, error));
     if (member && !fs.existsSync(s.file('embedded-system.txt'))) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id);
+    if (member) this.configureMemberCompaction(s);
     const spec = buildLaunchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     truncatePartialTail(spec.eventFile);
     s.ready = false;
