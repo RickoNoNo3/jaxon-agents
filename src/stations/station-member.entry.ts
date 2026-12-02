@@ -46,7 +46,11 @@ async function operation<T>(op: string, params: object, signal?: AbortSignal): P
         const result = JSON.parse(buffer.slice(0, index));
         if (result.id !== id) throw new Error('INVALID_CONTROL_RESPONSE');
         if (result.error) {
-          const { code, message, skipped, cue_ids, escalated_to_master } = result.error;
+          const { code, message, skipped, cue_ids, escalated_to_master, session_id, current_version, current_content } = result.error;
+          if (op === 'board_write' && code === 'BOARD_VERSION_CONFLICT') {
+            // Pi carries thrown tool errors to the model as text, not as error properties.
+            throw new Error(JSON.stringify({ code, session_id, current_version, current_content }));
+          }
           if (code === 'CUE_NOT_DELIVERED' && Array.isArray(skipped)) {
             const escalation = Array.isArray(escalated_to_master) ? '\n' + JSON.stringify({ cue_ids, escalated_to_master }) : '';
             throw new Error(`${message}\nSkipped targets: ${JSON.stringify(skipped)}${escalation}`);
