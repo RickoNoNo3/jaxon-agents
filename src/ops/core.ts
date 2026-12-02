@@ -154,11 +154,19 @@ export class OperationsCore {
   }
 
   /** The feed a wait observes: the session's Station, or the session itself when it belongs to none. */
-  private checkpointFeedFor(sessionId: unknown) {
-    if (typeof sessionId !== "string") return undefined;
-    const meta = this.supervisor.sessions.get(sessionId)?.meta;
-    if (!meta) return undefined;
-    return meta.station ? this.stationFeed(meta.station.station_id) : this.sessionFeed(sessionId);
+  private checkpointFeedFor(sessionId: string, ref: StationRef | undefined, front: Front): WaitOptions["checkpointFeed"] {
+    if (!this.supervisor.sessions.has(sessionId)) return undefined;
+    if (!ref) return this.sessionFeed(sessionId);
+    const feed = this.stationFeed(ref.station_id);
+    return {
+      cursor: () => feed.cursor(),
+      subscribe: notify => feed.subscribe(notify),
+      since: cursor => {
+        let consumed: number | undefined;
+        return feed.since(cursor).filter(event => event.kind !== "cue_exhaustion" ||
+          (front === "master" && event.journalEnd > (consumed ??= this.cues.masterOffset(ref))));
+      },
+    };
   }
 
   private publishBoardUpdate(stationId: string, owner: string, version: number, updatedBy: unknown,
@@ -244,7 +252,7 @@ export class OperationsCore {
   }
 
   private stationEvents(refs: readonly StationRef[]) {
-    const station_events = refs.flatMap(ref => this.cues.exhaustions(ref));
+    const station_events = this.cues.takeExhaustions(refs);
     return station_events.length ? { station_events } : {};
   }
 
@@ -336,11 +344,14 @@ export class OperationsCore {
 
   private async poll(name: "session_read" | "session_list", params: any, front: Front, options: WaitOptions) {
     const start = performance.now();
-    const wait = { ...options, counted: this.counted,
-      ...(name === "session_read" ? { checkpointFeed: this.checkpointFeedFor(params.session_id) } : {}) };
     try {
       const ref = this.counted(() => name === "session_list" && params.station !== undefined
         ? this.stations.resolve(params.station) : this.stationFor(name, params));
+      const wait: WaitOptions = { ...options, counted: this.counted,
+        ...(name === "session_read" ? {
+          checkpointFeed: this.checkpointFeedFor(params.session_id, ref, front),
+          hasPendingStationEvents: ref && front === "master" ? () => this.cues.hasUnreadExhaustions(ref) : undefined,
+        } : {}) };
       const reply = name === "session_read" ? await this.supervisor.readSession(params, wait)
         : { result: await this.supervisor.listSessions(ref ? { ...params, station: ref.station_id } : params, wait), images: [] };
       const outcome: any = reply.result;
@@ -352,6 +363,7 @@ export class OperationsCore {
       if (ref && name === "session_read" && front === "master") this.activityGraph.recordReports(ref, params.session_id, reply.result);
       if (name === "session_read" && params.wait_ms !== undefined && "waited_ms" in outcome) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
         waited_ms: outcome.waited_ms, return_reason: outcome.return_reason }));
+      options.signal?.throwIfAborted();
       if (!ref) {
         if (name === "session_list" && front === "master")
           reply.result = this.counted(() => ({ ...reply.result, ...this.stationEvents(this.stations.all()) }));
@@ -470,7 +482,12 @@ export class OperationsCore {
       const result: any = requestId
         ? await this.idempotency.execute(name, params, execute, front, ref?.station_id)
         : await execute(() => {});
+      if (front === "master" && name === "station_search") {
+        options.signal?.throwIfAborted();
+        return { ...result, ...this.stationEvents(result.stations) };
+      }
       if (!stationParamOps.has(name) && !stationSessionOps.has(name)) return result;
+      if (front === "master" && (name === "board_read" || name === "station_get")) options.signal?.throwIfAborted();
       const id = (requestId ? this.idempotency.stationFor(requestId) : undefined)
         ?? result.station?.station_id ?? result.station_id ?? ref?.station_id;
       const current = id ? this.findStation(id) : undefined;
@@ -614,9 +631,9 @@ export class OperationsCore {
         to: { target, agent: roster.has(target) ? target : metadata.find(m => m.session_id === target)!.agent,
           ...(session_id ? { session_id } : {}) }, ...(session_id ? { session_id } : {}),
         delivery: "undelivered", reason: "context_exhausted", detail: exhausted_sessions[0]!, exhausted_sessions };
-      this.cues.recordExhaustion(ref, row);
+      const journalEnd = this.cues.recordExhaustion(ref, row);
       escalated.add(target);
-      cueFeed.publish({ kind: "cue", sessionId: member.session_id, agent: member.agent, cue: row });
+      cueFeed.publish({ kind: "cue_exhaustion", sessionId: member.session_id, agent: member.agent, journalEnd });
       this.stationChanged(ref.station_id);
     };
     const exhausted = new Map<string, CueSkip[]>();
@@ -1003,14 +1020,14 @@ export class OperationsCore {
       case "station_search": {
         const query = (p.query ?? "").trim().toLowerCase();
         const matches = this.stations.all().filter((s) => [s.station_id, s.name, s.description, s.station_md].some((text) => text.toLowerCase().includes(query)));
-        return { ...(front === "master" ? this.stationEvents(matches) : {}), stations: matches.map((version) => {
-            const { station_id, name, description, agents, revision, duplicated_from } = version;
-            const active_members = this.activity.activeMembers(station_id).map(({ agent, session_id, status }) => ({ agent, session_id, status }));
-            const { station_pending, ...activation } = this.activity.projection(version, version);
-            const status = this.activity.status(version, { ...activation, station_pending });
-            return { station_id, name, description, agents, revision, ...(duplicated_from ? { duplicated_from } : {}),
-              ...activation, ...status, active_members, has_pending: Boolean(station_pending) };
-          }) };
+        return { stations: matches.map((version) => {
+          const { station_id, name, description, agents, revision, duplicated_from } = version;
+          const active_members = this.activity.activeMembers(station_id).map(({ agent, session_id, status }) => ({ agent, session_id, status }));
+          const { station_pending, ...activation } = this.activity.projection(version, version);
+          const status = this.activity.status(version, { ...activation, station_pending });
+          return { station_id, name, description, agents, revision, ...(duplicated_from ? { duplicated_from } : {}),
+            ...activation, ...status, active_members, has_pending: Boolean(station_pending) };
+        }) };
       }
       case "station_get": {
         const ref = this.stations.resolve(p.station);

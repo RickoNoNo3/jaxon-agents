@@ -153,7 +153,7 @@ export function stationWake(event: CheckpointEvent, target: string, watch: boole
       return selected('checkpoint', 'cue_sent');
   }
   if (!watch) return;
-  const high = event.kind === 'external_intervention' && event.human ||
+  const high = event.kind === 'cue_exhaustion' || event.kind === 'external_intervention' && event.human ||
     event.kind === 'cue' && ['no_session', 'context_exhausted'].includes(event.cue.reason ?? '') ||
     event.kind === 'session_change' && !own && ['failed', 'waiting_input'].includes(event.status);
   const regular = event.kind === 'board_update' || event.kind === 'cue' || event.kind === 'session_change' && !own && event.turnEnd;
@@ -169,13 +169,13 @@ export function stationDigest(events: readonly CheckpointEvent[]) {
     else if (event.kind === 'session_change') {
       const { sessionId: session_id, agent, status, last_turn_outcome } = event;
       session_changes.push({ session_id, agent, status, last_turn_outcome });
-    } else {
+    } else if (event.kind === 'external_intervention') {
       let entry = interventions.get(event.sessionId);
       if (!entry) interventions.set(event.sessionId, entry = { session_id: event.sessionId, agent: event.agent, count: 0, previews: [] });
       entry.count++;
       if (event.preview && entry.previews.length < 3) entry.previews.push(event.preview);
     }
   }
-  return events.length ? { ...(board_updates.length ? { board_updates } : {}), ...(cues.length ? { cues } : {}),
+  return board_updates.length || cues.length || session_changes.length || interventions.size ? { ...(board_updates.length ? { board_updates } : {}), ...(cues.length ? { cues } : {}),
     ...(session_changes.length ? { session_changes } : {}), ...(interventions.size ? { external_interventions: [...interventions.values()] } : {}) } : undefined;
 }

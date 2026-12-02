@@ -1,5 +1,4 @@
 import { performance } from 'node:perf_hooks';
-import type { CueExhaustion } from '../stations/cues.ts';
 
 /** Node timers above signed 32-bit range fire after 1 ms instead. */
 export function deadline(ms: number, done: () => void) {
@@ -16,7 +15,8 @@ export function deadline(ms: number, done: () => void) {
 
 export type CheckpointEvent = { seq: number; sessionId?: string; agent?: string } & (
   | { kind: 'board_update'; board: { owner: string; version: number; updated_by: unknown } }
-  | { kind: 'cue'; cue: CueExhaustion | { from: unknown; to: unknown; session_id?: string; delivery: string; reason?: string; message?: string } }
+  | { kind: 'cue'; cue: { from: unknown; to: unknown; session_id?: string; delivery: string; reason?: string; message?: string } }
+  | { kind: 'cue_exhaustion'; journalEnd: number }
   | { kind: 'session_change'; sessionId: string; agent: string; status: string; last_turn_outcome?: string; turnEnd?: boolean }
   | { kind: 'external_intervention'; sessionId: string; agent: string; human: boolean; preview?: string }
 );
@@ -25,6 +25,8 @@ export interface WaitOptions {
   /** Identifies the MCP connection for per-caller activity watermarks and dispatch provenance. */
   callerId?: string;
   checkpointFeed?: { cursor(): number; subscribe(notify: () => void): () => void; since(cursor: number): readonly CheckpointEvent[] };
+  /** Covers unread durable Station events that predate the current wait/feed. */
+  hasPendingStationEvents?: () => boolean;
   signal?: AbortSignal;
   progress?: (elapsed: number, summary: unknown) => void;
   counted?: <T>(read: () => T) => T;

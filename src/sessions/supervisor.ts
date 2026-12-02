@@ -1039,13 +1039,15 @@ export class SessionSupervisor {
     };
     const initialLeaf = cur ? cur.last_entry_id : counted(() => view().br.at(-1)?.id ?? null);
     const initialEvent = cur?.last_event_seq ?? s.meta.event_seq ?? 0;
-    const check = (): Wake | undefined => {
+    const check = (inspectJournal = false): Wake | undefined => {
       const observed = s.checkpoints.after(localBase, mode);
       // Include target-local board, cue and external signals even with watch_station=false.
       const station = stationTrigger();
       if (station?.reason === "external_intervention") return station;
       if (observed) return observed;
       if (station) return station;
+      if (inspectJournal && watch && options.hasPendingStationEvents?.())
+        return { reason: "station_event", detail: { trigger: "station_event", summary: "station_event" } };
       const status = this.effectiveStatus(s.meta);
       if (status === "waiting_input") return { reason: status };
       const unread = (s.meta.event_seq ?? 0) > initialEvent ||
@@ -1055,7 +1057,7 @@ export class SessionSupervisor {
         return { reason: status === "dormant" ? "idle" : status };
     };
     options.signal?.throwIfAborted();
-    let wake = counted(check);
+    let wake = counted(() => check(effective_wait_ms > 0));
     let waited_ms = 0;
     if (!wake && effective_wait_ms > 0) {
       wake = await waitForChange(effective_wait_ms, notify => {

@@ -94,7 +94,7 @@ const turnProgress = object({
 }).nullable();
 const stationDigest = object({
   board_updates: z.array(object({ owner: str, version: count, updated_by: boardWriter })).optional(),
-  cues: z.array(z.union([cueExhaustion, cueActivity])).optional(),
+  cues: z.array(cueActivity).optional(),
   session_changes: z.array(stationMember.extend({ last_turn_outcome: nullableText.optional() })).optional(),
   external_interventions: z.array(sessionId.extend({ agent: str, count, previews: names })).optional(),
 });

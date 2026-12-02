@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
-import type { StationRef } from './station-store.ts';
+import { atomic, type StationRef } from './station-store.ts';
 
 export interface Cue {
   cue_id: string;
@@ -141,12 +141,22 @@ export class StationCueStore {
     const file = this.logFile(ref);
     platform.createPrivateDirectory(path.dirname(file));
     fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: platform.privateFileMode, flush: true });
+    return fs.statSync(file).size;
   }
 
-  private *rows(ref: StationRef): Iterable<LegacyCueLog | UndeliveredCueLog | CueEvent | CueExhaustion> {
-    let content: string;
-    try { content = fs.readFileSync(this.logFile(ref), 'utf8'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  // One byte watermark per Station, shared by all master reads; the journal itself is history.
+  private cursorFile(ref: StationRef) { return path.join(this.root, ref.station_id, 'cue-master-offset'); }
+
+  masterOffset(ref: StationRef): number {
+    let value: string;
+    try { value = fs.readFileSync(this.cursorFile(ref), 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
+    const offset = Number(value.trim());
+    if (!/^\d+\s*$/.test(value) || !Number.isSafeInteger(offset)) throw new Error('INVALID_CUE_MASTER_OFFSET');
+    return offset;
+  }
+
+  private *parseRows(content: string): Iterable<LegacyCueLog | UndeliveredCueLog | CueEvent | CueExhaustion> {
     for (const line of content.split('\n')) {
       if (!line) continue;
       try {
@@ -156,16 +166,51 @@ export class StationCueStore {
     }
   }
 
-  exhaustions(ref: StationRef): CueExhaustion[] {
-    const events: CueExhaustion[] = [];
-    for (const row of this.rows(ref)) if ('kind' in row && row.kind === 'cue_context_exhausted') events.push(row);
-    return events;
+  private unreadExhaustions(ref: StationRef) {
+    const start = this.masterOffset(ref);
+    let fd: number;
+    try { fd = fs.openSync(this.logFile(ref), 'r'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || start !== 0) throw error;
+      return { start, end: start, events: [] };
+    }
+    try {
+      const length = fs.fstatSync(fd).size - start;
+      if (length < 0) throw new Error('INVALID_CUE_MASTER_OFFSET');
+      if (!length) return { start, end: start, events: [] };
+      const data = Buffer.allocUnsafe(length);
+      let count = 0;
+      while (count < length) {
+        const n = fs.readSync(fd, data, count, length - count, start + count);
+        if (!n) break;
+        count += n;
+      }
+      const complete = data.subarray(0, count).lastIndexOf(10) + 1;
+      const events: CueExhaustion[] = [];
+      for (const row of this.parseRows(data.toString('utf8', 0, complete)))
+        if ('kind' in row && row.kind === 'cue_context_exhausted') events.push(row);
+      return { start, end: start + complete, events };
+    } finally { fs.closeSync(fd); }
+  }
+
+  hasUnreadExhaustions(ref: StationRef) { return this.unreadExhaustions(ref).events.length > 0; }
+
+  takeExhaustions(refs: readonly StationRef[]) {
+    // Both phases run synchronously under the daemon host lock.
+    const batches = refs.map(ref => ({ ref, ...this.unreadExhaustions(ref) }));
+    for (const { ref, start, end } of batches) {
+      if (end !== start) atomic(this.cursorFile(ref), `${end}\n`);
+    }
+    return batches.flatMap(({ events }) => events);
   }
 
   list(ref: StationRef, limit = 100): CueLog[] {
+    let content: string;
+    try { content = fs.readFileSync(this.logFile(ref), 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
     const rows: CueLog[] = [];
     const events = new Map<string, CueEventState & { reason?: CueSkipReason }>();
-    for (const row of this.rows(ref)) {
+    for (const row of this.parseRows(content)) {
       if ('from' in row && row.to) {
         if ('reason' in row && row.delivery === 'undelivered') rows.push(row);
         else if ('cue_id' in row) {
