@@ -267,7 +267,7 @@ export class StationActivityGraph {
     }
     for (const row of cues) {
       if (row.delivery === 'undelivered' || row.to.target === 'master' || row.from.agent === 'master') continue;
-      const to = (row.to.session_id && sessionAgents.get(row.to.session_id)) || row.to.target;
+      const to = row.to.agent || (row.to.session_id && sessionAgents.get(row.to.session_id)) || row.to.target;
       addEdge(row.from.agent, to, 'cue', time(row.at), { cue_id: row.cue_id, from_session: row.from.session_id,
         to_session: row.to.session_id, delivery: row.delivery ?? 'pending', wake: row.wake ?? null,
         woken_turn_id: row.woken_turn_id ?? null, message: row.message ?? null, board: row.board }, row.cue_id ? `${row.cue_id}:${row.from.agent}:${to}:cue` : undefined);

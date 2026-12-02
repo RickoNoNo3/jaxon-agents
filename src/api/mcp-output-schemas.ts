@@ -42,7 +42,7 @@ const cueSkipDetail = object({ session_id: str.optional(), window_pct: num.optio
   stale_only: bool.optional(), idle_ms: num.optional() });
 const cueExhaustion = cueActivity.extend({
   kind: z.literal("cue_context_exhausted"), station_id: str, cue_id: str, at: num,
-  board: object({ owner: str, version: count }), to: cueEndpoint.extend({ target: str }),
+  board: object({ owner: str, session_id: str, version: count }), to: cueEndpoint.extend({ target: str }),
   delivery: z.literal("undelivered"), reason: z.literal("context_exhausted"),
   detail: cueSkipDetail, exhausted_sessions: z.array(cueSkipDetail),
 });

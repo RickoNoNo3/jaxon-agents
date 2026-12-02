@@ -64,7 +64,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let lastCheckpointPreview = 0;
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
-  let pending: { turnId: string; matchKey: string; origin?: 'cue' } | null = null;
+  let pending: { turnId: string; matchKey: string; origin?: 'cue'; cueCommit?: Record<string, unknown> } | null = null;
   const emit = (type: string, data: Record<string, unknown> = {}, ctx?: any) => {
     try {
       const rec = { seq: ++seq, ts: Date.now(), instance_id: instanceId, turn_id: turnId, type, leaf_id: ctx?.sessionManager.getLeafId() ?? null, ...data };
@@ -268,7 +268,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       lastPreviewBucket = -1;
       lastPreviewWrite = 0;
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
-        ...(envelope.origin === "cue" ? { origin: "cue" as const } : {}) };
+        ...(envelope.origin === "cue" ? { origin: "cue" as const } : {}),
+        ...(envelope.origin === "cue" && envelope.cue_commit ? { cueCommit: envelope.cue_commit } : {}) };
       try {
         pi.sendUserMessage(envelope.content, { expandPromptTemplates: false });
         emit("dispatched", {}, ctx);
@@ -433,7 +434,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
     // Only the user message carrying our envelope gets the anchor; Pi appends it right after this handler,
     // so the intent becomes its direct parent. The full hash covers what Pi actually persists.
     if (m.role !== "user" || !pending || contentSha256(m.content, false) !== pending.matchKey) return;
-    pi.appendEntry("mcp_turn_intent", { turn_id: pending.turnId, instance_id: instanceId, content_sha256: contentSha256(m.content), ...(pending.origin ? { origin: pending.origin } : {}) });
+    pi.appendEntry("mcp_turn_intent", { turn_id: pending.turnId, instance_id: instanceId, content_sha256: contentSha256(m.content),
+      ...(pending.origin ? { origin: pending.origin } : {}), ...(pending.cueCommit ? { cue_commit: pending.cueCommit } : {}) });
     pending = null;
     emit("user_message_appended", {}, ctx);
   });
