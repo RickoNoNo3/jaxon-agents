@@ -6,7 +6,11 @@ const singleSpace = /\s/u;
 // Printable ASCII and unified BMP ideographs are already NFKC and cannot
 // combine with one another. Their case mapping preserves UTF-16 offsets.
 const needsUnicodeNormalization = /[^\x20-\x7e\u3400-\u4dbf\u4e00-\u9fff]/;
+// These width forms normalize one-for-one to ASCII; their output cannot
+// compose with adjacent characters inside this repertoire.
+const needsComplexNormalization = /[^\x20-\x7e\u3000\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff5e]/;
 const repeatedSpace = / {2,}/g;
+const repeatedWidthSpace = /[ \u3000]{2}/;
 const clean = (s: string) => s.normalize("NFKC").replace(ignored, "").trim().replace(whitespace, " ");
 export const blockedTermKey = (s: string) => clean(s).toLowerCase();
 
@@ -61,7 +65,7 @@ export function blockedTermPolicy(global: readonly string[], stationId: string |
 const retainedSpace = /[^\S\ufeff]/u;
 const offsetChanges = /[\s\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+|\u0130/gu;
 
-function sparseOffsets(input: string) {
+function sparseOffsets(input: string, original = input) {
   const changes: { at: number; size: number; left: number; right: number; shift: number }[] = [];
   let shift = 0;
   for (const { 0: run, index } of input.matchAll(offsetChanges)) {
@@ -88,7 +92,7 @@ function sparseOffsets(input: string) {
     if (!found) return index + Number(end);
     return index < found.at + found.size ? (end ? found.right : found.left) : index + found.shift + Number(end);
   };
-  return (start: number, end: number) => input.slice(boundary(start, false), boundary(end - 1, true));
+  return (start: number, end: number) => original.slice(boundary(start, false), boundary(end - 1, true));
 }
 
 function offsets(input: string, normalized: string): (start: number, end: number) => string {
@@ -139,9 +143,23 @@ function offsets(input: string, normalized: string): (start: number, end: number
   };
 }
 
-// For an already NFKC-stable, spacing-stable input, an invariant code unit
-// gives a lower bound on where the first match can start, before case folding.
-function* stableMatches(input: string, terms: readonly Term[]) {
+// When normalization preserves offsets and spacing, each spelling of an
+// anchor gives a lower bound on where the first match can start.
+const widthAnchors = new Map<number, RegExp>();
+function firstAnchor(input: string, anchor: string, widthForms: boolean) {
+  const code = anchor.charCodeAt(0);
+  if (!widthForms || code < 0x20 || code > 0x7e) return input.indexOf(anchor);
+  let pair = widthAnchors.get(code);
+  if (!pair) {
+    // Only fixed numeric code units enter the class, never a term pattern.
+    const literal = (c: number) => "\\u" + c.toString(16).padStart(4, "0");
+    pair = new RegExp(`[${literal(code)}${literal(code === 0x20 ? 0x3000 : code + 0xfee0)}]`);
+    widthAnchors.set(code, pair);
+  }
+  return input.search(pair);
+}
+
+function* stableMatches(input: string, terms: readonly Term[], widthForms: boolean) {
   let floor = input.length;
   const anchors = terms.length > 1 ? new Map<string, number>() : undefined;
   for (const { key } of terms) {
@@ -151,14 +169,15 @@ function* stableMatches(input: string, terms: readonly Term[]) {
     const anchor = key[index]!;
     let first = anchors?.get(anchor);
     if (first === undefined) {
-      first = input.indexOf(anchor);
+      first = firstAnchor(input, anchor, widthForms);
       anchors?.set(anchor, first);
     }
     if (first >= 0) floor = Math.min(floor, Math.max(0, first - index));
     if (floor === 0) break;
   }
   if (floor === input.length) return;
-  const text = (floor === 0 ? input : input.slice(floor)).toLowerCase();
+  const suffix = floor === 0 ? input : input.slice(floor);
+  const text = (widthForms ? suffix.normalize("NFKC") : suffix).toLowerCase();
   const positions = terms.length > 1 ? new Map<string, number>() : undefined;
   const lastChars = terms.length > 1 ? new Map<string, number>() : undefined;
   for (const { key, ...term } of terms) {
@@ -181,8 +200,10 @@ function* stableMatches(input: string, terms: readonly Term[]) {
 export function* matchBlockedTerms(input: string, terms: readonly Term[]) {
   if (!input || !terms.length) return;
   const simple = !needsUnicodeNormalization.test(input);
-  if (simple && (!terms.some(({ key }) => key.includes(" ")) || !input.includes("  "))) {
-    yield* stableMatches(input, terms);
+  const widthForms = !simple && !needsComplexNormalization.test(input);
+  if ((simple || widthForms) && (!terms.some(({ key }) => key.includes(" ")) ||
+      !(simple ? input.includes("  ") : repeatedWidthSpace.test(input)))) {
+    yield* stableMatches(input, terms, widthForms);
     return;
   }
   const normalized = simple ? input : input.normalize("NFKC");
@@ -190,18 +211,22 @@ export function* matchBlockedTerms(input: string, terms: readonly Term[]) {
   // affect the first match, and avoids shifting offsets solely for trimming.
   // For terms without spaces, collapsing nonempty runs of ASCII spaces also
   // cannot change which original substring is the first match.
-  const cleaned = simple ? input.replace(repeatedSpace, " ")
+  const cleaned = simple || widthForms ? normalized.replace(repeatedSpace, " ")
     : normalized.replace(ignored, "").replace(whitespace, " ");
   const text = cleaned.toLowerCase();
   const offsetsUnchanged = cleaned.length === normalized.length && text.length === cleaned.length;
-  const direct = normalized === input && offsetsUnchanged;
+  const direct = (normalized === input || widthForms) && offsetsUnchanged;
   const tailSpan = (start: number, end: number) => {
     if (!offsetsUnchanged || normalized.length - start > 512) return;
-    // An identical suffix starting at a printable ASCII starter has a stable
-    // NFKC boundary, even if the preceding text changed length.
+    // An offset-preserving suffix has a stable NFKC boundary when its first
+    // character normalizes to a printable ASCII starter.
     const ch = normalized.charCodeAt(start);
-    if (ch < 0x20 || ch > 0x7e || !input.endsWith(normalized.slice(start))) return;
+    if (ch < 0x20 || ch > 0x7e) return;
     const shift = input.length - normalized.length;
+    if (start + shift < 0) return;
+    const raw = input.slice(start + shift);
+    const suffix = normalized.slice(start);
+    if (raw !== suffix && (needsComplexNormalization.test(raw) || raw.normalize("NFKC") !== suffix)) return;
     return input.slice(start + shift, end + shift);
   };
   let span: ReturnType<typeof offsets> | undefined;
@@ -216,7 +241,7 @@ export function* matchBlockedTerms(input: string, terms: readonly Term[]) {
     const end = start + key.length;
     const slice = start < 0 ? undefined : direct
       ? input.slice(start, end) : (normalized !== input ? tailSpan(start, end) : undefined)
-        ?? (span ??= offsets(input, normalized))(start, end);
+        ?? (span ??= widthForms ? sparseOffsets(normalized, input) : offsets(input, normalized))(start, end);
     matches?.set(key, slice);
     if (slice !== undefined) yield { ...term, span: slice };
   }
