@@ -1,10 +1,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AGENTS, JAXON } from "../agents/directory-store.ts";
+import { AGENTS, JAXON, settingsOf } from "../agents/directory-store.ts";
 import { daemonSocketPath } from "../daemon/paths.ts";
 import { CODE_ROOT } from "../root.ts";
 import { stationMemberLanguage } from "../stations/member-instructions.ts";
+import { requirePiSessionSource } from "../sessions/source-kind.ts";
 import { piExec } from "./runtime-binaries.ts";
 
 import { platform } from "../platform/index.ts";
@@ -42,6 +43,7 @@ export function piEnvironment(agentDir: string, _home?: string, extra: Record<st
 
 /** Only explicitly selected resources are loaded; workspace configuration is never discovered. */
 export function piArguments(snapshot: string, agent: string, sessionFile?: string, member = false) {
+  requirePiSessionSource(settingsOf(snapshot));
   const extDir = path.join(snapshot, "extensions");
   const presetExtensions = fs.existsSync(extDir)
     ? fs.readdirSync(extDir).filter((f) => /\.entry\.[jt]s$/.test(f) && !f.startsWith("mcp-bridge.")).map((f) => path.join(extDir, f))

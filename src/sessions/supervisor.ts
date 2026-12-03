@@ -18,7 +18,6 @@ import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { JAXON_LATENCY_KEY, type LatencyCall, type LatencyLearning } from "../latency/learning.ts";
-import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
@@ -26,7 +25,7 @@ import { CUE_HOP_LIMIT, MAX_STAGED_CUES_PER_TURN, cueContextExhausted, cueExhaus
   type Cue, type CueCommit, type CueDelivery, type CueResult, type CueSessionFacts, type CueSkip, type PersistedCue } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
-import { PiTerminalHost } from "../pi-host/interactive-client.ts";
+import type { PiTerminalHost } from "../pi-host/interactive-client.ts";
 import { readFromByteOffset, truncatePartialTail } from "../pi-host/event-tailer.ts";
 import { branch, cueOriginEntries, findPersistedUser, readEntries, type Content } from "../pi-host/history-reader.ts";
 import { sumUsage } from "./usage-ledger.ts";
@@ -53,6 +52,8 @@ import { readHistoryFork } from "./history-fork.ts";
 import { topicDispatchText, type DispatchMeta, dispatchHasPrivateSection, publicDispatchText } from "../dispatch/presentation.ts";
 import { checkedTextAttachments } from "../dispatch/blocked-input.ts";
 import { failureForReason, failureForRecordedOutcome, legacyFailure, modelFailure, type TurnFailure } from "./turn-failure.ts";
+import { isPiSessionSource } from "./source-kind.ts";
+import { SessionSourceRouter } from "./source-router.ts";
 import { QUEUE_NOTICE } from "./queue-notice.ts";
 
 function hasPrivateDispatch(content: unknown): boolean {
@@ -468,6 +469,7 @@ export class SessionSupervisor {
   /** Only one host may own state/: the lock is kernel-held and vanishes with its process. */
   private connections: ConnectionManager;
   private readiness: ReadinessService;
+  private readonly sources = new SessionSourceRouter();
   constructor(connections: ConnectionManager, readiness: ReadinessService, admission: ActivityRegistry,
     latency: LatencyLearning) {
     this.latency = latency;
@@ -647,16 +649,25 @@ export class SessionSupervisor {
     });
   }
 
+  private requirePiSession(s: ManagedSession) {
+    const route = this.sources.requirePi(s.meta.source);
+    if (s.meta.source?.switch?.state === "pending") this.sources.requirePi(s.meta.source.switch.target);
+    this.sources.requirePi(store.settingsOf(s.file("preset-snapshot")));
+    return route;
+  }
+
   private gateSnapshot(s: ManagedSession, operation: string, args: unknown) {
-    const connection = store.snapshotConnection(path.join(s.dir, "preset-snapshot"));
+    this.requirePiSession(s);
+    const connection = store.snapshotConnection(s.file("preset-snapshot"));
     if (connection && this.connections.getStatus(connection) !== "active") this.credentialBlock(s.meta.agent, connection, operation, args);
   }
 
   gatePreset(agent: string, operation: string, args: unknown) {
-    const status = this.readiness.status(agent);
-    if (status.readiness === "ready") return;
     const cur = store.current(agent);
     const settings = store.settingsOf(cur.dir);
+    this.sources.requirePi(settings);
+    const status = this.readiness.status(agent);
+    if (status.readiness === "ready") return;
     if (!settings.defaultProvider || !settings.defaultModel)
       fail("AGENT_NOT_READY", status.reason ?? agent, { readiness: status.readiness, reason: status.reason ?? null, hint: "agent_update" });
     const connection = store.harnessOf(cur.dir).connection;
@@ -750,6 +761,7 @@ export class SessionSupervisor {
       // Copy authoritative source fields, never the source session's pending/rejected switch runtime.
       // `latest` takes the same fields from the just-snapshotted preset CURRENT.
       const selected = inherited ?? readSourceLayer(snapshotDir, snapshot.rev);
+      this.sources.requirePi(selected);
       const sourceRecord: SourceRecord = {
         provider: selected.provider, model: selected.model, thinking: selected.thinking,
         connection: selected.connection ?? null, preset_revision: selected.preset_revision,
@@ -1354,11 +1366,11 @@ export class SessionSupervisor {
     const id = membership?.session_id ?? allocateSessionId();
     const dir = path.join(SESSIONS, id);
     for (const d of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(dir, d), { recursive: true });
-    const { presetId, rev } = await (async () => {
+    const { presetId, rev, source } = await (async () => {
       try {
         const snapshot = await store.snapshotRevision(agent, path.join(dir, "preset-snapshot"));
         membership?.validate();
-        return snapshot;
+        return { ...snapshot, source: readSourceLayer(path.join(dir, "preset-snapshot"), snapshot.rev) };
       } catch (e) {
         fs.rmSync(dir, { recursive: true, force: true });
         throw e;
@@ -1367,7 +1379,7 @@ export class SessionSupervisor {
     if (membership) this.bindEmbeddedPrompt(dir, agent, id);
     const s = new ManagedSession(dir, {
       session_id: id, agent, workspace, task_id: taskId, preset_id: presetId, preset_revision: rev,
-      source: { ...readSourceLayer(path.join(dir, "preset-snapshot"), rev), confirmed: true },
+      source: { ...source, confirmed: true },
       status: "closed", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: null,
       event_offset: 0, event_seq: 0, delivery: null, pending_request: null, pids: [], turn_seq: 0, created_at: Date.now(),
       queue: [], turn_outcomes: {}, abort_reason: null,
@@ -1381,6 +1393,7 @@ export class SessionSupervisor {
   }
 
   private enqueueTurn(s: ManagedSession, params: any, content: Content, front: boolean, options: { master?: boolean } = {}) {
+    this.requirePiSession(s);
     const queue = s.meta.queue ?? [];
     if (queue.length >= MAX_QUEUED_TURNS + Number(front)) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     const turnId = `turn_${++s.meta.turn_seq}`;
@@ -1721,8 +1734,11 @@ export class SessionSupervisor {
     const next = queue[0];
     if (!next || s.meta.status !== "idle") return;
     // A source switch completes before the queue head starts (§16.14.4).
-    if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
-    try { this.gateSnapshot(s, "session_send", next.params); }
+    try {
+      this.requirePiSession(s);
+      if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
+      this.gateSnapshot(s, "session_send", next.params);
+    }
     catch (error) { this.rejectQueued(s, next, queue.slice(1), error); return; }
     const envelope = readJson(path.join(s.dir, "inbox", `${next.turn_id}.json`));
     if (!envelope?.content) { this.rejectQueued(s, next, queue.slice(1), new Error("Queued message envelope is missing")); return; }
@@ -1780,6 +1796,7 @@ export class SessionSupervisor {
 
   private async promoteTurn(s: ManagedSession, turnId: string, rec: Rec,
     options: { accepted?: () => void }) {
+    this.requirePiSession(s);
     if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) {
       rec({ turn_id: turnId });
       return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
@@ -1930,6 +1947,7 @@ export class SessionSupervisor {
           ? { delivery: "steered", turn_id, steered_turn_id: steeredTurnId } : { delivery: "woken", turn_id };
         try {
           await this.refresh(s);
+          this.requirePiSession(s);
           const exhausted = this.cueExhaustion(s);
           if (exhausted) return exhausted;
           if (controller.signal.aborted) return blocked();
@@ -2044,6 +2062,7 @@ export class SessionSupervisor {
     let assignedTurn: string | undefined = queuedId;
     try {
       // A switch that became due at this boundary runs before the turn that is about to start.
+      this.requirePiSession(s);
       if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
       this.gateSnapshot(s, operation, originalParams);
       if (s.meta.error_code === "DELIVERY_UNKNOWN") {
@@ -2186,6 +2205,7 @@ export class SessionSupervisor {
    * cancelled while still staged, so it can never run later.
    */
   private async submit(s: ManagedSession, turnId: string, started?: () => void) {
+    this.requirePiSession(s);
     await s.deadlineCleanup;
     const file = s.turnState(turnId);
     const state = readJson(file);
@@ -2262,6 +2282,7 @@ export class SessionSupervisor {
   }
 
   private async launch(s: ManagedSession, started?: () => void) {
+    const route = this.requirePiSession(s);
     const instanceId = `inst_${randomUUID().slice(0, 8)}`;
     const member = s.meta.station ? { session_id: s.meta.session_id, token: randomBytes(32).toString("base64url") } : undefined;
     // The source record is authoritative: the derived layer is rewritten before Pi reads it.
@@ -2276,7 +2297,7 @@ export class SessionSupervisor {
     await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s.meta.session_id, error));
     if (member && !fs.existsSync(s.file('embedded-system.txt'))) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id);
     if (member) this.configureMemberCompaction(s);
-    const spec = buildLaunchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
+    const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     truncatePartialTail(spec.eventFile);
     s.ready = false;
     s.lastScreen = undefined;
@@ -2289,7 +2310,7 @@ export class SessionSupervisor {
     started?.();
     this.watch(s);
     try {
-      s.host = new PiTerminalHost(spec);
+      s.host = route.createHost(spec);
       await s.host.launch(spec);
       s.set({ pids: [s.host.pid].filter(Boolean) });
       if (!(await this.waitFor(s, () => s.ready, START_TIMEOUT_MS))) fail("START_TIMEOUT");
@@ -2841,6 +2862,7 @@ export class SessionSupervisor {
 
   /** Resolve and persist the running model's context window for `window_pct`. */
   private async resolveWindow(s: ManagedSession) {
+    this.requirePiSession(s);
     const source = sourceOfMeta(s.meta);
     if (!source?.provider || !source.model) return;
     const key = `${source.provider}/${source.model}`;
@@ -2918,6 +2940,8 @@ export class SessionSupervisor {
   private async switchSource(s: ManagedSession, target: SessionSource): Promise<SwitchOutcome> {
     const from = sourceOfMeta(s.meta);
     if (!from) return this.rejectSwitch(s, target, null, "not_ready", "AGENT_NOT_READY");
+    if (!isPiSessionSource(from) || !isPiSessionSource(target))
+      return this.outcome(s, { state: "rejected", reason: "provider_unavailable", error_code: "BACKEND_UNAVAILABLE" });
     if (sameSourceFields(from, target)) {
       s.set({ source: { ...from, confirmed: s.meta.source?.confirmed ?? true,
         switch: { state: "unchanged", target, from, since: Date.now() } } });
@@ -3070,6 +3094,10 @@ export class SessionSupervisor {
     const from = sourceOfMeta(s.meta);
     if (!from) return;
     if (BUSY.includes(s.meta.status)) return;
+    if (!isPiSessionSource(from) || !isPiSessionSource(pending.target)) {
+      this.rejectSwitch(s, pending.target, from, "provider_unavailable", "BACKEND_UNAVAILABLE");
+      return;
+    }
     const credential = this.sourceCredentialProblem(s, pending.target);
     if (credential) { this.rejectSwitch(s, pending.target, from, credential.reason, credential.error_code, credential.console_url); return; }
     if (s.host && await this.endpointUnreachable(s.meta.agent, pending.target)) {
@@ -3161,6 +3189,7 @@ export class SessionSupervisor {
 
   /** Asks the bridge to put the live model on one source and waits for its answer. */
   private async requestSource(s: ManagedSession, source: SessionSource, route: SwitchPath) {
+    this.sources.requirePi(source);
     const requestId = `src_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const requestFile = path.join(s.dir, "inbox", "source-request.json");
     const resultFile = path.join(s.dir, "inbox", "source-result.json");

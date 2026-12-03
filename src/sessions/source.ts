@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as store from "../agents/directory-store.ts";
+import { requirePiSessionSource } from "./source-kind.ts";
 import { platform } from "../platform/index.ts";
 
 /**
@@ -49,6 +50,7 @@ const writeAtomic = (file: string, data: string, mode?: number) => {
 /** Reads the source fields the snapshot currently declares (used for verification). */
 export function readSourceLayer(dir: string, presetRevision: string): SessionSource {
   const settings = store.settingsOf(dir) ?? {};
+  requirePiSessionSource(settings);
   const { connection } = store.harnessOf(dir);
   return {
     provider: text(settings.defaultProvider),
@@ -113,6 +115,7 @@ function declaresProvider(text: string | null | undefined, provider: string): bo
  * Returns true when at least one file changed.
  */
 export function writeSourceLayer(dir: string, source: SessionSource, modelsFallback?: string | null): boolean {
+  requirePiSessionSource(source);
   if (!source.provider || !source.model) throw new Error("SOURCE_INCOMPLETE: provider and model are required");
   if (!fs.existsSync(dir)) throw new Error("SOURCE_SNAPSHOT_MISSING: " + dir);
   let changed = false;
