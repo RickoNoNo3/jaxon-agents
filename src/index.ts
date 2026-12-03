@@ -10,9 +10,11 @@ import { readCurrent } from "./launcher.ts";
 import { acquireLease, storeLock } from "./release/store.ts";
 import { upgradeCli } from "./release/cli.ts";
 import { CLI_HELP, CONSOLE_HELP, isHelp } from "./cli-help.ts";
+import { SupervisionGuard, type SupervisionAdmission } from "./api/supervision-guard.ts";
+import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 type JsonRpcId = string | number | null;
-type QueueEntry = { raw: string; message: any };
+type QueueEntry = { raw: string; message: any; admission?: SupervisionAdmission };
 
 const requestKey = (id: JsonRpcId) => `${typeof id}:${String(id)}`;
 const hasId = (message: any): message is { id: JsonRpcId } =>
@@ -32,14 +34,16 @@ async function runRelay() {
   let initialized: QueueEntry | null = null;
   let initializeWasSent = false;
   let swallowInitialize: string | null = null;
-  const pending = new Map<string, JsonRpcId>();
+  const supervision = new SupervisionGuard();
+  const pending = new Map<string, { id: JsonRpcId; admission?: SupervisionAdmission }>();
 
   const failPending = () => {
-    for (const id of pending.values()) {
+    for (const { id, admission } of pending.values()) {
+      const error = { code: -32000, message: "DAEMON_RESTARTED", data: { retryable: true } };
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
         id,
-        error: { code: -32000, message: "DAEMON_RESTARTED", data: { retryable: true } },
+        error: admission ? supervision.disconnected(admission, error) : error,
       }) + "\n");
     }
     pending.clear();
@@ -59,7 +63,7 @@ async function runRelay() {
     }
     socket.write(entry.raw);
     if (isInitialize(entry.message)) initializeWasSent = true;
-    if (isRequest(entry.message)) pending.set(requestKey(entry.message.id), entry.message.id);
+    if (isRequest(entry.message)) pending.set(requestKey(entry.message.id), { id: entry.message.id, admission: entry.admission });
   };
 
   const onDaemonData = (connection: net.Socket, chunk: string, state: { input: string }) => {
@@ -80,15 +84,21 @@ async function runRelay() {
         process.stderr.write("jaxon-agents: RELAY_PROTOCOL_INCOMPATIBLE: restart the MCP client with the current launcher\n");
         process.exit(1);
       }
+      let output = raw;
       if (message && typeof message === "object" && hasId(message) && typeof (message as any).method !== "string") {
         const key = requestKey(message.id);
         if (key === swallowInitialize) {
           swallowInitialize = null;
           continue;
         }
+        const tracked = pending.get(key);
         pending.delete(key);
+        if (tracked?.admission && socket === connection && !stdinClosed) {
+          const completed = supervision.complete(tracked.admission, message);
+          if (completed !== message) output = JSON.stringify(completed) + "\n";
+        }
       }
-      if (socket === connection && !stdinClosed) process.stdout.write(raw);
+      if (socket === connection && !stdinClosed) process.stdout.write(output);
     }
   };
 
@@ -150,7 +160,17 @@ async function runRelay() {
       if (raw.trim().length === 0) continue;
       let message: any = null;
       try { message = JSON.parse(raw); } catch {}
-      const entry = { raw, message };
+      const entry: QueueEntry = { raw, message };
+      const toolCall = message?.jsonrpc === "2.0" && isRequest(message) && message.method === "tools/call"
+        ? CallToolRequestSchema.safeParse(message) : null;
+      if (toolCall?.success) {
+        const decision = supervision.admit(message.params.name, message.params.arguments);
+        if (decision.rejection) {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: decision.rejection }) + "\n");
+          continue;
+        }
+        entry.admission = decision.admission;
+      }
       if (isInitialize(message)) initialize = entry;
       if (isInitialized(message)) initialized = entry;
       forward(entry);

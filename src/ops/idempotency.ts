@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { STATE, writeJson } from "../agents/directory-store.ts";
 import { fail } from "./errors.ts";
+import { QUEUE_NOTICE } from "../sessions/queue-notice.ts";
 
 type Saved = { tool: string; sha: string; alloc: Record<string, unknown>; result?: unknown; stationId?: string };
 const sessionTools = new Set(["session_start", "session_send", "session_close", "session_reply", "session_interrupt", "session_duplicate"]);
@@ -15,7 +16,9 @@ function normalizeState(row: any, key: "status" | "state" = "status") {
 }
 function compatibleReplay(name: string, result: any) {
   if (!result || !sessionTools.has(name)) return result;
-  const current = normalizeState(result, name === "session_duplicate" && result.state ? "state" : "status");
+  const normalized = normalizeState(result, name === "session_duplicate" && result.state ? "state" : "status");
+  const current = name === "session_send" && normalized.delivery === "queued" && typeof normalized.queue_notice !== "string"
+    ? { ...normalized, queue_notice: QUEUE_NOTICE } : normalized;
   if (!Array.isArray(current.same_role_sessions)) return current;
   return { ...current, same_role_sessions: current.same_role_sessions.map((item: any) => normalizeState(item)) };
 }
