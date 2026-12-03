@@ -40,7 +40,7 @@ export async function coldRollback(root: string, allowMajor: boolean) {
 }
 
 /** Initial spawn reservations are serialized under store and a nonblocking host probe. */
-export async function coldStart(root: string, packageName: string, rollback: "automatic" | "explicit" = "automatic") {
+export async function coldStart(root: string, packageName: string, rollback: "automatic" | "explicit" = "automatic", storeTimeout = 5_000) {
   return storeLock(root, async () => {
     if (pending(root)) return null;
     let unlock;
@@ -90,5 +90,5 @@ export async function coldStart(root: string, packageName: string, rollback: "au
       }
       return startReleaseDaemon(root, marker, recordBoot(root, marker.id));
     } finally { await unlock(); }
-  });
+  }, storeTimeout);
 }

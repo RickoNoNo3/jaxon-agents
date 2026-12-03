@@ -1,188 +1,14 @@
 #!/usr/bin/env node
 import { platform } from "./platform/index.ts";
-import * as net from "node:net";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { callDaemon, ensureDaemonConnection } from "./daemon/client.ts";
+import { callDaemon } from "./daemon/client.ts";
 import { builtVersion, DATA_ROOT, PACKAGE, PREFLIGHT, RELEASE, STATE } from "./root.ts";
 import { consoleInfoFrom, consoleUrl, type ConsoleInfo } from "./console/console-info.ts";
 import { readCurrent } from "./launcher.ts";
 import { acquireLease, storeLock } from "./release/store.ts";
 import { upgradeCli } from "./release/cli.ts";
 import { CLI_HELP, CONSOLE_HELP, isHelp } from "./cli-help.ts";
-import { SupervisionGuard, type SupervisionAdmission } from "./api/supervision-guard.ts";
-import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-
-type JsonRpcId = string | number | null;
-type QueueEntry = { raw: string; message: any; admission?: SupervisionAdmission };
-
-const requestKey = (id: JsonRpcId) => `${typeof id}:${String(id)}`;
-const hasId = (message: any): message is { id: JsonRpcId } =>
-  message && typeof message === "object" && "id" in message && message.id !== undefined;
-const isRequest = (message: any) => message && typeof message === "object" && typeof message.method === "string" && hasId(message);
-const isInitialize = (message: any) => isRequest(message) && message.method === "initialize";
-const isInitialized = (message: any) =>
-  message && typeof message === "object" && message.method === "notifications/initialized";
-
-async function runRelay() {
-  let socket: net.Socket | null = null;
-  let connecting = false;
-  let stdinClosed = false;
-  let input = "";
-  let queue: QueueEntry[] = [];
-  let initialize: QueueEntry | null = null;
-  let initialized: QueueEntry | null = null;
-  let initializeWasSent = false;
-  let swallowInitialize: string | null = null;
-  const supervision = new SupervisionGuard();
-  const pending = new Map<string, { id: JsonRpcId; admission?: SupervisionAdmission }>();
-
-  const failPending = () => {
-    for (const { id, admission } of pending.values()) {
-      const error = { code: -32000, message: "DAEMON_RESTARTED", data: { retryable: true } };
-      process.stdout.write(JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        error: admission ? supervision.disconnected(admission, error) : error,
-      }) + "\n");
-    }
-    pending.clear();
-  };
-
-  const exitRelay = () => {
-    if (stdinClosed) return;
-    stdinClosed = true;
-    socket?.destroy();
-    process.exit(0);
-  };
-
-  const forward = (entry: QueueEntry) => {
-    if (!socket || socket.destroyed) {
-      queue.push(entry);
-      return;
-    }
-    socket.write(entry.raw);
-    if (isInitialize(entry.message)) initializeWasSent = true;
-    if (isRequest(entry.message)) pending.set(requestKey(entry.message.id), { id: entry.message.id, admission: entry.admission });
-  };
-
-  const onDaemonData = (connection: net.Socket, chunk: string, state: { input: string }) => {
-    state.input += chunk;
-    for (;;) {
-      const newline = state.input.indexOf("\n");
-      if (newline < 0) return;
-      const raw = state.input.slice(0, newline + 1);
-      state.input = state.input.slice(newline + 1);
-      let message: any = null;
-      try { message = JSON.parse(raw); } catch {}
-
-      if (RELEASE && message?.type === "handoff_pending") {
-        connection.destroy();
-        return;
-      }
-      if (RELEASE && message?.type === "relay_error" && message.code === "RELAY_PROTOCOL_INCOMPATIBLE") {
-        process.stderr.write("jaxon-agents: RELAY_PROTOCOL_INCOMPATIBLE: restart the MCP client with the current launcher\n");
-        process.exit(1);
-      }
-      let output = raw;
-      if (message && typeof message === "object" && hasId(message) && typeof (message as any).method !== "string") {
-        const key = requestKey(message.id);
-        if (key === swallowInitialize) {
-          swallowInitialize = null;
-          continue;
-        }
-        const tracked = pending.get(key);
-        pending.delete(key);
-        if (tracked?.admission && socket === connection && !stdinClosed) {
-          const completed = supervision.complete(tracked.admission, message);
-          if (completed !== message) output = JSON.stringify(completed) + "\n";
-        }
-      }
-      if (socket === connection && !stdinClosed) process.stdout.write(output);
-    }
-  };
-
-  const disconnected = (connection: net.Socket) => {
-    if (socket !== connection || stdinClosed) return;
-    socket = null;
-    swallowInitialize = null;
-    failPending();
-    void connect(true);
-  };
-
-  const connect = async (reconnect: boolean) => {
-    if (connecting || stdinClosed) return;
-    connecting = true;
-    try {
-      const connection = await ensureDaemonConnection({ type: "mcp" }, undefined, !reconnect);
-      if (stdinClosed) {
-        connection.destroy();
-        return;
-      }
-      if (connection.destroyed) return;
-      socket = connection;
-      const state = { input: "" };
-      connection.setEncoding("utf8");
-      connection.on("data", (chunk: string) => onDaemonData(connection, chunk, state));
-      connection.on("error", () => connection.destroy());
-      connection.once("close", () => disconnected(connection));
-
-      swallowInitialize = null;
-      if (reconnect && initializeWasSent && initialize) {
-        swallowInitialize = requestKey(initialize.message.id);
-        connection.write(initialize.raw);
-        if (initialized) connection.write(initialized.raw);
-        queue = queue.filter((entry) => !isInitialize(entry.message) && !isInitialized(entry.message));
-      }
-
-      const queued = queue;
-      queue = [];
-      for (const entry of queued) forward(entry);
-    } catch (error) {
-      if (!stdinClosed) {
-        process.stderr.write(`jaxon-agents: ${error instanceof Error ? error.message : String(error)}\n`);
-        process.exit(1);
-      }
-    } finally {
-      connecting = false;
-      if (!socket && !stdinClosed) setImmediate(() => void connect(true));
-    }
-  };
-
-  process.stdin.setEncoding("utf8");
-  process.stdin.on("data", (chunk: string) => {
-    input += chunk;
-    for (;;) {
-      const newline = input.indexOf("\n");
-      if (newline < 0) break;
-      const raw = input.slice(0, newline + 1);
-      input = input.slice(newline + 1);
-      if (raw.trim().length === 0) continue;
-      let message: any = null;
-      try { message = JSON.parse(raw); } catch {}
-      const entry: QueueEntry = { raw, message };
-      const toolCall = message?.jsonrpc === "2.0" && isRequest(message) && message.method === "tools/call"
-        ? CallToolRequestSchema.safeParse(message) : null;
-      if (toolCall?.success) {
-        const decision = supervision.admit(message.params.name, message.params.arguments);
-        if (decision.rejection) {
-          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: decision.rejection }) + "\n");
-          continue;
-        }
-        entry.admission = decision.admission;
-      }
-      if (isInitialize(message)) initialize = entry;
-      if (isInitialized(message)) initialized = entry;
-      forward(entry);
-    }
-  });
-  process.stdin.once("end", exitRelay);
-  process.stdin.once("close", exitRelay);
-  process.stdout.on("error", exitRelay);
-  process.stdin.resume();
-  await connect(false);
-}
-
 const inSshSession = () => Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
 
 /** config.console.open_browser, overridden per run by --open/--no-open and JAXON_OPEN_BROWSER. */
@@ -271,12 +97,15 @@ try {
     const { preflight } = await import("./daemon/preflight.ts");
     await preflight();
   } else {
-    if (RELEASE && command !== "--version" && command !== "version") {
+    if (RELEASE && command && command !== "--version" && command !== "version") {
       const release = RELEASE;
       const dispose = await storeLock(DATA_ROOT, () => acquireLease(DATA_ROOT, release.id), 120_000);
       process.once("exit", dispose);
     }
-    if (!command) await runRelay();
+    if (!command) {
+      const { runMcpBridge } = await import("./api/mcp-bridge.ts");
+      runMcpBridge();
+    }
     else if ((command === "--version" || command === "version") &&
       (process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === "--json"))) runVersion(process.argv[3] === "--json");
     else if (command === "upgrade") {

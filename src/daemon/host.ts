@@ -31,6 +31,7 @@ interface ConnectionHeader extends MemberCredentials {
   fingerprint?: string;
   identity?: string;
   relay_protocol?: number;
+  bridge_instance?: string;
   ipc_token?: string;
   nonce?: string;
   offer?: { node?: string };
@@ -271,10 +272,22 @@ export async function main() {
       if (!RELEASE && checkDiskFingerprint(header.fingerprint === fingerprint)) scheduleRestartCheck();
 
       const connection = new AbortController();
-      const server = createMcpServer(ops, connection.signal, updater ? () => updater?.availableUpdate() : undefined);
-      // oninitialized (including a relay replay) refreshes tools and resources; it is set by createMcpServer.
+      const caller = typeof header.bridge_instance === "string" && /^[0-9a-f-]{36}$/.test(header.bridge_instance) ? header.bridge_instance : undefined;
+      const sendGate = (phase: typeof ops.admission.phase) => {
+        if (!socket.destroyed && socket.writable) socket.write(JSON.stringify({ jsonrpc: "2.0",
+          method: "notifications/jaxon/daemon_admission", params: { phase, ...(phase === "maintenance" ? { retry_after_ms: 500 } : {}) },
+        }) + "\n");
+      };
+      let stopObserving: (() => void) | undefined;
+      const server = createMcpServer(ops, connection.signal, updater ? () => updater?.availableUpdate() : undefined,
+        caller ? { caller, release: RELEASE?.id, onInitialized: () => {
+          stopObserving?.();
+          stopObserving = ops.admission.observeGate(sendGate);
+          if (ops.admission.closed) sendGate(ops.admission.phase);
+        } } : undefined);
       activeMcp.add(server);
       socket.once("close", () => {
+        stopObserving?.();
         connection.abort();
         activeMcp.delete(server);
         void server.close().catch(() => {});
@@ -307,7 +320,8 @@ export async function main() {
         if (ipcToken !== undefined && !platform.verifyIpcToken?.(ipcToken, header?.ipc_token)) { socket.destroy(); return; }
         if (ipcToken !== undefined) socket.setTimeout(0);
         if (RELEASE && !startupComplete) {
-          socket.end(JSON.stringify({ type: "handoff_pending", retry_after_ms: 500 }) + "\n");
+          socket.end(JSON.stringify({ type: "handoff_pending", handoff_id: handoff?.handoff_id,
+            phase: handoff ? (handoff.tier === "T2" || handoff.rollback === "none" ? "maintenance" : "handoff") : "connecting", retry_after_ms: 500 }) + "\n");
           return;
         }
         if (RELEASE && header.type === "mcp" && header.relay_protocol !== RELEASE.runtime.protocol) {

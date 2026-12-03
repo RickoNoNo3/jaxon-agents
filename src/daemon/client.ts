@@ -5,15 +5,15 @@ import { platform } from "../platform/index.ts";
 import { ipcHeader } from "../platform/ipc.ts";
 import * as path from "node:path";
 import { checkStateSchema, DATA_ROOT, PACKAGE, RELEASE, STATE } from "../root.ts";
-import { pathExists } from "../launcher.ts";
+import { acquireRootLock, checkPinnedNode, diskSchema, pathExists, readCurrent } from "../launcher.ts";
 import { coldStart } from "../release/cold-start.ts";
-import { file } from "../release/store.ts";
-import { settleOutstandingHandoff } from "../release/handoff.ts";
+import { crashLoop, file, isAlive, pending, readOptional } from "../release/store.ts";
+import { settleOutstandingHandoff, transitionDeadline } from "../release/handoff.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
 
 export type DaemonHeader =
-  | { type: "mcp" }
+  | { type: "mcp"; bridge_instance?: string }
   | { type: "control"; identity: string };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -37,19 +37,33 @@ function spawnDaemon() {
   }
 }
 
-function connect(header: DaemonHeader): Promise<net.Socket> {
+function connect(header: DaemonHeader, signal?: AbortSignal): Promise<net.Socket> {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const socket = platform.connectIpc(daemonSocketPath());
-    const onError = (error: Error) => reject(error);
-    socket.once("error", onError);
+    const cleanup = () => {
+      socket.off("error", fail);
+      socket.off("close", closed);
+      signal?.removeEventListener("abort", abort);
+    };
+    const fail = (error: Error) => { cleanup(); socket.destroy(); reject(error); };
+    const closed = () => fail(Object.assign(new Error("IPC_CLOSED"), { code: "ECONNRESET" }));
+    const abort = () => fail(new Error("IPC_ABORTED", { cause: signal?.reason }));
+    signal?.addEventListener("abort", abort, { once: true });
+    socket.once("error", fail);
+    socket.once("close", closed);
     socket.once("connect", async () => {
-      const handshake = RELEASE ? { ...header, relay_protocol: RELEASE.runtime.protocol, release: RELEASE.id,
-        offer: { package: process.env.JAXON_OFFER_PACKAGE, node: process.env.JAXON_OFFER_NODE } }
-        : header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
-      try { socket.write(JSON.stringify(await ipcHeader(socket, STATE, handshake)) + "\n"); }
-      catch (error) { socket.destroy(); reject(error); return; }
-      socket.off("error", onError);
-      resolve(socket);
+      try {
+        const handshake = RELEASE ? { ...header, relay_protocol: RELEASE.runtime.protocol, release: RELEASE.id,
+          offer: { package: process.env.JAXON_OFFER_PACKAGE, node: process.env.JAXON_OFFER_NODE } }
+          : header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
+        const payload = await ipcHeader(socket, STATE, handshake);
+        signal?.throwIfAborted();
+        if (socket.destroyed) return closed();
+        socket.write(JSON.stringify(payload) + "\n");
+        cleanup();
+        resolve(socket);
+      } catch (error) { fail(error as Error); }
     });
   });
 }
@@ -105,6 +119,103 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = pla
   }
 
   throw new Error(`Could not connect to jaxon-agents daemon within ${timeout}ms`, { cause: lastError });
+}
+
+type McpProbe = {
+  socket?: net.Socket;
+  phase?: "handoff" | "rollback" | "maintenance" | "blocked";
+  reason?: string;
+  handoff_id?: string;
+  release?: string;
+  retry_after_ms?: number;
+};
+const transient = new Set(["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "LOCK_BUSY"]);
+const hardGates = new Set(["HANDOFF_STUCK", "STATE_SCHEMA_UNSUPPORTED", "NODE_RUNTIME_INCOMPATIBLE", "CRASH_LOOP_NEEDS_ROLLBACK", "RUNTIME_STORE_CORRUPT"]);
+function errorCode(error: unknown) {
+  const e = error as NodeJS.ErrnoException | null;
+  return e?.code ?? e?.message?.split(":", 1)[0] ?? "BACKEND_NOT_READY";
+}
+
+let recovery: { id: string; running: boolean; blocked: boolean } | undefined;
+function observeRecovery(id: string, first: boolean) {
+  if (recovery?.id === id && (recovery.running || recovery.blocked)) return;
+  const own: NonNullable<typeof recovery> = { id, running: true, blocked: false };
+  recovery = own;
+  // Recovery has its own watchdog deadlines; it is not a connection probe.
+  void (async () => {
+    const unlock = await acquireRootLock(DATA_ROOT, "mcp-recovery", 0);
+    try {
+      if (pending(DATA_ROOT)?.handoff_id === id) await settleOutstandingHandoff(DATA_ROOT, first);
+    } finally { await unlock(); }
+  })().catch(error => { own.blocked = errorCode(error) === "HANDOFF_STUCK"; }).finally(() => { own.running = false; });
+}
+
+let activeStartup: Promise<void> | undefined;
+let startupGate: { reason: string; stamp: string } | undefined;
+const disk = <T>(name: string) => readOptional<T>(file(DATA_ROOT, name));
+const startupStamp = (release: string | undefined) => JSON.stringify({ release, schema: diskSchema(DATA_ROOT),
+  blocked: disk("recovery-blocked.json"), repair: disk("cold-repair-failed.json") });
+
+function startMcpDaemon(release?: string) {
+  if (activeStartup) return;
+  activeStartup = (async () => {
+    checkStateSchema();
+    if (RELEASE) { await coldStart(DATA_ROOT, PACKAGE.name, "automatic", 0); return; }
+    if (nativeUpgradeInProgress() || !fs.existsSync(daemonEntry()) || !computeFingerprint({ checkMtime: true })) return;
+    const reserve = await acquireRootLock(DATA_ROOT, "mcp-start", 0);
+    try {
+      const releaseHost = await acquireRootLock(DATA_ROOT, "host", 0);
+      await releaseHost();
+      const child = spawnDaemon();
+      await new Promise<void>(resolve => child.once("close", () => resolve()));
+    } finally { await reserve(); }
+  })().catch(error => {
+    const reason = errorCode(error);
+    if (hardGates.has(reason)) {
+      try { startupGate = { reason, stamp: startupStamp(release) }; } catch { /* reevaluate from disk next cycle */ }
+    }
+  }).finally(() => { activeStartup = undefined; });
+}
+
+export async function probeMcpDaemon(signal: AbortSignal,
+  { first, bridgeInstance }: { first: boolean; bridgeInstance: string }): Promise<McpProbe> {
+  const selected = RELEASE ? readCurrent(DATA_ROOT) : null;
+  const release = selected?.marker.id;
+  if (RELEASE) {
+    const p = pending(DATA_ROOT);
+    if (p && selected?.current.handoff_id !== p.handoff_id) {
+      const status = { handoff_id: p.handoff_id, release };
+      const stuck = disk<{ handoff_id?: string }>("handoff-stuck.json");
+      if (stuck?.handoff_id === p.handoff_id || (recovery?.id === p.handoff_id && recovery.blocked) || Date.now() >= transitionDeadline(p) + 90_000)
+        return { ...status, phase: "blocked", reason: "HANDOFF_STUCK" };
+      if (!isAlive(p.from_daemon) && Date.now() >= transitionDeadline(p) &&
+          (!isAlive(p.watchdog) || Date.now() >= transitionDeadline(p) + 45_000)) observeRecovery(p.handoff_id, first);
+      return { ...status, phase: p.tier === "T2" || p.rollback === "none" ? "maintenance" : p.state === "aborting" || selected?.current.previous === p.to ? "rollback" : "handoff",
+        reason: p.state === "aborting" ? "HANDOFF_ABORTING" : "HANDOFF_PENDING", retry_after_ms: 500 };
+    }
+  }
+
+  try {
+    const socket = await connect({ type: "mcp", bridge_instance: bridgeInstance }, signal);
+    try {
+      const info = RELEASE ? readOptional<{ release?: string }>(path.join(STATE, "daemon.json")) : null;
+      return { socket, release: info?.release };
+    } catch (error) { socket.destroy(); throw error; }
+  } catch (error) {
+    if (signal.aborted || !transient.has(errorCode(error))) throw error;
+    const blocked = RELEASE && disk<{ release?: string; reason?: string; handoff_id?: string }>("recovery-blocked.json");
+    if (blocked && blocked.release === release) return { phase: "blocked", reason: "NODE_RUNTIME_INCOMPATIBLE", handoff_id: blocked.handoff_id, release };
+    if (startupGate?.stamp === startupStamp(release)) {
+      if (startupGate.reason === "CRASH_LOOP_NEEDS_ROLLBACK" && release && !crashLoop(DATA_ROOT, release)) startupGate = undefined;
+      else if (startupGate.reason === "NODE_RUNTIME_INCOMPATIBLE" && selected) {
+        try { checkPinnedNode(selected.marker.node); startupGate = undefined; } catch { /* pin is unchanged */ }
+      }
+      if (startupGate) return { phase: "blocked", reason: startupGate.reason, release };
+    }
+    startupGate = undefined;
+    startMcpDaemon(release);
+    return { release, reason: errorCode(error) };
+  }
 }
 
 interface ControlReply {

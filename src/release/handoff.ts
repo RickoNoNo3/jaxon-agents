@@ -14,7 +14,7 @@ const deadlineDuration = () => {
   const value = Number(process.env.JAXON_HANDOFF_DEADLINE_MS);
   return Number.isInteger(value) && value >= 1_000 && value <= defaultDeadline ? value : defaultDeadline;
 };
-const transitionDeadline = (p: Pending) => p.deadline ?? p.started_at + 20_000;
+export const transitionDeadline = (p: Pending) => p.deadline ?? p.started_at + 20_000;
 
 function launch(command: string, args: string[], env: NodeJS.ProcessEnv, log: string) {
   platform.createPrivateDirectory(path.dirname(log));
@@ -161,7 +161,12 @@ export async function abortHandoff(root: string, id: string, reason: string) {
   signalCandidates("SIGKILL");
   let unlock: () => Promise<void>;
   try { unlock = await acquireRootLock(root, "host", 20_000); }
-  catch { throw new Error(`HANDOFF_STUCK: could not release the candidate host lock (pid ${abandoned.candidate?.pid ?? "unknown"})`); }
+  catch {
+    if (pending(root)?.handoff_id === id) {
+      try { writeAtomic(file(root, "handoff-stuck.json"), { handoff_id: id }); } catch { /* still report the hard gate */ }
+    }
+    throw new Error(`HANDOFF_STUCK: could not release the candidate host lock (pid ${abandoned.candidate?.pid ?? "unknown"})`);
+  }
   try {
     await storeLock(root, () => {
       const p = pending(root);
