@@ -6,7 +6,7 @@ export type DispatchFinding = {
   reason?: string;
 };
 
-export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-6";
+export const DISPATCH_RULESET_VERSION = "l0-dispatch-ruleset-7";
 const ZERO_WIDTH = /[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/gu;
 interface Comparison { all: string[]; kept: string[]; at: number[] }
 interface Normalized { lines: string; flat: string; points: string[]; comparison?: Comparison }
@@ -165,23 +165,22 @@ function comparisonFor(text: string): Comparison {
   return comparison;
 }
 
-export function inspectStructure(input: { text: string; doneWhen: string[]; mandates: string[]; renderedWithoutMandates: string;
+export function inspectStructure(input: { text: string; mandates: string[]; envelopeSize: number;
   priorTexts: string[]; corpus: () => readonly string[] }): DispatchFinding[] {
-  const { text, doneWhen, mandates, renderedWithoutMandates, priorTexts } = input;
-  const lengths: Array<[string, number, number]> = [["text", size(text), 500], ["envelope", size(renderedWithoutMandates), 2000],
+  const { text, mandates, envelopeSize, priorTexts } = input;
+  const lengths: Array<[string, number, number]> = [["text", size(text), 500], ["envelope", envelopeSize, 2000],
     ["active_turn_prior_texts", size(text) + priorTexts.reduce((sum, row) => sum + size(row), 0), 1500],
-    ["done_when", doneWhen.length, 6], ["user_mandates", mandates.length, 6],
-    ...doneWhen.map((row): [string, number, number] => ["done_when", size(row), 160])];
+    ["user_mandates", mandates.length, 6]];
   const excess = lengths.filter(([, n, max]) => n > max).map(([key, n, max]): DispatchFinding => ({ class: "D6", rule: "S1", span: `${key} ${n}/${max}` }));
   if (excess.length) return excess;
-  for (const field of [text, ...doneWhen]) {
+  for (const field of [text]) {
     const lines = normalizeDispatchText(field).lines;
     const block = /\x60{3,}|(?:^|\n) *>[^\n]*\n *>/u.exec(lines);
     if (block) return [{ class: "D2", rule: "S3", span: block[0] }];
   }
   const current = normalizeDispatchText(text).flat;
   const prior = priorTexts.map(row => normalizeDispatchText(row).flat);
-  const fields = [text, ...doneWhen, ...mandates, ...(prior.length ? [prior.join("") + current, [...prior, current].join(" ")] : [])];
+  const fields = [text, ...mandates, ...(prior.length ? [prior.join("") + current, [...prior, current].join(" ")] : [])];
   const eligible = fields.filter(field => normalizeDispatchText(field).points.length >= COPY_MIN_CODE_POINTS);
   if (eligible.length) {
     const corpus = input.corpus();

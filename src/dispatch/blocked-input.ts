@@ -15,7 +15,6 @@ export function blockedInputFields(tool: string, p: Record<string, unknown>): Fi
     case "session_start": case "session_send": case "session_duplicate":
       add("prompt", p.prompt);
       add("text", p.text);
-      if (Array.isArray(p.done_when)) p.done_when.forEach((value, i) => add(`done_when[${i}]`, value));
       break;
     case "session_reply":
       add("answer.text", (p.answer as { text?: unknown } | undefined)?.text);

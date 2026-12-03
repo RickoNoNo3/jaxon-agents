@@ -5,9 +5,23 @@ export function dispatchGoal(text: string): string | undefined {
   return GOAL_PREFIX.exec(text)?.[1];
 }
 
+export type DispatchMeta = { format: "goal_refs_v2"; goal: string };
+
+export function topicDispatchText(text: string, meta?: unknown): string {
+  if (meta !== undefined) {
+    const value = meta as Partial<DispatchMeta> | null;
+    return value?.format === "goal_refs_v2" && typeof value.goal === "string" ? value.goal : "";
+  }
+  if (!text.startsWith("[dispatch from master]\n")) return text;
+  const rest = text.slice(GOAL_PREFIX.exec(text)?.[0].length ?? 0);
+  return /^- (?:board|file|session|url): "/m.test(rest) && !rest.startsWith("Read:\n") ? "" : dispatchGoal(text) ?? "";
+}
+
 function privateSectionStart(text: string): number {
   const goal = GOAL_PREFIX.exec(text)?.[0];
-  return goal && text.startsWith(MANDATE_HEADER + "\n", goal.length) ? goal.length - 1 : -1;
+  if (!goal) return -1;
+  const position = text.indexOf(`\n${MANDATE_HEADER}\n`, goal.length - 1);
+  return position;
 }
 
 export function dispatchHasPrivateSection(text: unknown): boolean {

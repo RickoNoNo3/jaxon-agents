@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { RETRIES, RETRY_BASE_MS } from "../latency/retry.ts";
+import type { DispatchMeta } from "../dispatch/presentation.ts";
 import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
 import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -13,11 +15,40 @@ import { blockedAssistantText, blockedTermPolicy, blockedToolText, blockedWarnin
 // AgentSession exposes native retry events through subscribe(), while extensions do not receive
 // those events directly. Tap the public subscription point once so the harness can report Pi's
 // decisions without implementing a second retry policy.
+let managedRetry: { started: number } | undefined;
+
+// The pinned Pi methods read these settings synchronously before waiting. Override only the
+// native chat retry decision, not SDK handling, compaction, or the preset settings on disk.
+function withManagedRetrySettings<T>(session: any, run: () => T): T {
+  const settings = session.settingsManager;
+  const descriptor = Object.getOwnPropertyDescriptor(settings, "getRetrySettings");
+  settings.getRetrySettings = () => ({ enabled: true, maxRetries: RETRIES, baseDelayMs: RETRY_BASE_MS, maxAgentDelayMs: RETRY_BASE_MS * 2 ** (RETRIES - 1) });
+  try { return run(); }
+  finally {
+    if (descriptor) Object.defineProperty(settings, "getRetrySettings", descriptor);
+    else delete settings.getRetrySettings;
+  }
+}
+
 let nativeRetryEvent: ((event: any) => void) | undefined;
 const retryBridgedSessions = new WeakSet<object>();
 const sessionPrototype = AgentSession.prototype as any;
 if (!sessionPrototype.__jaxonRetryBridge) {
   const subscribe = sessionPrototype.subscribe;
+  const prepareRetry = sessionPrototype._prepareRetry;
+  const willRetry = sessionPrototype._willRetryAfterAgentEnd;
+  sessionPrototype._prepareRetry = function (...args: unknown[]) {
+    if (!managedRetry) return prepareRetry.apply(this, args);
+    this._retryAttempt = managedRetry.started;
+    return withManagedRetrySettings(this, () => prepareRetry.apply(this, args));
+  };
+  sessionPrototype._willRetryAfterAgentEnd = function (...args: unknown[]) {
+    if (!managedRetry) return willRetry.apply(this, args);
+    const previous = this._retryAttempt;
+    this._retryAttempt = managedRetry.started;
+    try { return withManagedRetrySettings(this, () => willRetry.apply(this, args)); }
+    finally { this._retryAttempt = previous; }
+  };
   Object.defineProperty(sessionPrototype, "__jaxonRetryBridge", { value: true });
   sessionPrototype.subscribe = function (this: object, listener: unknown) {
     if (!retryBridgedSessions.has(this)) {
@@ -85,7 +116,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
   let pending: { turnId: string; matchKey: string; origin?: 'cue' | 'context_update'; context_baseline_ack?: ContextAck;
-    baseline_epoch?: number; dispatchProjection?: string; cueCommit?: Record<string, unknown> } | null = null;
+    baseline_epoch?: number; dispatchProjection?: string; dispatch_meta?: DispatchMeta; cueCommit?: Record<string, unknown> } | null = null;
   let syncTurn = false;
   let syncToolBlocked = false;
   let flushedSyncTurn: string | null = null;
@@ -385,6 +416,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       await serialized(() => syncSource(ctx));
       writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
+      managedRetry = { started: 0 };
       retryWaiting = null;
       lastStreamActivity = 0;
       lastPreviewBucket = -1;
@@ -394,6 +426,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
         ...(envelope.origin === 'cue' || syncTurn ? { origin: envelope.origin } : {}),
         ...(syncTurn ? { context_baseline_ack: envelope.context_baseline_ack, baseline_epoch: envelope.baseline_epoch } : {}),
+        ...(envelope.dispatch_meta !== undefined ? { dispatch_meta: envelope.dispatch_meta } : {}),
         ...(envelope.dispatchProjection !== undefined ? { dispatchProjection: envelope.dispatchProjection } : {}),
         ...(envelope.origin === 'cue' && envelope.cue_commit ? { cueCommit: envelope.cue_commit } : {}) };
       try {
@@ -431,13 +464,14 @@ export default function mcpBridge(pi: ExtensionAPI) {
     emit("ui_prompt_end", {}, ctx);
   });
   pi.on('before_provider_request', (_event, ctx) => {
+    if (stopForCue(ctx)) return;
     // This hook marks the real continuation after native backoff, not a provider/SDK retry.
     if (retryWaiting) {
       const attempt = retryWaiting.attempt;
       retryWaiting = null;
+      if (managedRetry) managedRetry.started = attempt;
       emit("retry_attempt_start", { attempt }, ctx);
     }
-    if (stopForCue(ctx)) return;
     if (!syncTurn || !turnId || flushedSyncTurn === turnId) return;
     try {
       const user_entry_id = findPersistedUser(ctx.sessionManager.getEntries(), turnId);
@@ -461,6 +495,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
   pi.on("agent_settled", async (e: any, ctx: any) => {
     latestCtx = ctx;
     retryWaiting = null;
+    managedRetry = undefined;
     if (activityPreview) try { fs.rmSync(activityPreview, { force: true }); } catch {}
     clearCheckpointPreview();
     runningTools.clear();

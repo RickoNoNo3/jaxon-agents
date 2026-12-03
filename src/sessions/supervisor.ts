@@ -50,7 +50,7 @@ import {
   type SwitchPath,
 } from "./source.ts";
 import { readHistoryFork } from "./history-fork.ts";
-import { dispatchGoal, dispatchHasPrivateSection, publicDispatchText } from "../dispatch/presentation.ts";
+import { topicDispatchText, type DispatchMeta, dispatchHasPrivateSection, publicDispatchText } from "../dispatch/presentation.ts";
 import { checkedTextAttachments } from "../dispatch/blocked-input.ts";
 import { failureForReason, failureForRecordedOutcome, legacyFailure, modelFailure, type TurnFailure } from "./turn-failure.ts";
 
@@ -867,7 +867,7 @@ export class SessionSupervisor {
       if (p.promote_turn_id !== undefined && p.promote !== undefined && p.promote_turn_id !== p.promote)
         fail("INVALID_ARGUMENT", "promote_turn_id and promote must identify the same turn", { reason: "conflicting_promote_targets" });
       if (p.delivery === "queued") fail("INVALID_ARGUMENT", "A queued turn can only be promoted with delivery=steer", { reason: "invalid_promote_delivery" });
-      for (const field of ["prompt", "text", "refs", "done_when", "limits", "user_mandates", "attachments"])
+      for (const field of ["prompt", "text", "refs", "limits", "user_mandates", "attachments"])
         if (p[field] !== undefined) fail("INVALID_ARGUMENT", `promote_turn_id cannot be combined with ${field}`, { field, reason: "promote_with_new_content" });
       s.cueSteer?.abort();
       return s.run(async () => {
@@ -1335,11 +1335,11 @@ export class SessionSupervisor {
     }).sort((a, b) => b.at - a.at || b.id.localeCompare(a.id, "en", { numeric: true })).at(0);
   }
 
-  private topicUserInput(content: Content) {
+  private topicUserInput(content: Content, dispatch_meta?: DispatchMeta) {
     const value = typeof content === "string" ? content : content.filter(p => p.type === "text").map(p => p.text).join("\n");
-    const text = (dispatchGoal(value) ?? value).replace(/<attachment\b[^>]*>[\s\S]*?(?:<\/attachment>|$)/gi, " ")
+    const text = topicDispatchText(value, dispatch_meta).replace(/<attachment\b[^>]*>[\s\S]*?(?:<\/attachment>|$)/gi, " ")
       .replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/gu, " ").trim();
-    return { at: Date.now(), text: [...text.slice(0, 1200)].slice(0, 600).join("") };
+    return { at: Date.now(), text: [...text.slice(0, 1200)].slice(0, 600).join(""), dispatch_meta };
   }
 
   private get(id: string, includeCueNewPending = false) {
@@ -1383,8 +1383,8 @@ export class SessionSupervisor {
     const queue = s.meta.queue ?? [];
     if (queue.length >= MAX_QUEUED_TURNS + Number(front)) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     const turnId = `turn_${++s.meta.turn_seq}`;
-    this.writeBusinessEnvelope(s, turnId, content, params, options.master);
-    writeJson(s.turnState(turnId), { state: "queued", queued: true, topic_input: this.topicUserInput(content), updated_at: Date.now() });
+    const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master);
+    writeJson(s.turnState(turnId), { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() });
     const master = options.master !== false;
     const follows = Boolean(params?.follows);
     const item = { turn_id: turnId, params, master, follows };
@@ -1495,13 +1495,17 @@ export class SessionSupervisor {
 
   private writeBusinessEnvelope(s: ManagedSession, turnId: string, content: Content, params: any, master?: boolean) {
     let dispatchProjection: string | undefined;
+    let dispatch_meta: DispatchMeta | undefined;
     const text = typeof content === 'string' ? content : content[0]?.type === 'text' ? content[0].text : '';
-    if (master !== false && typeof params?.prompt === 'string' && (s.meta.station || params.user_mandates?.length)) {
+    if (master !== false && typeof params?.prompt === 'string') {
       const plain = renderDispatch(params);
-      if (text === plain || text.startsWith(`${plain}\n\n<attachment `))
+      if (text === plain || text.startsWith(`${plain}\n\n<attachment `)) {
         dispatchProjection = renderDispatch(params, displayText) + displayText(text.slice(plain.length));
+        dispatch_meta = { format: "goal_refs_v2", goal: params.prompt };
+      }
     }
-    writeJson(s.file(`inbox/${turnId}.json`), { turn_id: turnId, content, dispatchProjection });
+    writeJson(s.file(`inbox/${turnId}.json`), { turn_id: turnId, content, dispatchProjection, dispatch_meta });
+    return dispatch_meta;
   }
 
   private visibleContext(s: ManagedSession) {
@@ -2067,8 +2071,8 @@ export class SessionSupervisor {
       throw error;
     }
     const turnId = queuedId ?? `turn_${++s.meta.turn_seq}`;
-    if (!queuedId) this.writeBusinessEnvelope(s, turnId, content, originalParams, dispatch?.master);
-    writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : { topic_input: this.topicUserInput(content) }), state: "staged", updated_at: Date.now() });
+    const dispatchMeta = queuedId ? undefined : this.writeBusinessEnvelope(s, turnId, content, originalParams, dispatch?.master);
+    writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : { topic_input: this.topicUserInput(content, dispatchMeta) }), state: "staged", updated_at: Date.now() });
     rec({ turn_id: turnId });
     accepted?.();
     await this.submit(s, turnId, started);
