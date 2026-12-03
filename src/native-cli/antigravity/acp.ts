@@ -1,0 +1,127 @@
+import type { NormalizedEvent } from "../contract.ts";
+import { JsonRpcStdioClient, RpcError } from "../rpc-stdio.ts";
+
+/**
+ * Agent Client Protocol (ACP) over stdio, as the official `agy acp` server
+ * exposes it. This module only maps the protocol; it never decides product
+ * state. Everything it returns is either a bounded normalized event or a
+ * classified failure that the adapter turns into the contract's failure table.
+ */
+
+export interface AcpProbe {
+  /** Whatever the CLI calls itself; route verification depends on it (§1.3). */
+  identity?: string;
+  protocolVersion?: number;
+  cliVersion?: string;
+  /** Present only when the CLI states its authentication state in the answer. */
+  authenticated?: boolean;
+  supportsLoadSession: boolean;
+  /** Only used as an irreversible digest by the caller (§3.1). */
+  accountSubject?: string;
+}
+
+export type AcpOpenResult =
+  | { ok: true; client: JsonRpcStdioClient; probe: AcpProbe }
+  | { ok: false; kind: "auth_required" | "unavailable" | "protocol" };
+
+export interface AcpOpenOptions {
+  command: string;
+  env: Record<string, string>;
+  cwd: string;
+  timeoutMs: number;
+  terminateGraceMs?: number;
+}
+
+const stringOf = (...values: unknown[]) => values.find((value): value is string => typeof value === "string" && value.length > 0);
+
+/** Extracts the initialize answer without assuming a single vendor's shape. */
+function probeOf(result: any): AcpProbe {
+  const identity = stringOf(result?.agentInfo?.name, result?.agentInfo?.title, result?.agentInfo?.id);
+  const accountSubject = stringOf(result?.accountId, result?.account?.id, result?.userId, result?.user?.id, result?.account?.email);
+  const statuses = [result?.authStatus, result?.auth?.status, result?.authentication?.status];
+  const flags = [result?.authenticated, result?.auth?.authenticated].filter(value => typeof value === "boolean");
+  for (const status of statuses) {
+    if (status === "signed_in" || status === "authenticated") flags.push(true);
+    else if (status === "signed_out" || status === "unauthenticated") flags.push(false);
+  }
+  const authenticated = flags.every(flag => flag === flags[0]) ? flags[0] : undefined;
+  return {
+    ...(identity === undefined ? {} : { identity }),
+    ...(typeof result?.protocolVersion === "number" ? { protocolVersion: result.protocolVersion } : {}),
+    ...(typeof result?.agentInfo?.version === "string" && /^\d+\.\d+\.\d+$/.test(result.agentInfo.version) ? { cliVersion: result.agentInfo.version } : {}),
+    ...(authenticated === undefined ? {} : { authenticated }),
+    supportsLoadSession: result?.agentCapabilities?.loadSession === true,
+    ...(accountSubject === undefined ? {} : { accountSubject }),
+  };
+}
+
+export async function openAcp(options: AcpOpenOptions): Promise<AcpOpenResult> {
+  let client: JsonRpcStdioClient;
+  try {
+    client = new JsonRpcStdioClient({ command: options.command, args: ["acp"], cwd: options.cwd, env: options.env });
+  } catch {
+    return { ok: false, kind: "unavailable" };
+  }
+  try {
+    const result = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, options.timeoutMs);
+    return { ok: true, client, probe: probeOf(result) };
+  } catch (error) {
+    await client.terminate(options.terminateGraceMs ?? 2_000);
+    return { ok: false, kind: error instanceof RpcError &&
+      (error.data as { authRequired?: unknown } | undefined)?.authRequired === true ? "auth_required" : "protocol" };
+  }
+}
+
+const contentText = (content: any): string => {
+  if (typeof content === "string") return content;
+  if (typeof content?.text === "string") return content.text;
+  if (Array.isArray(content)) return content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("");
+  return "";
+};
+
+export function attachAcpEvents(client: JsonRpcStdioClient, sessionId: string, onEvent: (event: NormalizedEvent) => void) {
+  client.onNotification = (method, params) => {
+    if (method !== "session/update" || params?.sessionId !== sessionId || !params?.update) return;
+    const update = params.update;
+    if (update.sessionUpdate === "agent_message_chunk") {
+      const text = contentText(update.content);
+      if (text) onEvent({ type: "text", text });
+    } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      onEvent({ type: "tool_call", name: "tool" });
+    }
+  };
+  client.onRequest = (method) => {
+    if (method === "session/request_permission") return { outcome: { outcome: "cancelled" } };
+    throw new Error();
+  };
+}
+
+const sessionIdOf = (result: any): string | null => stringOf(result?.sessionId, result?.session_id) ?? null;
+
+/** Creates a backend session and returns the opaque continuation ID (§1.5). */
+export async function newSession(client: JsonRpcStdioClient, cwd: string, timeoutMs: number): Promise<string | null> {
+  const result = await client.request("session/new", { cwd, mcpServers: [] }, timeoutMs);
+  return sessionIdOf(result);
+}
+
+/**
+ * Continues an existing backend session. A rejection here is final: the adapter
+ * never retries this as `send` (§2).
+ */
+export async function loadSession(client: JsonRpcStdioClient, backendSessionId: string, cwd: string, timeoutMs: number): Promise<boolean> {
+  await client.request("session/load", { sessionId: backendSessionId, cwd, mcpServers: [] }, timeoutMs);
+  return true;
+}
+
+export interface PromptTerminal {
+  stopReason?: string;
+}
+
+export function prompt(client: JsonRpcStdioClient, sessionId: string, input: string): Promise<PromptTerminal> {
+  return client.request<PromptTerminal>("session/prompt", { sessionId, prompt: [{ type: "text", text: input }] });
+}
+
+/** Asks the CLI to stop; only the CLI's own answer confirms a stop (§3.3). */
+export function cancel(client: JsonRpcStdioClient, sessionId: string) {
+  client.notify("session/cancel", { sessionId });
+}
