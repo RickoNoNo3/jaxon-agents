@@ -7,34 +7,36 @@ import { platform } from "../platform/index.ts";
 import { fail } from "../ops/errors.ts";
 
 export const MAX_LATENCY_MS = 86_400_000;
+const CLERK_CAP_MS = 60_000;
+const capOf = (key: string) => key === CLERK_LATENCY_KEY ? CLERK_CAP_MS : MAX_LATENCY_MS;
 const WINDOW = 30 * MAX_LATENCY_MS;
 const HALF_LIFE = 7 * MAX_LATENCY_MS;
 const LIMIT = 128;
 export const JAXON_LATENCY_KEY = "jaxon";
 export const CLERK_LATENCY_KEY = "clerk";
 
-type Sample = { at: number; ms: number; kind: "actual" | "imputed_24h" };
+type Sample = { at: number; ms: number; kind: "actual" | "imputed_24h" | "imputed_60s" };
 type Estimate = { sample_count: number; boundary_ms: number | null; acceptable_latency_ms: number };
 type Snapshot = Estimate & {
-  agent_key: string; call_seq?: number; probe: boolean; selected_timeout_ms: number; effective_timeout_ms: number;
-  hard_timeout_ms?: number; total_timeout_ms?: number; path: "chat" | "dispatch" | "topic";
+  cap_ms: number; agent_key: string; call_seq?: number; probe: boolean; selected_timeout_ms: number; effective_timeout_ms: number;
+  hard_timeout_ms?: number; path: "chat" | "dispatch" | "topic";
 };
 type Allocation = Snapshot & { id: string; turn_ref?: string };
 type Completion = { elapsed_ms: number | null; outcome: "completed" | "incomplete" | "lost"; timeout_source?: "adaptive" | "hard"; sample_kind: Sample["kind"] | "none" };
 type Identity = { retired?: true; seq: number; samples: Sample[]; inflight: Allocation[]; recent: (Allocation & Completion)[] };
 type Data = { now: number; identities: Record<string, Identity> };
-type Admission = { path: Snapshot["path"]; hardTimeout?: number; totalTimeout?: number; deadline?: number; signal?: AbortSignal; turnRef?: string };
+type Admission = { path: Snapshot["path"]; hardTimeout?: number; deadline?: number; signal?: AbortSignal; check?: () => void; turnRef?: string };
 export type LatencyCall = { allocation: Allocation; started: number; deadline: number };
 const empty = (): Identity => ({ seq: 0, samples: [], inflight: [], recent: [] });
 const elapsed = (start: number, end: number) => Math.max(1, Math.ceil(Math.round((end - start) * 1e6) / 1e6));
 
-function estimate(samples: Sample[], now: number): Estimate {
-  const ordered = samples.map(({ ms, at }) => ({ ms, weight: 2 ** (-(now - at) / HALF_LIFE) })).sort((a, b) => a.ms - b.ms);
+function estimate(samples: Sample[], now: number, cap: number): Estimate {
+  const ordered = samples.map(({ ms, at, kind }) => ({ ms: kind === "imputed_24h" ? cap : ms, weight: 2 ** (-(now - at) / HALF_LIFE) })).sort((a, b) => a.ms - b.ms);
   const threshold = ordered.reduce((sum, item) => sum + item.weight, 0) * .9;
   let sum = 0;
   const boundary = ordered.find(item => (sum += item.weight) >= threshold)?.ms ?? null;
   return { sample_count: samples.length, boundary_ms: boundary,
-    acceptable_latency_ms: boundary === null ? MAX_LATENCY_MS : Math.min(MAX_LATENCY_MS, Math.ceil(boundary * 6 / 5)) };
+    acceptable_latency_ms: boundary === null ? cap : Math.max(1, Math.min(cap, Math.ceil(boundary * 6 / 5))) };
 }
 
 export class LatencyLearning {
@@ -74,8 +76,8 @@ export class LatencyLearning {
     elapsedMs: number | null, timeoutSource?: Completion["timeout_source"]) {
     identity.inflight = identity.inflight.filter(item => item.id !== allocation.id);
     const sample_kind: Completion["sample_kind"] = identity.retired || allocation.call_seq === undefined ? "none" : outcome === "completed" ? "actual"
-      : allocation.probe ? "imputed_24h" : "none";
-    if (sample_kind !== "none") identity.samples.push({ at: data.now, ms: sample_kind === "actual" ? elapsedMs! : MAX_LATENCY_MS, kind: sample_kind });
+      : allocation.probe ? allocation.agent_key === CLERK_LATENCY_KEY ? "imputed_60s" : "imputed_24h" : "none";
+    if (sample_kind !== "none") identity.samples.push({ at: data.now, ms: sample_kind === "actual" ? elapsedMs! : capOf(allocation.agent_key), kind: sample_kind });
     identity.recent = [...identity.recent, { ...allocation, outcome, elapsed_ms: elapsedMs, sample_kind,
       ...(timeoutSource ? { timeout_source: timeoutSource } : {}) }].slice(-LIMIT);
   }
@@ -100,7 +102,11 @@ export class LatencyLearning {
 
   admit(key: string, options: Admission): Promise<LatencyCall> {
     const hardDeadline = options.deadline ?? Infinity;
-    const check = () => { if (options.signal?.aborted || performance.now() >= hardDeadline) fail("timeout"); };
+    const check = () => {
+      options.signal?.throwIfAborted();
+      options.check?.();
+      if (performance.now() >= hardDeadline) fail("timeout");
+    };
     return this.serial(async () => {
       check();
       const previous = await this.load();
@@ -111,20 +117,23 @@ export class LatencyLearning {
       const fixed = key === JAXON_LATENCY_KEY || identity.retired;
       const seq = fixed ? undefined : ++identity.seq;
       const probe = seq !== undefined && seq % 3 === 1;
-      const fit = estimate(identity.samples, data.now);
-      const selected = probe ? MAX_LATENCY_MS : fit.acceptable_latency_ms;
-      const allocation: Allocation = { ...fit, id: randomUUID(), agent_key: key, probe, path: options.path,
+      const cap = capOf(key);
+      const fit = estimate(identity.samples, data.now, cap);
+      const selected = probe || fixed ? cap : fit.acceptable_latency_ms;
+      const allocation: Allocation = { ...fit, id: randomUUID(), agent_key: key, cap_ms: cap, probe, path: options.path,
         ...(seq === undefined ? {} : { call_seq: seq }), ...(options.turnRef ? { turn_ref: options.turnRef } : {}),
         selected_timeout_ms: selected, effective_timeout_ms: Math.min(selected, options.hardTimeout ?? Infinity, Math.floor(hardDeadline - performance.now())),
-        ...(options.hardTimeout === undefined ? {} : { hard_timeout_ms: options.hardTimeout }),
-        ...(options.totalTimeout === undefined ? {} : { total_timeout_ms: options.totalTimeout }) };
+        ...(options.hardTimeout === undefined ? {} : { hard_timeout_ms: options.hardTimeout }) };
       identity.inflight.push(allocation);
       await this.persist(data, check);
       const started = performance.now();
       const effective = Math.min(allocation.effective_timeout_ms, Math.floor(hardDeadline - started));
-      if (options.signal?.aborted || effective <= 0) {
+      try {
+        check();
+        if (effective <= 0) fail("timeout");
+      } catch (error) {
         await this.persist(previous);
-        fail("timeout");
+        throw error;
       }
       allocation.effective_timeout_ms = effective;
       this.data = data;
@@ -174,7 +183,7 @@ export class LatencyLearning {
       await this.persist(data);
       this.data = data;
       return Object.entries(data.identities).map(([agent_key, state]) => ({ agent_key,
-        ...estimate(state.samples, data.now), inflight: state.inflight, recent: state.recent }));
+        ...estimate(state.samples, data.now, capOf(agent_key)), cap_ms: capOf(agent_key), inflight: state.inflight, recent: state.recent }));
     });
   }
 }

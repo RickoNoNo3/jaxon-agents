@@ -21,7 +21,7 @@ import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
-import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation } from "./catalog.ts";
+import { operationDefs, operationNames, nonIdempotent, operationSchema, parseRetiredDispatch, stationPublishing, dispatchOperation } from "./catalog.ts";
 import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
 import { dispatchGate, getBlockedTerms } from "../dispatch/settings.ts";
 import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
@@ -543,6 +543,12 @@ export class OperationsCore {
             { parameter: retired });
     if (name === "session_interrupt" && Array.isArray(params?.turn_ids) && params.turn_ids.length === 0)
       fail("INVALID_ARGUMENT", "turn_ids must contain at least one turn_id", { field: "turn_ids" });
+    if (dispatchOperation(name) && params && Object.hasOwn(params, "done_when")) {
+      const legacy = parseRetiredDispatch(name, params);
+      const replay = this.idempotency.replayRetired(name, params.client_request_id, legacy, front);
+      if (replay !== undefined) return replay;
+      throw new OpError("INVALID_ARGUMENT", "done_when has been removed. Omit it and put any essential observable outcome in the dispatch goal.", { field: "done_when" });
+    }
     // Continuity and dispatch checks have no bypass switch (0.3 I13): refuse them before parsing strips them.
     if (name === "session_send" || name === "session_start" || name === "session_duplicate")
       for (const forbidden of ["force", "bypass", "skip_check"])
@@ -560,7 +566,7 @@ export class OperationsCore {
       params = { ...rest, answer: { ...rest.answer, text: rest.answer?.text ?? text ?? reply } };
     }
     if (name === "session_duplicate" && params.prompt === undefined &&
-        (params.refs !== undefined || params.done_when !== undefined || params.limits !== undefined || params.user_mandates !== undefined))
+        (params.refs !== undefined || params.limits !== undefined || params.user_mandates !== undefined))
       fail("INVALID_ARGUMENT", "A dispatch envelope requires a prompt");
     if (name === "session_send" && params.prompt === undefined &&
         params.promote_turn_id === undefined && params.promote === undefined)
@@ -604,7 +610,7 @@ export class OperationsCore {
             catch (error) { if (!(error instanceof OpError) || error.code !== "PRESET_NOT_FOUND") throw error; }
           }
         }
-        const result = await (target ? this.dispatchChecks.apply(params, target, name, options.dispatchClient, send) : send());
+        const result = await (target ? this.dispatchChecks.apply(params, target, name, options.dispatchClient, send, options.signal) : send());
         const sessionId = result.session_id ?? params.session_id;
         const submittedText = name === "ask_jaxon" && front === "human" ? params.text
           : !promoting && dispatchOperation(name) ? params.prompt : undefined;
@@ -996,7 +1002,7 @@ export class OperationsCore {
         // §22.9.4: an explicit version wins; otherwise the version at dispatch time is recorded.
         let current: unknown;
         if (!explicit && meta.station) {
-          try { current = this.boards.own(stationRef(meta.station), owner!)?.version; }
+          try { current = this.boards.dispatchBoard(stationRef(meta.station), owner!)?.version; }
           catch { /* an unknown board is a reference problem, not a continuity one */ }
         }
         const version = explicit ?? (typeof current === "number" && current > 0 ? String(current) : undefined);

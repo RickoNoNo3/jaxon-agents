@@ -13,7 +13,7 @@ import { blockedWarningLine, type BlockedTermWarning } from "../dispatch/blocked
 import { BlockedWarningObserver } from "../dispatch/blocked-observation.ts";
 
 export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start, follow up with session_send, answer blocking prompts with session_reply, and close sessions you no longer need.
-Dispatch goals, not methods: a prompt to a Station member states the goal (\`text\`), \`refs\`, \`done_when\` and independently sourced \`limits\`, and the member decides how. If the human user explicitly mandates specific wording, locations, or commands, pass them verbatim in \`user_mandates\`; the daemon rejects master-authored prescriptions of edit locations, wording, structure, size, or another member's text (\`DISPATCH_PRESCRIPTIVE\`).
+State the desired outcome in the dispatch goal, not the method. The member decides how. Put details explicitly prescribed by the human user in user_mandates verbatim, and never add your own instructions there. When the dispatch gate is enabled, prohibited prescriptions are rejected (DISPATCH_PRESCRIPTIVE).
 
 Cold start (JaXon)
 - When JaXon is uninitialized (\`ask_jaxon\` returns \`AGENT_NOT_READY\` with \`hint: "init_jaxon"\`), call \`connection_list\` first: for API/OAuth providers, ask the user to add credentials at \`/connections\` (via \`jaxon://console\`) if none are usable; for credential-free local loopback models (\`127.0.0.1\`, \`localhost\`, \`[::1]\`), pass \`base_url\` directly. Call \`init_jaxon\` once with \`model\` (never pass secrets), then use \`ask_jaxon\` for all agent/station management.

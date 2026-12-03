@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { STATE, writeJson } from "../agents/directory-store.ts";
 import { fail } from "./errors.ts";
 
-type Saved = { tool: string; sha: string; alloc: Record<string, unknown>; result?: unknown; stationId?: string };
+type Saved = { tool: string; sha: string; alloc: Record<string, unknown>; result?: unknown; stationId?: string; scope?: string };
 const sessionTools = new Set(["session_start", "session_send", "session_close", "session_reply", "session_interrupt", "session_duplicate"]);
 function normalizeState(row: any, key: "status" | "state" = "status") {
   const status = row?.[key];
@@ -49,6 +49,17 @@ export class IdempotencyStore {
 
   stationFor(key: string) { return this.records[key]?.stationId; }
 
+  replayRetired(name: string, key: unknown, params: Record<string, unknown> | undefined, scope: string) {
+    const saved = typeof key === "string" ? this.records[key] : undefined;
+    if (!saved) return;
+    if (params && saved.tool === name && saved.sha === requestDigest(name, params, scope)) {
+      const result = compatibleReplay(name, saved.result);
+      if (result && !result.recovered && result.delivery !== "not_delivered") return result;
+      return;
+    }
+    if (saved.scope === scope) fail("REQUEST_ID_CONFLICT", String(key));
+  }
+
   execute(name: string, params: any, action: (rec: AllocationRecorder) => Promise<unknown>, scope = "master", stationId?: string, preflight?: () => void) {
     const key = params.client_request_id as string;
     // Other principals may not replay a result generated with different permissions.
@@ -65,7 +76,7 @@ export class IdempotencyStore {
       return Promise.resolve(saved.result);
     }
     preflight?.();
-    const entry: Saved = (this.records[key] = { tool: name, sha, alloc: {}, stationId });
+    const entry: Saved = (this.records[key] = { tool: name, sha, alloc: {}, stationId, scope });
     this.save();
     const rec: AllocationRecorder = (patch) => {
       Object.assign(entry.alloc, patch);

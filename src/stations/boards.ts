@@ -203,19 +203,20 @@ export class BoardStore {
 
   /** Independent references and relay checks must not repair or mutate boards on rejection. */
   dispatchBoard(ref: StationRef, owner: string, version?: number) {
-    if (!/^[A-Za-z0-9_-]+$/.test(owner)) return;
+    if (owner !== 'master') {
+      const active = this.activeOwners(ref.station_id);
+      if (owner.includes('/') || owner.startsWith('ses_')) {
+        const [role, session] = owner.includes('/') ? owner.split('/') : [undefined, owner];
+        const member = (role ? active.get(role) ?? [] : [...active.values()].flat()).find(item => item.session_id === session);
+        if (!member) return;
+        const entry = this.sessionEntry(ref, member.agent, member.session_id, this.stored(ref, member.agent, false));
+        return version === undefined || entry.version === version ? entry : undefined;
+      }
+      const members = active.get(owner);
+      return version === undefined && members?.length ? this.roleView(ref, owner, members, false) : undefined;
+    }
     const live = this.stored(ref, owner, false);
-    if (version === undefined && owner !== 'master') {
-      const sessions = this.activeOwners(ref.station_id).get(owner) ?? [];
-      if (sessions.length || this.roster(ref).has(owner) || live.version)
-        return this.roleView(ref, owner, sessions, false);
-      return;
-    }
-    if (version === undefined || live.version === version) {
-      if (live.version || this.roster(ref).has(owner) || this.activeOwners(ref.station_id).has(owner)) return live;
-      return;
-    }
-    return this.archived(ref, owner, version);
+    return version === undefined || live.version === version ? live : undefined;
   }
 
   private archived(ref: StationRef, owner: string, version: number): ReturnType<BoardStore['stored']> | undefined {
@@ -223,7 +224,7 @@ export class BoardStore {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
 
-  dispatchBoardTexts(ref: StationRef, target: string, since: number) {
+  dispatchBoardTexts(ref: StationRef, target: string | undefined, since: number) {
     const dir = this.directory(ref);
     const versions = path.join(dir, 'versions');
     const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
@@ -237,13 +238,13 @@ export class BoardStore {
       for (const owner of fs.readdirSync(sessionRoot)) if (/^[A-Za-z0-9_-]+$/.test(owner)) owners.add(owner);
     }
     for (const owner of owners) {
-      if (owner === 'master' || owner === target) continue;
+      if (owner === 'master') continue;
       const current = this.stored(ref, owner, false);
       const directory = this.entryDirectory(ref, owner);
       const collect = (file: string) => {
         if ((fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? -Infinity) < since) return;
         const entry: SessionEntry = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (entry.content && (entry.updated_at ?? 0) >= since) texts.push(entry.content);
+        if (entry.session_id !== target && entry.content && (entry.updated_at ?? 0) >= since) texts.push(entry.content);
       };
       if (fs.existsSync(directory)) {
         for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -254,14 +255,14 @@ export class BoardStore {
           }
         }
       }
-      if (current.content && (current.updated_at ?? 0) >= since) texts.push(current.content);
+      if (!(current.updated_by?.kind === 'member' && current.updated_by.session_id === target) && current.content && (current.updated_at ?? 0) >= since) texts.push(current.content);
       if (!fs.existsSync(versions) || !fs.existsSync(this.versions(ref, owner))) continue;
       const candidates = fs.readdirSync(this.versions(ref, owner)).filter(name => /^\d+\.json$/.test(name));
       for (const name of candidates) {
         const filename = path.join(this.versions(ref, owner), name);
         if ((fs.statSync(filename, { throwIfNoEntry: false })?.mtimeMs ?? -Infinity) < since) continue;
         const prior = this.archived(ref, owner, Number.parseInt(name, 10));
-        if (prior?.content && (prior.updated_at ?? 0) >= since) texts.push(prior.content);
+        if (!(prior?.updated_by?.kind === 'member' && prior.updated_by.session_id === target) && prior?.content && (prior.updated_at ?? 0) >= since) texts.push(prior.content);
       }
     }
     return texts;

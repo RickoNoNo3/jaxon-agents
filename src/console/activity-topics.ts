@@ -9,7 +9,9 @@ import { atomic, json, type StationRef } from '../stations/station-store.ts';
 import { assistantText } from '../pi-host/history-reader.ts';
 import type { OperationsCore } from '../ops/core.ts';
 import { parseJsonCandidates } from '../clerk/json-output.ts';
-import { dispatchGoal } from '../dispatch/presentation.ts';
+import { topicDispatchText } from '../dispatch/presentation.ts';
+import { RETRIES, retryBackoff } from '../latency/retry.ts';
+import { retryableClerkError } from '../clerk/runtime.ts';
 
 export type TopicLanguage = 'en' | 'zh-CN';
 export type TopicTense = 'progressive' | 'past';
@@ -128,11 +130,11 @@ function currentPreview(meta: any): { text: string; chars: number; at: number } 
   return at ? { text, chars, at } : null;
 }
 
-function userText(message: any) {
+function userText(message: any, dispatchMeta?: unknown) {
   const content = message?.content;
   const text = typeof content === 'string' ? content : Array.isArray(content)
     ? content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : '';
-  return clean(dispatchGoal(text) ?? text);
+  return clean(topicDispatchText(text, dispatchMeta));
 }
 
 const entryTime = (entry: any) => millis(entry?.timestamp) || millis(entry?.message?.timestamp);
@@ -146,14 +148,19 @@ export function activityLanguage(): TopicLanguage {
 }
 
 export function topicInput(meta: any, entries: any[], language: TopicLanguage, tense: TopicTense,
-  board: { content: string; version: number }, staged?: { id: string; at: number; text: string }): Pick<TopicCandidate, 'input' | 'fp' | 'fallback' | 'empty'> {
+  board: { content: string; version: number }, staged?: { id: string; at: number; text: string; dispatch_meta?: unknown }): Pick<TopicCandidate, 'input' | 'fp' | 'fallback' | 'empty'> {
   const userIndex = entries.findLastIndex(entry => entry.message?.role === 'user');
   const settledIndex = entries.findLastIndex(entry => entry.message?.role === 'assistant' &&
     ['stop', 'length', 'aborted'].includes(entry.message.stopReason) && clean(assistantText(entry.message)));
   const user = entries[userIndex], settled = entries[settledIndex];
   const storedAt = entryTime(user);
   const pending = staged && staged.at >= storedAt ? staged : undefined;
-  const userAt = pending?.at ?? storedAt, userInput = pending?.text ?? userText(user?.message);
+  const parent = entries[userIndex - 1];
+  const attribution = parent?.type === 'custom' && parent.customType === 'mcp_turn_intent' && parent.id === user?.parentId
+    ? parent.data?.dispatch_meta : undefined;
+  const userAt = pending?.at ?? storedAt;
+  const userInput = pending ? (pending.dispatch_meta === undefined ? pending.text : clean(topicDispatchText('', pending.dispatch_meta)))
+    : userText(user?.message, attribution);
   const preview = tense === 'progressive' ? currentPreview(meta) : null;
   const assistantAt = preview?.at ?? entryTime(settled);
   const assistantOutput = preview?.text ?? clean(assistantText(settled?.message));
@@ -271,7 +278,7 @@ export class ActivityTopicGenerator {
     let state = this.stations.get(ref.station_id);
     if (!state) {
       state = { ref, viewedAt: 0, pending: new Map(), window: [], inFlight: new Map(), running: false,
-        attempts: [], nextAt: 0, lastBatchAt: null, lastError: null, diagnostics: {}, trigger: 'on_demand' };
+        attempts: this.readAttempts(ref), nextAt: 0, lastBatchAt: null, lastError: null, diagnostics: {}, trigger: 'on_demand' };
       this.stations.set(ref.station_id, state);
     }
     return state;
@@ -290,6 +297,18 @@ export class ActivityTopicGenerator {
   private cache(sessionId: string): CachedTopic | null {
     try { return JSON.parse(fs.readFileSync(path.join(STATE, 'sessions', sessionId, 'topic.json'), 'utf8')); } catch { return null; }
   }
+  private attemptsFile(ref: StationRef) { return path.join(STATE, 'stations', ref.station_id, 'topic-attempts.json'); }
+
+  private readAttempts(ref: StationRef): number[] {
+    try {
+      const rows: unknown = JSON.parse(fs.readFileSync(this.attemptsFile(ref), 'utf8'));
+      return Array.isArray(rows) ? rows.filter(at => Number.isFinite(at)) : [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+  }
+
   private limited(state: StationTopics, now = Date.now()) {
     const cutoff = now - STATION_ATTEMPT_WINDOW_MS;
     state.attempts = state.attempts.filter(at => at > cutoff);
@@ -484,18 +503,18 @@ export class ActivityTopicGenerator {
 
   private async run(ref: StationRef, candidates: TopicCandidate[], trigger: 'on_demand' | 'background', window: TopicCandidate[]) {
     const state = this.stations.get(ref.station_id)!;
-    let backgroundAttempts = 0;
     state.lastError = null;
     for (const chunk of this.chunks(candidates)) {
       let remaining = chunk;
       let previousCodes: string[] = [];
       let conflicts: PeerTopic[] = [];
-      for (let attempt = 1; attempt <= 3 && remaining.length; attempt++) {
+      for (let retry = 0; retry <= RETRIES && remaining.length; retry++) {
+        if (retry) await retryBackoff(retry);
         const now = Date.now();
-        if (this.config()?.topics === 'off' || this.limited(state, now) || (trigger === 'background' && backgroundAttempts >= 6)) break;
-        state.attempts.push(now);
-        backgroundAttempts++;
+        if (this.ops.admission.closed || this.config()?.topics === 'off' ||
+            (trigger === 'background' && this.backgroundBlocked()) || this.limited(state, now)) break;
         const batchId = `act_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+        let terminal = false;
         try {
           const included = new Set(remaining.map(c => c.session_id));
           const peers = window.flatMap(c => {
@@ -504,7 +523,18 @@ export class ActivityTopicGenerator {
             return cache && typeof cache.text === 'string' && !topicProblem(cache.text, c)
               ? [{ session_id: c.session_id, topic: cache.text }] : [];
           });
-          const result = await this.call(ref, remaining, previousCodes, trigger, peers, conflicts);
+          const check = () => {
+            if (remaining[0]?.bindingId !== state.bindingId || this.config()?.topics === 'off')
+              throw Object.assign(new Error('topic_ineligible'), { code: 'topic_ineligible' });
+          };
+          const count = () => {
+            const attempts = [...state.attempts, Date.now()];
+            const file = this.attemptsFile(ref);
+            platform.createPrivateDirectory(path.dirname(file));
+            atomic(file, json(attempts));
+            state.attempts = attempts;
+          };
+          const result = await this.call(ref, remaining, previousCodes, trigger, peers, conflicts, check, count);
           if (remaining[0]?.bindingId !== state.bindingId || this.config()?.topics === 'off') return;
           const taken = new Set(peers.map(p => topicKey(p.topic)));
           const reserved = new Set([...taken, ...[...result.accepted.values()].map(topicKey)]);
@@ -515,7 +545,7 @@ export class ActivityTopicGenerator {
             if (taken.has(topicKey(topic))) {
               conflicts.push({ session_id: id, topic });
               result.errors.push({ session_id: id, code: 'duplicate_topic' });
-              if (attempt === 3 || (trigger === 'background' && backgroundAttempts >= 6) || this.limited(state))
+              if (retry === RETRIES || this.limited(state))
                 result.accepted.set(id, uniqueTopic(topic, id, reserved));
               else result.accepted.delete(id);
             }
@@ -538,11 +568,13 @@ export class ActivityTopicGenerator {
           previousCodes = result.errors.map(error => error.code);
           remaining = missing;
         } catch (error: any) {
-          previousCodes = [error?.code === 'timeout' ? 'timeout' : ['NEEDS_HUMAN_AUTH', 'clerk_unavailable'].includes(error?.code) ? 'jaxon_unavailable' : 'unparseable'];
+          if (error?.code === 'topic_ineligible') return;
+          terminal = !retryableClerkError(error);
+          previousCodes = [error?.code === 'timeout' ? 'timeout' : terminal ? 'jaxon_unavailable' : 'unparseable'];
           state.diagnostics[previousCodes[0]!] = (state.diagnostics[previousCodes[0]!] ?? 0) + 1;
           console.error('Activity topic attempt failed', ref.station_id, error?.code ?? 'unparseable');
         }
-        if ((attempt === 3 || previousCodes.includes('jaxon_unavailable')) && remaining.length) {
+        if ((retry === RETRIES || terminal) && remaining.length) {
           state.lastError = previousCodes.includes('timeout') ? 'timeout' : 'invalid_output';
           for (const candidate of remaining) {
             const previous = this.failures.get(candidate.session_id);
@@ -550,14 +582,14 @@ export class ActivityTopicGenerator {
             this.failures.set(candidate.session_id, { fp: candidate.fp, until: Date.now() + BACKOFF[count - 1]!, count,
               reason: previousCodes.includes('timeout') ? 'timeout' : previousCodes.includes('jaxon_unavailable') ? 'jaxon_unavailable' : 'invalid_output' });
           }
-          if (previousCodes.includes('jaxon_unavailable')) break;
+          if (terminal) break;
         }
       }
     }
   }
 
   private async call(ref: StationRef, candidates: TopicCandidate[], previousCodes: string[], trigger: 'on_demand' | 'background',
-    peers: PeerTopic[], conflicts: PeerTopic[]) {
+    peers: PeerTopic[], conflicts: PeerTopic[], check: () => void, count: () => void) {
     const outputLimit = 64 + 32 * candidates.length;
     const language = candidates[0]!.language;
     const examples = language === 'zh-CN'
@@ -582,9 +614,10 @@ export class ActivityTopicGenerator {
     }
     const binding = resolveClerk();
     if (binding.id !== candidates[0]?.bindingId) throw Object.assign(new Error('clerk_unavailable'), { code: 'clerk_unavailable' });
+    check();
     const response = await this.ops.clerk.run(binding,
-      'You are JaXon, summarizing activities from input data. Return only compact JSON.', `${prompt}\n${JSON.stringify(input)}`, outputLimit, 60_000,
-      (model, usage) => this.recordUsage(ref, model, usage, trigger));
+      'You are JaXon, summarizing activities from input data. Return only compact JSON.', `${prompt}\n${JSON.stringify(input)}`, outputLimit,
+      (model, usage) => this.recordUsage(ref, model, usage, trigger), { path: "topic", check, onStart: count });
     return { ...parseTopics(response.text, candidates), model: response.model };
   }
 

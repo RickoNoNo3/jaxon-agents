@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { sessionSwitchValues } from "../agents/session-switch.ts";
-import { dispatchFields, goal } from "../dispatch/envelope.ts";
+import { dispatchFields, goal, followupGoal, retiredDispatchFields } from "../dispatch/envelope.ts";
 
 const requestId = z.string().optional();
 const wait = z.number().min(0).optional();
@@ -52,7 +52,7 @@ const defs = [
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
   { name: "session_send", description: "Continue a session; it adapts to the session state. idle/dormant start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed session recovers first (recovered: true).", write: true, schema: {
-    session_id: z.string(), prompt: goal.optional().describe(goal.description!), text: goal.optional().describe(goal.description!), ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
+    session_id: z.string(), prompt: followupGoal.optional().describe(followupGoal.description!), text: followupGoal.optional().describe(followupGoal.description!), ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
     promote_turn_id: z.string().min(1).optional(), promote: z.string().min(1).optional(),
     resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
     follows: z.string().optional()
@@ -150,6 +150,14 @@ export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "s
     : name === "session_reply" ? z.object(schema).refine(p => p.answer !== undefined || p.text !== undefined || p.reply !== undefined, { path: ["answer"] })
       .meta({ anyOf: [{ required: ["answer"] }, { required: ["text"] }, { required: ["reply"] }] })
     : strictOperation(name) ? z.strictObject(schema) : z.object(schema);
+export function parseRetiredDispatch(name: string, params: unknown) {
+  const def = operationDefs.find(row => row.name === name);
+  if (!def || !dispatchOperation(name)) return;
+  const schema = Object.fromEntries(Object.entries(def.schema).flatMap(([key, value]) =>
+    key === "user_mandates" ? Object.entries(retiredDispatchFields) : key === "refs" || key === "limits" ? [] : [[key, value]]));
+  const parsed = operationSchema({ name, schema }).safeParse(params);
+  if (parsed.success) return parsed.data as Record<string, unknown>;
+}
 export const operationNames = new Set([
   ...defs.map((d) => d.name),
   "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
