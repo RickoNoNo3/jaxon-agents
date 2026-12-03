@@ -22,7 +22,7 @@ function files(directory, prefix = "") {
   });
 }
 
-function build() {
+async function build() {
   // Recover the last usable release if a previous build was killed between renames.
   if (!fs.existsSync(dist) && fs.existsSync(old)) fs.renameSync(old, dist);
   fs.rmSync(old, { recursive: true, force: true });
@@ -64,6 +64,10 @@ function build() {
       version: manifest.version, upgrade: wireUpgrade(upgrade), runtime: runtimeFromLock(lock),
     }, null, 2) + "\n", { flag: "wx" });
 
+    const { publicDiscovery, SERVER_INSTRUCTIONS } = await import(new URL("../.dist-staging/api/mcp-discovery.js", import.meta.url));
+    if (Buffer.byteLength(SERVER_INSTRUCTIONS) > 4096) throw new Error("SERVER_INSTRUCTIONS exceeds 4096 bytes");
+    fs.writeFileSync(path.join(staging, "api/mcp-discovery.json"), JSON.stringify(publicDiscovery()) + "\n", { flag: "wx" });
+
     const hash = createHash("sha256");
     for (const relative of files(staging).sort()) {
       const bytes = fs.readFileSync(path.join(staging, relative));
@@ -96,7 +100,7 @@ function build() {
 try {
   const lock = await platform.instanceLock(root, "build", 0, { discardConnections: true, referenced: true });
   try {
-    build();
+    await build();
   } finally {
     lock.close();
   }

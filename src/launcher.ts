@@ -470,21 +470,41 @@ async function launch() {
     validateDataRoot(dataRoot, context.pkg.name, true);
   }
   if (!current) await bootstrap(dataRoot, context.codeRoot, context.pkg.name);
-  const unlock = await acquireRootLock(dataRoot, "store", 120_000);
   const leaseDir = path.join(dataRoot, "runtime/leases");
-  let lease: string | undefined;
-  let selected: NonNullable<ReturnType<typeof readCurrent>>;
+  const starttime = platform.launcherStarttime();
+  const leaseName = path.join(leaseDir, `${process.pid}-${starttime}.json`);
+  privateDirectory(leaseDir, true);
+  function pinCurrent() {
+    const selected = readCurrent(dataRoot);
+    if (!selected) throw new Error("RUNTIME_STORE_CORRUPT");
+    const temporary = leaseName + `.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify({ release: selected.marker.id, pid: process.pid, starttime }),
+        { flag: "wx", mode: platform.privateFileMode });
+      fs.renameSync(temporary, leaseName);
+    } finally { fs.rmSync(temporary, { force: true }); }
+    return selected;
+  }
+  let selected: ReturnType<typeof pinCurrent>;
   try {
-    const refreshed = readCurrent(dataRoot);
-    if (!refreshed) throw new Error("RUNTIME_STORE_CORRUPT");
-    selected = refreshed;
-    const starttime = platform.launcherStarttime();
-    privateDirectory(leaseDir, true);
-    const name = path.join(leaseDir, `${process.pid}-${starttime}.json`);
-    fs.writeFileSync(name, JSON.stringify({ release: selected.marker.id, pid: process.pid, starttime }), { flag: "wx", mode: platform.privateFileMode });
-    lease = name;
-  } finally { await unlock(); }
-  const cleanupLease = () => { if (lease) fs.rmSync(lease, { force: true }); };
+    if (!args.length) {
+      // Select only a still-current release after publishing the lease. The collector
+      // reads current and scans leases under store; never start a stale selection
+      // made before it could observe this lease.
+      for (;;) {
+        selected = pinCurrent();
+        if (readCurrent(dataRoot)?.marker.id === selected.marker.id) break;
+      }
+    } else {
+      const unlock = await acquireRootLock(dataRoot, "store", 120_000);
+      try { selected = pinCurrent(); }
+      finally { await unlock(); }
+    }
+  } catch (error) {
+    fs.rmSync(leaseName, { force: true });
+    throw error;
+  }
+  const cleanupLease = () => { fs.rmSync(leaseName, { force: true }); };
   process.once("exit", cleanupLease);
   const env: NodeJS.ProcessEnv = { ...process.env, JAXON_RELEASE_ROOT: dataRoot, JAXON_OFFER_NODE: process.execPath };
   for (const key of ["JAXON_PREFLIGHT", "JAXON_DAEMON_PREFLIGHT", "JAXON_HANDOFF_ID", "JAXON_BOOT_ID", "JAXON_OFFER_PACKAGE", "NODE_OPTIONS", "NODE_PATH"]) delete env[key];
