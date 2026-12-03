@@ -10,7 +10,8 @@
  * and never falls back to Pi, Codex or another native source (§1.4).
  */
 
-export type NativeCliKind = "claude_code" | "antigravity";
+export const NATIVE_CLI_KINDS = ["claude_code", "antigravity"] as const;
+export type NativeCliKind = typeof NATIVE_CLI_KINDS[number];
 
 /** §3.1. `signed_in` additionally requires a verified route. */
 export type AuthState = "signed_in" | "signed_out" | "unknown";

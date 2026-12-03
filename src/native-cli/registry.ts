@@ -1,33 +1,18 @@
+import type { AntigravityOptions } from "./antigravity/adapter.ts";
+import { createAntigravitySource } from "./antigravity/adapter.ts";
+import { createClaudeCodeSource, type ClaudeCodeOptions } from "./claude-code.ts";
 import type { NativeCliKind, NativeCliSourceAdapter } from "./contract.ts";
-import { ANTIGRAVITY_ADMISSION, createAntigravitySource, type Admission } from "./antigravity/adapter.ts";
 
-/**
- * The native CLI sources this release can register.
- *
- * Two independent gates decide membership, and both are product facts rather
- * than runtime switches: Antigravity needs feasibility and licence (§1.6, §9.3),
- * Claude Code needs the Anthropic distribution answer and has its own adapter.
- * Codex is deliberately absent: it keeps using Pi's existing `openai-codex`
- * OAuth and must never be routed through a native adapter (§1.4).
- *
- * While a source is not admitted nothing is registered, so a session that asks
- * for it is refused as `BACKEND_UNAVAILABLE` before any process is started.
- */
+const admission: Readonly<Record<NativeCliKind, boolean>> = Object.freeze({ claude_code: false, antigravity: false });
+
 export interface NativeCliRegistration {
-  admission?: Admission;
+  claude_code?: ClaudeCodeOptions;
+  antigravity?: AntigravityOptions;
 }
 
-export function nativeCliSource(kind: NativeCliKind, registration: NativeCliRegistration = {}): NativeCliSourceAdapter | null {
-  if (kind === "antigravity") {
-    const admission = registration.admission ?? ANTIGRAVITY_ADMISSION;
-    return admission === "admitted" ? createAntigravitySource({ ...registration, admission }) : null;
-  }
-  // The Claude Code adapter registers from its own module once its licence gate opens.
-  return null;
-}
-
-export function registeredNativeCliSources(registration: NativeCliRegistration = {}): NativeCliSourceAdapter[] {
-  return (["antigravity", "claude_code"] as const)
-    .map((kind) => nativeCliSource(kind, registration))
-    .filter((adapter): adapter is NativeCliSourceAdapter => adapter !== null);
+export function registeredNativeCliSources(options: NativeCliRegistration = {}): ReadonlyMap<NativeCliKind, NativeCliSourceAdapter> {
+  const sources = new Map<NativeCliKind, NativeCliSourceAdapter>();
+  if (admission.claude_code && options.claude_code) sources.set("claude_code", createClaudeCodeSource(options.claude_code));
+  if (admission.antigravity && options.antigravity) sources.set("antigravity", createAntigravitySource(options.antigravity));
+  return sources;
 }

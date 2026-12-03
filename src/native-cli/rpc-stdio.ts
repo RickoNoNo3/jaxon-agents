@@ -41,29 +41,29 @@ export class RpcError extends Error {
 }
 
 const MAX_FRAME = 8 * 1024 * 1024;
-const MAX_STDERR = 16 * 1024;
+const HEADER_PREFIX = "content-length:";
 
-function frame(buffer: string): { body: string; rest: string } | null {
-  if (/^content-length:/i.test(buffer)) {
+function frame(buffer: Buffer): { body: Buffer; rest: Buffer } | null {
+  if (buffer.subarray(0, HEADER_PREFIX.length).toString("ascii").toLowerCase() === HEADER_PREFIX) {
     const crlf = buffer.indexOf("\r\n\r\n"), lf = buffer.indexOf("\n\n");
     const separator = crlf >= 0 && (lf < 0 || crlf < lf) ? { at: crlf, size: 4 } : lf >= 0 ? { at: lf, size: 2 } : null;
     if (!separator) return null;
-    const length = Number(/content-length:\s*(\d+)/i.exec(buffer.slice(0, separator.at))?.[1] ?? NaN);
+    const length = Number(/content-length:\s*(\d+)/i.exec(buffer.subarray(0, separator.at).toString("ascii"))?.[1] ?? NaN);
     const start = separator.at + separator.size;
-    if (!Number.isFinite(length) || length < 0 || length > MAX_FRAME) return { body: "", rest: buffer.slice(start) };
+    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_FRAME) throw new Error();
     if (buffer.length < start + length) return null;
-    return { body: buffer.slice(start, start + length), rest: buffer.slice(start + length) };
+    return { body: buffer.subarray(start, start + length), rest: buffer.subarray(start + length) };
   }
-  const newline = buffer.indexOf("\n");
+  const newline = buffer.indexOf(10);
   if (newline < 0) return null;
-  return { body: buffer.slice(0, newline), rest: buffer.slice(newline + 1) };
+  if (newline > MAX_FRAME) throw new Error();
+  return { body: buffer.subarray(0, newline), rest: buffer.subarray(newline + 1) };
 }
 
 export class JsonRpcStdioClient {
   private readonly child: ChildProcess;
   private readonly pending = new Map<number, Pending>();
-  private readonly exitWaiters: Array<(exit: RpcExit) => void> = [];
-  private buffer = "";
+  private buffer: Buffer = Buffer.alloc(0);
   private nextId = 1;
   private closed = false;
   private closedExit: RpcExit | null = null;
@@ -72,10 +72,6 @@ export class JsonRpcStdioClient {
   onNotification: ((method: string, params: any) => void) | undefined;
   /** Set to answer agent → client requests; a missing handler is refused. */
   onRequest: ((method: string, params: any) => unknown) | undefined;
-  /** Sanitized diagnostics only: the raw stream is never handed to a caller (§2). */
-  onDiagnostic: ((text: string) => void) | undefined;
-  private stderr = "";
-
   readonly exited: Promise<RpcExit>;
 
   constructor(options: RpcStdioOptions) {
@@ -84,16 +80,13 @@ export class JsonRpcStdioClient {
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    this.child.stdout?.setEncoding("utf8");
-    this.child.stderr?.setEncoding("utf8");
-    this.child.stdout?.on("data", (chunk: string) => this.receive(chunk));
-    this.child.stderr?.on("data", (chunk: string) => {
-      if (this.stderr.length < MAX_STDERR) this.stderr += chunk;
-    });
-    this.child.stdin?.on("error", () => { /* the exit path reports the failure */ });
+    this.child.stdout?.on("data", (chunk: Buffer) => this.receive(chunk));
+    this.child.stdout?.on("error", () => this.shut({ code: null, signal: null }));
+    this.child.stderr?.resume();
+    this.child.stdin?.on("error", () => this.shut({ code: null, signal: null }));
     this.exited = new Promise<RpcExit>((resolve) => {
       this.child.once("error", () => { this.shut({ code: null, signal: null }); resolve({ code: null, signal: null }); });
-      this.child.once("exit", (code, signal) => {
+      this.child.once("close", (code, signal) => {
         const exit = { code, signal };
         this.closedExit = exit;
         this.shut(exit);
@@ -104,15 +97,6 @@ export class JsonRpcStdioClient {
 
   get pid() {
     return this.child.pid;
-  }
-
-  /** Recent stderr, bounded; callers classify it but never publish it (§6). */
-  diagnostics() {
-    return this.stderr.slice(-MAX_STDERR);
-  }
-
-  alive() {
-    return this.closedExit === null;
   }
 
   request<T = any>(method: string, params: unknown, timeoutMs = 0): Promise<T> {
@@ -155,10 +139,11 @@ export class JsonRpcStdioClient {
     const pid = this.child.pid;
     if (pid === undefined) return { code: null, signal: null };
     try { platform.signalProcessGroup(pid, "SIGTERM"); } catch { /* already gone */ }
+    let timer: NodeJS.Timeout | undefined;
     const exited = await Promise.race([
       this.exited,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), graceMs)),
-    ]);
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), graceMs); }),
+    ]).finally(() => clearTimeout(timer));
     if (exited) return exited;
     try { platform.signalProcessGroup(pid, "SIGKILL"); } catch { /* already gone */ }
     return this.exited;
@@ -181,19 +166,22 @@ export class JsonRpcStdioClient {
     this.pending.clear();
   }
 
-  private receive(chunk: string) {
-    this.buffer += chunk;
-    while (this.buffer.length > 0) {
-      const next = frame(this.buffer);
-      if (!next) break;
-      this.buffer = next.rest;
-      const body = next.body.trim();
-      if (!body) continue;
-      let message: any;
-      try { message = JSON.parse(body); } catch { continue; }
-      this.deliver(message);
+  private receive(chunk: Buffer) {
+    if (this.closed) return;
+    try {
+      this.buffer = Buffer.concat([this.buffer, chunk]);
+      while (this.buffer.length > 0 && !this.closed) {
+        const next = frame(this.buffer);
+        if (!next) break;
+        this.buffer = next.rest;
+        const body = next.body.toString("utf8").trim();
+        if (body) this.deliver(JSON.parse(body));
+      }
+      if (this.buffer.length > MAX_FRAME + 1024) throw new Error();
+    } catch {
+      this.buffer = Buffer.alloc(0);
+      this.shut({ code: null, signal: null });
     }
-    if (this.buffer.length > MAX_FRAME) this.buffer = "";
   }
 
   private deliver(message: any) {
