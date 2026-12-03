@@ -6,7 +6,7 @@ import { platform } from "../platform/index.ts";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
-import { isPiSessionSource, requirePiSessionSource } from "../sessions/native-source.ts";
+import { isPiSessionSource, requirePiSessionSource } from "../sessions/source-kind.ts";
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
 import { LOOPBACK_SDK_PLACEHOLDER } from "../environment/local-model-endpoint.ts";

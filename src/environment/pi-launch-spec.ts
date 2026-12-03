@@ -5,7 +5,7 @@ import { AGENTS, JAXON, settingsOf } from "../agents/directory-store.ts";
 import { daemonSocketPath } from "../daemon/paths.ts";
 import { CODE_ROOT } from "../root.ts";
 import { stationMemberLanguage } from "../stations/member-instructions.ts";
-import { requirePiSessionSource } from "../sessions/native-source.ts";
+import { requirePiSessionSource } from "../sessions/source-kind.ts";
 import { piExec } from "./runtime-binaries.ts";
 
 import { platform } from "../platform/index.ts";

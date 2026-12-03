@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as store from "../agents/directory-store.ts";
-import { requirePiSessionSource } from "./native-source.ts";
+import { requirePiSessionSource } from "./source-kind.ts";
 import { platform } from "../platform/index.ts";
 
 /**

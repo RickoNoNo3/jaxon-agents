@@ -18,7 +18,6 @@ import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { JAXON_LATENCY_KEY, type LatencyCall, type LatencyLearning } from "../latency/learning.ts";
-import { buildLaunchSpec } from "../environment/pi-launch-spec.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
@@ -26,7 +25,7 @@ import { CUE_HOP_LIMIT, MAX_STAGED_CUES_PER_TURN, cueContextExhausted, cueExhaus
   type Cue, type CueCommit, type CueDelivery, type CueResult, type CueSessionFacts, type CueSkip, type PersistedCue } from "../stations/cues.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
-import { PiTerminalHost } from "../pi-host/interactive-client.ts";
+import type { PiTerminalHost } from "../pi-host/interactive-client.ts";
 import { readFromByteOffset, truncatePartialTail } from "../pi-host/event-tailer.ts";
 import { branch, cueOriginEntries, findPersistedUser, readEntries, type Content } from "../pi-host/history-reader.ts";
 import { sumUsage } from "./usage-ledger.ts";
@@ -53,7 +52,8 @@ import { readHistoryFork } from "./history-fork.ts";
 import { topicDispatchText, type DispatchMeta, dispatchHasPrivateSection, publicDispatchText } from "../dispatch/presentation.ts";
 import { checkedTextAttachments } from "../dispatch/blocked-input.ts";
 import { failureForReason, failureForRecordedOutcome, legacyFailure, modelFailure, type TurnFailure } from "./turn-failure.ts";
-import { isPiSessionSource, requirePiSessionSource } from "./native-source.ts";
+import { isPiSessionSource } from "./source-kind.ts";
+import { SessionSourceRouter } from "./source-router.ts";
 import { QUEUE_NOTICE } from "./queue-notice.ts";
 
 function hasPrivateDispatch(content: unknown): boolean {
@@ -469,6 +469,7 @@ export class SessionSupervisor {
   /** Only one host may own state/: the lock is kernel-held and vanishes with its process. */
   private connections: ConnectionManager;
   private readiness: ReadinessService;
+  private readonly sources = new SessionSourceRouter();
   constructor(connections: ConnectionManager, readiness: ReadinessService, admission: ActivityRegistry,
     latency: LatencyLearning) {
     this.latency = latency;
@@ -649,9 +650,10 @@ export class SessionSupervisor {
   }
 
   private requirePiSession(s: ManagedSession) {
-    requirePiSessionSource(s.meta.source);
-    if (s.meta.source?.switch?.state === "pending") requirePiSessionSource(s.meta.source.switch.target);
-    requirePiSessionSource(store.settingsOf(s.file("preset-snapshot")));
+    const route = this.sources.requirePi(s.meta.source);
+    if (s.meta.source?.switch?.state === "pending") this.sources.requirePi(s.meta.source.switch.target);
+    this.sources.requirePi(store.settingsOf(s.file("preset-snapshot")));
+    return route;
   }
 
   private gateSnapshot(s: ManagedSession, operation: string, args: unknown) {
@@ -663,7 +665,7 @@ export class SessionSupervisor {
   gatePreset(agent: string, operation: string, args: unknown) {
     const cur = store.current(agent);
     const settings = store.settingsOf(cur.dir);
-    requirePiSessionSource(settings);
+    this.sources.requirePi(settings);
     const status = this.readiness.status(agent);
     if (status.readiness === "ready") return;
     if (!settings.defaultProvider || !settings.defaultModel)
@@ -759,7 +761,7 @@ export class SessionSupervisor {
       // Copy authoritative source fields, never the source session's pending/rejected switch runtime.
       // `latest` takes the same fields from the just-snapshotted preset CURRENT.
       const selected = inherited ?? readSourceLayer(snapshotDir, snapshot.rev);
-      requirePiSessionSource(selected);
+      this.sources.requirePi(selected);
       const sourceRecord: SourceRecord = {
         provider: selected.provider, model: selected.model, thinking: selected.thinking,
         connection: selected.connection ?? null, preset_revision: selected.preset_revision,
@@ -2280,7 +2282,7 @@ export class SessionSupervisor {
   }
 
   private async launch(s: ManagedSession, started?: () => void) {
-    this.requirePiSession(s);
+    const route = this.requirePiSession(s);
     const instanceId = `inst_${randomUUID().slice(0, 8)}`;
     const member = s.meta.station ? { session_id: s.meta.session_id, token: randomBytes(32).toString("base64url") } : undefined;
     // The source record is authoritative: the derived layer is rewritten before Pi reads it.
@@ -2295,7 +2297,7 @@ export class SessionSupervisor {
     await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s.meta.session_id, error));
     if (member && !fs.existsSync(s.file('embedded-system.txt'))) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id);
     if (member) this.configureMemberCompaction(s);
-    const spec = buildLaunchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
+    const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     truncatePartialTail(spec.eventFile);
     s.ready = false;
     s.lastScreen = undefined;
@@ -2308,7 +2310,7 @@ export class SessionSupervisor {
     started?.();
     this.watch(s);
     try {
-      s.host = new PiTerminalHost(spec);
+      s.host = route.createHost(spec);
       await s.host.launch(spec);
       s.set({ pids: [s.host.pid].filter(Boolean) });
       if (!(await this.waitFor(s, () => s.ready, START_TIMEOUT_MS))) fail("START_TIMEOUT");
@@ -3187,7 +3189,7 @@ export class SessionSupervisor {
 
   /** Asks the bridge to put the live model on one source and waits for its answer. */
   private async requestSource(s: ManagedSession, source: SessionSource, route: SwitchPath) {
-    requirePiSessionSource(source);
+    this.sources.requirePi(source);
     const requestId = `src_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const requestFile = path.join(s.dir, "inbox", "source-request.json");
     const resultFile = path.join(s.dir, "inbox", "source-result.json");
