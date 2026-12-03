@@ -6,6 +6,7 @@ import { platform } from "../platform/index.ts";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
+import { isPiSessionSource, requirePiSessionSource } from "../sessions/native-source.ts";
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
 import { LOOPBACK_SDK_PLACEHOLDER } from "../environment/local-model-endpoint.ts";
@@ -95,7 +96,7 @@ export function current(name: string, revision?: string): RevisionInfo {
 
 export const settingsOf = (dir: string) => readJson(path.join(dir, "settings.json"), {});
 export const hasDefaultModel = (settings: any): boolean =>
-  typeof settings?.defaultProvider === "string" && !!settings.defaultProvider.trim() &&
+  isPiSessionSource(settings) && typeof settings?.defaultProvider === "string" && !!settings.defaultProvider.trim() &&
   typeof settings.defaultModel === "string" && !!settings.defaultModel.trim();
 export function sessionSwitchFields(name: string, dir?: string): { session_switch?: SessionSwitch } {
   if (name === JAXON) return {};
@@ -263,6 +264,7 @@ function applySessionSwitch(name: string, dir: string, value?: SessionSwitch | n
 
 function validateRevision(dir: string) {
   const settings = settingsOf(dir);
+  requirePiSessionSource(settings);
   const { connection } = harnessOf(dir);
   if (!connection) return;
   const meta = connectionMeta(connection);
@@ -521,6 +523,7 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     if (candidatePatch) applySnapshotPatch(targetDir, candidatePatch);
     // Only JaXon uses this key. Keep it out of Pi's runtime settings, including probe snapshots.
     const settings = settingsOf(targetDir);
+    requirePiSessionSource(settings);
     if (settings != null && Object.hasOwn(settings, sessionSwitchKey)) {
       delete settings[sessionSwitchKey];
       const file = path.join(targetDir, "settings.json");
