@@ -2,7 +2,7 @@ import { z } from "zod";
 import { MANDATE_HEADER } from "./presentation.ts";
 
 const printable = (max: number) => z.string().min(1).max(max).regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u);
-const reference = (board: RegExp) => z.union([
+export const dispatchReferenceSchema = (board: RegExp) => z.union([
   z.strictObject({ board: z.string().regex(board) }),
   z.strictObject({ file: printable(300), sha256: z.string().regex(/^[a-f0-9]{64}$/i).optional() }),
   z.strictObject({ session: printable(128), leaf: printable(128).optional() }),
@@ -11,10 +11,9 @@ const reference = (board: RegExp) => z.union([
     catch { return false; }
   }, "Expected an HTTP(S) URL without credentials") }),
 ]);
-const legacyRef = reference(/^[A-Za-z0-9_-]+(?:@\d{1,15})?$/);
-const ref = reference(/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?(?:@\d{1,15})?$/);
+const ref = dispatchReferenceSchema(/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?(?:@\d{1,15})?$/);
 const positive = z.number().positive();
-const limitShape = (sourceRef: typeof ref) => z.strictObject({
+export const dispatchLimitsSchema = (sourceRef: ReturnType<typeof dispatchReferenceSchema>) => z.strictObject({
   time_ms: positive.int().optional(),
   budget: z.number().nonnegative().optional(),
   size: z.strictObject({ value: positive,
@@ -31,15 +30,7 @@ export const dispatchFields = {
   })).min(1).max(6).optional()
     .describe("Copy only the human user's exact words specifying a method, wording, location, or command (1-6 non-empty items; no character length limit). Never add your own instructions."),
   refs: z.array(ref).max(12).optional().describe("Structured pointers to boards, files, sessions, or URLs. Reference the source; do not paste its contents."),
-  limits: limitShape(ref).optional().describe("Time, budget and size limits. A size limit needs a source: a file or a non-master board that states it."),
-};
-
-// Preserve the old input validation and field order only for historical request digests.
-export const retiredDispatchFields = {
-  user_mandates: dispatchFields.user_mandates,
-  refs: z.array(legacyRef).max(12).optional(),
-  done_when: z.array(z.string().refine(value => Array.from(value).length <= 160)).max(6).optional(),
-  limits: limitShape(legacyRef).optional(),
+  limits: dispatchLimitsSchema(ref).optional().describe("Time, budget and size limits. A size limit needs a source: a file or a non-master board that states it."),
 };
 
 export type DispatchReference = z.infer<typeof ref>;

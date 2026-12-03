@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { sessionSwitchValues } from "../agents/session-switch.ts";
-import { dispatchFields, goal, followupGoal, retiredDispatchFields } from "../dispatch/envelope.ts";
+import { dispatchFields, goal, followupGoal } from "../dispatch/envelope.ts";
 
 const requestId = z.string().optional();
 const wait = z.number().min(0).optional();
@@ -150,14 +150,6 @@ export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "s
     : name === "session_reply" ? z.object(schema).refine(p => p.answer !== undefined || p.text !== undefined || p.reply !== undefined, { path: ["answer"] })
       .meta({ anyOf: [{ required: ["answer"] }, { required: ["text"] }, { required: ["reply"] }] })
     : strictOperation(name) ? z.strictObject(schema) : z.object(schema);
-export function parseRetiredDispatch(name: string, params: unknown) {
-  const def = operationDefs.find(row => row.name === name);
-  if (!def || !dispatchOperation(name)) return;
-  const schema = Object.fromEntries(Object.entries(def.schema).flatMap(([key, value]) =>
-    key === "user_mandates" ? Object.entries(retiredDispatchFields) : key === "refs" || key === "limits" ? [] : [[key, value]]));
-  const parsed = operationSchema({ name, schema }).safeParse(params);
-  if (parsed.success) return parsed.data as Record<string, unknown>;
-}
 export const operationNames = new Set([
   ...defs.map((d) => d.name),
   "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
