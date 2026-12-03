@@ -1,3 +1,5 @@
+import { createConnectionAdapter } from "../native-cli/registry.ts";
+import type { NativeCliKind, NativeCliSourceAdapter, SendRequest } from "../native-cli/contract.ts";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
@@ -27,7 +29,7 @@ import type { ActivityRegistry } from "../daemon/activity.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
 import type { PiTerminalHost } from "../pi-host/interactive-client.ts";
 import { readFromByteOffset, truncatePartialTail } from "../pi-host/event-tailer.ts";
-import { branch, cueOriginEntries, findPersistedUser, readEntries, type Content } from "../pi-host/history-reader.ts";
+import { branch, cueOriginEntries, findPersistedUser, readEntries, contentSha256, type Content } from "../pi-host/history-reader.ts";
 import { sumUsage } from "./usage-ledger.ts";
 import {
   CONTINUITY_DEFAULTS, continuityLedger, evaluateContinuity, readContinuityConfig,
@@ -52,7 +54,7 @@ import { readHistoryFork } from "./history-fork.ts";
 import { topicDispatchText, type DispatchMeta, dispatchHasPrivateSection, publicDispatchText } from "../dispatch/presentation.ts";
 import { checkedTextAttachments } from "../dispatch/blocked-input.ts";
 import { failureForReason, failureForRecordedOutcome, legacyFailure, modelFailure, type TurnFailure } from "./turn-failure.ts";
-import { isPiSessionSource } from "./source-kind.ts";
+import { isPiSessionSource, sessionSourceKind } from "./source-kind.ts";
 import { SessionSourceRouter } from "./source-router.ts";
 import { QUEUE_NOTICE } from "./queue-notice.ts";
 
@@ -348,6 +350,7 @@ class ManagedSession {
   dir: string;
   meta: any;
   host?: PiTerminalHost;
+  nativeRun?: { route: NativeCliSourceAdapter; execution: string; turn: string };
   ready = false;
   ticking = false;
   drainScheduled = false;
@@ -656,7 +659,18 @@ export class SessionSupervisor {
     return route;
   }
 
+  private nativeSelection(s: ManagedSession): { kind: NativeCliKind; source: SessionSource; connection: string } | null {
+    const source = sourceOfMeta(s.meta);
+    const kind = sessionSourceKind(source);
+    if (kind === "pi") return null;
+    if (!kind || !source?.connection || sessionSourceKind(store.settingsOf(s.file("preset-snapshot"))) !== kind ||
+      store.snapshotConnection(s.file("preset-snapshot")) !== source.connection) return fail("BACKEND_UNAVAILABLE");
+    return { kind, source, connection: source.connection };
+  }
+
   private gateSnapshot(s: ManagedSession, operation: string, args: unknown) {
+    const native = this.nativeSelection(s);
+    if (native) { this.connections.native.assertEnabled(native.connection, native.kind); return; }
     this.requirePiSession(s);
     const connection = store.snapshotConnection(s.file("preset-snapshot"));
     if (connection && this.connections.getStatus(connection) !== "active") this.credentialBlock(s.meta.agent, connection, operation, args);
@@ -665,6 +679,13 @@ export class SessionSupervisor {
   gatePreset(agent: string, operation: string, args: unknown) {
     const cur = store.current(agent);
     const settings = store.settingsOf(cur.dir);
+    const kind = sessionSourceKind(settings);
+    if (kind && kind !== "pi") {
+      const connection = store.harnessOf(cur.dir).connection;
+      if (!connection) return fail("BACKEND_UNAVAILABLE");
+      this.connections.native.assertEnabled(connection, kind);
+      return;
+    }
     this.sources.requirePi(settings);
     const status = this.readiness.status(agent);
     if (status.readiness === "ready") return;
@@ -761,7 +782,7 @@ export class SessionSupervisor {
       // Copy authoritative source fields, never the source session's pending/rejected switch runtime.
       // `latest` takes the same fields from the just-snapshotted preset CURRENT.
       const selected = inherited ?? readSourceLayer(snapshotDir, snapshot.rev);
-      this.sources.requirePi(selected);
+      if (!isPiSessionSource(selected)) fail("BACKEND_PROTOCOL_UNSUPPORTED");
       const sourceRecord: SourceRecord = {
         provider: selected.provider, model: selected.model, thinking: selected.thinking,
         connection: selected.connection ?? null, preset_revision: selected.preset_revision,
@@ -1317,7 +1338,7 @@ export class SessionSupervisor {
       if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
     }
     for (const s of this.sessions.values()) {
-      if ((!s.host && !this.idleExpired(s)) || s.ticking) continue;
+      if ((!s.host && !s.nativeRun && !this.idleExpired(s)) || s.ticking) continue;
       const done = this.admission.tryEnter(`session_tick:${s.meta.session_id}`);
       if (!done) return;
       s.ticking = true;
@@ -1393,7 +1414,9 @@ export class SessionSupervisor {
   }
 
   private enqueueTurn(s: ManagedSession, params: any, content: Content, front: boolean, options: { master?: boolean } = {}) {
-    this.requirePiSession(s);
+    const native = this.nativeSelection(s);
+    if (native) this.connections.native.assertEnabled(native.connection, native.kind);
+    else this.requirePiSession(s);
     const queue = s.meta.queue ?? [];
     if (queue.length >= MAX_QUEUED_TURNS + Number(front)) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     const turnId = `turn_${++s.meta.turn_seq}`;
@@ -1616,6 +1639,7 @@ export class SessionSupervisor {
   }
 
   private scheduleContext(s: ManagedSession) {
+    if (!isPiSessionSource(s.meta.source)) return;
     const compact = s.meta.status === 'idle' && Boolean(s.meta.context_compaction_due);
     if ((!s.contextQueue.length && !compact) || s.contextScheduled || !['idle', 'running'].includes(s.meta.status)) return;
     const done = this.admission.tryEnter(`context_update:${s.meta.session_id}`);
@@ -1735,7 +1759,7 @@ export class SessionSupervisor {
     if (!next || s.meta.status !== "idle") return;
     // A source switch completes before the queue head starts (§16.14.4).
     try {
-      this.requirePiSession(s);
+      await this.applyNativeBoundarySwitch(s);
       if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
       this.gateSnapshot(s, "session_send", next.params);
     }
@@ -1756,6 +1780,12 @@ export class SessionSupervisor {
   private async requestInterrupt(s: ManagedSession, turnId: string, reason: "interrupt" | "steer") {
     if (s.meta.active_turn_id !== turnId || !BUSY.includes(s.meta.status)) return;
     s.set({ abort_reason: reason });
+    if (s.nativeRun) {
+      const active = s.nativeRun;
+      await active.route.stop(active.execution, reason);
+      this.pollNative(s);
+      return;
+    }
     if (s.meta.status === "stopping") return;
     if (s.meta.status === "waiting_input") {
       await s.host!.keys(["escape"]);
@@ -1796,7 +1826,7 @@ export class SessionSupervisor {
 
   private async promoteTurn(s: ManagedSession, turnId: string, rec: Rec,
     options: { accepted?: () => void }) {
-    this.requirePiSession(s);
+    if (!this.nativeSelection(s)) this.requirePiSession(s);
     if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) {
       rec({ turn_id: turnId });
       return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
@@ -1906,6 +1936,10 @@ export class SessionSupervisor {
       await this.waitFor(s, () => signal.aborted || s.meta.status !== "stopping", STEER_TIMEOUT_MS);
       return !signal.aborted && s.meta.status === "idle";
     }
+    if (s.nativeRun) {
+      await this.requestInterrupt(s, turnId, "steer");
+      return !signal.aborted && s.meta.status === "idle";
+    }
     if (!s.host || s.meta.status !== "running") return false;
     const file = s.file(sync ? 'inbox/context-steer.json' : 'inbox/cue-steer.json');
     const previous = s.meta.abort_reason;
@@ -1947,7 +1981,9 @@ export class SessionSupervisor {
           ? { delivery: "steered", turn_id, steered_turn_id: steeredTurnId } : { delivery: "woken", turn_id };
         try {
           await this.refresh(s);
-          this.requirePiSession(s);
+          await this.applyNativeBoundarySwitch(s);
+          let native = this.nativeSelection(s);
+          if (!native) this.requirePiSession(s);
           const exhausted = this.cueExhaustion(s);
           if (exhausted) return exhausted;
           if (controller.signal.aborted) return blocked();
@@ -1965,19 +2001,21 @@ export class SessionSupervisor {
             if (!await this.stopAtCueBoundary(s, interrupted, controller.signal)) return blocked();
             if (s.meta.turn_outcomes?.[interrupted]?.abort_reason === "steer") steeredTurnId = interrupted;
             else if (s.meta.queue?.length) return blocked();
+            await this.applyNativeBoundarySwitch(s);
             if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
+            native = this.nativeSelection(s);
             if (controller.signal.aborted) return blocked();
           }
-          if (!s.host) {
+          if (!native && !s.host) {
             s.set({ cue_starting: true });
             await this.launch(s);
           }
-          await this.confirmSourceBeforeTurn(s, "session_send", params);
+          if (!native) await this.confirmSourceBeforeTurn(s, "session_send", params);
           if (controller.signal.aborted || this.admission.closed || this.cueWakePaused?.()) return blocked();
           this.gateSnapshot(s, "session_send", params);
           const lateExhaustion = this.cueExhaustion(s);
           if (lateExhaustion) return lateExhaustion;
-          await this.alignContext(s);
+          if (!native) await this.alignContext(s);
           options.onStage?.();
           s.cueBatch = undefined;
           const entries = [...cues.values()];
@@ -1997,7 +2035,9 @@ export class SessionSupervisor {
             cue_commit: commit, ...(s.meta.cue_new_pending ? { new_session: true } : {}),
             ...(steeredTurnId ? { steered_turn_id: steeredTurnId } : {}), cue_hop: cueHop });
           submitted = true;
-          await this.submit(s, turnId);
+          if (native) await this.deliverNative(s, native, cueWakeContent(batch, turnId), () => {}, params,
+            undefined, turnId, undefined, undefined, () => !controller.signal.aborted && !this.cueWakePaused?.());
+          else await this.submit(s, turnId);
           if (s.meta.turn_outcomes?.[turnId]?.outcome === "not_delivered" || s.meta.error_code === "DELIVERY_UNKNOWN")
             return { reason: "not_runnable", error_code: s.meta.error_code ?? s.meta.turn_outcomes?.[turnId]?.error_code };
           const persisted = await this.waitFor(s, () => Boolean(findPersistedUser(s.entries(), turnId!)) || s.meta.status === "failed", ACK_TIMEOUT_MS);
@@ -2055,6 +2095,12 @@ export class SessionSupervisor {
       catch (e) { s.set({ status: "closed" }); throw e; }
     }
     if (BUSY.includes(s.meta.status)) fail("SESSION_BUSY", publicStatus(s.meta));
+    await this.applyNativeBoundarySwitch(s);
+    const native = this.nativeSelection(s);
+    if (native) {
+      if (s.meta.error_code === "DELIVERY_UNKNOWN") return fail("DELIVERY_UNKNOWN", "", { turn_id: s.meta.unknown_turn?.turn_id });
+      return this.deliverNative(s, native, content, rec, originalParams, started, queuedId, dispatch, accepted, validateMembership);
+    }
     const hadHost = Boolean(s.host);
     const priorStatus = s.meta.status;
     const prior = { last_turn_outcome: s.meta.last_turn_outcome ?? null, error_code: s.meta.error_code ?? null,
@@ -2099,6 +2145,131 @@ export class SessionSupervisor {
     if (dispatch?.master && s.meta.turn_outcomes?.[turnId]?.outcome !== "not_delivered")
       this.noteDispatch(s, { queued: false, chain: !queuedId, follows: dispatch.follows });
     return turnId;
+  }
+
+  private appendNativeHistory(s: ManagedSession, entries: Record<string, unknown>[]) {
+    let parentId = s.meta.leaf_id;
+    const rows = entries.map(entry => {
+      const row = { ...entry, parentId, id: randomUUID(), timestamp: new Date().toISOString() };
+      parentId = row.id;
+      return JSON.stringify(row);
+    });
+    fs.appendFileSync(s.file("session.jsonl"), rows.join("\n") + "\n", { mode: platform.privateFileMode, flush: true });
+    return parentId;
+  }
+
+  private async deliverNative(s: ManagedSession, native: NonNullable<ReturnType<SessionSupervisor["nativeSelection"]>>,
+    content: Content, rec: Rec, params: unknown, started?: () => void, existing?: string,
+    dispatch?: { master?: boolean; follows?: boolean }, accepted?: () => void, validate?: () => unknown) {
+    const seq = s.meta.turn_seq + 1;
+    const turn = existing ?? `turn_${seq}`;
+    const previousStatus = s.meta.status;
+    const { connection, kind, source } = native;
+    const failure = (code: string, details: Record<string, unknown> = {}) => new OpError(code, code, {
+      connection_id: connection, console_url: `${this.connections.consoleUrl}/connections?connection=${encodeURIComponent(connection)}#${encodeURIComponent(connection)}`, ...details,
+    });
+    const text = typeof content === "string" ? content : content.map(part => {
+      if (part.type !== "text") throw failure("BACKEND_PROTOCOL_UNSUPPORTED", { outcome: "not_executed" });
+      return part.text;
+    }).join("\n");
+    let staged = false;
+    const stage = () => {
+      if (staged) return;
+      staged = true;
+      if (!existing) {
+        s.meta.turn_seq = seq;
+        const meta = this.writeBusinessEnvelope(s, turn, content, params, dispatch?.master);
+        writeJson(s.turnState(turn), { state: "staged", topic_input: this.topicUserInput(content, meta), updated_at: Date.now() });
+      }
+      s.set({ status: "starting", active_turn_id: turn, delivery: { turn_id: turn, stage: "sent_to_terminal" },
+        turn_started_at: Date.now(), turn_event_at: null, last_turn_outcome: null, error_code: null, last_error: null,
+        turn_retry: { retries: 0 }, turn_failure: null, abort_reason: null, turn_origin: readJson(s.turnState(turn))?.origin ?? null });
+    };
+    const bound = s.meta.native_backend;
+    if (bound && (bound.connection !== connection || bound.kind !== kind)) throw failure("BACKEND_SESSION_MISMATCH", { outcome: "not_executed" });
+    try {
+      const { route, handle } = await this.connections.native.dispatch(connection, kind, async (view, current, revoke) => {
+        const executable = view.native_cli.resolved_executable_path;
+        if (!executable) throw failure("BACKEND_UNAVAILABLE", { outcome: "not_executed" });
+        const route = createConnectionAdapter({ kind, executable, workingDirectory: s.meta.workspace, journalDirectory: s.file("native-journal"),
+          admission: {
+            observe: observation => {
+              if (!observation.route_verified) revoke("route_unverified", "BACKEND_ROUTE_UNVERIFIED");
+              else if (observation.state === "signed_out") revoke("sign_in_required", "NEEDS_HUMAN_AUTH");
+            },
+            commit: resolved => {
+              const refuse = (reason_code: string) => ({ code: "BACKEND_UNAVAILABLE", phase: "routing", outcome: "not_executed", reason_code } as const);
+              if (!current() || resolved.executable !== executable || resolved.cli_version !== view.native_cli.cli_version)
+                return refuse("connection_admission_changed");
+              try { if (validate?.() === false) return refuse("dispatch_membership_changed"); }
+              catch { return refuse("dispatch_membership_changed"); }
+              stage();
+              return null;
+            },
+          },
+        });
+        const request: SendRequest = {
+          jaxon_session_id: s.meta.session_id, turn_id: turn, client_request_id: `${s.meta.session_id}:${turn}`,
+          input: text, working_directory: s.meta.workspace, ...(source.model ? { model: source.model } : {}),
+          ...(source.thinking ? { thinking: source.thinking } : {}),
+        };
+        const handle = bound?.backend_session_id ? await route.resume({ ...request, backend_session_id: bound.backend_session_id }) : await route.send(request);
+        return { route, handle };
+      });
+      if (!handle.accepted) {
+        if (handle.failure?.outcome === "unknown") {
+          stage();
+          this.markUnknown(s, turn, handle.failure.code);
+          throw failure("DELIVERY_UNKNOWN", { turn_id: turn });
+        }
+        throw failure(handle.failure?.code ?? "BACKEND_UNAVAILABLE", { outcome: "not_executed", reason_code: handle.failure?.reason_code });
+      }
+      stage();
+      s.nativeRun = { route, execution: handle.execution_id, turn };
+      s.set({ native_backend: { kind, connection, execution_id: handle.execution_id,
+        backend_session_id: handle.backend_session_id ?? bound?.backend_session_id } });
+      const envelope = readJson(s.file(`inbox/${turn}.json`));
+      const intent = { turn_id: turn, content_sha256: contentSha256(content), ...(envelope?.origin ? { origin: envelope.origin } : {}),
+        ...(envelope?.cue_commit ? { cue_commit: envelope.cue_commit } : {}), ...(envelope?.dispatch_meta ? { dispatch_meta: envelope.dispatch_meta } : {}) };
+      const leaf = this.appendNativeHistory(s, [{ type: "custom", customType: "mcp_turn_intent", data: intent },
+        { type: "message", message: { role: "user", content, timestamp: Date.now() } }]);
+      s.set({ status: "running", leaf_id: leaf, delivery: { turn_id: turn, stage: "persisted" },
+        source: { ...s.meta.source, confirmed: true } });
+      rec({ turn_id: turn });
+      accepted?.();
+      started?.();
+      if (dispatch?.master) this.noteDispatch(s, { queued: false, chain: !existing, follows: dispatch.follows });
+      this.pollNative(s);
+      return turn;
+    } catch (error) {
+      if (s.nativeRun && s.meta.status === "starting") this.markUnknown(s, turn, "BACKEND_RESULT_UNKNOWN");
+      if (staged && s.meta.error_code !== "DELIVERY_UNKNOWN" && !s.nativeRun) {
+        const code = (error as { code?: string }).code ?? "BACKEND_UNAVAILABLE";
+        if (!existing) this.recordOutcome(s, turn, "not_delivered", code, null, this.deliveryFailure(error));
+        s.set({ status: previousStatus, delivery: null, last_turn_outcome: "not_delivered", error_code: code });
+      }
+      throw error;
+    }
+  }
+
+  private pollNative(s: ManagedSession) {
+    const active = s.nativeRun;
+    if (!active) return;
+    const observation = active.route.observe(active.execution);
+    if (observation.state === "running") return;
+    s.nativeRun = undefined;
+    const backend = { ...s.meta.native_backend, backend_session_id: observation.backend_session_id ?? s.meta.native_backend?.backend_session_id };
+    if (observation.state === "unknown") {
+      s.set({ native_backend: backend });
+      this.markUnknown(s, active.turn, observation.failure.code);
+      return;
+    }
+    const code = observation.state === "failed" ? observation.failure.code : null;
+    const outcome = code === "TURN_STOPPED" ? "aborted" : code ? "model_error" : "completed";
+    const leaf = observation.state === "completed" ? this.appendNativeHistory(s, [{ type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: observation.final_result.text }], timestamp: Date.now() } }]) : s.meta.leaf_id;
+    this.recordOutcome(s, active.turn, outcome, code, s.meta.abort_reason ?? null);
+    s.set({ status: "idle", leaf_id: leaf, native_backend: backend, last_turn_outcome: outcome, error_code: code });
   }
 
   /**
@@ -2338,6 +2509,10 @@ export class SessionSupervisor {
   }
 
   private async stopProcess(s: ManagedSession, mode: "graceful" | "close_pty" = "graceful") {
+    if (s.nativeRun) {
+      await s.nativeRun.route.stop(s.nativeRun.execution, s.meta.abort_reason ?? "close");
+      this.pollNative(s);
+    }
     const host = s.host;
     s.host = undefined;
     s.watcher?.close();
@@ -2374,6 +2549,7 @@ export class SessionSupervisor {
 
   /** Applies new events and disk state, then checks liveness. A failed screen read alone is not a death. */
   private async refresh(s: ManagedSession, sync = true): Promise<string | undefined> {
+    this.pollNative(s);
     this.pump(s);
     if (sync) this.syncDisk(s);
     if (await this.expirePendingInput(s)) return undefined;
@@ -2575,6 +2751,11 @@ export class SessionSupervisor {
       s.set({ status: resume ? 'idle' : 'failed', last_turn_outcome: persisted ? 'failed' : 'not_delivered',
         error_code: reason, last_error: failure?.message ?? reason, instance_id: null, pending_request: null, pids: [],
         turn_retry: { retries: this.currentRetries(s) } });
+      return;
+    }
+    if (!isPiSessionSource(m.source)) {
+      if (turnId) this.markUnknown(s, turnId, reason);
+      else s.set({ status: "closed", pids: [] });
       return;
     }
     if (state?.state === "staged") {
@@ -2940,8 +3121,7 @@ export class SessionSupervisor {
   private async switchSource(s: ManagedSession, target: SessionSource): Promise<SwitchOutcome> {
     const from = sourceOfMeta(s.meta);
     if (!from) return this.rejectSwitch(s, target, null, "not_ready", "AGENT_NOT_READY");
-    if (!isPiSessionSource(from) || !isPiSessionSource(target))
-      return this.outcome(s, { state: "rejected", reason: "provider_unavailable", error_code: "BACKEND_UNAVAILABLE" });
+    if (!isPiSessionSource(from) || !isPiSessionSource(target)) return this.switchNativeSource(s, target, from);
     if (sameSourceFields(from, target)) {
       s.set({ source: { ...from, confirmed: s.meta.source?.confirmed ?? true,
         switch: { state: "unchanged", target, from, since: Date.now() } } });
@@ -2957,6 +3137,21 @@ export class SessionSupervisor {
     if (readiness?.rejected) return this.rejectSwitch(s, target, from, readiness.rejected.reason, readiness.rejected.error_code);
     if (BUSY.includes(s.meta.status)) return this.markSwitchPending(s, target, from, "busy");
     return this.executeSwitch(s, target, from);
+  }
+
+  private async switchNativeSource(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
+    const kind = sessionSourceKind(target);
+    if (!kind || kind === "pi" || !target.connection || !isPiSessionSource(from) &&
+      (kind !== sessionSourceKind(from) || target.connection !== from.connection))
+      return this.outcome(s, { state: "rejected", reason: "provider_unavailable", error_code: "BACKEND_SESSION_MISMATCH" });
+    if (sameSourceFields(from, target)) return this.outcome(s, { state: "unchanged" });
+    try { this.connections.native.assertEnabled(target.connection, kind); }
+    catch (error) {
+      return this.rejectSwitch(s, target, from, "provider_unavailable", (error as { code?: string }).code ?? "BACKEND_UNAVAILABLE");
+    }
+    if (BUSY.includes(s.meta.status)) return this.markSwitchPending(s, target, from, "busy");
+    if (s.host) await this.stopProcess(s);
+    return this.recordSourceSwitch(s, target, from);
   }
 
   /** The path table of §16.14.4: no process records, idle switches in place or restarts. */
@@ -3087,6 +3282,15 @@ export class SessionSupervisor {
       .catch((error) => console.error("Settling a pending source switch", s.meta.session_id, error))));
   }
 
+  private async applyNativeBoundarySwitch(s: ManagedSession) {
+    const pending = s.meta.source?.switch;
+    if (pending?.state !== "pending" || BUSY.includes(s.meta.status) ||
+      (isPiSessionSource(s.meta.source) && isPiSessionSource(pending.target))) return;
+    await this.runPendingSwitch(s);
+    if (!sameSourceFields(s.meta.source, pending.target))
+      fail(s.meta.source?.switch?.error_code ?? "BACKEND_UNAVAILABLE");
+  }
+
   /** Executes a persisted pending switch once its boundary arrives (or readiness turns ready). */
   private async runPendingSwitch(s: ManagedSession): Promise<void> {
     const pending = s.meta.source?.switch;
@@ -3095,7 +3299,7 @@ export class SessionSupervisor {
     if (!from) return;
     if (BUSY.includes(s.meta.status)) return;
     if (!isPiSessionSource(from) || !isPiSessionSource(pending.target)) {
-      this.rejectSwitch(s, pending.target, from, "provider_unavailable", "BACKEND_UNAVAILABLE");
+      await this.switchNativeSource(s, pending.target, from);
       return;
     }
     const credential = this.sourceCredentialProblem(s, pending.target);

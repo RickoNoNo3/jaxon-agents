@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
-import type { AuthenticationObservation, ExecutionHandle, ExecutionObservation, NativeCliSourceAdapter, NormalizedEvent,
-  ResumeRequest, SendRequest, StopResult } from "./contract.ts";
-import type { DriverProbe, DriverRun, DriverTerminal, FailureInput, NativeCliDriver, VerifyRoute } from "./driver.ts";
+import { validateNativeSelection } from "./capabilities.ts";
+import type { AuthenticationObservation, ExecutionHandle, ExecutionObservation, FinalResult, NativeCliSourceAdapter,
+  NormalizedEvent, ResumeRequest, SendRequest, StopResult } from "./contract.ts";
+import type { DriverOpen, DriverProbe, DriverRun, DriverTerminal, FailureInput, RouteIdentity, NativeCliDriver, RouteContext, VerifyRoute } from "./driver.ts";
+import { routeIdentity } from "./environment.ts";
 import { backendFailure, Codes } from "./failure.ts";
+import { inspectionFrom, unresolvedInspection, type NativeCliInspection } from "./inspect.ts";
 import { ExecutionJournal, type RecordState } from "./journal.ts";
 
 export interface NativeCliOptions {
   workingDirectory: string;
   journalDirectory: string;
+  /** Official-route evidence. Defaults to the driver's own check; never defaults to true. */
   verifyRoute?: VerifyRoute;
+  /** Delivery commit guard. Without it no turn is ever delivered to the CLI. */
+  admission?: { commit(route: RouteIdentity): FailureInput | null; observe(auth: AuthenticationObservation): void };
   stopGraceMs?: number;
 }
 
@@ -22,19 +28,27 @@ interface Live {
   finish(): void;
 }
 
-const routing = (code: string): FailureInput => ({ code, phase: "routing", outcome: "not_executed" });
+const routing = (code: string, reason_code?: string): FailureInput =>
+  ({ code, phase: "routing", outcome: "not_executed", ...(reason_code === undefined ? {} : { reason_code }) });
 const session = (code: string): FailureInput => ({ code, phase: "session", outcome: "not_executed" });
 const lost = (stopping: boolean): FailureInput => ({
   code: stopping ? Codes.BACKEND_STOP_UNKNOWN : Codes.BACKEND_RESULT_UNKNOWN,
   phase: stopping ? "stop" : "dispatch", outcome: "unknown",
 });
+const candidateHasRun = (live: Live | undefined) => live?.run !== undefined;
 const pending = (record: RecordState) => record.dispatch === "not_started" || record.dispatch === "running";
 const unavailable = (reason_code: string): AuthenticationObservation => ({
   state: "unknown", route_verified: false, account_marker_state: "unavailable", reason_code, observed_at: Date.now(),
 });
 
+/**
+ * One native CLI source. The adapter owns the parts of the contract that are the
+ * same for every CLI — admission, the delivery commit, one terminal per
+ * execution, the journal — and leaves everything CLI-shaped to its driver.
+ */
 export class NativeCliAdapter implements NativeCliSourceAdapter {
-  private readonly journal: ExecutionJournal;
+  private get journal() { return this.executionJournal ??= new ExecutionJournal(this.options.journalDirectory, this.driver.kind); }
+  private executionJournal?: ExecutionJournal;
   private readonly live = new Map<string, Live>();
   private readonly busy = new Set<string>();
   private readonly driver: NativeCliDriver;
@@ -43,26 +57,49 @@ export class NativeCliAdapter implements NativeCliSourceAdapter {
   constructor(driver: NativeCliDriver, options: NativeCliOptions) {
     this.driver = driver;
     this.options = Object.freeze({ ...options });
-    this.journal = new ExecutionJournal(options.journalDirectory, driver.kind);
   }
 
   get kind() { return this.driver.kind; }
 
-  private async probe(cwd: string): Promise<DriverProbe & { verify?: () => Promise<boolean> }> {
-    try {
-      const route = this.driver.resolve(cwd);
-      if (!route) return { auth: unavailable(Codes.BACKEND_UNAVAILABLE) };
-      Object.freeze(route);
-      const verify = async () => {
-        try { return await this.options.verifyRoute?.(route) === true; } catch { return false; }
-      };
-      if (!await verify()) return { auth: unavailable(Codes.BACKEND_ROUTE_UNVERIFIED) };
-      return { ...await this.driver.probe(route), verify };
-    } catch { return { auth: unavailable(Codes.BACKEND_ROUTE_UNVERIFIED) }; }
+  private verify(route: RouteContext): Promise<boolean> {
+    const verify = this.options.verifyRoute ?? this.driver.verifyRoute;
+    return verify(route).then(value => value === true, () => false);
   }
 
-  async probeAuthentication() {
-    const probe = await this.probe(this.options.workingDirectory);
+  private async openRoute(workingDirectory: string): Promise<DriverOpen> {
+    try { return await this.driver.open(workingDirectory); }
+    catch {
+      return { failure: routing(Codes.BACKEND_UNAVAILABLE, "native_open_failed"), check_state: "unavailable" };
+    }
+  }
+
+  private async probeRoute(route: RouteContext): Promise<DriverProbe | null> {
+    try { return await this.driver.probe(route); }
+    catch { return null; }
+  }
+
+  /**
+   * The connection-check projection (connections contract §7): identity, version,
+   * own login, official route and handshake, or the first reason it stopped.
+   */
+  async inspect(): Promise<NativeCliInspection> {
+    const opened = await this.openRoute(this.options.workingDirectory);
+    if (!("route" in opened)) return unresolvedInspection(opened.check_state, opened.failure.reason_code ?? opened.failure.code);
+    const probe = await this.probeRoute(opened.route);
+    if (probe === null) return unresolvedInspection("unavailable", "native_probe_failed");
+    try {
+      const auth = probe.auth.route_verified && !await this.verify(opened.route) ? unavailable(Codes.BACKEND_ROUTE_UNVERIFIED) : probe.auth;
+      return inspectionFrom(auth, { executable: opened.route.executable, capabilities: opened.route.capabilities });
+    } finally {
+      await probe.dispose?.().catch(() => {});
+    }
+  }
+
+  async probeAuthentication(): Promise<AuthenticationObservation> {
+    const opened = await this.openRoute(this.options.workingDirectory);
+    if (!("route" in opened)) return unavailable(opened.failure.reason_code ?? opened.failure.code);
+    const probe = await this.probeRoute(opened.route);
+    if (probe === null) return unavailable("native_probe_failed");
     try { return probe.auth; }
     finally { await probe.dispose?.().catch(() => {}); }
   }
@@ -73,38 +110,63 @@ export class NativeCliAdapter implements NativeCliSourceAdapter {
   private async dispatch(request: SendRequest, resumeId?: string): Promise<ExecutionHandle> {
     const execution_id = randomUUID();
     const id = request.jaxon_session_id;
-    const refuse = (failure: FailureInput, backend_session_id?: string): ExecutionHandle => ({ execution_id,
-      accepted: false, backend_session_id, failure: backendFailure(this.kind, failure, execution_id, backend_session_id) });
+    const refuse = (failure: FailureInput, backend_session_id?: string): ExecutionHandle => ({
+      execution_id, accepted: false, backend_session_id,
+      failure: backendFailure(this.kind, failure, execution_id, backend_session_id),
+    });
     if (this.busy.has(id)) return refuse({ code: Codes.BACKEND_EXECUTION_BUSY, phase: "dispatch", outcome: "not_executed" });
     this.busy.add(id);
-    let probe: Awaited<ReturnType<NativeCliAdapter["probe"]>> | undefined;
+    let probe: DriverProbe | null = null;
     let live: Live | undefined;
+    let committed = false;
     try {
       const prior = this.journal.session(id);
       if (prior && (pending(prior) || prior.session_state === "unknown" || prior.session_state === "unavailable"))
         return refuse(session(Codes.BACKEND_SESSION_UNAVAILABLE), prior.backend_session_id);
       if ((prior && prior.backend_session_id !== resumeId) || (resumeId !== undefined && !prior) || prior?.turn_id === request.turn_id)
         return refuse(session(Codes.BACKEND_SESSION_MISMATCH), prior?.backend_session_id);
-      probe = await this.probe(request.working_directory);
-      const auth = probe.auth;
-      if (!auth.route_verified) return refuse(routing(auth.reason_code ?? Codes.BACKEND_ROUTE_UNVERIFIED), resumeId);
-      if (auth.state !== "signed_in") return refuse({ code: auth.reason_code ?? (auth.state === "signed_out"
-        ? Codes.NEEDS_HUMAN_AUTH : Codes.AUTH_STATE_UNKNOWN), phase: "authentication", outcome: "not_executed" }, resumeId);
-      if (!probe.start) return refuse(routing(Codes.BACKEND_PROTOCOL_UNSUPPORTED), resumeId);
+
+      const admission = this.options.admission;
+      if (!admission) return refuse(routing(Codes.BACKEND_UNAVAILABLE, "admission_guard_missing"), resumeId);
+      const opened = await this.openRoute(request.working_directory);
+      if (!("route" in opened)) {
+        admission.observe(unavailable(opened.failure.reason_code ?? opened.failure.code));
+        return refuse(opened.failure, resumeId);
+      }
+      const route = opened.route;
+      probe = await this.probeRoute(route);
+      const auth = probe?.auth ?? unavailable("native_probe_failed");
+      admission.observe(auth);
+      if (!auth.route_verified) return refuse(routing(Codes.BACKEND_ROUTE_UNVERIFIED, auth.reason_code), resumeId);
+      if (auth.state !== "signed_in") return refuse({ code: auth.state === "signed_out"
+        ? Codes.NEEDS_HUMAN_AUTH : Codes.AUTH_STATE_UNKNOWN, reason_code: auth.reason_code, phase: "authentication", outcome: "not_executed" }, resumeId);
+      const unsupported = validateNativeSelection(route.capabilities, request);
+      if (unsupported !== null) return refuse(unsupported, resumeId);
+      if (!probe?.start) return refuse(routing(Codes.BACKEND_PROTOCOL_UNSUPPORTED, "native_start_unsupported"), resumeId);
       const marker = auth.account_marker_state === "present" ? auth.account_marker : undefined;
       if (resumeId !== undefined && marker !== prior?.account_marker) return refuse({
         code: marker === undefined || prior?.account_marker === undefined ? Codes.BACKEND_ACCOUNT_UNVERIFIABLE : Codes.BACKEND_ACCOUNT_CHANGED,
         phase: "authentication", outcome: "not_executed",
       }, resumeId);
-      if (!await probe.verify?.()) return refuse(routing(Codes.BACKEND_ROUTE_UNVERIFIED), resumeId);
+      if (!await this.verify(route)) {
+        admission.observe(unavailable(Codes.BACKEND_ROUTE_UNVERIFIED));
+        return refuse(routing(Codes.BACKEND_ROUTE_UNVERIFIED), resumeId);
+      }
+
       const record: RecordState = { execution_id, session_id: id, turn_id: request.turn_id, account_marker: marker,
         backend_session_id: resumeId, session_state: resumeId === undefined ? "unbound" : "bound", dispatch: "not_started" };
       let finish!: () => void;
       const candidate: Live = { record, events: [], bytes: 0, stopping: false, done: new Promise(resolve => { finish = resolve; }), finish };
-      this.journal.save(record);
-      live = candidate;
-      this.live.set(execution_id, candidate);
       const started = await probe.start(request, resumeId, {
+        commit: () => {
+          const stale = admission.commit(routeIdentity(route));
+          if (stale) return stale;
+          this.journal.save(record);
+          live = candidate;
+          this.live.set(execution_id, candidate);
+          committed = true;
+          return null;
+        },
         bind: backendId => this.bind(candidate, backendId),
         event: event => {
           if (!pending(candidate.record)) return;
@@ -118,6 +180,7 @@ export class NativeCliAdapter implements NativeCliSourceAdapter {
         settle: terminal => this.settle(candidate, terminal),
       });
       if ("failure" in started) {
+        if (!committed && started.failure.outcome === "not_executed") return refuse(started.failure, resumeId);
         this.settle(candidate, started);
         return { execution_id, accepted: false, backend_session_id: candidate.record.backend_session_id, failure: candidate.record.failure };
       }
@@ -127,10 +190,11 @@ export class NativeCliAdapter implements NativeCliSourceAdapter {
       return { execution_id, accepted: true, backend_session_id: candidate.record.backend_session_id };
     } catch {
       if (!live) return refuse(routing(Codes.BACKEND_UNAVAILABLE), resumeId);
-      this.settle(live, { failure: lost(false) });
-      return { execution_id, accepted: false, backend_session_id: live.record.backend_session_id, failure: live.record.failure };
+      const active: Live = live;
+      this.settle(active, { failure: lost(false) });
+      return { execution_id, accepted: false, backend_session_id: active.record.backend_session_id, failure: active.record.failure };
     } finally {
-      if (!live?.run) {
+      if (!candidateHasRun(live)) {
         await probe?.dispose?.().catch(() => {});
         this.busy.delete(id);
       }
@@ -206,3 +270,5 @@ export class NativeCliAdapter implements NativeCliSourceAdapter {
     return state();
   }
 }
+
+export type { FinalResult, NativeCliInspection };

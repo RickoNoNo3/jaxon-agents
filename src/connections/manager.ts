@@ -1,3 +1,5 @@
+import { NativeConnections, readNativeConnection, isNativeKind, type NativeCreate, type NativeDraft, type NativePatch, type PublicNativeConnection } from "./native.ts";
+import { inspectNativeConnection } from "../native-cli/registry.ts";
 import { CallbackLanding } from "./callback-landing.ts";
 import { platform } from "../platform/index.ts";
 import { scratchDirectory } from "../platform/temporary.ts";
@@ -122,6 +124,19 @@ export class ConnectionManager {
   readonly callbackLanding = new CallbackLanding(() => this.consoleUrl);
   onConnectionChanged: (id: string) => void = () => {};
 
+  readonly native = new NativeConnections(inspectNativeConnection,
+    id => `${this.consoleUrl}/connections?connection=${encodeURIComponent(id)}#${encodeURIComponent(id)}`);
+
+  createNative(input: NativeCreate) { return this.native.create(input); }
+  detectNative(input: NativeDraft) { return this.native.detect(input); }
+  checkNative(id: string) { return this.native.check(id); }
+  updateNative(id: string, patch: NativePatch) { return this.native.update(id, patch); }
+  confirmNativeTerms(id: string, revision: string) { return this.native.confirm(id, revision); }
+  getNative(id: string) {
+    const record = readNativeConnection(id);
+    return record ? this.native.project(record) : null;
+  }
+
   private readonly flows = new Map<string, LoginFlow>();
   private readonly admission: ActivityRegistry;
   private readonly checks = new Map<string, Promise<ConnectionCheck>>();
@@ -133,7 +148,7 @@ export class ConnectionManager {
     platform.createPrivateDirectory(CONNECTIONS);
     this.healthTimer = setInterval(() => {
       try {
-        for (const meta of this.list()) {
+        for (const meta of this.listPi()) {
           if (meta.status === "active") void this.checkConnection(meta.connection_id).catch(() => {});
         }
       } catch {}
@@ -168,7 +183,7 @@ export class ConnectionManager {
     };
   }
 
-  list(): PublicConnection[] {
+  private listConnections(includeNative: boolean): Array<PublicConnection | PublicNativeConnection> {
     const usedBy = new Map<string, string[]>();
     for (const preset of listPresets()) {
       if (!preset.connection) continue;
@@ -177,12 +192,17 @@ export class ConnectionManager {
       usedBy.set(preset.connection, names);
     }
     if (!fs.existsSync(CONNECTIONS)) return [];
-    return fs.readdirSync(CONNECTIONS).sort().flatMap((entry) => {
+    return fs.readdirSync(CONNECTIONS).sort().flatMap<PublicConnection | PublicNativeConnection>((entry) => {
+      const native = includeNative ? this.getNative(entry) : null;
+      if (native) return [{ ...native, used_by: usedBy.get(entry) ?? [] }];
       const meta = this.raw(entry);
       if (!meta) return [];
       return [{ ...this.publicMeta(meta), used_by: usedBy.get(meta.connection_id) ?? [] }];
     });
   }
+
+  list() { return this.listConnections(true); }
+  listPi(): PublicConnection[] { return this.listConnections(false) as PublicConnection[]; }
 
   get(idValue: string): PublicConnection {
     return this.publicMeta(this.requireConnection(idValue));
@@ -227,7 +247,7 @@ export class ConnectionManager {
   }
 
   deleteConnection(connectionId: string) {
-    this.requireConnection(connectionId);
+    if (!this.getNative(connectionId)) this.requireConnection(connectionId);
     if (listPresets().some((preset) => preset.connection === connectionId))
       fail("CONNECTION_IN_USE", "A current preset revision references this connection", { connection_id: connectionId });
     const sessions = path.join(STATE, "sessions");
@@ -250,6 +270,7 @@ export class ConnectionManager {
     if ([...this.flows.values()].some((flow) => flow.status === "running" && flow.connection_id === connectionId))
       fail("CONNECTION_IN_USE", "A login flow is running for this connection", { connection_id: connectionId });
     this.clearRetry(connectionId);
+    this.native.forget(connectionId);
     fs.rmSync(path.join(CONNECTIONS, connectionId), { recursive: true, force: true });
     return { deleted: connectionId };
   }
@@ -302,6 +323,7 @@ export class ConnectionManager {
   startCreate(input: CreateLoginInput): LoginFlowView {
     const provider = input.provider?.trim();
     if (!provider) fail("INVALID_PROVIDER", "provider is required");
+    if (isNativeKind(provider) || (input.method === "oauth" && ["openai", "openai-chatgpt"].includes(provider))) fail("INVALID_PROVIDER");
     if (input.method !== "oauth" && input.method !== "api_key") fail("INVALID_LOGIN_METHOD", String(input.method));
     const hasEndpointInput = input.protocol !== undefined || input.baseUrl !== undefined || input.modelId !== undefined;
     if (!input.custom && hasEndpointInput)
@@ -327,6 +349,7 @@ export class ConnectionManager {
 
   startRelogin(connectionId: string, options: ReloginOptions = {}): LoginFlowView {
     const connection = this.requireConnection(connectionId);
+    if (connection.method === "oauth" && ["openai", "openai-chatgpt"].includes(connection.provider)) fail("INVALID_PROVIDER");
     if ([...this.flows.values()].some((f) => f.status === "running" && f.kind === "relogin"
       && f.connection_id === connectionId))
       fail("LOGIN_FLOW_RUNNING", connectionId, { connection_id: connectionId });

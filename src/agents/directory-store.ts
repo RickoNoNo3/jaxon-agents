@@ -1,3 +1,4 @@
+import { readNativeConnection } from "../connections/native.ts";
 import { copySkill, overlaySkills, skillEntries, skillsLocation, workingSkills } from "./skills-directory.ts";
 import { changeServer, serverChange } from "./mcp-server-config.ts";
 import { defaultSessionSwitch, isSessionSwitch, sessionSwitchKey, sessionSwitchValues, type SessionSwitch } from "./session-switch.ts";
@@ -6,7 +7,7 @@ import { platform } from "../platform/index.ts";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
-import { isPiSessionSource, requirePiSessionSource } from "../sessions/source-kind.ts";
+import { isPiSessionSource, sessionSourceKind } from "../sessions/source-kind.ts";
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
 import { LOOPBACK_SDK_PLACEHOLDER } from "../environment/local-model-endpoint.ts";
@@ -114,8 +115,11 @@ export const harnessOf = (dir: string): { connection: string | null } => {
   const h = readJson(path.join(dir, "harness.json"), {});
   return { connection: typeof h.connection === "string" && h.connection ? h.connection : null };
 };
-export const connectionMeta = (id: string): ConnectionMeta | null =>
-  /^conn_[A-Za-z0-9_-]+$/.test(id) ? readJson(path.join(STATE, "connections", id, "meta.json")) : null;
+export function connectionMeta(id: string): ConnectionMeta | null {
+  if (!/^conn_[A-Za-z0-9_-]+$/.test(id)) return null;
+  const meta = readJson(path.join(STATE, "connections", id, "meta.json"));
+  return meta?.method === "oauth" || meta?.method === "api_key" ? meta : null;
+}
 export const connectionAuthFile = (id: string) => path.join(STATE, "connections", id, "auth.json");
 
 const CUSTOM_APIS = { openai: "openai-completions", anthropic: "anthropic-messages", google: "google-generative-ai" } as const;
@@ -134,7 +138,19 @@ export function connectionModels(meta: ConnectionMeta, model: string) {
 export function revisionForConnection(settings: any, connection: string | null) {
   const next = { ...settings };
   let modelsJson: string | undefined;
-  if (!connection) return { settings: next, modelsJson };
+  if (!connection) {
+    if (next.backend_kind && next.backend_kind !== "pi") {
+      delete next.backend_kind;
+      delete next.defaultProvider;
+    }
+    return { settings: next, modelsJson };
+  }
+  const native = readNativeConnection(connection);
+  if (native) return { settings: { ...next, backend_kind: native.kind, defaultProvider: native.kind }, modelsJson };
+  if (next.backend_kind && next.backend_kind !== "pi") {
+    delete next.backend_kind;
+    next.defaultProvider = connectionMeta(connection)?.provider;
+  }
   const meta = connectionMeta(connection);
   if (!meta) return { settings: next, modelsJson };
   if (meta.protocol && meta.base_url && meta.model_id) {
@@ -262,10 +278,16 @@ function applySessionSwitch(name: string, dir: string, value?: SessionSwitch | n
   fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify(settings, null, 2) + "\n");
 }
 
-function validateRevision(dir: string) {
+function validateRevision(name: string, dir: string) {
   const settings = settingsOf(dir);
-  requirePiSessionSource(settings);
   const { connection } = harnessOf(dir);
+  const kind = sessionSourceKind(settings);
+  const native = connection ? readNativeConnection(connection) : null;
+  if (native || kind !== "pi") {
+    if (name === JAXON || !native || kind !== native.kind || settings.defaultProvider !== native.kind)
+      fail("BACKEND_UNAVAILABLE");
+    return;
+  }
   if (!connection) return;
   const meta = connectionMeta(connection);
   if (!meta) return fail("CONNECTION_NOT_FOUND", connection, { connection_id: connection });
@@ -298,7 +320,7 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
     populate?.(tmp);
     if (initialization) writeJson(path.join(tmp, INITIALIZATION), initialization, platform.privateFileMode);
     applySessionSwitch(name, tmp, sessionSwitch);
-    validateRevision(tmp);
+    validateRevision(name, tmp);
   } catch (e) {
     fs.rmSync(tmp, { recursive: true, force: true });
     throw e;
@@ -523,7 +545,7 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     if (candidatePatch) applySnapshotPatch(targetDir, candidatePatch);
     // Only JaXon uses this key. Keep it out of Pi's runtime settings, including probe snapshots.
     const settings = settingsOf(targetDir);
-    requirePiSessionSource(settings);
+    if (!isPiSessionSource(settings)) validateRevision(name, targetDir);
     if (settings != null && Object.hasOwn(settings, sessionSwitchKey)) {
       delete settings[sessionSwitchKey];
       const file = path.join(targetDir, "settings.json");
@@ -535,7 +557,7 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     const auth = path.join(targetDir, "auth.json");
     fs.rmSync(auth, { force: true });
     if (!connection) fs.writeFileSync(auth, "{}", { mode: platform.privateFileMode });
-    else if (!candidatePatch) (platform.createCredentialLink ?? fs.symlinkSync)(connectionAuthFile(connection), auth);
+    else if (!candidatePatch && !readNativeConnection(connection)) (platform.createCredentialLink ?? fs.symlinkSync)(connectionAuthFile(connection), auth);
     const mcp = path.join(targetDir, "mcp-auth.json");
     fs.rmSync(mcp, { force: true });
     (platform.createCredentialLink ?? fs.symlinkSync)(path.join(mcpCredentialSource(name, cur.presetId), "mcp-auth.json"), mcp);

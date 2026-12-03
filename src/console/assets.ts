@@ -916,8 +916,10 @@ function paramsFor(form) {
     }
   }
   if (form.dataset.op === "connection_create") {
-    const [kind, id] = form.querySelector("[data-provider-picker]:enabled").value.split(":");
+    const type = params.connection_kind;
     delete params.connection_kind;
+    if (type === "claude_code" || type === "antigravity") return { ...params, kind: type };
+    const [kind, id] = form.querySelector("[data-provider-picker]:enabled").value.split(":");
     params.method = kind === "oauth" ? "oauth" : "api_key";
     if (kind === "custom") {
       params.custom = true;
@@ -969,14 +971,16 @@ for (const block of document.querySelectorAll("[data-model-fields]")) {
   function chooseConnection() {
     const selected = connection.selectedOptions[0];
     const id = selected?.dataset.provider;
+    const native = selected?.hasAttribute("data-native");
     picker.disabled = Boolean(id);
+    picker.closest("label").hidden = native;
     if (id) {
       if (id !== provider.value) model.value = selected.dataset.model || "";
       else if (!model.value) model.value = selected.dataset.model || "";
       picker.value = id;
       provider.value = id;
     }
-    custom.hidden = picker.value !== ":custom";
+    custom.hidden = native || picker.value !== ":custom";
     suggestModels();
   }
   connection.addEventListener("change", chooseConnection);
@@ -1015,6 +1019,11 @@ for (const toggle of document.querySelectorAll("[data-override-tools]")) {
   update();
 }
 for (const form of document.querySelectorAll('form[data-op="connection_create"]')) {
+  const output = form.querySelector("[data-native-status]");
+  const states = JSON.parse(output.dataset.states);
+  const path = form.elements.executable_path;
+  let detectAttempt = 0;
+  const isNative = kind => kind === "claude_code" || kind === "antigravity";
   function showProviderFields() {
     const kind = form.elements.connection_kind.value;
     for (const group of form.querySelectorAll("[data-connection-kind]")) {
@@ -1022,19 +1031,43 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
     }
     const selected = form.querySelector("[data-provider-picker]:enabled")?.value;
     for (const group of form.querySelectorAll("fieldset[data-for]")) {
-      const active = Boolean(selected) && group.dataset.for.split(" ").includes(kind);
+      const active = (isNative(kind) || Boolean(selected)) && group.dataset.for.split(" ").includes(kind);
       group.disabled = group.hidden = !active;
     }
-    form.querySelector('button[type="submit"]').textContent =
+    form.querySelector('fieldset[data-for="oauth api custom"].conn-submit button').textContent =
       kind === "oauth" ? "Continue to sign in" : "Verify and save";
   }
-  form.addEventListener("change", (event) => {
+  async function detect() {
+    const kind = form.elements.connection_kind.value;
+    if (!isNative(kind)) return;
+    const attempt = ++detectAttempt;
+    output.textContent = states.checking;
+    try {
+      const result = await api("connection_detect", { kind, executable_path: path.value || null });
+      if (attempt === detectAttempt) output.textContent = states[result.check_state] ?? states.unavailable;
+    } catch (error) {
+      if (attempt === detectAttempt) { output.textContent = states.unavailable; toast(error.message, true); }
+    }
+  }
+  path.addEventListener("input", () => { detectAttempt++; output.textContent = states.never_checked; });
+  form.querySelector("[data-native-detect]").addEventListener("click", detect);
+  form.addEventListener("change", event => {
     if (!event.target.matches('[name="connection_kind"], [data-provider-picker]')) return;
     for (const input of form.querySelectorAll("[data-for] input, [data-for] textarea")) input.value = "";
+    detectAttempt++;
+    output.textContent = states.never_checked;
     showProviderFields();
+    if (!path.value && event.target.matches('[name="connection_kind"]')) void detect();
   });
   showProviderFields();
   window.addEventListener("pageshow", showProviderFields);
+}
+for (const button of document.querySelectorAll("[data-terms-open], [data-terms-close]")) {
+  button.addEventListener("click", () => {
+    const dialog = button.closest("[data-native-connection]").querySelector("dialog");
+    if (button.hasAttribute("data-terms-open")) dialog.showModal();
+    else dialog.close();
+  });
 }
 for (const input of document.querySelectorAll('form[data-op="session_send"] textarea[name="prompt"]')) {
   input.addEventListener("keydown", event => {
@@ -1126,6 +1159,14 @@ document.addEventListener("submit", async event => {
   }
   try {
     const result = await api(operation, params);
+    if (operation === "connection_confirm_terms" && !result.enabled) {
+      await api("connection_update", { connection_id: params.connection_id, enabled: true });
+    }
+    if (operation === "connection_create" && params.kind && result.connection_id) {
+      const id = encodeURIComponent(result.connection_id);
+      window.location.assign("/connections?connection=" + id + "#" + id);
+      return;
+    }
     if (form.dataset.kind === "agent-source-apply") { showSourceApplyResults(form, result); return; }
     if (operation === "connection_create" || operation === "connection_relogin") {
       const id = resultValue(result, "flow_id");
@@ -1373,7 +1414,10 @@ if (document.body.dataset.page === "dashboard") {
 const flowRoot = document.getElementById("flow-root");
 function openLinkedDetails() {
   const card = document.getElementById(window.location.hash.slice(1));
-  if (card?.matches("details")) card.open = true;
+  if (card?.matches("details")) {
+    card.open = true;
+    card.querySelector("[data-connection-primary]")?.focus();
+  }
 }
 openLinkedDetails();
 window.addEventListener("hashchange", openLinkedDetails);

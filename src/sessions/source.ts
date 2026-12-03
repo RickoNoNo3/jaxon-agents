@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as store from "../agents/directory-store.ts";
-import { requirePiSessionSource } from "./source-kind.ts";
+import { requirePiSessionSource, sessionSourceKind, type SessionSourceKind } from "./source-kind.ts";
 import { platform } from "../platform/index.ts";
 
 /**
@@ -10,6 +10,7 @@ import { platform } from "../platform/index.ts";
  * are derived from it and are rewritten whenever the record changes.
  */
 export interface SessionSource {
+  backend_kind?: SessionSourceKind;
   provider: string;
   model: string;
   /** Empty means "whatever Pi defaults to"; the preset did not pin a level. */
@@ -50,9 +51,11 @@ const writeAtomic = (file: string, data: string, mode?: number) => {
 /** Reads the source fields the snapshot currently declares (used for verification). */
 export function readSourceLayer(dir: string, presetRevision: string): SessionSource {
   const settings = store.settingsOf(dir) ?? {};
-  requirePiSessionSource(settings);
+  const kind = sessionSourceKind(settings);
+  if (!kind) requirePiSessionSource(settings);
   const { connection } = store.harnessOf(dir);
   return {
+    ...(kind && kind !== "pi" ? { backend_kind: kind } : {}),
     provider: text(settings.defaultProvider),
     model: text(settings.defaultModel),
     thinking: text(settings.defaultThinkingLevel),
@@ -73,12 +76,12 @@ export function sourceOfCurrent(name: string): SessionSource {
 
 export function sameSourceFields(a: Partial<SessionSource> | null | undefined, b: Partial<SessionSource> | null | undefined) {
   if (!a || !b) return false;
-  return a.provider === b.provider && a.model === b.model && a.thinking === b.thinking && (a.connection ?? null) === (b.connection ?? null);
+  return sessionSourceKind(a) === sessionSourceKind(b) && a.provider === b.provider && a.model === b.model && a.thinking === b.thinking && (a.connection ?? null) === (b.connection ?? null);
 }
 
 export function sourceFields(source: SessionSource) {
   const { provider, model, thinking, connection } = source;
-  return { provider, model, thinking, connection };
+  return { ...(source.backend_kind ? { backend_kind: source.backend_kind } : {}), provider, model, thinking, connection };
 }
 
 /** The record of a session; sessions created before §16.14 fall back to their creation revision. */
@@ -115,14 +118,17 @@ function declaresProvider(text: string | null | undefined, provider: string): bo
  * Returns true when at least one file changed.
  */
 export function writeSourceLayer(dir: string, source: SessionSource, modelsFallback?: string | null): boolean {
-  requirePiSessionSource(source);
-  if (!source.provider || !source.model) throw new Error("SOURCE_INCOMPLETE: provider and model are required");
+  const kind = sessionSourceKind(source);
+  if (!kind) requirePiSessionSource(source);
+  const native = kind !== "pi";
+  if (!source.provider || (!native && !source.model)) throw new Error("SOURCE_INCOMPLETE: provider and model are required");
   if (!fs.existsSync(dir)) throw new Error("SOURCE_SNAPSHOT_MISSING: " + dir);
   let changed = false;
 
   const settingsFile = path.join(dir, "settings.json");
   const settings = store.settingsOf(dir) ?? {};
   const merged: Record<string, unknown> = { ...settings, defaultProvider: source.provider, defaultModel: source.model };
+  if (native) merged.backend_kind = kind;
   if (source.thinking) merged.defaultThinkingLevel = source.thinking;
   else delete merged.defaultThinkingLevel;
   const custom = store.revisionForConnection(merged, source.connection);
@@ -135,7 +141,7 @@ export function writeSourceLayer(dir: string, source: SessionSource, modelsFallb
   }
 
   const modelsFile = path.join(dir, "models.json");
-  const modelsText = declaresProvider(modelsFallback, source.provider) ? modelsFallback! : custom.modelsJson ?? null;
+  const modelsText = native ? null : declaresProvider(modelsFallback, source.provider) ? modelsFallback! : custom.modelsJson ?? null;
   if (modelsText !== null) {
     if (readText(modelsFile) !== modelsText) {
       writeAtomic(modelsFile, modelsText);
@@ -154,7 +160,12 @@ export function writeSourceLayer(dir: string, source: SessionSource, modelsFallb
   }
 
   const authFile = path.join(dir, "auth.json");
-  if (source.connection) {
+  if (native) {
+    if (readText(authFile) !== null || (() => { try { return fs.lstatSync(authFile).isSymbolicLink(); } catch { return false; } })()) {
+      fs.rmSync(authFile, { force: true });
+      changed = true;
+    }
+  } else if (source.connection) {
     const credential = store.connectionAuthFile(source.connection);
     // Every observable symlink points at a file that exists for this connection (0.3 I11).
     if (!fs.existsSync(credential)) throw new Error(`SOURCE_CREDENTIAL_MISSING: ${source.connection}`);
@@ -188,7 +199,7 @@ export function sourceView(record: SourceRecord | undefined, current: SessionSou
   if (!record) return undefined;
   const { switch: pending, confirmed, ...source } = record;
   return {
-    provider: source.provider, model: source.model, thinking: source.thinking, connection: source.connection,
+    ...sourceFields(source),
     preset_revision: source.preset_revision,
     current_revision: current?.preset_revision ?? null,
     source_differs: current ? !sameSourceFields(source, current) : false,
