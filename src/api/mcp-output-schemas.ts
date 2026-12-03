@@ -74,7 +74,7 @@ const dispatchAdvice = object({
   findings: z.array(object({ rule: str, span: str, class: str.optional(), reason: str.optional() })), allowed: str, fix: str,
 });
 
-const source = object({ provider: str, model: str, thinking: str, connection: nullableText, preset_revision: str });
+const source = object({ backend_kind: z.enum(["pi", "claude_code", "antigravity"]).optional(), provider: str, model: str, thinking: str, connection: nullableText, preset_revision: str });
 const sourceFields = { target: source, reason: str.optional(), error_code: str.optional() };
 const switchResult = object({ target: source, results: z.array(sessionId.extend({
   station: stationRef.optional(), state: z.enum(["switched", "recorded", "pending", "rejected", "unchanged"]),
@@ -230,10 +230,16 @@ const successSchemas = {
   agent_update: preset.extend({ description: str, connection: nullableText.optional(), switch: switchResult.optional() }),
   agent_delete: object({ deleted: str, preset_id: str }),
   agent_test: readinessStatus,
-  connection_list: object({ connections: z.array(object({ connection_id: str, label: str, provider: str,
+  connection_list: object({ connections: z.array(z.union([object({ connection_id: str, label: str, provider: str,
     method: z.enum(["oauth", "api_key"]), protocol: z.enum(["openai", "anthropic", "google"]).optional(), base_url: str.optional(),
     model_id: str.optional(), status: z.enum(["active", "expired"]), generation: count, created_at: num, updated_at: num,
-    last_check: object({ result: z.enum(["ready", "not_ready", "invalid"]), at: num, detail: str.optional() }).optional(), used_by: names })) }),
+    last_check: object({ result: z.enum(["ready", "not_ready", "invalid"]), at: num, detail: str.optional() }).optional(), used_by: names }), object({
+      connection_id: str, label: str, kind: z.enum(["claude_code", "antigravity"]), enabled: bool,
+      executable_path: str.nullable().optional(), generation: count, created_at: num, updated_at: num,
+      terms_revision: str, terms_confirmed: bool, used_by: names,
+      native_cli: object({ check_state: str, resolved_executable_path: str.optional(), cli_version: str.optional(),
+        checked_at: num.optional(), reason_code: str.optional(), ready_to_enable: bool }),
+    })])) }),
   service_status: serviceStatus,
   station_search: object({ stations: z.array(stationRef.extend({ description: str, agents: names, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(),
     ...stationActivation, active_members: z.array(stationMember), has_pending: bool })), ...stationEvents }),

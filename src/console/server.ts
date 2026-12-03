@@ -18,7 +18,7 @@ import {
   hasRosterControls, matchesStationStatus, stationDetailPage, stationLiveRegions, stationRevisionPage, stationsPage, stationStatusFilter, stationView,
   type StationSummary,
 } from "./station-pages.ts";
-import { PageQuery } from "./pagination.ts";
+import { PAGE_SIZE, PageQuery } from "./pagination.ts";
 import { dispatchGate, dispatchDirectory, setBlockedTerms, setDispatchGate } from "../dispatch/settings.ts";
 import { dispatchSettingsPage, setActivitySettings, setConsoleSettings, type DispatchPolicyEntry } from "./dispatch-settings.ts";
 import { clerkSettingsCard } from "./clerk-settings.ts";
@@ -48,7 +48,7 @@ const ALLOWED_OPERATIONS = new Set([
   "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
   "connection_list", "service_status", "dispatch_settings", "blocked_terms_settings", "clerk_settings", "activity_settings", "console_settings", "continuity_settings", "continuity_release", "connection_create", "connection_relogin", "connection_test", "connection_delete",
-  "connection_rename", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
+  "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
   "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
 ]);
@@ -299,7 +299,7 @@ export class WebConsole {
           gate: continuityGate(),
           changes: events.filter(event => event.kind === "gate_change").slice(-200).reverse(),
           loosened: events.filter(event => event.kind === "tier_change" && event.loosened_after_block === true).slice(-200).reverse(),
-        }, clerkSettingsCard(this.ops.connections.list())));
+        }, clerkSettingsCard(this.ops.connections.listPi())));
         return;
       }
       if (pathname === "/") {
@@ -322,7 +322,12 @@ export class WebConsole {
           try { flow = await this.execute("login_flow_get", { flow_id: resultId }); }
           catch (e) { if (errorData(e).code !== "LOGIN_FLOW_NOT_FOUND") throw e; }
         }
-        sendHtml(response, 200, connectionsPage(result?.connections ?? [], pages, flow, !!resultId || url.searchParams.has("callback")));
+        const focus = url.searchParams.get("connection");
+        const index = focus ? result?.connections?.findIndex((c: { connection_id: string }) => c.connection_id === focus) ?? -1 : -1;
+        const targetPage = index < 0 ? null : 1 + Math.floor(index / PAGE_SIZE);
+        if (targetPage !== null && !url.searchParams.has("page")) url.searchParams.set("page", String(targetPage));
+        sendHtml(response, 200, connectionsPage(result?.connections ?? [], new PageQuery(url.searchParams), flow,
+          !!resultId || url.searchParams.has("callback"), focus));
         return;
       }
       if (pathname === "/agents") {

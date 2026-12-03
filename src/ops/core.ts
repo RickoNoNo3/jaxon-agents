@@ -287,6 +287,14 @@ export class OperationsCore {
     return this.counted(() => this.supervisor.consoleHistoryBefore(sessionId, before, atLeaf));
   }
 
+  private validateNativeBinding(id?: string | null) {
+    if (!id) return;
+    const native = this.connections.getNative(id);
+    if (native && (!native.enabled || !native.terms_confirmed || native.native_cli.check_state !== "ready"))
+      fail("BACKEND_UNAVAILABLE", "", { connection_id: id, reason_code: native.native_cli.reason_code ?? "connection_not_ready",
+        console_url: `${this.connections.consoleUrl}/connections?connection=${encodeURIComponent(id)}#${encodeURIComponent(id)}` });
+  }
+
   consoleAgentList() {
     return this.counted(() => store.listPresets().map((agent) => {
       const { dir } = store.current(agent.name, agent.revision);
@@ -531,7 +539,7 @@ export class OperationsCore {
       try { return await initJaXon(params, this.connections, this.readiness, this.idempotency); }
       finally { done(); }
     }
-    const humanOnly = new Set(["connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
+    const humanOnly = new Set(["connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms",
       "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "login_flow_respond"]);
     if (actor !== "human" && humanOnly.has(name)) fail("HUMAN_ONLY", name);
     // `session_list` is a snapshot; waiting belongs to session_read (PLAN §16.13.1). Checked before the
@@ -1399,9 +1407,10 @@ export class OperationsCore {
       case "agent_get": return { ...store.getPresetRedacted(p.name), readiness: this.readiness.status(p.name),
         sessions: this.supervisor.sourceOverview(p.name) };
       case "agent_create": {
+        this.validateNativeBinding(p.connection ?? (p.files?.["harness.json"] ? JSON.parse(p.files["harness.json"]).connection : undefined));
         const settings: any = {
           ...(p.provider ? { defaultProvider: p.provider } : {}), ...(p.model ? { defaultModel: p.model } : {}),
-          defaultThinkingLevel: p.thinking ?? "medium", defaultTools: p.tools ?? ["read", "edit", "write", "bash", "grep", "find", "ls"], quietStartup: true,
+          ...(p.thinking !== undefined ? { defaultThinkingLevel: p.thinking } : this.connections.getNative(p.connection ?? "") ? {} : { defaultThinkingLevel: "medium" }), defaultTools: p.tools ?? ["read", "edit", "write", "bash", "grep", "find", "ls"], quietStartup: true,
         };
         const files: store.Patch = { "settings.json": json(settings), ...(p.files ?? {}) };
         if (p.instructions !== undefined) files["APPEND_SYSTEM.md"] = p.instructions + "\n";
@@ -1415,6 +1424,8 @@ export class OperationsCore {
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
       case "agent_duplicate": {
+        this.validateNativeBinding(p.connection ?? (p.patch?.["harness.json"] ? JSON.parse(p.patch["harness.json"]).connection
+          : store.harnessOf(store.current(p.source, p.from_revision).dir).connection));
         const result = await store.duplicatePreset(p.source, p.name, p);
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
@@ -1441,9 +1452,12 @@ export class OperationsCore {
         if (!Object.keys(files).length && p.description === undefined && p.connection === undefined && p.from_revision === undefined && p.session_switch === undefined)
           fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, from_revision, or session_switch");
         const before = sourceOfRevision(p.name);
+        const targetBinding = p.connection !== undefined ? p.connection : files["harness.json"]
+          ? JSON.parse(files["harness.json"]).connection : p.from_revision ? store.harnessOf(store.current(p.name, p.from_revision).dir).connection : before.connection;
+        if (targetBinding !== before.connection) this.validateNativeBinding(targetBinding);
         if (p.connection !== undefined) files["harness.json"] = json({ connection: p.connection });
         const bound = p.connection !== undefined ? p.connection : store.harnessOf(store.current(p.name).dir).connection;
-        if (bound && (p.connection !== undefined || files["settings.json"] || p.patch?.["harness.json"])) {
+        if (p.connection !== undefined || (bound && (files["settings.json"] || p.patch?.["harness.json"]))) {
           const baseSettings = files["settings.json"]
             ? JSON.parse(files["settings.json"]!)
             : store.settingsOf(store.current(p.name, p.from_revision).dir);
@@ -1478,11 +1492,21 @@ export class OperationsCore {
       case "connection_list": return { connections: this.connections.list() };
       case "service_status": return { ...(this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() }),
         dispatch_gate: dispatchGate(), dispatch_gate_clerk: this.clerk.status(), continuity_gate: continuityGate(), blocked_terms: getBlockedTerms() };
-      case "connection_create": return this.connections.startCreate(p);
+      case "connection_create": return p && Object.hasOwn(p, "kind") ? this.connections.createNative(p) : this.connections.startCreate(p);
+      case "connection_detect": return this.connections.detectNative(p);
+      case "connection_update": {
+        const { connection_id, ...patch } = p;
+        return this.connections.updateNative(connection_id, patch);
+      }
+      case "connection_confirm_terms": {
+        const { connection_id, terms_revision, ...unknown } = p;
+        if (Object.keys(unknown).length) fail("INVALID_ARGUMENT");
+        return this.connections.confirmNativeTerms(connection_id, terms_revision);
+      }
       case "connection_relogin": return this.connections.startRelogin(p.connection_id, p);
-      case "connection_test": return this.connections.checkConnection(p.connection_id);
+      case "connection_test": return this.connections.getNative(p.connection_id) ? this.connections.checkNative(p.connection_id) : this.connections.checkConnection(p.connection_id);
       case "connection_delete": return this.connections.deleteConnection(p.connection_id);
-      case "connection_rename": return this.connections.renameConnection(p.connection_id, p.label);
+      case "connection_rename": return this.connections.getNative(p.connection_id) ? this.connections.updateNative(p.connection_id, { label: p.label }) : this.connections.renameConnection(p.connection_id, p.label);
       case "login_cancel": return this.connections.cancelFlow(p.flow_id);
       case "login_flow_get": return this.connections.getFlow(p.flow_id);
       case "login_flow_respond": return this.connections.respond(p.flow_id, p.prompt_id, p.answer);

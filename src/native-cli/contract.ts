@@ -22,6 +22,13 @@ export type BackendSessionState = "unbound" | "bound" | "unavailable" | "unknown
 /** §3.3. One execution_id submits one product terminal. */
 export type DispatchState = "not_started" | "running" | "completed" | "failed" | "unknown";
 
+/**
+ * The connection check state a native connection projects (connections contract
+ * §2.1/§7). It is derived and discardable, never user configuration.
+ */
+export type NativeCheckState = "never_checked" | "checking" | "ready" | "sign_in_required" | "auth_unknown"
+  | "route_unverified" | "not_found" | "unsupported" | "unavailable";
+
 export type FailurePhase = "routing" | "authentication" | "session" | "dispatch" | "stop";
 export type FailureOutcome = "not_executed" | "executed_failed" | "unknown";
 
@@ -43,6 +50,11 @@ export interface SendRequest {
   input: string;
   working_directory: string;
   model?: string;
+  /**
+   * Additive to the contract shape: preset source thinking. A native CLI that
+   * exposes no verified control refuses it explicitly (never silently drops it).
+   */
+  thinking?: string;
   client_request_id: string;
 }
 
@@ -89,6 +101,8 @@ export interface BackendFailure {
   retryable: boolean;
   outcome: FailureOutcome;
   backend_kind: NativeCliKind;
+  /** Additive: the check/refusal reason the connection projection maps to a short cause. */
+  reason_code?: string;
   backend_session_id?: string;
   execution_id?: string;
 }

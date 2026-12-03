@@ -1,3 +1,4 @@
+import { sessionSourceKind } from "../sessions/source-kind.ts";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { platform } from "../platform/index.ts";
@@ -215,6 +216,7 @@ export class ReadinessService {
   isReady(name: string, cur: RevisionInfo): boolean {
     const config = this.configuration(name, cur);
     try {
+      if (sessionSourceKind(config.settings) !== "pi") return this.nativeStatus(config.settings, config.connection).readiness === "ready";
       if (!hasDefaultModel(config.settings)) return false;
       if (this.degradedReason(cur.dir, config.settings, config.connection)) return false;
       const plan = this.plans.plan(config.key);
@@ -231,8 +233,16 @@ export class ReadinessService {
     }
   }
 
+  private nativeStatus(settings: any, connection: string | null): ReadinessStatus {
+    const candidate = connection ? this.connections.getNative(connection) : null;
+    if (!candidate || sessionSourceKind(settings) !== candidate.kind) return { readiness: "degraded", reason: "BACKEND_UNAVAILABLE" };
+    if (candidate.enabled && candidate.terms_confirmed && candidate.native_cli.check_state === "ready") return { readiness: "ready" };
+    return { readiness: "degraded", reason: candidate.native_cli.reason_code ?? candidate.native_cli.check_state };
+  }
+
   status(name: string): ReadinessStatus {
     const config = this.configuration(name);
+    if (sessionSourceKind(config.settings) !== "pi") return this.nativeStatus(config.settings, config.connection);
     if (!hasDefaultModel(config.settings)) {
       return { readiness: "draft", reason: "defaultProvider and defaultModel are required" };
     }
@@ -264,6 +274,7 @@ export class ReadinessService {
 
   async test(name: string, waitMs = 30_000): Promise<ReadinessStatus> {
     const config = this.configuration(name);
+    if (sessionSourceKind(config.settings) !== "pi") return this.nativeStatus(config.settings, config.connection);
     if (!hasDefaultModel(config.settings))
       fail("NO_MODEL", `Preset ${name} has no defaultProvider/defaultModel`, { agent: name });
     const reason = this.degradedReason(config.cur.dir, config.settings, config.connection);

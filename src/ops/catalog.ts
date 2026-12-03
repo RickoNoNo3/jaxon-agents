@@ -152,7 +152,7 @@ export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "s
     : strictOperation(name) ? z.strictObject(schema) : z.object(schema);
 export const operationNames = new Set([
   ...defs.map((d) => d.name),
-  "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename",
+  "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms",
   "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set",
   "login_flow_get", "login_flow_respond", "session_screen", "usage_summary",
 ]);

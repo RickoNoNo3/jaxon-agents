@@ -39,7 +39,7 @@ function needsAuth(connections: ConnectionManager): never {
 }
 
 function selectConnection(connections: ConnectionManager, selector?: string): PublicConnection {
-  const entries = connections.list();
+  const entries = connections.listPi();
   const notFound = () => fail("CONNECTION_NOT_FOUND", "", { console_url: `${connections.consoleUrl}/connections` });
   const ambiguous = (candidates: PublicConnection[]) => fail("INVALID_ARGUMENT", "", {
     candidates: candidates.map(({ connection_id, label }) => ({ connection_id, label })),
@@ -47,7 +47,11 @@ function selectConnection(connections: ConnectionManager, selector?: string): Pu
   if (selector !== undefined) {
     const byId = entries.find(entry => entry.connection_id === selector);
     const matches = byId ? [byId] : entries.filter(entry => entry.label === selector);
-    if (!matches.length) return notFound();
+    if (!matches.length) {
+      if (connections.list().some(entry => "native_cli" in entry && (entry.connection_id === selector || entry.label === selector)))
+        return fail("INVALID_ARGUMENT", "", { console_url: `${connections.consoleUrl}/agents` });
+      return notFound();
+    }
     if (matches.length > 1) return ambiguous(matches);
     const selected = matches[0]!;
     return connections.isUsable(selected) ? selected : needsAuth(connections);

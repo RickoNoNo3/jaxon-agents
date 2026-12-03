@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { NativeCliAdapter, type NativeCliOptions } from "../adapter.ts";
 import type { AuthenticationObservation } from "../contract.ts";
 import type { DriverProbe, NativeCliDriver } from "../driver.ts";
-import { findExecutable, nativeCliEnvironment } from "../environment.ts";
+import { nativeCapabilities } from "../capabilities.ts";
+import { candidateFailure, searchCandidates } from "../candidates.ts";
+import { antigravityRouteVerified, execText } from "../route.ts";
+import { candidateExecutables, nativeCliEnvironment, resolveExplicitExecutable } from "../environment.ts";
 import { Codes } from "../failure.ts";
 import { RpcError } from "../rpc-stdio.ts";
 import * as acp from "./acp.ts";
@@ -10,7 +13,7 @@ import * as acp from "./acp.ts";
 const kind = "antigravity" as const;
 
 export interface AntigravityOptions extends NativeCliOptions {
-  binary?: string;
+  executable?: string | null;
   ambientEnv?: NodeJS.ProcessEnv;
   handshakeTimeoutMs?: number;
   sessionTimeoutMs?: number;
@@ -19,11 +22,23 @@ export interface AntigravityOptions extends NativeCliOptions {
 export function createAntigravitySource(options: AntigravityOptions) {
   const driver: NativeCliDriver = {
     kind,
-    resolve: cwd => {
+    open: async workingDirectory => {
       const ambient = options.ambientEnv ?? process.env;
-      const executable = findExecutable(options.binary ?? "agy", ambient);
-      return executable ? { kind, executable, workingDirectory: cwd, env: nativeCliEnvironment(ambient) } : null;
+      const env = nativeCliEnvironment(ambient);
+      const explicit = options.executable;
+      const candidates = explicit ? [resolveExplicitExecutable(explicit, ambient)].filter((value): value is string => value !== null)
+        : candidateExecutables(kind, ambient);
+      const selected = await searchCandidates(explicit, candidates, async executable => {
+        const version = await execText(executable, ["--version"], { cwd: workingDirectory, env, timeoutMs: 5_000 });
+        const match = /^(?:(?:google )?antigravity(?: cli)?(?: version)?\s+v?(\d+\.\d+\.\d+)|v?(\d+\.\d+\.\d+)\s+\((?:google )?antigravity(?: cli)?\))$/i.exec(version.stdout.trim());
+        const cli_version = version.status === 0 ? match?.[1] ?? match?.[2] : undefined;
+        return { identity: cli_version !== undefined, supported: cli_version !== undefined, cli_version };
+      });
+      if (selected.state !== "selected") return { failure: candidateFailure(selected), check_state: selected.state };
+      return { route: { kind, executable: selected.executable, workingDirectory, env,
+        capabilities: nativeCapabilities(kind, selected.cli_version, new Set()) } };
     },
+    verifyRoute: antigravityRouteVerified,
     probe: async (route): Promise<DriverProbe> => {
       const opened = await acp.openAcp({ command: route.executable, env: route.env, cwd: route.workingDirectory,
         timeoutMs: options.handshakeTimeoutMs ?? 20_000, terminateGraceMs: 2_000 });
@@ -33,7 +48,7 @@ export function createAntigravitySource(options: AntigravityOptions) {
         account_marker_state: account_marker === undefined ? "unavailable" : "present", observed_at: Date.now(),
       });
       if (!opened.ok) return { auth: opened.kind === "auth_required" ? auth("signed_out", true, Codes.NEEDS_HUMAN_AUTH)
-        : auth("unknown", true, Codes.AUTH_STATE_UNKNOWN) };
+        : auth("unknown", false, Codes.BACKEND_PROCESS_FAILED) };
       const { client, probe } = opened;
       const dispose = () => client.terminate(2_000);
       if (probe.protocolVersion !== 1 || !probe.identity || !/^(?:google )?antigravity(?: cli)?$/i.test(probe.identity))
@@ -60,7 +75,7 @@ export function createAntigravitySource(options: AntigravityOptions) {
           } else {
             try {
               const created = await acp.newSession(client, request.working_directory, timeout);
-              if (!created || !execution.bind(created)) return { failure: { code: Codes.BACKEND_RESULT_UNKNOWN, phase: "session", outcome: "unknown" } };
+              if (!created) return { failure: { code: Codes.BACKEND_PROCESS_FAILED, phase: "session", outcome: "not_executed" } };
               id = created;
             } catch (error) { return { failure: error instanceof RpcError
               ? { code: Codes.BACKEND_PROCESS_FAILED, phase: "session", outcome: "not_executed" }
@@ -72,6 +87,9 @@ export function createAntigravitySource(options: AntigravityOptions) {
             execution.event(event);
             if (event.type === "text" && text.length <= 8 * 1024 * 1024) text += event.text;
           });
+          const refused = execution.commit();
+          if (refused) return { failure: refused };
+          if (!execution.bind(id)) return { failure: { code: Codes.BACKEND_SESSION_MISMATCH, phase: "session", outcome: "not_executed" } };
           void acp.prompt(client, id, request.input).then(terminal => {
             if (terminal?.stopReason === "cancelled" && stopping) {
               execution.settle({ failure: { code: Codes.TURN_STOPPED, phase: "stop", outcome: "executed_failed" } });

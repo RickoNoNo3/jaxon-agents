@@ -1,3 +1,6 @@
+import { nativeConnectionCard, nativeConnectionForm, nativeStates, nativeText } from "./native-connections.ts";
+import { isNativeKind } from "../connections/native.ts";
+import { nativeCapabilities } from "../native-cli/capabilities.ts";
 import { adminScope } from "../agents/admin-scope.ts";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { clerkSettingsCard } from "./clerk-settings.ts";
@@ -137,13 +140,14 @@ function createConnectionForm() {
     .sort((a, b) => a.label.localeCompare(b.label))
     .map(({ id, label }) => option(`api:${id}`, `${label} API`)).join("");
 
-  return `<section class="conn-panel"><h2>New connection</h2>
+  return `<section class="conn-panel"><h2>Add connection</h2>
 <form method="post" action="/api/op" data-op="connection_create" data-redirect="/flows/{flow_id}" class="conn-form">
   <fieldset id="connection-provider" class="conn-kind">
     <legend>Connection type</legend>
     <label><input type="radio" name="connection_kind" value="api" checked> API</label>
     <label><input type="radio" name="connection_kind" value="oauth"> OAuth</label>
     <label><input type="radio" name="connection_kind" value="custom"> Custom</label>
+    ${Object.entries(nativeText).map(([kind, info]) => `<label><input type="radio" name="connection_kind" value="${esc(kind)}"> ${esc(info.name)}</label>`).join("")}
   </fieldset>
   <fieldset data-connection-kind="api">
     <label>Provider<select data-provider-picker required>
@@ -155,7 +159,6 @@ function createConnectionForm() {
     <label>Provider<select data-provider-picker required>
       <option value="" disabled selected>Choose a provider…</option>
       ${option("oauth:anthropic", "Anthropic OAuth")}
-      ${option("oauth:openai", "OpenAI OAuth")}
       ${option("oauth:openai-codex", "OpenAI Codex OAuth")}
     </select></label>
   </fieldset>
@@ -183,6 +186,7 @@ function createConnectionForm() {
       <label>JSON object<textarea name="customEnv" data-json spellcheck="false" placeholder='{"REGION":"us-east-1"}'></textarea></label>
     </details>
   </fieldset>
+  ${nativeConnectionForm()}
   <fieldset class="conn-submit" data-for="oauth api custom" disabled hidden>
     <button type="submit">Verify and save</button>
   </fieldset>
@@ -230,13 +234,13 @@ function connectionFeedback(flow: any, requested: boolean, connectionUrl: string
     ${state === "running" ? `<a href="/flows/${encodeURIComponent(flow.flow_id)}">View progress</a>` : ""}</section>`;
 }
 
-export function connectionsPage(connections: any[], pages: PageQuery, flow?: any, resultRequested = false) {
+export function connectionsPage(connections: any[], pages: PageQuery, flow?: any, resultRequested = false, focus?: string | null) {
   const index = connections.findIndex(c => c.connection_id === flow?.connection_id);
   const connectionUrl = index === -1 ? "" : pages.href({ page: index < PAGE_SIZE ? null : String(1 + Math.floor(index / PAGE_SIZE)) }, flow.connection_id);
   const body = `<header class="conn-heading"><h1>Connections</h1><p>Manage the credentials your agents use to access models.</p></header>
   ${connectionFeedback(flow, resultRequested, connectionUrl)}<div class="conn-layout">${createConnectionForm()}
     <section id="saved-connections" class="conn-panel conn-list"><h2>Saved connections <span>${connections.length}</span></h2>
-    ${pages.list("page", "Saved connections", connections, rows => rows.length ? rows.map(c => savedConnection(c, flow?.status === "succeeded" && c.connection_id === flow.connection_id)).join("") : `<p class="conn-empty">No saved connections yet.</p>`, "saved-connections")}</section>
+    ${pages.list("page", "Saved connections", connections, rows => rows.length ? rows.map(c => isNativeKind(c.kind) ? nativeConnectionCard(c, focus === c.connection_id) : savedConnection(c, flow?.status === "succeeded" && c.connection_id === flow.connection_id)).join("") : `<p class="conn-empty">No saved connections yet.</p>`, "saved-connections")}</section>
   </div>`;
   return layout("Connections", body, "connections");
 }
@@ -270,19 +274,32 @@ function modelFields(connections: any[], bound: string | null, settings: any, mo
     catalogue.set(id, { id, label: base?.label ?? id, models: [...new Set<string>([...(base?.models ?? []), ...(entry?.models ?? []).map((m: any) => m.id).filter((v: unknown) => typeof v === "string")])] });
   }
   for (const c of connections) {
+    const kind: unknown = c.kind;
+    if (isNativeKind(kind)) { catalogue.set(kind, { id: kind, label: nativeText[kind].name, models: [...nativeCapabilities(kind, undefined, new Set()).models] }); continue; }
     const base = catalogue.get(c.provider);
     catalogue.set(c.provider, { id: c.provider, label: base?.label ?? c.provider,
       models: [...new Set([...(base?.models ?? []), ...(c.model_id ? [String(c.model_id)] : [])])] });
   }
   const provider = settings.defaultProvider || "";
   if (provider && !catalogue.has(provider)) catalogue.set(provider, { id: provider, label: provider, models: [] });
-  const providers = [...catalogue.values()].sort((a, b) => a.label.localeCompare(b.label));
+  const providers = [...catalogue.values()].filter(p => !isNativeKind(p.id)).sort((a, b) => a.label.localeCompare(b.label));
+  const candidates = connections.filter(c => !isNativeKind(c.kind) || c.connection_id === bound ||
+    (c.enabled && c.terms_confirmed && c.native_cli?.check_state === "ready"));
+  const nativeBound = connections.find(c => c.connection_id === bound && isNativeKind(c.kind));
   const missing = bound && !connections.some((c) => c.connection_id === bound);
   return `<div class="model-fields" data-model-fields data-catalog="${attrJson(Object.fromEntries(providers.map((p) => [p.id, p.models])))}">
     <label>Model connection<select name="connection" data-null-empty data-original="${esc(bound ?? "")}">
       <option value="">Configure later</option>${missing ? `<option selected value="${esc(bound)}">Unavailable · ${esc(bound)}</option>` : ""}
-      ${connections.map((c) => `<option value="${esc(c.connection_id)}" data-provider="${esc(c.provider)}" data-model="${esc(c.model_id ?? "")}"${bound === c.connection_id ? " selected" : ""}>${esc(c.label)} · ${esc(c.provider)}${c.status === "expired" ? " (expired)" : ""}</option>`).join("")}
-    </select></label>
+      ${candidates.map(c => {
+        const candidateKind: unknown = c.kind;
+        const kind = isNativeKind(candidateKind) ? candidateKind : null;
+        const invalid = kind && !(c.enabled && c.terms_confirmed && c.native_cli?.check_state === "ready");
+        const status = invalid ? !c.enabled ? "Disabled" : !c.terms_confirmed ? "Terms confirmation required"
+          : nativeStates[(c.native_cli?.check_state ?? "never_checked") as keyof typeof nativeStates] : c.status === "expired" ? "expired" : "";
+        return `<option value="${esc(c.connection_id)}" data-provider="${esc(kind ?? c.provider)}" data-model="${esc(c.model_id ?? "")}"
+          ${kind ? " data-native" : ""}${bound === c.connection_id ? " selected" : ""}>${esc(c.label)} · ${esc(kind ? nativeText[kind].name : c.provider)}${status ? ` (${esc(status)})` : ""}</option>`;
+      }).join("")}
+    </select></label>${nativeBound ? `<a href="/connections?connection=${encodeURIComponent(nativeBound.connection_id)}#${encodeURIComponent(nativeBound.connection_id)}">Open connection</a>` : ""}
     <label>Provider<select data-preset-provider><option value="">Choose a provider</option>
       ${providers.map((p) => `<option value="${esc(p.id)}"${provider === p.id ? " selected" : ""}>${esc(p.label)}</option>`).join("")}
       <option value=":custom">Enter provider ID…</option></select></label>
@@ -314,7 +331,7 @@ interface AgentListItem {
   model: string;
   provider: string;
 }
-interface AgentListConnection { connection_id: string; label: string; provider: string }
+interface AgentListConnection { connection_id: string; label: string; provider?: string; kind?: string }
 
 export function agentsPage(agents: AgentListItem[], connections: AgentListConnection[], pages: PageQuery, query: URLSearchParams, view = "") {
   if (view === "new") return layout("New agent", `<a class="back" href="/agents">← Agents</a>
@@ -326,13 +343,13 @@ export function agentsPage(agents: AgentListItem[], connections: AgentListConnec
   const active = Boolean(q || status || connection);
   const statuses = ["ready", "testing", "test_failed", "degraded", "draft"];
   const byId = new Map(connections.map(c => [c.connection_id, c]));
-  const providers = [...new Set([...connections.map(c => c.provider), ...agents.map(a => a.provider)].filter(Boolean))].sort();
+  const providers = [...new Set([...connections.map(c => c.provider ?? c.kind ?? ""), ...agents.map(a => a.provider)].filter(Boolean))].sort();
   const matches = agents.filter(agent => {
     const bound = agent.connection ? byId.get(agent.connection) : undefined;
     return (!q || [agent.name, agent.description, agent.model, `${agent.provider}/${agent.model}`]
       .some(value => value.toLowerCase().includes(q.toLowerCase())))
       && (!status || agent.readiness === status)
-      && (!connection || [agent.connection, bound?.label, bound?.provider, agent.provider]
+      && (!connection || [agent.connection, bound?.label, bound?.provider ?? bound?.kind, agent.provider]
         .some(value => value?.toLowerCase() === connection.toLowerCase()));
   });
   const option = (value: string, label: string, selected: string) =>
@@ -343,7 +360,7 @@ export function agentsPage(agents: AgentListItem[], connections: AgentListConnec
     <label>Readiness<select name="status">${option("", "All", status)}${status && !statuses.includes(status) ? option(status, status, status) : ""}${statuses.map(value => option(value, value, status)).join("")}</select></label>
     <label>Connection / Provider<select name="connection">${option("", "All", selectedConnection)}
     ${selectedConnection && !byId.has(selectedConnection) && !providers.includes(selectedConnection) ? option(selectedConnection, selectedConnection, selectedConnection) : ""}
-    ${connections.length ? `<optgroup label="Connections">${connections.map(c => option(c.connection_id, `${c.label} · ${c.provider}`, selectedConnection)).join("")}</optgroup>` : ""}
+    ${connections.length ? `<optgroup label="Connections">${connections.map(c => option(c.connection_id, `${c.label} · ${isNativeKind(c.kind) ? nativeText[c.kind].name : c.provider}`, selectedConnection)).join("")}</optgroup>` : ""}
     ${providers.length ? `<optgroup label="Providers">${providers.map(p => option(p, p, selectedConnection)).join("")}</optgroup>` : ""}</select></label>
     <div class="filter-actions"><button class="secondary" type="submit">Filter</button><a href="/agents">Clear</a></div></form></details>`;
   return layout("Agents", `<header class="page-heading"><div><h1>Agents</h1><p>${active ? `${matches.length} of ` : ""}${agents.length} installed presets</p></div><a class="primary-link" href="?view=new">New agent</a></header>
