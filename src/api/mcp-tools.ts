@@ -20,6 +20,7 @@ Cold start (JaXon)
 
 Waiting policy
 - Supervise with event-driven checkpoints (\`session_read(session_id, after=cursor, wait_ms=...)\`, default \`wait_until="checkpoint"\`, capped at \`240000ms\`): checkpoints wake immediately on board/cue updates, write-phase entry, every 3 tool steps, drift/tool errors, or same-station events. Start with \`wait_ms=20000–30000\` for the initial probe; once direction is confirmed or if a slice returns \`timeout\` during a healthy long generation or command, progressively lengthen \`wait_ms\` (\`60000 -> 120000 -> 240000\`) instead of polling at a fixed short interval.
+- While using session_read, refresh the full snapshot with unfiltered session_list() at least every 10 minutes. After 30 minutes without a full snapshot, only session_list() is allowed while a read is recent.
 
 What you see
 - History omits thinking by default and counts it in thinking_omitted. include_thinking opts in; thinking greatly enlarges context, so prefer actions, boards and results. Usage includes reasoning tokens.
@@ -39,7 +40,8 @@ Stations
 
 const ok = (data: any, images: any[] = []) => ({
   content: [{ type: "text" as const, text: [JSON.stringify(data, null, 2),
-    ...(data.blocked_term_warnings ?? []).map((warning: BlockedTermWarning) => blockedWarningLine(warning))].join("\n") }, ...images],
+    ...(data.blocked_term_warnings ?? []).map((warning: BlockedTermWarning) => blockedWarningLine(warning))].join("\n") },
+    ...(typeof data.queue_notice === "string" ? [{ type: "text" as const, text: data.queue_notice }] : []), ...images],
   structuredContent: data,
 });
 const err = (e: unknown) => {

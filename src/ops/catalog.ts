@@ -73,7 +73,7 @@ const defs = [
   { name: "session_close", description: "Close a session and terminate its processes; history and usage remain readable.", write: true, schema: {
     session_id: z.string(), client_request_id: requestId,
   } },
-  { name: "session_list", description: "Read-only collective snapshot with interval activity_summary; returns immediately and never waits. To wait and supervise a session, use session_read.", write: false, schema: {
+  { name: "session_list", description: "Read-only collective snapshot with interval activity_summary; returns immediately and never waits. Omit all arguments for the full snapshot required by the supervision guard. To wait and supervise a session, use session_read.", write: false, schema: {
     agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(),
     station: station.optional(),
   } },

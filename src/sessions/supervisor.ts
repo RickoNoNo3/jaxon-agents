@@ -53,6 +53,7 @@ import { readHistoryFork } from "./history-fork.ts";
 import { topicDispatchText, type DispatchMeta, dispatchHasPrivateSection, publicDispatchText } from "../dispatch/presentation.ts";
 import { checkedTextAttachments } from "../dispatch/blocked-input.ts";
 import { failureForReason, failureForRecordedOutcome, legacyFailure, modelFailure, type TurnFailure } from "./turn-failure.ts";
+import { QUEUE_NOTICE } from "./queue-notice.ts";
 
 function hasPrivateDispatch(content: unknown): boolean {
   return Array.isArray(content)
@@ -893,7 +894,7 @@ export class SessionSupervisor {
           rec({ turn_id: queued.turn_id });
           options.accepted?.();
           return { turn_id: queued.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
-            delivery: "queued", queued: true, queue_position: queued.position };
+            delivery: "queued", queued: true, queue_position: queued.position, queue_notice: QUEUE_NOTICE };
         }
         // A failed session recovers on the same session.jsonl before the new turn (§16.9).
         const recovered = s.meta.status === "failed";
