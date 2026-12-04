@@ -8,6 +8,7 @@ export type ThinkingBlock = {
   omitted: boolean;
   redacted: boolean;
 };
+export type ThinkingFinal = Omit<ThinkingBlock, 'text'> & { bytes: number };
 export type ThinkingEvent = { seq: number; kind: 'delta' | 'replace'; block: ThinkingBlock };
 export type ThinkingSnapshot = {
   instance_id: string;
@@ -93,6 +94,7 @@ export class ThinkingStream {
   }
 
   finish(turn: string, parent: string | null, content: unknown[]) {
+    const finals: ThinkingFinal[] = [];
     content.forEach((item: any, index) => {
       if (item?.type !== 'thinking') return;
       const block = this.select(turn, parent, index);
@@ -108,7 +110,10 @@ export class ThinkingStream {
       block.finalized = true;
       this.bytes += Buffer.byteLength(block.text);
       this.push(block, 'replace', block.text);
+      const { text, ...meta } = block;
+      finals.push({ ...meta, bytes: Buffer.byteLength(text) });
     });
     this.flush();
+    return finals;
   }
 }

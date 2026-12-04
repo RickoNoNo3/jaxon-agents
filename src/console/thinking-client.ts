@@ -77,11 +77,12 @@ function subscribeThinking(id, notify) {
       if (loading) return;
       if (needsSnapshot || drain()) void recover();
     });
-    live = { subscribers, blocks, close:() => { source.close(); abort.abort(); } };
+    live = { subscribers, blocks, refresh:() => { needsSnapshot = true; void recover(); }, close:() => { source.close(); abort.abort(); } };
     thinkingStreams.set(id, live);
   }
   live.subscribers.add(notify);
-  notify([...live.blocks.values()]);
+  if (live.blocks.size) notify([...live.blocks.values()]);
+  live.refresh();
   return () => {
     live.subscribers.delete(notify);
     if (!live.subscribers.size) { live.close(); thinkingStreams.delete(id); }

@@ -1,4 +1,4 @@
-import { thinkingBlockId, thinkingPrefix, type ThinkingSnapshot } from "../pi-host/thinking-stream.ts";
+import { thinkingBlockId, thinkingPrefix, type ThinkingFinal, type ThinkingSnapshot } from "../pi-host/thinking-stream.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { nativeMediaQualification } from "../native-cli/capabilities.ts";
 import { attachmentPrincipal, attachmentProjection, bindMedia, commitMedia, prepareMedia, readMedia,
@@ -1302,11 +1302,11 @@ export class SessionSupervisor {
 
   consoleThinking(id: string) {
     const session = this.get(id);
-    return this.thinkingStream(session, false);
+    return this.thinkingStream(session);
   }
 
   private thinkingCache = new WeakMap<ManagedSession, { inode: number; mtime: number; state: ThinkingSnapshot }>();
-  private thinkingStream(s: ManagedSession, history: boolean): ThinkingSnapshot | null {
+  private thinkingStream(s: ManagedSession): ThinkingSnapshot | null {
     try {
       const file = s.file("thinking-stream.json");
       const { ino, mtimeMs } = fs.statSync(file);
@@ -1316,16 +1316,32 @@ export class SessionSupervisor {
         this.thinkingCache.set(s, cached);
       }
       const state = cached.state;
-      if (history) return state;
-      if (state.turn_id !== s.meta.active_turn_id || state.instance_id !== s.meta.instance_id) return null;
+      if (state.turn_id !== s.meta.active_turn_id || (s.meta.instance_id && state.instance_id !== s.meta.instance_id)) return null;
       if (!BUSY.includes(s.meta.status) || s.meta.last_turn_outcome) return { ...state, blocks: state.blocks.filter(b => b.finalized), events: [] };
       return state;
     } catch { return null; }
   }
 
   private consoleThinkingHistory(s: ManagedSession, branchEntries: any[]) {
-    const stream = this.thinkingStream(s, true);
-    const projected = new Map(stream?.blocks.filter(b => b.finalized).map(b => [b.watermark.thinking_block_id, b]));
+    const indices = new Map<string, Map<string, ThinkingFinal>>();
+    const indexFor = (turn: string) => {
+      const previous = indices.get(turn);
+      if (previous) return previous;
+      const map = new Map<string, ThinkingFinal>();
+      indices.set(turn, map);
+      if (!/^turn_\d+$/.test(turn)) return map;
+      let lines: string[];
+      try { lines = fs.readFileSync(s.file(`thinking-index/${turn}.jsonl`), "utf8").split("\n"); }
+      catch { return map; }
+      for (const line of lines) if (line) {
+        try {
+          for (const block of JSON.parse(line) as ThinkingFinal[]) {
+            if (block.watermark.turn_id === turn) map.set(block.watermark.thinking_block_id, block);
+          }
+        } catch { /* An unfinished metadata record cannot change authoritative history. */ }
+      }
+      return map;
+    };
     const turns = new Map<string, string>();
     let turn: string | undefined;
     for (const e of branchEntries) {
@@ -1338,10 +1354,13 @@ export class SessionSupervisor {
       const content = entry.content.map((part: any, index: number) => {
         if (part.type !== "thinking") return part;
         const thinking_block_id = thinkingBlockId(raw.parentId ?? null, index);
-        const found = projected.get(thinking_block_id);
-        const block = found?.watermark.turn_id === turn_id ? found : undefined;
-        return { ...part, ...(block ?? {}), finalized: true,
-          watermark: block?.watermark ?? { turn_id, thinking_block_id, through_position: 0 } };
+        const indexed = indexFor(turn_id).get(thinking_block_id);
+        if (indexed) {
+          const { bytes, ...meta } = indexed;
+          if (part.redacted === true || meta.redacted || meta.omitted) return { type: "thinking", ...meta, ...(part.redacted === true ? { redacted: true } : {}) };
+          return { ...part, ...meta, text: thinkingPrefix(part.text, bytes) };
+        }
+        return { ...part, finalized: true, watermark: { turn_id, thinking_block_id, through_position: 0 } };
       });
       return { ...entry, content };
     };

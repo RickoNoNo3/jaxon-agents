@@ -663,7 +663,16 @@ export default function mcpBridge(pi: ExtensionAPI) {
       refreshOutputTurn();
       if (turnId) {
         outputs.push(m.content);
-        if (Array.isArray(m.content)) thinking.finish(turnId, ctx.sessionManager.getLeafId(), m.content);
+        if (Array.isArray(m.content)) {
+          const finalized = thinking.finish(turnId, ctx.sessionManager.getLeafId(), m.content);
+          if (finalized.length && /^turn_\d+$/.test(turnId)) {
+            const dir = path.join(path.dirname(eventFile), 'thinking-index');
+            try {
+              fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+              fs.appendFileSync(path.join(dir, `${turnId}.jsonl`), JSON.stringify(finalized) + '\n', {mode:0o600});
+            } catch {}
+          }
+        }
       }
       clearCheckpointPreview();
       writePreview(m);
