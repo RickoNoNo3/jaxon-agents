@@ -38,7 +38,7 @@ function estimate(samples: Sample[], now: number, cap: number): Estimate {
   let sum = 0;
   const boundary = ordered.find(item => (sum += item.weight) >= threshold)?.ms ?? null;
   return { sample_count: samples.length, boundary_ms: boundary,
-    acceptable_latency_ms: boundary === null ? cap : Math.max(5000, Math.min(cap, Math.ceil(boundary * 6 / 5))) };
+    acceptable_latency_ms: boundary === null ? cap : Math.max(30000, Math.min(cap, Math.ceil(boundary * 6 / 5))) };
 }
 
 export class LatencyLearning {
