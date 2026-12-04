@@ -1,9 +1,14 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Readable } from "node:stream";
 import { runtimeBin, runtimeNode } from "../environment/runtime-binaries.ts";
 import type { PiLaunchSpec } from "../environment/pi-launch-spec.ts";
-import { APP_VERSION, STATE } from "../root.ts";
+import { APP_VERSION, RELEASE, STATE } from "../root.ts";
+import { fail } from "../ops/errors.ts";
 import { forgetExitedChild, registerChild, type ChildRegistration } from "../platform/children.ts";
+
+const startupStderrLimit = 8192;
+const nativePtyLoadError = /Failed to load native module: (?:pty|conpty)\.node/i;
 
 class RegisteredTransport extends StdioClientTransport {
   registration?: ChildRegistration;
@@ -27,7 +32,7 @@ export class PiTerminalHost {
 
   constructor(spec: PiLaunchSpec) {
     this.transport = new RegisteredTransport({ command: runtimeNode(), args: [runtimeBin("interactive-cli-mcp", "interactive-cli-mcp")],
-      env: spec.mcpServerEnv, cwd: spec.cwd, stderr: "ignore" }, spec.mcpServerEnv.MCP_INSTANCE_ID);
+      env: spec.mcpServerEnv, cwd: spec.cwd, stderr: "pipe" }, spec.mcpServerEnv.MCP_INSTANCE_ID);
   }
 
   async call(name: string, args: Record<string, unknown>): Promise<any> {
@@ -46,7 +51,26 @@ export class PiTerminalHost {
       this.closed = true;
       forgetExitedChild(STATE, this.transport.registration);
     };
-    await this.client.connect(this.transport);
+    const stderr = this.transport.stderr;
+    let startupStderr = "";
+    const capture = (chunk: Buffer) => {
+      startupStderr = (startupStderr + chunk.subarray(-startupStderrLimit).toString()).slice(-startupStderrLimit);
+    };
+    stderr?.on("data", capture);
+    try {
+      await this.client.connect(this.transport);
+    } catch {
+      // Classify known startup diagnostics without returning raw child output to MCP callers.
+      if (nativePtyLoadError.test(startupStderr)) {
+        const recovery = RELEASE ? "Check the native dependencies in the installed JaXon runtime."
+          : "In the source checkout, run npm rebuild node-pty with the Node used by JaXon.";
+        fail("PTY_NATIVE_MODULE_UNAVAILABLE", `interactive-cli-mcp could not load the node-pty native module. ${recovery}`);
+      }
+      fail("PTY_HOST_START_FAILED", "interactive-cli-mcp could not initialize its private MCP connection.");
+    } finally {
+      stderr?.off("data", capture);
+      if (stderr instanceof Readable) stderr.resume();
+    }
     runtimeNode();
     this.ptyId = (await this.call("spawn", { command: spec.piCommand, cwd: spec.cwd, waitMs: 500 })).sessionId;
   }
