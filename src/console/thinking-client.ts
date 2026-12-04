@@ -39,29 +39,36 @@ function subscribeThinking(id, notify) {
     const changed = () => { for (const watch of subscribers) watch([...blocks.values()]); };
     function drain() {
       let updated = false, gap = false;
-      pending.sort((a, b) => a.event.seq - b.event.seq);
       const keep = [];
-      for (const queued of pending) {
+      const ordered = new Map();
+      for (const queued of pending.sort((a, b) => a.event.seq - b.event.seq)) {
         if (queued.generation !== generation) {
           if (queued.generation === announced) keep.push(queued);
           continue;
         }
-        const {event} = queued;
-        const {block} = event;
-        const key = thinkingKey(block.watermark);
-        const old = blocks.get(key);
-        if (event.seq <= lastSeq || old?.finalized) continue;
-        const before = old?.watermark.through_position ?? 0;
-        const through = block.watermark.through_position;
-        if (event.kind === "replace") {
-          blocks.set(key, block);
-          updated = true;
-        } else if (through === before + 1) {
-          blocks.set(key, {...block, text:(old?.text ?? "") + block.text});
-          updated = true;
-        } else if (through > before) {
-          gap = true;
-          keep.push(queued);
+        const key = thinkingKey(queued.event.block.watermark);
+        if (!ordered.has(key)) ordered.set(key, []);
+        ordered.get(key).push(queued);
+      }
+      for (const [key, events] of ordered) {
+        events.sort((a, b) => a.event.block.watermark.through_position - b.event.block.watermark.through_position || a.event.seq - b.event.seq);
+        for (const queued of events) {
+          const {event} = queued;
+          const {block} = event;
+          const old = blocks.get(key);
+          if (event.seq <= lastSeq || old?.finalized) continue;
+          const before = old?.watermark.through_position ?? 0;
+          const through = block.watermark.through_position;
+          if (event.kind === "replace") {
+            blocks.set(key, block);
+            updated = true;
+          } else if (through === before + 1) {
+            blocks.set(key, {...block, text:(old?.text ?? "") + block.text});
+            updated = true;
+          } else if (through > before) {
+            gap = true;
+            keep.push(queued);
+          }
         }
       }
       pending = keep;
