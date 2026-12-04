@@ -1192,12 +1192,17 @@ export class SessionSupervisor {
     return publicStatus(meta);
   }
 
-  private matching(p: any) {
-    return [...this.sessions.values()].filter(({ meta: m }) =>
-      !m.cue_new_pending &&
-      (!p.agent || m.agent === p.agent) && (!p.status || this.effectiveStatus(m) === p.status ||
-        (p.status === "waiting_input" && m.status === "waiting_input") || (p.status === "failed" && m.status === "failed")) &&
-      (!p.task_id || m.task_id === p.task_id) && (p.station === undefined || m.station?.station_id === p.station));
+  private matching({ agent, status, task_id, station }: { agent?: string; status?: string; task_id?: string; station?: string }) {
+    const filters: Array<(session: ManagedSession) => boolean> = [];
+    if (agent) filters.push(({ meta }) => meta.agent === agent);
+    if (status) filters.push(({ meta }) => this.effectiveStatus(meta) === status ||
+      ((status === "waiting_input" || status === "failed") && meta.status === status));
+    if (task_id) filters.push(({ meta }) => meta.task_id === task_id);
+    if (station !== undefined) filters.push(({ meta }) => meta.station?.station_id === station);
+    return {
+      members: [...this.sessions.values()].filter(session => !session.meta.cue_new_pending && filters.every(match => match(session))),
+      filtered: filters.length > 0,
+    };
   }
 
   consoleBoardSession(id: string) {
@@ -1254,9 +1259,14 @@ export class SessionSupervisor {
     const counted = options.counted ?? noCount;
     const created = (m: any) => milliseconds(m.created_at) || 0;
     const updated = (m: any) => milliseconds(m.updated_at) || created(m);
-    return counted(() => ({ snapshot_at: Date.now(), sessions: this.matching(p).sort(({ meta: a }, { meta: b }) =>
-      updated(b) - updated(a) || created(b) - created(a) || a.session_id.localeCompare(b.session_id, "en")
-    ).map((s) => this.sessionSummary(s)) }));
+    return counted(() => {
+      const snapshot_at = Date.now();
+      const { members, filtered } = this.matching(p);
+      const sessions = members.sort(({ meta: a }, { meta: b }) =>
+        updated(b) - updated(a) || created(b) - created(a) || a.session_id.localeCompare(b.session_id, "en")
+      ).map(s => this.sessionSummary(s));
+      return { result: { snapshot_at, sessions }, filtered };
+    });
   }
 
   private turnProgress(s: ManagedSession, entries?: any[], checkpoint = false) {

@@ -487,7 +487,6 @@ export class OperationsCore {
 
   private async poll(name: ObservationOp, params: any, front: Front, options: WaitOptions) {
     const start = performance.now();
-    const observationRequest = front === "master" ? newObservationRequest() : undefined;
     try {
       const ref = this.counted(() => name === "session_list" && params.station !== undefined
         ? this.stations.resolve(params.station) : this.stationFor(name, params));
@@ -496,8 +495,9 @@ export class OperationsCore {
           checkpointFeed: this.checkpointFeedFor(params.session_id, ref, front),
           hasPendingStationEvents: ref && front === "master" ? () => this.cues.hasUnreadExhaustions(ref) : undefined,
         } : {}) };
-      const reply = name === "session_read" ? await this.supervisor.readSession(params, wait)
-        : { result: await this.supervisor.listSessions(ref ? { ...params, station: ref.station_id } : params, wait), images: [] };
+      const list = name === "session_list"
+        ? await this.supervisor.listSessions(ref ? { ...params, station: ref.station_id } : params, wait) : undefined;
+      const reply = list ? { result: list.result, images: [] } : await this.supervisor.readSession(params, wait);
       const outcome: any = reply.result;
       const ids: string[] = name === "session_read"
         ? (Array.isArray(outcome.history) && ["running", "idle", "closed"].includes(outcome.status) ? [params.session_id] : [])
@@ -543,7 +543,8 @@ export class OperationsCore {
         return { ...reply, result: this.stationResult(name, result, front, current) };
       });
       options.signal?.throwIfAborted();
-      if (observationRequest && ids.length) this.counted(() => this.recordObservations(name, observationRequest, ids));
+      if (front === "master" && ids.length && (name === "session_read" || list?.filtered))
+        this.counted(() => this.recordObservations(name, newObservationRequest(), ids));
       return response;
     } catch (error) {
       if (params.wait_ms !== undefined) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
