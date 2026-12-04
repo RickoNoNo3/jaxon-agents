@@ -42,8 +42,10 @@ function estimate(samples: Sample[], now: number, cap: number): Estimate {
     acceptable_latency_ms: boundary === null ? cap : Math.max(1, Math.min(cap, Math.ceil(boundary * 6 / 5))) };
 }
 
-const networkEstimate = (samples: Sample[], now: number) =>
-  Math.max(NETWORK_CONNECT_MIN_MS, estimate(samples, now, NETWORK_CONNECT_MAX_MS).acceptable_latency_ms);
+function networkEstimate(samples: Sample[], now: number): Estimate {
+  const fit = estimate(samples, now, NETWORK_CONNECT_MAX_MS);
+  return { ...fit, acceptable_latency_ms: Math.max(NETWORK_CONNECT_MIN_MS, fit.acceptable_latency_ms) };
+}
 
 export class LatencyLearning {
   private data?: Data;
@@ -81,10 +83,7 @@ export class LatencyLearning {
   private settle(data: Data, identity: Identity, allocation: Allocation, outcome: Completion["outcome"],
     elapsedMs: number | null, timeoutSource?: Completion["timeout_source"]) {
     identity.inflight = identity.inflight.filter(item => item.id !== allocation.id);
-    const sample_kind: Completion["sample_kind"] = identity.retired || allocation.call_seq === undefined ? "none" : outcome === "completed" ? "actual"
-      : allocation.probe ? allocation.agent_key === CLERK_LATENCY_KEY ? "imputed_60s" : "imputed_24h" : "none";
-    if (sample_kind !== "none") identity.samples.push({ at: data.now, ms: sample_kind === "actual" ? elapsedMs! : capOf(allocation.agent_key), kind: sample_kind });
-    identity.recent = [...identity.recent, { ...allocation, outcome, elapsed_ms: elapsedMs, sample_kind,
+    identity.recent = [...identity.recent, { ...allocation, outcome, elapsed_ms: elapsedMs, sample_kind: "none" as const,
       ...(timeoutSource ? { timeout_source: timeoutSource } : {}) }].slice(-LIMIT);
   }
 
@@ -120,15 +119,11 @@ export class LatencyLearning {
       const data = structuredClone(previous);
       this.refresh(data);
       const identity = data.identities[key] ??= empty();
-      const fixed = key === JAXON_LATENCY_KEY || identity.retired;
-      const seq = fixed ? undefined : ++identity.seq;
-      const probe = seq !== undefined && seq % 3 === 1;
       const cap = capOf(key);
-      const fit = estimate(identity.samples, data.now, cap);
-      const selected = probe || fixed ? cap : fit.acceptable_latency_ms;
-      const allocation: Allocation = { ...fit, id: randomUUID(), agent_key: key, cap_ms: cap, probe, path: options.path,
-        ...(seq === undefined ? {} : { call_seq: seq }), ...(options.turnRef ? { turn_ref: options.turnRef } : {}),
-        selected_timeout_ms: selected, effective_timeout_ms: Math.min(selected, options.hardTimeout ?? Infinity, Math.floor(hardDeadline - performance.now())),
+      const allocation: Allocation = { sample_count: 0, boundary_ms: null, acceptable_latency_ms: cap,
+        id: randomUUID(), agent_key: key, cap_ms: cap, probe: false, path: options.path,
+        ...(options.turnRef ? { turn_ref: options.turnRef } : {}),
+        selected_timeout_ms: cap, effective_timeout_ms: Math.min(cap, options.hardTimeout ?? Infinity, Math.floor(hardDeadline - performance.now())),
         ...(options.hardTimeout === undefined ? {} : { hard_timeout_ms: options.hardTimeout }) };
       identity.inflight.push(allocation);
       await this.persist(data, check);
@@ -167,7 +162,7 @@ export class LatencyLearning {
       const data = structuredClone(await this.load());
       this.refresh(data);
       const identity = data.identities[key] ?? empty();
-      return networkEstimate(identity.samples, data.now);
+      return networkEstimate(identity.samples, data.now).acceptable_latency_ms;
     });
   }
 
@@ -180,7 +175,7 @@ export class LatencyLearning {
       return NETWORK_CONNECT_MAX_MS;
     }
     this.refresh(data);
-    return networkEstimate(data.identities[key]?.samples ?? [], data.now);
+    return networkEstimate(data.identities[key]?.samples ?? [], data.now).acceptable_latency_ms;
   }
 
   networkSample(key: string, elapsedMs: number, at = Date.now()) {
@@ -222,8 +217,11 @@ export class LatencyLearning {
       this.refresh(data);
       await this.persist(data);
       this.data = data;
-      return Object.entries(data.identities).map(([agent_key, state]) => ({ agent_key,
-        ...estimate(state.samples, data.now, capOf(agent_key)), cap_ms: capOf(agent_key), inflight: state.inflight, recent: state.recent }));
+      return Object.entries(data.identities).map(([agent_key, state]) => {
+        const cap = capOf(agent_key);
+        const fit = agent_key.startsWith(NETWORK_LATENCY_PREFIX) ? networkEstimate(state.samples, data.now) : estimate([], data.now, cap);
+        return { agent_key, ...fit, cap_ms: cap, inflight: state.inflight, recent: state.recent };
+      });
     });
   }
 }
