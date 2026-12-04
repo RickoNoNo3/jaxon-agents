@@ -387,8 +387,12 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 label.settings-check { display:flex; align-items:center; gap:.55rem; }
 .settings-check input { width:auto; margin:0; }
 .session-queue-row { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; }
-.session-queue-row > code { margin-inline-end:auto; }
-.session-queue-rows { padding:0; list-style:none; display:grid; gap:.3rem; margin:.25rem 0; }
+.session-queue-row > code { margin-inline-end:auto; font-size:.85em; }
+.session-queue-rows { padding:0; list-style:none; display:grid; gap:.65rem; margin:.25rem 0; }
+.session-queue-rows > li { min-width:0; }
+.session-queue-preview,.session-queue-full { white-space:pre-wrap; overflow-wrap:anywhere; }
+.session-queue-rows > li:has(> details[open]) > .session-queue-preview { display:none; }
+.jaxon-chat-queue { max-height:min(35dvh,12rem); overflow:auto; }
 .jaxon-chat-queue .session-queue-row button { min-height:1.8rem; padding:.2rem .55rem; }
 #jaxon-launch { display:flex; align-items:center; gap:.5rem; border-radius:2rem; padding:.75rem 1.15rem; box-shadow:0 4px 18px #0005; }
 .jaxon-dock [hidden] { display:none !important; }
@@ -1822,7 +1826,7 @@ if (document.body.dataset.page === "session") {
       if (queue) window.JaxonChat?.renderQueue(queue, id, read.queue ?? []);
       const stop = document.querySelector("[data-session-stop]");
       if (stop) {
-        stop.dataset.queued = String(read.queue?.length ?? 0);
+        stop.dataset.queued = String(read.queued_turns ?? read.queue?.length ?? 0);
         stop.disabled = !["starting", "running", "stopping", "waiting_input"].includes(read.status);
       }
       const unknown = document.querySelector('[name="unknown_turn_id"]'); if (unknown && read.unknown_turn?.turn_id) unknown.value = read.unknown_turn.turn_id;
@@ -1853,10 +1857,13 @@ if (document.body.dataset.page === "session") {
     } catch (e) { stop.disabled = false; toast(e.message, true); }
   });
   setInterval(() => { if (!document.hidden) void poll(); }, 5000);
-  document.addEventListener("console-operation", event => {
-    if (!["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation) || event.detail.sessionId !== id) return;
+  function refreshSession() {
     if (running) refreshQueued = true;
     else void poll();
+  }
+  document.addEventListener("session-queue", event => { if (event.detail === id) refreshSession(); });
+  document.addEventListener("console-operation", event => {
+    if (["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation) && event.detail.sessionId === id) refreshSession();
   });
 }
 function markdownHref(value) {

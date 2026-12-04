@@ -522,6 +522,7 @@ export class WebConsole {
   private thinkingEvents(response: ServerResponse, ids: string[]) {
     this.sseHeaders(response);
     const previous = new Map<string, { generation: string | null; seq: number; shape: string; positions: Map<string, number> }>();
+    const queues = new Map<string, string>();
     let blocked = false;
     const write = (data: string) => {
       if (response.write(data)) return true;
@@ -532,6 +533,11 @@ export class WebConsole {
     const publish = () => {
       if (blocked || response.destroyed) return;
       for (const id of ids) {
+        const queue = this.ops.supervisor.consoleQueueSignature(id);
+        if (queues.get(id) !== queue) {
+          queues.set(id, queue);
+          if (!write(`event: session-queue\ndata: ${JSON.stringify(id)}\n\n`)) return;
+        }
         let state: ReturnType<OperationsCore['supervisor']['consoleThinking']> = null;
         try { state = this.ops.supervisor.consoleThinking(id); } catch { /* One removed session must not affect the other subscribers. */ }
         const frame = this.thinkingFrame(state);

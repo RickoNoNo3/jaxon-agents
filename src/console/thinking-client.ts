@@ -17,6 +17,10 @@ function updateThinkingSource() {
       if (source !== thinkingSource) return;
       for (const live of thinkingStreams.values()) live.refresh();
     };
+    source.addEventListener("session-queue", event => {
+      if (source !== thinkingSource) return;
+      document.dispatchEvent(new CustomEvent("session-queue", { detail: JSON.parse(event.data) }));
+    });
     source.addEventListener("thinking", event => {
       if (source !== thinkingSource) return;
       const frame = JSON.parse(event.data);

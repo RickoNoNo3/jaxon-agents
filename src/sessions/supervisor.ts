@@ -1412,6 +1412,29 @@ export class SessionSupervisor {
     };
   }
 
+  consoleQueueSignature(sessionId: string) {
+    return JSON.stringify(this.sessions.get(sessionId)?.meta.queue?.map((item: any) => item.turn_id) ?? []);
+  }
+
+  private consoleQueue(s: ManagedSession) {
+    return (s.meta.queue ?? []).filter((item: any) => item.mode !== "steer").map((item: any, index: number) => {
+      let text = typeof item.public_queue_text === "string" ? item.public_queue_text : "";
+      if (item.public_queue_text === undefined && typeof item.params?.prompt === "string" && /^turn_\d+$/.test(item.turn_id)) {
+        const envelope = readJson(s.file(`inbox/${item.turn_id}.json`));
+        if (envelope) text = this.publicQueueText(envelope.content, item.params, item.master);
+      }
+      let end = 0, count = 0;
+      for (const point of text) {
+        if (count === 500) break;
+        end += point.length;
+        count++;
+      }
+      const truncated = end < text.length;
+      return { turn_id: item.turn_id, position: index + 1, preview: text.slice(0, end), truncated,
+        ...(truncated ? { full_text: text } : {}) };
+    });
+  }
+
   async readSession(p: any, options: WaitOptions = {}, consoleHistory = false) {
     const counted = options.counted ?? noCount;
     const start = performance.now();
@@ -1535,7 +1558,7 @@ export class SessionSupervisor {
         last_turn_outcome: s.meta.last_turn_outcome, abort_reason: s.meta.abort_reason ?? null,
         last_error: turn_failure?.message ?? s.meta.last_error ?? null, error_code: s.meta.error_code ?? null,
         ...(turn_failure ? { turn_failure } : {}),
-        queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
+        queue: consoleHistory ? this.consoleQueue(s) : (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
         queued_turns: s.meta.queue?.length ?? 0, turn_outcomes: this.visibleTurnOutcomes(s),
         unknown_turn: s.meta.unknown_turn ?? null, leaf_id: v.leaf, view_leaf_id: v.viewLeaf, pending_request: s.meta.pending_request ?? null,
         ...(s.meta.duplicated_from ? { duplicated_from: s.meta.duplicated_from } : {}), preset_revision: s.meta.preset_revision,
@@ -1671,7 +1694,8 @@ export class SessionSupervisor {
     const master = options.master !== false;
     const follows = Boolean(params?.follows);
     const { attachments: _input, ...deliveryParams } = publicMedia(params);
-    const item = { turn_id: turnId, params: deliveryParams, master, follows };
+    const item = { turn_id: turnId, params: deliveryParams, master, follows, mode: front ? "steer" : "queued",
+      ...(!front ? { public_queue_text: this.publicQueueText(content, params, master) } : {}) };
     s.set({ queue: front ? [item, ...queue] : [...queue, item], pending_media: undefined, pending_text: undefined });
     if (master) this.noteDispatch(s, { queued: true, follows });
     return { turn_id: turnId, position: front ? 1 : queue.length + 1, ...mediaResult(attachments) };
@@ -1776,6 +1800,16 @@ export class SessionSupervisor {
     fs.writeFileSync(path.join(dir, 'embedded-system.txt'), prompt, { flag: 'wx', flush: true });
     writeJson(path.join(dir, 'embedded-system.json'), { embedded_prompt_version: 1,
       system_prefix_hash: createHash('sha256').update(prompt).digest('hex') });
+  }
+
+  private publicQueueText(content: Content | undefined, params: any, master?: boolean) {
+    const text = typeof content === "string" ? content : content?.[0]?.type === "text" ? content[0].text : "";
+    if (typeof params?.prompt !== "string") return "";
+    if (master !== false && text.startsWith(renderDispatch(params))) {
+      const { user_mandates: _, ...publicFields } = params;
+      return publicDispatchText(renderDispatch(publicFields));
+    }
+    return text.startsWith(params.prompt) ? publicDispatchText(params.prompt) : "";
   }
 
   private writeBusinessEnvelope(s: ManagedSession, turnId: string, content: Content, params: any, master?: boolean) {

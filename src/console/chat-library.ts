@@ -214,7 +214,7 @@ export const CHAT_JS = String.raw`
     rec.busy = BUSY.indexOf(rec.status) >= 0;
     rec.closed = rec.status === "closed";
     rec.queue = read.queue || [];
-    rec.queued = rec.queue.length;
+    rec.queued = read.queued_turns ?? rec.queue.length;
     rec.retryProgress = rec.busy && read.turn_progress ? read.turn_progress.retry : null;
     if (initial || read.history_reset) applyInitial(rec, read, html);
     else if (html) {
@@ -697,6 +697,7 @@ export const CHAT_JS = String.raw`
     if (dockConversation && dockConversation.id === id) refresh(dockConversation, false);
   }
   if (channel) channel.onmessage = function (event) { refreshSession(event.data && event.data.session_id); };
+  document.addEventListener("session-queue", function (event) { refreshSession(event.detail); });
   document.addEventListener("console-operation", function (event) {
     if (["session_reply", "session_send", "session_interrupt"].includes(event.detail.operation)) refreshSession(event.detail.sessionId);
   });
@@ -723,8 +724,8 @@ export const CHAT_JS = String.raw`
     if (target._queueKey === key) return;
     target._queueKey = key;
     target.hidden = !items.length;
-    if (!items.length) { target.replaceChildren(); return; }
-    var signature = target._queueKey;
+    if (!items.length) { target._queuePage = 0; target.replaceChildren(); return; }
+    var expanded = new Set(Array.from(target.querySelectorAll("details[open][data-queue-turn]"), function (node) { return node.dataset.queueTurn; }));
     var pageSize = 3, page = Math.min(target._queuePage || 0, Math.ceil(items.length / pageSize) - 1);
     function paint() {
       target._queuePage = page;
@@ -737,7 +738,6 @@ export const CHAT_JS = String.raw`
           request(operation, Object.assign({ session_id: id, client_request_id: requestId() }, fields))
             .then(function (body) {
               if (body?.ok !== true) throw new Error(body?.error?.code || "CONSOLE_NOT_AVAILABLE");
-              if (target._queueKey === signature) renderQueue(target, id, body.result?.queue || items.filter(function (row) { return row.turn_id !== item.turn_id; }), onError);
               notify(operation, id, body.result);
             })
             .catch(function (error) { if (onError) onError(error.message); else toast(errorLine(error.message), true); })
@@ -745,7 +745,17 @@ export const CHAT_JS = String.raw`
         }
         steer.onclick = function () { act("session_send", { delivery: "steer", promote_turn_id: item.turn_id }); };
         cancel.onclick = function () { act("session_interrupt", { turn_ids: [item.turn_id] }); };
-        rows.append(h("li", { class: "session-queue-row" }, [h("code", { text: item.position + " · " + item.turn_id }), steer, cancel]));
+        var preview = h("div", { class: "session-queue-preview", text: (item.preview || "") + (item.truncated ? "…" : "") });
+        var full = item.truncated ? h("details", { dataset: { queueTurn: item.turn_id } }, [
+          h("summary", { text: "Full message" }), h("div", { class: "session-queue-full", text: item.full_text })
+        ]) : null;
+        if (full) {
+          full.open = expanded.has(item.turn_id);
+          full.ontoggle = function () { if (full.open) expanded.add(item.turn_id); else expanded.delete(item.turn_id); };
+        }
+        rows.append(h("li", {}, [h("div", { class: "session-queue-row" }, [
+          h("strong", { text: item.position }), h("code", { class: "muted", text: item.turn_id }), steer, cancel
+        ]), preview, full]));
       });
       var heading = h("strong", { text: "Queued · " + items.length });
       target.replaceChildren(heading, rows);
@@ -762,7 +772,11 @@ export const CHAT_JS = String.raw`
   }
 
   var initialQueue = document.querySelector("[data-session-queue]");
-  if (initialQueue) renderQueue(initialQueue, initialQueue.closest("[data-session-id]").dataset.sessionId, JSON.parse(initialQueue.dataset.items));
+  if (initialQueue) {
+    var items = JSON.parse(initialQueue.dataset.items);
+    delete initialQueue.dataset.items;
+    renderQueue(initialQueue, initialQueue.closest("[data-session-id]").dataset.sessionId, items);
+  }
   var detailFailure = document.getElementById("session-failure");
   if (detailFailure) renderTurnFailure(detailFailure, JSON.parse(detailFailure.dataset.failureState));
   window.JaxonChat = { open: open, closeAll: closeAll, close: closeWindow, renderQueue: renderQueue, notify: notify,
