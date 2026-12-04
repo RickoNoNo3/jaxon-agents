@@ -189,7 +189,7 @@ export function topicInput(meta: any, entries: any[], language: TopicLanguage, t
     const latest = assistants.at(-1);
     const sameMessage = latest?.text && (latest.text.endsWith(preview.text) || preview.text.endsWith(latest.text) || latest.text.startsWith(preview.text));
     if (latest && sameMessage) latest.content = chars([preview.text, ...latest.tools.map(name => `Tool call: ${name}`)].join('\n'), 600);
-    else assistants.push({ index: entries.length, at: preview.at, content: chars(preview.text, 600), text: preview.text, tools: [] });
+    else if (!latest || preview.at >= latest.at) assistants.push({ index: entries.length, at: preview.at, content: chars(preview.text, 600), text: preview.text, tools: [] });
   }
   const selected = !hasUserAnchor || assistants.length >= 3 ? assistants.slice(-3) : assistants;
   const messages: { role: 'user' | 'assistant'; content: string }[] = [];
