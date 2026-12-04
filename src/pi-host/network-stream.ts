@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
-import { AttemptBudget, NETWORK_BACKOFF_MS, NETWORK_CONNECT_MAX_MS, isNetworkFailure, networkFailureReason,
-  type AttemptClaim, type NetworkFailureReason } from "../latency/network.ts";
+import { NETWORK_BACKOFF_MS, NETWORK_CONNECT_MAX_MS, isNetworkFailure, networkFailureReason,
+  type NetworkFailureReason } from "../latency/network.ts";
 import { NETWORK_LATENCY_PREFIX, type LatencyLearning } from "../latency/learning.ts";
 
 const RETRY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000] as const;
@@ -12,9 +12,9 @@ const FAILURE_TOKEN: Record<NetworkFailureReason, string> = {
   network_resume_mismatch: "JAXON_NETWORK_RESUME_MISMATCH",
 };
 
-function failureMessage(model: any, reason: NetworkFailureReason | "network_unresumable" | "budget_exhausted" | "aborted") {
+function failureMessage(model: any, reason: NetworkFailureReason | "network_unresumable" | "aborted") {
   const token = reason === "network_unresumable" ? "JAXON_NETWORK_UNRESUMABLE" : reason === "aborted" ? "AbortError"
-    : reason === "budget_exhausted" ? "JAXON_ATTEMPT_BUDGET_EXHAUSTED" : FAILURE_TOKEN[reason];
+    : FAILURE_TOKEN[reason];
   return {
     role: "assistant", content: [], api: model?.api ?? "unknown", provider: model?.provider ?? "unknown", model: model?.id ?? "unknown",
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -23,7 +23,7 @@ function failureMessage(model: any, reason: NetworkFailureReason | "network_unre
   };
 }
 
-type Current = { claim: AttemptClaim; sawStream: boolean; started: number };
+type Current = { sawStream: boolean; started: number };
 export type ManagedRetryPlan = {
   reason: "network_connect" | "non_network";
   attempt: number;
@@ -38,10 +38,11 @@ export type ManagedRetryPlan = {
  * instead of replaying a request or a tool action (PLAN §28.3/§28.4).
  */
 export class ChatNetworkRecovery {
-  readonly budget = new AttemptBudget();
+  private requests = 0;
   private retries = 0;
+  private networkRetries = 0;
   private current?: Current;
-  private pendingNetwork = false;
+  private pendingRetry?: ManagedRetryPlan;
 
   private readonly sourceKey: string;
   private readonly latency: LatencyLearning;
@@ -57,15 +58,7 @@ export class ChatNetworkRecovery {
   get sawStream() { return this.current?.sawStream ?? false; }
 
   stream(original: (...args: any[]) => any, model: any, context: any, options: any): any {
-    const networkRecovery = this.pendingNetwork;
-    this.pendingNetwork = false;
-    const claim = this.budget.claim(networkRecovery ? "network_recovery" : "model");
-    if (!claim) {
-      const stream = createAssistantMessageEventStream();
-      stream.push({ type: "error", error: failureMessage(model, "budget_exhausted") } as any);
-      return stream;
-    }
-    const current: Current = { claim, sawStream: false, started: performance.now() };
+    const current: Current = { sawStream: false, started: performance.now() };
     this.current = current;
     const output = createAssistantMessageEventStream();
     const controller = new AbortController();
@@ -83,18 +76,34 @@ export class ChatNetworkRecovery {
     };
 
     void Promise.resolve().then(async () => {
-      // The claim is already fixed; a slow diagnostic read can never create another attempt.
-      const tolerance = await this.latency.peekNetworkTolerance(`${NETWORK_LATENCY_PREFIX}${this.sourceKey}`).catch(() => NETWORK_CONNECT_MAX_MS);
+      const retry = this.pendingRetry;
+      this.pendingRetry = undefined;
+      const networkAttempt = retry?.network_attempt;
+      const tolerance = networkAttempt === undefined
+        ? await this.latency.peekNetworkTolerance(`${NETWORK_LATENCY_PREFIX}${this.sourceKey}`).catch(() => NETWORK_CONNECT_MAX_MS)
+        : NETWORK_CONNECT_MAX_MS;
+      if (outer?.aborted) {
+        outer.removeEventListener("abort", abort);
+        pushFailure("aborted");
+        return;
+      }
+      const attempt = ++this.requests;
+      if (retry) this.retries++;
+      if (networkAttempt !== undefined) this.networkRetries++;
       current.started = performance.now();
-      this.emit("network_attempt_start", { attempt: claim.attempt,
-        ...(claim.network_attempt === undefined ? {} : { network_attempt: claim.network_attempt }), tolerance_ms: tolerance });
-      timer = setTimeout(() => {
-        if (connected) return;
-        if (outer?.aborted) { pushFailure("aborted"); return; }
+      const connectDeadline = current.started + tolerance;
+      this.emit("network_attempt_start", { attempt,
+        ...(networkAttempt === undefined ? {} : { network_attempt: networkAttempt }), tolerance_ms: tolerance });
+      const expire = () => {
         connectExpired = true;
         controller.abort();
         pushFailure("network_connect_timeout");
-      }, Math.max(1, Math.min(NETWORK_CONNECT_MAX_MS, tolerance)));
+      };
+      timer = setTimeout(() => {
+        if (connected) return;
+        if (outer?.aborted) { pushFailure("aborted"); return; }
+        expire();
+      }, Math.max(1, Math.ceil(connectDeadline - performance.now())));
       try {
         // JaXon owns every real outbound attempt; provider/SDK retry loops must not dial behind this counter.
         const source = await original(model, context, { ...options, signal: controller.signal, maxRetries: 0,
@@ -102,11 +111,12 @@ export class ChatNetworkRecovery {
         for await (const event of source) {
           if (connectExpired) break;
           if (!connected) {
+            if (performance.now() >= connectDeadline && !outer?.aborted) { expire(); break; }
             connected = true;
             clear();
             if (event.type !== "error") {
               const elapsed = Math.max(0, performance.now() - current.started);
-              this.emit("network_first_event", { attempt: claim.attempt, elapsed_ms: elapsed,
+              this.emit("network_first_event", { attempt, elapsed_ms: elapsed,
                 network_key: `${NETWORK_LATENCY_PREFIX}${this.sourceKey}` });
             }
           }
@@ -147,7 +157,7 @@ export class ChatNetworkRecovery {
   }
 
   canRetry(error: unknown): boolean {
-    if (this.retries >= 5 || this.budget.exhausted ||
+    if (this.retries >= NETWORK_BACKOFF_MS.length ||
       String((error as { errorMessage?: unknown })?.errorMessage ?? "").includes("JAXON_NETWORK_UNRESUMABLE")) return false;
     const network = isNetworkFailure(error) || isNetworkFailure((error as { errorMessage?: unknown })?.errorMessage);
     return !network || !this.sawStream;
@@ -158,15 +168,12 @@ export class ChatNetworkRecovery {
     const network = isNetworkFailure(error) || isNetworkFailure((error as { errorMessage?: unknown })?.errorMessage);
     if (network) {
       // No stable block/offset cursor is exposed by Pi. Never turn a started stream into a full-request replay.
-      const next = this.budget.nextNetworkDelay();
-      if (!next) return undefined;
-      this.pendingNetwork = true;
+      const networkAttempt = this.networkRetries + 1;
       return { reason: "network_connect", attempt: this.retries + 1, max_attempts: 5,
-        delay_ms: NETWORK_BACKOFF_MS[next.network_attempt - 1]!, network_attempt: next.network_attempt };
+        delay_ms: NETWORK_BACKOFF_MS[this.networkRetries]!, network_attempt: networkAttempt };
     }
-    this.pendingNetwork = false;
     return { reason: "non_network", attempt: this.retries + 1, max_attempts: 5, delay_ms: RETRY_BACKOFF_MS[this.retries]! };
   }
 
-  committedRetry() { this.retries++; }
+  armRetry(plan: ManagedRetryPlan) { this.pendingRetry = plan; }
 }

@@ -5,12 +5,13 @@ import { performance } from "node:perf_hooks";
 import { STATE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { fail } from "../ops/errors.ts";
+import { NETWORK_CONNECT_MAX_MS } from "./network.ts";
 
 export const MAX_LATENCY_MS = 86_400_000;
 const CLERK_CAP_MS = 60_000;
-const NETWORK_CAP_MS = 30_000;
+const NETWORK_CONNECT_MIN_MS = 5_000;
 export const NETWORK_LATENCY_PREFIX = "network:";
-const capOf = (key: string) => key.startsWith(NETWORK_LATENCY_PREFIX) ? NETWORK_CAP_MS : key === CLERK_LATENCY_KEY ? CLERK_CAP_MS : MAX_LATENCY_MS;
+const capOf = (key: string) => key.startsWith(NETWORK_LATENCY_PREFIX) ? NETWORK_CONNECT_MAX_MS : key === CLERK_LATENCY_KEY ? CLERK_CAP_MS : MAX_LATENCY_MS;
 const WINDOW = 30 * MAX_LATENCY_MS;
 const HALF_LIFE = 7 * MAX_LATENCY_MS;
 const LIMIT = 128;
@@ -38,8 +39,11 @@ function estimate(samples: Sample[], now: number, cap: number): Estimate {
   let sum = 0;
   const boundary = ordered.find(item => (sum += item.weight) >= threshold)?.ms ?? null;
   return { sample_count: samples.length, boundary_ms: boundary,
-    acceptable_latency_ms: boundary === null ? cap : Math.max(30000, Math.min(cap, Math.ceil(boundary * 6 / 5))) };
+    acceptable_latency_ms: boundary === null ? cap : Math.max(1, Math.min(cap, Math.ceil(boundary * 6 / 5))) };
 }
+
+const networkEstimate = (samples: Sample[], now: number) =>
+  Math.max(NETWORK_CONNECT_MIN_MS, estimate(samples, now, NETWORK_CONNECT_MAX_MS).acceptable_latency_ms);
 
 export class LatencyLearning {
   private data?: Data;
@@ -163,7 +167,7 @@ export class LatencyLearning {
       const data = structuredClone(await this.load());
       this.refresh(data);
       const identity = data.identities[key] ?? empty();
-      return estimate(identity.samples, data.now, NETWORK_CAP_MS).acceptable_latency_ms;
+      return networkEstimate(identity.samples, data.now);
     });
   }
 
@@ -173,10 +177,10 @@ export class LatencyLearning {
     try { data = JSON.parse(await fs.readFile(this.file, "utf8")); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return NETWORK_CAP_MS;
+      return NETWORK_CONNECT_MAX_MS;
     }
     this.refresh(data);
-    return estimate(data.identities[key]?.samples ?? [], data.now, NETWORK_CAP_MS).acceptable_latency_ms;
+    return networkEstimate(data.identities[key]?.samples ?? [], data.now);
   }
 
   networkSample(key: string, elapsedMs: number, at = Date.now()) {

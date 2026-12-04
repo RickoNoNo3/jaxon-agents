@@ -54,7 +54,7 @@ if (!sessionPrototype.__jaxonRetryBridge) {
     } finally {
       this._retryAbortController = undefined;
     }
-    managed.network.committedRetry();
+    managed.network.armRetry(plan);
     return true;
   };
   sessionPrototype._willRetryAfterAgentEnd = function (event: any) {

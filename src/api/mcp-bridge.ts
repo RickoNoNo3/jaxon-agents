@@ -48,6 +48,7 @@ type Business = {
   params?: Record<string, unknown>;
   admission?: SupervisionAdmission;
 };
+type Waiting = { request: Business; failures: number; due: number };
 
 function timeout(parent: AbortSignal, ms: number) {
   const controller = new AbortController();
@@ -75,7 +76,7 @@ class Bridge {
   private readonly stopped = new AbortController();
   private readonly subscriptions = new Set<string>();
   private readonly forwarded = new Map<RpcId, { generation: Generation; backendId: number }>();
-  private readonly waiting = new Map<RpcId, Business>();
+  private readonly waiting = new Map<RpcId, Waiting>();
   private initializing?: InitParams;
   private awaitInitialize?: () => void;
   private initialized = false;
@@ -85,6 +86,8 @@ class Bridge {
   private bound = false;
   private attempt = 0;
   private failures = 0;
+  private backgroundDue = performance.now();
+  private probeInFlight = false;
   private lastFailed = -Infinity;
   private downAt = performance.now();
   private outage: Outage = { phase: "connecting", reason: "STARTUP" };
@@ -109,7 +112,7 @@ class Bridge {
     process.stdin.once("end", end).once("close", end).once("error", end);
     process.stdout.once("error", end);
     process.stdin.resume();
-    this.schedule(0);
+    this.scheduleProbe();
   }
 
   private stop() {
@@ -148,8 +151,16 @@ class Bridge {
 
   private ordinary(reason: string): Outage { return { phase: this.bound ? "restarting" : "connecting", reason }; }
 
-  private schedule(delay: number) {
-    if (!this.stopped.signal.aborted) this.probeTimer = setTimeout(() => { void this.probe(); }, delay);
+  private nextProbeAt() {
+    let due = Infinity;
+    for (const request of this.waiting.values()) due = Math.min(due, request.due);
+    return this.waiting.size ? due : this.backgroundDue;
+  }
+
+  private scheduleProbe() {
+    if (this.stopped.signal.aborted || this.generation || this.probeInFlight) return;
+    clearTimeout(this.probeTimer);
+    this.probeTimer = setTimeout(() => { void this.probe(); }, Math.max(0, Math.ceil(this.nextProbeAt() - performance.now())));
   }
 
   private async initParams(signal: AbortSignal) {
@@ -164,6 +175,10 @@ class Bridge {
   }
 
   private async probe() {
+    this.probeInFlight = true;
+    const started = performance.now();
+    const ready = [...this.waiting.values()].filter(request => request.due <= started);
+    const background = this.backgroundDue <= started;
     const cycle = timeout(this.stopped.signal, connectBudget);
     const { signal } = cycle;
     let wire: BackendWire | undefined;
@@ -245,36 +260,47 @@ class Bridge {
       this.notifyGeneration(generation);
       const waiting = [...this.waiting.values()];
       this.waiting.clear();
-      for (const request of waiting) this.route(request);
+      for (const { request } of waiting) this.route(request);
     } catch (error) {
       failed = safeCode((error as NodeJS.ErrnoException | null)?.code, signal.aborted ? "PROBE_TIMEOUT" : failed);
     } finally {
       cycle.clear();
       this.probing = undefined;
       if (wire && this.generation?.wire !== wire) wire.destroy();
+      this.probeInFlight = false;
       if (!published && !this.stopped.signal.aborted) {
         this.observe(candidateStatus ?? (this.outage.phase === "maintenance" ? this.outage : this.ordinary(failed)));
-        const delay = this.nextProbeDelay();
+        const now = performance.now();
+        if (background || !this.ordinaryOutage()) this.backgroundDue = now + this.nextBackgroundDelay();
+        if (this.ordinaryOutage()) {
+          for (const pending of ready) {
+            const { request } = pending;
+            if (this.waiting.get(request.id) !== pending) continue;
+            const delay = reconnectDelays[pending.failures++];
+            if (delay !== undefined) pending.due = now + delay;
+            else {
+              this.waiting.delete(request.id);
+              this.reject(request, unavailable({ ...this.outage, retry_after_ms: offlineProbeDelay }));
+            }
+          }
+        } else {
+          for (const { request } of this.waiting.values()) this.reject(request, unavailable(this.outage));
+          this.waiting.clear();
+        }
         if (performance.now() - this.lastFailed >= 10_000) {
           this.lastFailed = performance.now();
-          this.log("mcp_bridge_probe_failed", { next_probe_in_ms: delay });
+          this.log("mcp_bridge_probe_failed", { next_probe_in_ms: Math.max(0, Math.ceil(this.nextProbeAt() - now)) });
         }
-        this.schedule(delay);
       }
+      this.scheduleProbe();
     }
   }
 
   private ordinaryOutage() { return this.outage.phase === "connecting" || this.outage.phase === "restarting"; }
 
-  private settleWaiting() {
-    for (const request of this.waiting.values()) this.reject(request, unavailable(this.outage));
-    this.waiting.clear();
-  }
-
-  private nextProbeDelay() {
+  private nextBackgroundDelay() {
     if (!this.ordinaryOutage()) {
       this.failures = 0;
-      this.settleWaiting();
       return this.outage.phase === "blocked" ? 5_000 : 500;
     }
     const retry = reconnectDelays[this.failures];
@@ -282,11 +308,9 @@ class Bridge {
       this.failures++;
       return retry;
     }
-    this.outage.retry_after_ms = offlineProbeDelay;
     if (this.failures === reconnectDelays.length) {
       this.failures++;
       this.log("mcp_bridge_retries_exhausted", { next_probe_in_ms: offlineProbeDelay });
-      this.settleWaiting();
     }
     return offlineProbeDelay;
   }
@@ -305,11 +329,12 @@ class Bridge {
     this.generation = undefined;
     clearTimeout(generation.refreshTimer);
     this.downAt = performance.now();
+    this.backgroundDue = this.downAt;
     this.outage = outage ?? this.ordinary("BACKEND_DISCONNECTED");
     this.log("mcp_bridge_state");
     // Finish parsing matched replies already received in this batch, without accepting new work.
     queueMicrotask(() => generation.wire.destroy());
-    this.schedule(0);
+    this.scheduleProbe();
   }
 
   private notifyGeneration(generation: Generation) {
@@ -406,7 +431,8 @@ class Bridge {
         if (method === "notifications/cancelled") {
           const cancelled = CancelledNotificationSchema.safeParse(notification.data);
           const id = cancelled.success ? cancelled.data.params.requestId : undefined;
-          if (id === undefined || this.waiting.delete(id)) return;
+          if (id === undefined) return;
+          if (this.waiting.delete(id)) { this.scheduleProbe(); return; }
           const hit = this.forwarded.get(id);
           if (hit) hit.generation.wire.notify(method, { ...params, requestId: hit.backendId });
         } else this.generation?.wire.notify(method, params);
@@ -455,8 +481,10 @@ class Bridge {
     if (generation && backendId !== undefined) this.forwarded.set(id, { generation, backendId });
     else {
       if (generation) this.drop(generation);
-      if (this.ordinaryOutage() && this.failures <= reconnectDelays.length) this.waiting.set(id, request);
-      else this.reject(request, unavailable(this.outage));
+      if (this.ordinaryOutage()) {
+        this.waiting.set(id, { request, failures: 0, due: performance.now() });
+        this.scheduleProbe();
+      } else this.reject(request, unavailable(this.outage));
     }
   }
 

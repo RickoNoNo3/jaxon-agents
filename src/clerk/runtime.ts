@@ -241,7 +241,8 @@ export class ClerkRuntime {
         const abort = () => controller.abort();
         if (signal?.aborted) controller.abort();
         else signal?.addEventListener("abort", abort, { once: true });
-        const tolerance = await this.latency.networkTolerance(`${NETWORK_LATENCY_PREFIX}${CLERK_LATENCY_KEY}`);
+        const tolerance = networkRecovery ? NETWORK_CONNECT_MAX_MS
+          : await this.latency.networkTolerance(`${NETWORK_LATENCY_PREFIX}${CLERK_LATENCY_KEY}`);
         const remaining = Math.ceil(deadline - performance.now());
         if (remaining <= 0) { signal?.removeEventListener("abort", abort); fail("timeout"); }
         let timer: ReturnType<typeof setTimeout> | undefined;
