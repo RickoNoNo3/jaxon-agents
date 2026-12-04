@@ -36,7 +36,8 @@ import { initJaXon } from "./init-jaxon.ts";
 import type { Actor } from "../connections/types.ts";
 import { ActivityRegistry } from "../daemon/activity.ts";
 import { StationActivityGraph } from "../console/activity.ts";
-import { newObservationRequest, type ObservationOp } from "../stations/observations.ts";
+import type { ObservationOp } from "../stations/observations.ts";
+import { newObservationRequest } from "./observation-request.ts";
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
@@ -477,15 +478,12 @@ export class OperationsCore {
       members.push({ agent: meta.agent, session_id: id });
       byStation.set(stationId, members);
     }
-    const at = Date.now();
-    for (const [stationId, members] of byStation) {
-      const ref = this.findStation(stationId);
-      if (ref?.station_id === stationId) this.activityGraph.recordObservation(ref, requestId, name, members, at);
-    }
+    for (const [stationId, members] of byStation) this.activityGraph.recordObservations(stationId, requestId, name, members);
   }
 
   private async poll(name: ObservationOp, params: any, front: Front, options: WaitOptions) {
     const start = performance.now();
+    const requestId = front === "master" ? options.observationRequestId ?? newObservationRequest() : undefined;
     try {
       const ref = this.counted(() => name === "session_list" && params.station !== undefined
         ? this.stations.resolve(params.station) : this.stationFor(name, params));
@@ -542,8 +540,8 @@ export class OperationsCore {
         return { ...reply, result: this.stationResult(name, result, front, current) };
       });
       options.signal?.throwIfAborted();
-      if (front === "master" && ids.length && (name === "session_read" || list?.filtered))
-        this.counted(() => this.recordObservations(name, newObservationRequest(), ids));
+      if (requestId && ids.length && (name === "session_read" || list?.filtered))
+        this.recordObservations(name, requestId, ids);
       return response;
     } catch (error) {
       if (params.wait_ms !== undefined) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,

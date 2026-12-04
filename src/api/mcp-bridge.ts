@@ -15,6 +15,7 @@ import { MCP_CAPABILITIES, MCP_SERVER_NAME, SERVER_INSTRUCTIONS } from "./mcp-di
 import { BackendWire, snapshot, type Discovery, type RpcId, type WireNotification, type WireResponse } from "./mcp-bridge-wire.ts";
 import { lostRequest, unavailable, type Outage } from "./mcp-bridge-errors.ts";
 import { SupervisionGuard, type SupervisionAdmission } from "./supervision-guard.ts";
+import { OBSERVATION_TRANSPORT_KEY, observationTransportRequests } from "../ops/observation-request.ts";
 
 const consoleUri = "jaxon://console";
 const reconnectDelays = [1_000, 5_000, 10_000, 30_000, 60_000] as const;
@@ -73,6 +74,7 @@ class Bridge {
   private readonly instance = randomUUID();
   private readonly attachmentKey = randomBytes(32).toString("hex");
   private readonly supervision = new SupervisionGuard();
+  private readonly observationRequest = observationTransportRequests();
   private readonly stopped = new AbortController();
   private readonly subscriptions = new Set<string>();
   private readonly forwarded = new Map<RpcId, { generation: Generation; backendId: number }>();
@@ -467,6 +469,9 @@ class Bridge {
       const decision = this.supervision.admit(call.params.name, call.params.arguments);
       if (decision.rejection) { this.write({ id, result: decision.rejection }); return; }
       request.admission = decision.admission;
+      if (call.params.name === "session_read" || call.params.name === "session_list") {
+        request.params = { ...params, _meta: { ...call.params._meta, [OBSERVATION_TRANSPORT_KEY]: this.observationRequest(id) } };
+      }
     }
     this.route(request);
   }

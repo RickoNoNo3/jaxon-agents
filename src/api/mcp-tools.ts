@@ -9,6 +9,7 @@ import type { UpdateNotice } from "../release/update.ts";
 import { MCP_CAPABILITIES, MCP_SERVER_NAME, publicDiscovery, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
 import { blockedWarningLine, type BlockedTermWarning } from "../dispatch/blocked-terms.ts";
 import { BlockedWarningObserver } from "../dispatch/blocked-observation.ts";
+import { OBSERVATION_TRANSPORT_KEY, bridgedObservationRequest, observationTransportRequests } from "../ops/observation-request.ts";
 
 
 const ok = (data: any, images: any[] = []) => ({
@@ -30,6 +31,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
   const callerId = bridge?.caller ?? randomUUID();
   const attachmentPrincipal = bridge?.attachmentPrincipal ?? randomUUID();
   const blockedWarningObserver = new BlockedWarningObserver();
+  const observationRequest = observationTransportRequests();
   const notifiedVersions = new Set<string>();
   const withUpdateNotice = (name: string, result: Record<string, unknown>) => {
     const notice = availableUpdate?.();
@@ -58,6 +60,9 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const options = {
         dispatchClient: client ? { name: client.name, version: client.version } : undefined,
         callerId, attachmentPrincipal, blockedWarningObserver,
+        observationRequestId: name === "session_read" || name === "session_list"
+          ? (bridge && bridgedObservationRequest(callerId, request._meta?.[OBSERVATION_TRANSPORT_KEY])) ?? observationRequest(extra.requestId)
+          : undefined,
         signal: connectionSignal ? AbortSignal.any([connectionSignal, extra.signal]) : extra.signal,
         progress: token === undefined ? undefined : (progress: number, summary: unknown) => {
           void extra.sendNotification({ method: "notifications/progress", params: {

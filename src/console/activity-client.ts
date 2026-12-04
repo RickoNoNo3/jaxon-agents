@@ -394,8 +394,7 @@ function mountStationActivity() {
   function flash(view, kind) {
     if (!view || !view.card.isConnected) return;
     view.flash?.cancel();
-    const color = kind === 'cue' ? '#cbafff' : kind === 'steer' ? '#ffb97c' : kind === 'dispatch' ? '#ffd592'
-      : kind === 'observe_return' ? '#b6ffdc' : '#9ceceb';
+    const color = kind === 'cue' ? '#cbafff' : kind === 'steer' ? '#ffb97c' : kind === 'dispatch' ? '#ffd592' : '#9ceceb';
     view.flash = animate(view.card, [{outline:'2px solid ' + color, outlineOffset:'-1px'},
       {outline:'2px solid transparent', outlineOffset:'5px'}], {duration:490, easing:'ease-out'});
   }
@@ -423,7 +422,7 @@ function mountStationActivity() {
     for (let i = 0; i < count; i++) {
       const point = svgNode('circle');
       point.setAttribute('class', 'activity-pulse ' + kind);
-      point.setAttribute('r', kind === 'cue' || kind === 'observe_return' ? '3.5' : '3');
+      point.setAttribute('r', kind === 'cue' ? '3.5' : '3');
       point.setAttribute('visibility', 'hidden');
       pulseLayer.append(point);
       pulses.add({point, item, target:cards.get(edge.to), kind, start:performance.now() + i * 135, last:i === count - 1});
@@ -508,7 +507,7 @@ function mountStationActivity() {
       }
       revive(item.path); item.edge = edge;
       if (fresh && !animationCounts.has(key)) fadeIn(item.path);
-      if (!effects || motion.matches) continue;
+      if (!effects || motion.matches || edge.kind === 'observe_return') continue;
       const old = prior.get(key);
       // The server separates generic traffic from starts, including completed turns that cannot animate.
       const pulse = edge.pulse ? {...edge, ...edge.pulse} : edge;
@@ -549,18 +548,22 @@ function mountStationActivity() {
   function decay() {
     if (!snapshot || document.hidden) return;
     const now = Date.now() - clock;
-    let master = 0;
+    const businessHeat = new Map();
     for (const edge of snapshot.edges) {
       const value = brightness(dates(edge.last_at), now);
       const item = edges.get(edgeKey(edge));
       if (item) setHeat(item.path, value);
-      if (edge.to === 'master' || edge.from === 'master') master = Math.max(master, value);
+      if (edge.kind !== 'observe_return' && value > 0) {
+        for (const id of [edge.from, edge.to]) businessHeat.set(id, Math.max(businessHeat.get(id) ?? 0, value));
+      }
     }
     for (const view of cards.values()) {
       if (departures.has(view.card)) continue;
       const node = view.node;
-      const value = node.kind === 'master' ? master : view.card.classList.contains('active') ? 1
-        : node.window_sessions ? brightness(dates(node.last_activity_at ?? node.sessions[0]?.last_activity_at), now) : .15;
+      const edgeHeat = businessHeat.get(node.id) ?? 0;
+      const value = node.kind === 'master' ? edgeHeat : view.card.classList.contains('active') ? 1
+        : node.window_sessions ? Math.max(edgeHeat, brightness(dates(node.last_activity_at ?? node.sessions[0]?.last_activity_at), now))
+        : edgeHeat || .15;
       setHeat(view.card, value);
     }
   }
