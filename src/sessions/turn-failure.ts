@@ -3,6 +3,9 @@ import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 export const TURN_FAILURE_MESSAGES = {
   deadline_exceeded: "The agent exceeded its time limit.",
   network: "The connection to the model service was interrupted.",
+  network_connect_timeout: "The model service did not begin responding within the connection time limit.",
+  network_resume_timeout: "The interrupted response did not resume within the reconnection time limit.",
+  network_resume_mismatch: "The interrupted response could not be resumed consistently.",
   rate_limited: "The model service was rate-limiting requests.",
   service_unavailable: "The model service was temporarily unavailable.",
   authentication: "The model service rejected the credentials.",
@@ -44,6 +47,11 @@ export function failureForReason(reason: TurnFailureReason, retries: number | nu
 /** Reporting only: Pi's own classifier remains the sole authority that starts a native retry. */
 export function modelFailure(errorMessage: unknown, retries: number): TurnFailure {
   const raw = typeof errorMessage === "string" ? errorMessage : "";
+  if (raw.includes("JAXON_NETWORK_RESUME_MISMATCH")) return failureForReason("network_resume_mismatch", retries);
+  if (raw.includes("JAXON_NETWORK_RESUME_TIMEOUT")) return failureForReason("network_resume_timeout", retries, { retryable: true });
+  if (raw.includes("JAXON_NETWORK_CONNECT_TIMEOUT")) return failureForReason("network_connect_timeout", retries, { retryable: true });
+  if (raw.includes("JAXON_NETWORK_UNRESUMABLE")) return failureForReason("network", retries);
+  if (raw.includes("JAXON_NETWORK")) return failureForReason("network", retries, { retryable: true });
   if (CONTEXT_EXHAUSTED.test(raw)) return failureForReason("context_exhausted", retries);
   let reason: keyof typeof TURN_FAILURE_MESSAGES = "unknown";
   if (AUTHENTICATION.test(raw)) reason = "authentication";

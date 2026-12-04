@@ -8,7 +8,9 @@ import { fail } from "../ops/errors.ts";
 
 export const MAX_LATENCY_MS = 86_400_000;
 const CLERK_CAP_MS = 60_000;
-const capOf = (key: string) => key === CLERK_LATENCY_KEY ? CLERK_CAP_MS : MAX_LATENCY_MS;
+const NETWORK_CAP_MS = 30_000;
+export const NETWORK_LATENCY_PREFIX = "network:";
+const capOf = (key: string) => key.startsWith(NETWORK_LATENCY_PREFIX) ? NETWORK_CAP_MS : key === CLERK_LATENCY_KEY ? CLERK_CAP_MS : MAX_LATENCY_MS;
 const WINDOW = 30 * MAX_LATENCY_MS;
 const HALF_LIFE = 7 * MAX_LATENCY_MS;
 const LIMIT = 128;
@@ -149,6 +151,40 @@ export class LatencyLearning {
       this.refresh(data);
       this.settle(data, identity, call.allocation, completed && !timedOut ? "completed" : "incomplete", elapsed(call.started, end),
         timedOut ? call.allocation.selected_timeout_ms <= call.allocation.effective_timeout_ms ? "adaptive" : "hard" : undefined);
+      this.refresh(data);
+      await this.persist(data);
+      this.data = data;
+    });
+  }
+
+  /** Independent connection-window estimate; unlike model calls it has no learning sequence or imputed timeout sample. */
+  networkTolerance(key: string) {
+    return this.serial(async () => {
+      const data = structuredClone(await this.load());
+      this.refresh(data);
+      const identity = data.identities[key] ?? empty();
+      return estimate(identity.samples, data.now, NETWORK_CAP_MS).acceptable_latency_ms;
+    });
+  }
+
+  /** Read the last committed estimate without taking ownership of the daemon's write-side ledger. */
+  async peekNetworkTolerance(key: string) {
+    let data: Data;
+    try { data = JSON.parse(await fs.readFile(this.file, "utf8")); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return NETWORK_CAP_MS;
+    }
+    this.refresh(data);
+    return estimate(data.identities[key]?.samples ?? [], data.now, NETWORK_CAP_MS).acceptable_latency_ms;
+  }
+
+  networkSample(key: string, elapsedMs: number, at = Date.now()) {
+    return this.serial(async () => {
+      if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+      const data = structuredClone(await this.load());
+      const identity = data.identities[key] ??= empty();
+      identity.samples.push({ at: Math.max(data.now, at), ms: Math.max(1, Math.ceil(elapsedMs)), kind: "actual" });
       this.refresh(data);
       await this.persist(data);
       this.data = data;

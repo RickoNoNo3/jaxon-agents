@@ -2643,7 +2643,7 @@ export class SessionSupervisor {
     await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s.meta.session_id, error));
     if (member && !fs.existsSync(s.file('embedded-system.txt'))) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id);
     if (member) this.configureMemberCompaction(s);
-    const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
+    const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member, this.latencyKey(s));
     truncatePartialTail(spec.eventFile);
     s.ready = false;
     s.lastScreen = undefined;
@@ -2818,11 +2818,21 @@ export class SessionSupervisor {
       } else if (ev.type === "ui_prompt_end" && m.status === "waiting_input") {
         m.status = "running";
         m.pending_request = null;
+      } else if (ev.type === "network_attempt_start") {
+        m.turn_retry = { retries: this.currentRetries(s) ?? 0,
+          network: { attempt: ev.attempt, tolerance_ms: ev.tolerance_ms,
+            ...(ev.network_attempt === undefined ? {} : { network_attempt: ev.network_attempt }) } };
+      } else if (ev.type === "network_first_event") {
+        if (typeof ev.network_key === "string" && Number.isFinite(ev.elapsed_ms))
+          void this.latency.networkSample(ev.network_key, ev.elapsed_ms).catch(() => console.error("NETWORK_LATENCY_FINALIZE_FAILED"));
       } else if (ev.type === "auto_retry_start") {
         m.turn_retry = { retries: this.currentRetries(s) ?? 0,
-          retry: { attempt: ev.attempt, max_attempts: ev.max_attempts, delay_ms: ev.delay_ms } };
+          retry: { attempt: ev.attempt, max_attempts: ev.max_attempts, delay_ms: ev.delay_ms,
+            ...(ev.reason ? { reason: ev.reason } : {}),
+            ...(ev.network_attempt === undefined ? {} : { network_attempt: ev.network_attempt }) } };
       } else if (ev.type === "retry_attempt_start") {
-        m.turn_retry = { retries: (this.currentRetries(s) ?? 0) + 1 };
+        m.turn_retry = { retries: (this.currentRetries(s) ?? 0) + 1,
+          ...(m.turn_retry?.network ? { network: m.turn_retry.network } : {}) };
         this.clearResumedTurnError(s);
       } else if (ev.type === "auto_retry_end") {
         if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s) ?? 0 };

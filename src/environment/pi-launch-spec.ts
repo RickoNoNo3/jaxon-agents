@@ -61,7 +61,7 @@ export function piArguments(snapshot: string, agent: string, sessionFile?: strin
 }
 
 export function buildLaunchSpec(sessionDir: string, agent: string, workspace: string, instanceId: string,
-  member?: { session_id: string; token: string }): PiLaunchSpec {
+  member?: { session_id: string; token: string }, networkLatencyKey = "jaxon"): PiLaunchSpec {
   const snapshot = path.join(sessionDir, "preset-snapshot");
   const home = path.join(sessionDir, "home");
   const spec = {
@@ -78,6 +78,7 @@ export function buildLaunchSpec(sessionDir: string, agent: string, workspace: st
     MCP_EVENT_FILE: spec.eventFile,
     MCP_INBOX_DIR: spec.inboxDir,
     MCP_INSTANCE_ID: instanceId,
+    JAXON_NETWORK_LATENCY_KEY: networkLatencyKey,
   });
   return { ...spec, mcpServerEnv, piCommand: platform.shellExec(args) };
 }

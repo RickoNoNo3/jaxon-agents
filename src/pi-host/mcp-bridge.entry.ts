@@ -4,7 +4,10 @@ import { readMedia } from "../sessions/attachment-object.ts";
 import type { AttachmentRecord } from "../sessions/attachments.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { RETRIES, RETRY_BASE_MS } from "../latency/retry.ts";
+import { retryBackoff } from "../latency/retry.ts";
+import { isNetworkFailure, networkBackoff } from "../latency/network.ts";
+import { LatencyLearning } from "../latency/learning.ts";
+import { ChatNetworkRecovery } from "./network-stream.ts";
 import type { DispatchMeta } from "../dispatch/presentation.ts";
 import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
@@ -17,22 +20,9 @@ import { blockedAssistantText, blockedTermPolicy, blockedToolText, blockedWarnin
   uniqueBlockedWarnings, warnBlockedOutput, type BlockedTermWarning } from "../dispatch/blocked-terms.ts";
 
 // AgentSession exposes native retry events through subscribe(), while extensions do not receive
-// those events directly. Tap the public subscription point once so the harness can report Pi's
-// decisions without implementing a second retry policy.
-let managedRetry: { started: number } | undefined;
-
-// The pinned Pi methods read these settings synchronously before waiting. Override only the
-// native chat retry decision, not SDK handling, compaction, or the preset settings on disk.
-function withManagedRetrySettings<T>(session: any, run: () => T): T {
-  const settings = session.settingsManager;
-  const descriptor = Object.getOwnPropertyDescriptor(settings, "getRetrySettings");
-  settings.getRetrySettings = () => ({ enabled: true, maxRetries: RETRIES, baseDelayMs: RETRY_BASE_MS, maxAgentDelayMs: RETRY_BASE_MS * 2 ** (RETRIES - 1) });
-  try { return run(); }
-  finally {
-    if (descriptor) Object.defineProperty(settings, "getRetrySettings", descriptor);
-    else delete settings.getRetrySettings;
-  }
-}
+// those events directly. Tap that point once, count the real stream calls, and keep Pi's native
+// transient-error classifier as the authority for starting a retry.
+let managedRetry: { network: ChatNetworkRecovery } | undefined;
 
 let nativeRetryEvent: ((event: any) => void) | undefined;
 const retryBridgedSessions = new WeakSet<object>();
@@ -41,22 +31,50 @@ if (!sessionPrototype.__jaxonRetryBridge) {
   const subscribe = sessionPrototype.subscribe;
   const prepareRetry = sessionPrototype._prepareRetry;
   const willRetry = sessionPrototype._willRetryAfterAgentEnd;
-  sessionPrototype._prepareRetry = function (...args: unknown[]) {
-    if (!managedRetry) return prepareRetry.apply(this, args);
-    this._retryAttempt = managedRetry.started;
-    return withManagedRetrySettings(this, () => prepareRetry.apply(this, args));
+  sessionPrototype._prepareRetry = async function (message: any) {
+    const managed = managedRetry;
+    if (!managed) return prepareRetry.call(this, message);
+    if (!this._isRetryableError(message) && !isNetworkFailure(message) && !isNetworkFailure(message?.errorMessage)) return false;
+    const plan = managed.network.planRetry(message);
+    if (!plan) return false;
+    this._retryAttempt = plan.attempt;
+    this._emit({ type: "auto_retry_start", attempt: plan.attempt, maxAttempts: plan.max_attempts, delayMs: plan.delay_ms,
+      errorMessage: message.errorMessage || "Unknown error",
+      ...(plan.reason === "network_connect" ? { reason: plan.reason } : {}),
+      ...(plan.network_attempt === undefined ? {} : { networkAttempt: plan.network_attempt }) });
+    // Keep the failed response in raw history while excluding it from the next model projection.
+    this._omitRecoveryAttempt(message);
+    this._retryAbortController = new AbortController();
+    try {
+      if (plan.reason === "network_connect") await networkBackoff(plan.network_attempt!, this._retryAbortController.signal);
+      else await retryBackoff(plan.attempt, this._retryAbortController.signal);
+    } catch {
+      this._finishCancelledRetry();
+      return false;
+    } finally {
+      this._retryAbortController = undefined;
+    }
+    managed.network.committedRetry();
+    return true;
   };
-  sessionPrototype._willRetryAfterAgentEnd = function (...args: unknown[]) {
-    if (!managedRetry) return willRetry.apply(this, args);
-    const previous = this._retryAttempt;
-    this._retryAttempt = managedRetry.started;
-    try { return withManagedRetrySettings(this, () => willRetry.apply(this, args)); }
-    finally { this._retryAttempt = previous; }
+  sessionPrototype._willRetryAfterAgentEnd = function (event: any) {
+    const managed = managedRetry;
+    if (!managed) return willRetry.call(this, event);
+    if (this._agentRunAbortRequested) return false;
+    const message = [...event.messages].reverse().find(item => item.role === "assistant");
+    return Boolean(message && (this._isRetryableError(message) || isNetworkFailure(message) || isNetworkFailure(message.errorMessage)) &&
+      managed.network.canRetry(message));
   };
   Object.defineProperty(sessionPrototype, "__jaxonRetryBridge", { value: true });
-  sessionPrototype.subscribe = function (this: object, listener: unknown) {
+  sessionPrototype.subscribe = function (this: any, listener: unknown) {
     if (!retryBridgedSessions.has(this)) {
       retryBridgedSessions.add(this);
+      const original = this.agent?.streamFunction;
+      if (original) this.agent.streamFunction = (model: any, context: any, options: any) => {
+        const managed = managedRetry;
+        return managed ? managed.network.stream(original, model, context, options) : original(model, context, { ...options, maxRetries: 0,
+          ...(model?.api === "openai-codex-responses" ? { transport: "sse" } : {}) });
+      };
       subscribe.call(this, (event: any) => nativeRetryEvent?.(event));
     }
     return subscribe.call(this, listener);
@@ -137,7 +155,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
   nativeRetryEvent = (event: any) => {
     if (event?.type === "auto_retry_start") {
       retryWaiting = { attempt: event.attempt, maxAttempts: event.maxAttempts, delayMs: event.delayMs };
-      emit("auto_retry_start", { attempt: event.attempt, max_attempts: event.maxAttempts, delay_ms: event.delayMs });
+      emit("auto_retry_start", { attempt: event.attempt, max_attempts: event.maxAttempts, delay_ms: event.delayMs,
+        ...(event.reason ? { reason: event.reason } : {}),
+        ...(event.networkAttempt === undefined ? {} : { network_attempt: event.networkAttempt }) });
     } else if (event?.type === "auto_retry_end") {
       retryWaiting = null;
       emit("auto_retry_end", { success: Boolean(event.success), attempt: event.attempt });
@@ -469,7 +489,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       activeMediaToken = attachments?.length ? randomUUID() : undefined;
       acceptedMedia = false;
       mediaFailed = false;
-      managedRetry = { started: 0 };
+      managedRetry = { network: new ChatNetworkRecovery(process.env.JAXON_NETWORK_LATENCY_KEY ?? "jaxon", new LatencyLearning(),
+        (type, data) => emit(type, data, ctx)) };
       retryWaiting = null;
       lastStreamActivity = 0;
       lastPreviewBucket = -1;
@@ -538,7 +559,6 @@ export default function mcpBridge(pi: ExtensionAPI) {
     if (retryWaiting) {
       const attempt = retryWaiting.attempt;
       retryWaiting = null;
-      if (managedRetry) managedRetry.started = attempt;
       emit("retry_attempt_start", { attempt }, ctx);
     }
     if (!syncTurn || !turnId || flushedSyncTurn === turnId) return;

@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { CLERK_LATENCY_KEY, type LatencyLearning } from "../latency/learning.ts";
+import { CLERK_LATENCY_KEY, NETWORK_LATENCY_PREFIX, type LatencyLearning } from "../latency/learning.ts";
+import { AttemptBudget, NETWORK_CONNECT_MAX_MS, isNetworkFailure, networkBackoff } from "../latency/network.ts";
 import { JAXON, connectionAuthFile, connectionMeta, current, harnessOf, listPresets, revisionForConnection, settingsOf } from "../agents/directory-store.ts";
 import { runPi } from "../connections/health.ts";
 import { hasLocalModelEndpoint, isLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -181,7 +182,7 @@ export class ClerkRuntime {
 
   async run(binding: ClerkBinding, system: string, input: string, maxTokens: number,
     onUsage: (model: string, usage: Record<string, any>) => void,
-    options: { path: "dispatch" | "topic"; signal?: AbortSignal; check?: () => void; onStart?: () => void }) {
+    options: { path: "dispatch" | "topic"; signal?: AbortSignal; check?: () => void; onStart?: () => void; attempts: AttemptBudget }) {
     const check = () => { options.signal?.throwIfAborted(); options.check?.(); };
     check();
     const call = await this.latency.admit(CLERK_LATENCY_KEY, options);
@@ -189,13 +190,13 @@ export class ClerkRuntime {
     let timedOut = false;
     try {
       check();
-      const result = await this.execute(binding, system, input, maxTokens, onUsage, call.deadline, check, options.signal, options.onStart);
+      const result = await this.execute(binding, system, input, maxTokens, onUsage, call.deadline, check, options.attempts, options.signal, options.onStart);
       check();
       if (performance.now() >= call.deadline) fail("timeout");
       completed = true;
       return result;
     } catch (error) {
-      timedOut = (error as { code?: string })?.code === "timeout";
+      timedOut = ["timeout", "network_connect_timeout", "network_resume_timeout"].includes((error as { code?: string })?.code ?? "");
       throw error;
     } finally {
       await this.latency.finish(call, completed, performance.now(), timedOut).catch(() => console.error("LATENCY_FINALIZE_FAILED"));
@@ -203,7 +204,8 @@ export class ClerkRuntime {
   }
 
   private async execute(binding: ClerkBinding, system: string, input: string, maxTokens: number,
-    onUsage: (model: string, usage: Record<string, any>) => void, deadline: number, check: () => void, signal?: AbortSignal, onStart?: () => void) {
+    onUsage: (model: string, usage: Record<string, any>) => void, deadline: number, check: () => void, attempts: AttemptBudget,
+    signal?: AbortSignal, onStart?: () => void) {
     check();
     const root = scratchDirectory("clerk");
     const { connection, provider, model } = binding;
@@ -224,34 +226,88 @@ export class ClerkRuntime {
       const args = [...piExec(), "--print", "--mode", "json", "--no-session", "--no-tools", "--no-approve", "--no-context-files",
         "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes", "--thinking", "off", "-e", HARNESS_EXTENSION,
         "--system-prompt", system, "--", input];
-      let response: any;
-      check();
-      const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) fail("timeout");
-      onStart?.();
-      const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), remaining, {
-        JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model,
-      }, line => {
-        try {
-          const event = JSON.parse(line);
-          if (event.type !== "message_end" || event.message?.role !== "assistant" || signal?.aborted || performance.now() >= deadline) return;
-          response = event.message;
-          if (response.usage) onUsage(response.model ?? model, response.usage);
-        } catch {}
-      }, signal, deadline);
-      check();
-      if (run.timed_out || performance.now() >= deadline) fail("timeout");
-      if (run.error || run.code !== 0 || !response || ["error", "aborted"].includes(response.stopReason)) {
-        const reason = String(response?.errorMessage ?? (run.stderr || run.error) ?? "");
-        if (/(?:\b401\b|\b403\b|unauthori[sz]ed|invalid api key|no api key)/i.test(reason)) return fail("NEEDS_HUMAN_AUTH");
-        if (/^(?:Configured model was not found|Pi did not select the configured model):/m.test(run.stderr)) return fail("CLERK_NOT_READY");
-        if (HARD_QUOTA.test(reason)) return fail("clerk_unavailable");
-        if (TEMPORARY_FAILURE.test(reason) || TRANSIENT_TRANSPORT.test(reason) || TRANSIENT_HTTP.test(reason) ||
-            (Array.isArray(response?.diagnostics) && response.diagnostics.some((diagnostic: any) =>
-              TRANSIENT_TRANSPORT.test(String(diagnostic?.error?.code ?? ""))))) return fail("clerk_transport");
-        return fail("clerk_unavailable");
+      let networkRecovery = false;
+      let started = false;
+      for (;;) {
+        check();
+        const claim = attempts.claim(networkRecovery ? "network_recovery" : "model");
+        if (!claim) fail(networkRecovery ? "network" : "clerk_unavailable");
+        if (!started) { started = true; onStart?.(); }
+        let response: any;
+        let sawStream = false;
+        let connected = false;
+        let connectExpired = false;
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        if (signal?.aborted) controller.abort();
+        else signal?.addEventListener("abort", abort, { once: true });
+        const tolerance = await this.latency.networkTolerance(`${NETWORK_LATENCY_PREFIX}${CLERK_LATENCY_KEY}`);
+        const remaining = Math.ceil(deadline - performance.now());
+        if (remaining <= 0) { signal?.removeEventListener("abort", abort); fail("timeout"); }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const clearConnectTimer = () => { if (timer) clearTimeout(timer); timer = undefined; };
+        const attemptStarted = performance.now();
+        timer = setTimeout(() => {
+          if (connected) return;
+          connectExpired = true;
+          controller.abort();
+        }, Math.max(1, Math.min(NETWORK_CONNECT_MAX_MS, tolerance, remaining)));
+        timer.unref?.();
+        const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), remaining, {
+          JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model,
+        }, line => {
+          try {
+            const event = JSON.parse(line);
+            if (event.message?.role !== "assistant" || signal?.aborted || performance.now() >= deadline) return;
+            if (["message_start", "message_update", "message_end"].includes(event.type)) {
+              if (!connected && event.type !== "message_end") {
+                const elapsed = Math.max(0, performance.now() - attemptStarted);
+                void this.latency.networkSample(`${NETWORK_LATENCY_PREFIX}${CLERK_LATENCY_KEY}`, elapsed).catch(() => {});
+              }
+              connected = true;
+              clearConnectTimer();
+              if (event.type !== "message_end") sawStream = true;
+            }
+            if (event.type !== "message_end") return;
+            response = event.message;
+            if (response.usage) onUsage(response.model ?? model, response.usage);
+          } catch {}
+        }, controller.signal, deadline);
+        clearConnectTimer();
+        signal?.removeEventListener("abort", abort);
+        check();
+        // The owning model deadline wins ties with either connection-window result.
+        if (performance.now() >= deadline) fail("timeout");
+        const retryNetwork = async (code: "network" | "network_connect_timeout") => {
+          if (!sawStream) {
+            const next = attempts.nextNetworkDelay();
+            if (next) {
+              await networkBackoff(next.network_attempt, signal, deadline);
+              networkRecovery = true;
+              return true;
+            }
+          }
+          return fail(code);
+        };
+        if (connectExpired) {
+          if (await retryNetwork("network_connect_timeout")) continue;
+        }
+        if (run.timed_out) fail("timeout");
+        if (run.error || run.code !== 0 || !response || ["error", "aborted"].includes(response.stopReason)) {
+          const reason = String(response?.errorMessage ?? (run.stderr || run.error) ?? "");
+          if (/(?:\b401\b|\b403\b|unauthori[sz]ed|invalid api key|no api key)/i.test(reason)) return fail("NEEDS_HUMAN_AUTH");
+          if (/^(?:Configured model was not found|Pi did not select the configured model):/m.test(run.stderr)) return fail("CLERK_NOT_READY");
+          if (HARD_QUOTA.test(reason)) return fail("clerk_unavailable");
+          const diagnosticNetwork = Array.isArray(response?.diagnostics) && response.diagnostics.some((diagnostic: any) =>
+            TRANSIENT_TRANSPORT.test(String(diagnostic?.error?.code ?? "")));
+          if (isNetworkFailure(reason) || diagnosticNetwork) {
+            if (await retryNetwork("network")) continue;
+          }
+          if (TEMPORARY_FAILURE.test(reason) || TRANSIENT_TRANSPORT.test(reason) || TRANSIENT_HTTP.test(reason)) return fail("clerk_transport");
+          return fail("clerk_unavailable");
+        }
+        return { text: assistantText(response), model: response.model ?? model };
       }
-      return { text: assistantText(response), model: response.model ?? model };
     } finally { void fs.promises.rm(root, { recursive: true, force: true }).catch(() => {}); }
   }
 }

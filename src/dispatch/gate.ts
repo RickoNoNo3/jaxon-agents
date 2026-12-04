@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { RETRIES, retryBackoff } from "../latency/retry.ts";
+import { AttemptBudget } from "../latency/network.ts";
 import { ClerkRuntime, resolveClerk, retryableClerkError, type ClerkBinding } from "../clerk/runtime.ts";
 import { DISPATCH_PROMPT } from "../clerk/dispatch-prompt.ts";
 import { parseJsonCandidates } from "../clerk/json-output.ts";
@@ -76,7 +77,7 @@ function clerkFailureReason(error: unknown) {
   switch (code) {
     case "NEEDS_HUMAN_AUTH": return "auth_required";
     case "CLERK_NOT_READY": case "PRESET_NOT_FOUND": return "not_ready";
-    case "timeout": return "timeout";
+    case "timeout": case "network_connect_timeout": case "network_resume_timeout": return "timeout";
     case "invalid_json": return "invalid_output";
     default: return "error";
   }
@@ -174,20 +175,21 @@ export class DispatchGateService {
   }
 
   private async runClerk(binding: ClerkBinding, payload: string, target: DispatchTarget, signal?: AbortSignal): Promise<Verdict> {
+    const attempts = new AttemptBudget();
     for (let retry = 0; ; retry++) {
-      if (retry) await retryBackoff(retry, signal);
+      if (retry) await retryBackoff(Math.max(retry, attempts.used), signal);
       signal?.throwIfAborted();
       try {
         const response = await this.clerk.run(binding, DISPATCH_PROMPT, payload, 160, (model, usage) => {
           append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
-        }, { path: "dispatch", signal });
+        }, { path: "dispatch", signal, attempts });
         const decision = verdict(response.text);
         signal?.throwIfAborted();
         return decision;
       } catch (error) {
         const code = (error as { code?: unknown })?.code;
         signal?.throwIfAborted();
-        if (retry === RETRIES || (!retryableClerkError(error) && code !== "invalid_json")) throw error;
+        if (attempts.exhausted || retry === RETRIES || (!retryableClerkError(error) && code !== "invalid_json")) throw error;
       }
     }
   }

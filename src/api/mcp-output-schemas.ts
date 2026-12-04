@@ -93,7 +93,9 @@ const turnFailure = object({ reason: str, message: str, retries: count.nullable(
 const turnProgress = object({
   started_at: num, elapsed_ms: num, assistant_messages: count, tool_calls: count, last_tool: nullableText,
   last_activity_ago_ms: num, last_output_age_ms: num, queued_turns: count, origin: z.enum(['cue', 'context_update']).optional(),
-  retry: object({ attempt: count, max_attempts: count, delay_ms: count }).optional(),
+  retry: object({ attempt: count, max_attempts: count, delay_ms: count,
+    reason: z.enum(["network_connect", "network_resume"]).optional(),
+    network_attempt: count.optional(), tolerance_ms: count.optional(), resume_from_block_id: str.optional() }).optional(),
   phase: z.enum(["exploring", "mutating", "communicating", "responding"]).optional(),
   recent_actions: z.array(object({ tool: str, target: str.optional(), status: z.enum(["running", "ok", "error"]) })).optional(),
   tool_calls_count: count.optional(), current_text_preview: str.optional(), turn_id: str.optional(),

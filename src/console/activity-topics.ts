@@ -12,6 +12,7 @@ import { parseJsonCandidates } from '../clerk/json-output.ts';
 import { topicDispatchText } from '../dispatch/presentation.ts';
 import { RETRIES, retryBackoff } from '../latency/retry.ts';
 import { retryableClerkError } from '../clerk/runtime.ts';
+import { AttemptBudget } from '../latency/network.ts';
 
 export type TopicLanguage = 'en' | 'zh-CN';
 export type TopicTense = 'progressive' | 'past';
@@ -506,10 +507,11 @@ export class ActivityTopicGenerator {
     state.lastError = null;
     for (const chunk of this.chunks(candidates)) {
       let remaining = chunk;
+      const attempts = new AttemptBudget();
       let previousCodes: string[] = [];
       let conflicts: PeerTopic[] = [];
       for (let retry = 0; retry <= RETRIES && remaining.length; retry++) {
-        if (retry) await retryBackoff(retry);
+        if (retry) await retryBackoff(Math.max(retry, attempts.used));
         const now = Date.now();
         if (this.ops.admission.closed || this.config()?.topics === 'off' ||
             (trigger === 'background' && this.backgroundBlocked()) || this.limited(state, now)) break;
@@ -534,7 +536,7 @@ export class ActivityTopicGenerator {
             atomic(file, json(attempts));
             state.attempts = attempts;
           };
-          const result = await this.call(ref, remaining, previousCodes, trigger, peers, conflicts, check, count);
+          const result = await this.call(ref, remaining, previousCodes, trigger, peers, conflicts, check, count, attempts);
           if (remaining[0]?.bindingId !== state.bindingId || this.config()?.topics === 'off') return;
           const taken = new Set(peers.map(p => topicKey(p.topic)));
           const reserved = new Set([...taken, ...[...result.accepted.values()].map(topicKey)]);
@@ -569,8 +571,8 @@ export class ActivityTopicGenerator {
           remaining = missing;
         } catch (error: any) {
           if (error?.code === 'topic_ineligible') return;
-          terminal = !retryableClerkError(error);
-          previousCodes = [error?.code === 'timeout' ? 'timeout' : terminal ? 'jaxon_unavailable' : 'unparseable'];
+          terminal = attempts.exhausted || !retryableClerkError(error);
+          previousCodes = [['timeout', 'network_connect_timeout', 'network_resume_timeout'].includes(error?.code) ? 'timeout' : terminal ? 'jaxon_unavailable' : 'unparseable'];
           state.diagnostics[previousCodes[0]!] = (state.diagnostics[previousCodes[0]!] ?? 0) + 1;
           console.error('Activity topic attempt failed', ref.station_id, error?.code ?? 'unparseable');
         }
@@ -589,7 +591,7 @@ export class ActivityTopicGenerator {
   }
 
   private async call(ref: StationRef, candidates: TopicCandidate[], previousCodes: string[], trigger: 'on_demand' | 'background',
-    peers: PeerTopic[], conflicts: PeerTopic[], check: () => void, count: () => void) {
+    peers: PeerTopic[], conflicts: PeerTopic[], check: () => void, count: () => void, attempts: AttemptBudget) {
     const outputLimit = 64 + 32 * candidates.length;
     const language = candidates[0]!.language;
     const examples = language === 'zh-CN'
@@ -617,7 +619,7 @@ export class ActivityTopicGenerator {
     check();
     const response = await this.ops.clerk.run(binding,
       'You are JaXon, summarizing activities from input data. Return only compact JSON.', `${prompt}\n${JSON.stringify(input)}`, outputLimit,
-      (model, usage) => this.recordUsage(ref, model, usage, trigger), { path: "topic", check, onStart: count });
+      (model, usage) => this.recordUsage(ref, model, usage, trigger), { path: "topic", check, onStart: count, attempts });
     return { ...parseTopics(response.text, candidates), model: response.model };
   }
 
