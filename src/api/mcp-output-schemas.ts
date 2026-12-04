@@ -149,7 +149,7 @@ const sessionRead = object({
   screen: str.optional(), cursor: str, ...stationFields,
 });
 const turnResult = turnId.extend({ status: sessionStatus, waiting_input: bool.optional(), leaf_id: nullableText });
-const sessionStart = turnResult.extend({ session_id: str, workspace: str, preset_revision: str, task_id: nullableText,
+const sessionStart = turnResult.extend({ turn_id: str.nullable(), session_id: str, workspace: str, preset_revision: str, task_id: nullableText,
   station: stationRef.optional(),
   same_role_sessions: z.array(sessionId.extend({ status: sessionStatus, last_activity_at: num.nullable(), advice })).optional(),
   reuse_candidates: z.array(sessionId.extend({ shared_objects: names })).max(3).optional(),

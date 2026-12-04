@@ -1,3 +1,7 @@
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { nativeMediaQualification } from "../native-cli/capabilities.ts";
+import { attachmentPrincipal, attachmentProjection, bindMedia, commitMedia, prepareMedia, readMedia,
+  type AttachmentRecord, type PreparedMedia } from "./attachments.ts";
 import { createConnectionAdapter } from "../native-cli/registry.ts";
 import type { NativeCliKind, NativeCliSourceAdapter, SendRequest } from "../native-cli/contract.ts";
 import * as fs from "node:fs";
@@ -57,6 +61,37 @@ import { failureForReason, failureForRecordedOutcome, legacyFailure, modelFailur
 import { isPiSessionSource, sessionSourceKind } from "./source-kind.ts";
 import { SessionSourceRouter } from "./source-router.ts";
 import { QUEUE_NOTICE } from "./queue-notice.ts";
+
+const preparedMedia = Symbol("preparedMedia");
+const recordsFor = (p: any): AttachmentRecord[] => (p?.[preparedMedia] ?? []).map((item: PreparedMedia) => item.record);
+const mediaResult = (records?: AttachmentRecord[]) => records?.length ? { attachments: records.map(record => ({ ...attachmentProjection(record), ref: { type: "attachment_ref" as const, attachment_id: record.attachment_id } })) } : {};
+const publicMedia = (params: any) => {
+  if (!params?.attachments?.some((a: any) => a.type !== "text_file")) return params;
+  const { attachments: _, ...rest } = params;
+  return rest;
+};
+
+async function assertMediaSupported(source: SessionSource | null, snapshot: string, records: AttachmentRecord[]) {
+  if (!records.length) return;
+  if (source && !isPiSessionSource(source)) {
+    const blocked = records.some(record => nativeMediaQualification[record.media_type.startsWith("image/") ? "image" : "audio"] === "BLOCKED_CLI_CAPABILITY");
+    if (blocked) return fail("ATTACHMENT_UNSUPPORTED");
+  }
+  if (!source || records.some(record => !record.media_type.startsWith("image/"))) return fail("ATTACHMENT_UNSUPPORTED");
+  let config: any;
+  try { config = readJson(path.join(snapshot, "models.json"))?.providers?.[source.provider]; }
+  catch { return fail("ATTACHMENT_UNSUPPORTED"); }
+  const configured = Array.isArray(config?.models) ? config.models.find((m: any) => m?.id === source.model) : undefined;
+  let input = configured?.input ?? config?.modelOverrides?.[source.model]?.input;
+  if (!configured && input === undefined) {
+    try {
+      const { builtinProviders } = await import("@earendil-works/pi-ai/providers/all");
+      const models = await builtinProviders().find((item: any) => item.id === source.provider)?.getModels?.();
+      input = models?.find((model: any) => model.id === source.model)?.input;
+    } catch { /* An unconfirmed model cannot receive media. */ }
+  }
+  if (!Array.isArray(input) || !input.includes("image")) fail("ATTACHMENT_UNSUPPORTED");
+}
 
 function hasPrivateDispatch(content: unknown): boolean {
   return Array.isArray(content)
@@ -293,8 +328,8 @@ export interface SwitchOutcome {
   console_url?: string;
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const writeJson = (file: string, data: unknown) => {
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2));
+const writeJson = (file: string, data: unknown, durable = false) => {
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2), { flush: durable });
   fs.renameSync(`${file}.tmp`, file);
 };
 const readJson = (file: string) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
@@ -648,7 +683,7 @@ export class SessionSupervisor {
       blocked: true, agent, provider, connection_id: connection,
       console_url: `${base}/agents/${encodeURIComponent(agent)}`, connections_url: `${base}/connections`,
       user_action, message_for_user: user_action,
-      resume: { operation, arguments: args },
+      resume: { operation, arguments: publicMedia(args) },
     });
   }
 
@@ -699,12 +734,55 @@ export class SessionSupervisor {
   }
 
   // ---------- public operations ----------
+  private resolveMedia(id: string, workspace: string | undefined, principal: string): AttachmentRecord | undefined {
+    if (!/^att_[\da-f-]{36}$/.test(id)) return;
+    const matches = (record: AttachmentRecord) => record.attachment_id === id &&
+      record.owner_binding.principal === principal && (workspace === undefined || record.owner_binding.workspace === workspace);
+    for (const session of this.sessions.values()) {
+      const inherited = (session.meta.fork_media as AttachmentRecord[] | undefined)?.find(matches);
+      if (inherited) return inherited;
+      const pending = (session.meta.pending_media as AttachmentRecord[] | undefined)?.find(matches);
+      if (pending) return pending;
+      for (const file of (fs.existsSync(session.file("inbox")) ? fs.readdirSync(session.file("inbox")) : [])) {
+        if (typeof file !== "string" || !/^turn_\d+\.json$/.test(file)) continue;
+        const turn = file.slice(0, -5);
+        if (!fs.existsSync(session.turnState(turn))) continue;
+        const state = readJson(session.turnState(turn));
+        if (state?.state === "queued" && !(session.meta.queue ?? []).some((item: any) => item.turn_id === turn)) continue;
+        const record = (readJson(session.file(`inbox/${file}`))?.attachments as AttachmentRecord[] | undefined)?.find(matches);
+        if (record) return record;
+      }
+    }
+  }
+
+  private prepareMedia(p: any, workspace: string) {
+    return prepareMedia(p.attachments ?? [], workspace, p[attachmentPrincipal], (id, root, principal) => this.resolveMedia(id, root, principal));
+  }
+
+  private prepareContent(p: any, workspace: string, renderedPrompt?: string) {
+    return this.buildContent(renderedPrompt ?? p.prompt, (p.attachments ?? []).map((a: any) => a.type === "text_file" ? a : null),
+      workspace, p[checkedTextAttachments]);
+  }
+
+  private async checkSessionMedia(s: ManagedSession, records: AttachmentRecord[]) {
+    const source = sourceOfMeta(s.meta);
+    const snapshot = s.file("preset-snapshot");
+    await assertMediaSupported(source, snapshot, records);
+    // Pi resends interactive history. Native CLI carries its own context rather than replaying Pi entries.
+    if (!isPiSessionSource(source)) return;
+    const history = branch(s.entries(), s.meta.leaf_id);
+    const compact = history.findLastIndex(entry => entry.type === "compaction");
+    const keep = compact < 0 ? 0 : history.findIndex(entry => entry.id === history[compact].firstKeptEntryId);
+    const intents = new Map(history.filter(entry => entry.customType === "mcp_turn_intent").map(entry => [entry.id, entry.data?.attachments]));
+    const replay = history.slice(Math.max(keep, 0)).flatMap(entry => entry.message?.role === "user" ? intents.get(entry.parentId) ?? [] : []);
+    await assertMediaSupported(source, snapshot, replay);
+  }
+
   prepareStart(p: any, renderedPrompt?: string) {
     if (p.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
-    this.gatePreset(p.agent, "session_start", p);
     if (!path.isAbsolute(p.workspace)) fail("WORKSPACE_MUST_BE_ABSOLUTE");
     if (!fs.statSync(p.workspace, { throwIfNoEntry: false })?.isDirectory()) fail("INVALID_WORKSPACE");
-    return this.buildContent(renderedPrompt ?? p.prompt, p.attachments, p.workspace, p[checkedTextAttachments]);
+    return this.prepareContent(p, p.workspace, renderedPrompt);
   }
 
   prepareCueNew(agent: string, workspace: string) {
@@ -728,10 +806,16 @@ export class SessionSupervisor {
 
   async startSession(p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string } = {}) {
     const content = this.prepareStart(p, options.renderedPrompt);
-    const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership);
-    const turnId = await s.run(() => this.deliver(s, content, undefined, rec, "session_start", p, membership?.started, membership?.validate,
-      undefined, { master: options.master, follows: false }));
-    return { session_id: s.meta.session_id, turn_id: turnId, task_id: s.meta.task_id, workspace: s.meta.workspace,
+    const media = this.prepareMedia(p, p.workspace);
+    if (media.length) {
+      const preset = store.current(p.agent);
+      await assertMediaSupported(readSourceLayer(preset.dir, preset.rev), preset.dir, media.map(m => m.record));
+    }
+    this.gatePreset(p.agent, "session_start", p);
+    const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership, false, content === undefined, media.map(m => m.record));
+    const turnId = content === undefined ? undefined : await s.run(() => this.deliver(s, content, undefined, rec, "session_start",
+      { ...p, [preparedMedia]: media }, membership?.started, membership?.validate, undefined, { master: options.master, follows: false }));
+    return { session_id: s.meta.session_id, turn_id: turnId ?? null, ...mediaResult(turnId ? readJson(s.file(`inbox/${turnId}.json`))?.attachments : undefined), task_id: s.meta.task_id, workspace: s.meta.workspace,
       preset_revision: s.meta.preset_revision, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
       ...(s.meta.station ? { station: stationRef(s.meta.station), same_role_sessions: this.sameRoleSessions(s) } : {}) };
   }
@@ -757,6 +841,28 @@ export class SessionSupervisor {
       throw error;
     }
 
+    const media = this.prepareMedia(p, workspace);
+    const content = p.prompt === undefined ? undefined : this.prepareContent(p, workspace, options.renderedPrompt);
+    const root = fs.realpathSync(workspace);
+    const inheritedMedia: AttachmentRecord[] = [];
+    if (fork.bytes.includes(Buffer.from('"attachments"'))) {
+      const records = new Map<string, AttachmentRecord>();
+      const ids = new Set<string>();
+      for (const entry of fork.prefixEntries) {
+        if (entry.customType === "mcp_turn_intent")
+          for (const item of entry.data?.attachments ?? []) ids.add(item.attachment_id);
+      }
+      for (const attachmentId of ids) {
+        const principal = p[attachmentPrincipal];
+        const record = principal && this.resolveMedia(attachmentId, undefined, principal);
+        if (!record) fail("ATTACHMENT_NOT_AVAILABLE");
+        const authorized = this.resolveMedia(attachmentId, root, principal) || media.some(item => item.record.source === "media_file"
+          && item.record.media_type === record.media_type && item.record.sha256 === record.sha256);
+        if (!authorized) fail("ATTACHMENT_NOT_AVAILABLE");
+        records.set(attachmentId, record);
+      }
+      inheritedMedia.push(...records.values());
+    }
     const id = membership?.session_id ?? allocateSessionId();
     const dir = path.join(SESSIONS, id);
     const temp = path.join(SESSIONS, `.tmp-duplicate-${id}`);
@@ -782,17 +888,26 @@ export class SessionSupervisor {
       // Copy authoritative source fields, never the source session's pending/rejected switch runtime.
       // `latest` takes the same fields from the just-snapshotted preset CURRENT.
       const selected = inherited ?? readSourceLayer(snapshotDir, snapshot.rev);
-      if (!isPiSessionSource(selected)) fail("BACKEND_PROTOCOL_UNSUPPORTED");
+      if (!isPiSessionSource(selected)) {
+        if (content !== undefined && media.length) fail("ATTACHMENT_UNSUPPORTED");
+        fail("BACKEND_PROTOCOL_UNSUPPORTED");
+      }
       const sourceRecord: SourceRecord = {
         provider: selected.provider, model: selected.model, thinking: selected.thinking,
         connection: selected.connection ?? null, preset_revision: selected.preset_revision,
         confirmed: latest ? false : source.meta.source?.confirmed ?? true,
       };
+      if (content !== undefined) await assertMediaSupported(sourceRecord, snapshotDir, media.map(m => m.record));
+      const pendingMedia = content === undefined ? commitMedia(media).map(record => bindMedia(record, root, id)) : [];
       const now = Date.now();
       const meta = {
         session_id: id, agent: source.meta.agent, workspace, task_id: p.task_id ?? source.meta.task_id ?? null,
         preset_id: snapshot.presetId, preset_revision: snapshot.rev, source: sourceRecord,
         duplicated_from: { session_id: sourceId, leaf: fork.leaf }, ledger_start_index: fork.entries,
+        ...(inheritedMedia.length ? { fork_media: inheritedMedia.map(record => bindMedia(record, root, id)) } : {}),
+        ...(pendingMedia.length ? { pending_media: pendingMedia } : {}),
+        ...(content === undefined && p.attachments?.some((a: any) => a.type === "text_file")
+          ? { pending_text: this.prepareContent({ ...p, prompt: "" }, workspace) } : {}),
         refreeze: { reason: "duplicate", at: now, ...(membership ? { station_revision: membership.ref.revision } : {}) },
         refreeze_counts: { duplicate: 1 },
         status: "idle", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: fork.leaf,
@@ -823,15 +938,14 @@ export class SessionSupervisor {
       // The copy needs its own window before any advice is computed for it.
       await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s!.meta.session_id, error));
       let turnId: string | undefined;
-      if (p.prompt !== undefined) {
-        const content = this.buildContent(options.renderedPrompt ?? p.prompt, [], workspace);
-        turnId = await s.run(() => this.deliver(s!, content, undefined, () => {}, "session_duplicate", p,
+      if (content !== undefined) {
+        turnId = await s.run(() => this.deliver(s!, content, undefined, () => {}, "session_duplicate", { ...p, [preparedMedia]: media },
           membership?.started, membership?.validate, undefined, { master: options?.master, follows: false }));
       }
       const history = { entries: fork.entries, ...(fork.tokensEst !== undefined ? { tokens_est: fork.tokensEst } : {}) };
       const result = { session_id: id, duplicated_from: { session_id: sourceId, leaf: fork.leaf },
         state: publicStatus(s.meta), preset_revision: s.meta.preset_revision, task_id: s.meta.task_id, workspace,
-        ...(s.meta.station ? { station: stationRef(s.meta.station) } : {}), history, ...(turnId ? { turn_id: turnId } : {}) };
+        ...(s.meta.station ? { station: stationRef(s.meta.station) } : {}), history, ...(turnId ? { turn_id: turnId } : {}), ...mediaResult(turnId ? readJson(s.file(`inbox/${turnId}.json`))?.attachments : pendingMedia) };
       rec(result);
       return result;
     } catch (error) {
@@ -903,17 +1017,28 @@ export class SessionSupervisor {
       if (p.delivery === "queued") fail("INVALID_ARGUMENT", "A queued turn can only be promoted with delivery=steer", { reason: "invalid_promote_delivery" });
       for (const field of ["prompt", "text", "refs", "limits", "user_mandates", "attachments"])
         if (p[field] !== undefined) fail("INVALID_ARGUMENT", `promote_turn_id cannot be combined with ${field}`, { field, reason: "promote_with_new_content" });
-      s.cueSteer?.abort();
       return s.run(async () => {
         await this.refresh(s);
         return this.promoteTurn(s, promoteId, rec, options);
       });
     }
     if (p.prompt === undefined) fail("INVALID_ARGUMENT", "session_send requires prompt unless promote_turn_id is provided");
-    const content = this.buildContent(options.renderedPrompt ?? p.prompt, p.attachments, s.meta.workspace, p[checkedTextAttachments]);
-    if (p.delivery === "steer") s.cueSteer?.abort();
+    const media = this.prepareMedia(p, s.meta.workspace);
+    let content = this.prepareContent(p, s.meta.workspace, options.renderedPrompt);
     return s.run(async () => {
       await this.refresh(s);
+      const pending = (s.meta.pending_media ?? []) as AttachmentRecord[];
+      const carriesPending = pending.length || s.meta.pending_text;
+      if (carriesPending) {
+        if (!/\S/.test(p.prompt)) fail("INVALID_ARGUMENT", "", { reason: "dispatch_goal_required" });
+        if (pending.some(record => record.owner_binding.principal !== p[attachmentPrincipal])) fail("ATTACHMENT_NOT_AVAILABLE");
+        if (s.meta.pending_text) content += s.meta.pending_text;
+      }
+      const records = [...pending, ...media.map(item => item.record)];
+      if (records.length > 16 || records.reduce((sum, record) => sum + record.bytes, 0) > 64 * MB) fail("ATTACHMENT_TOO_LARGE");
+      await this.checkSessionMedia(s, records);
+      p = { ...p, [preparedMedia]: [...pending.map(record => ({ record })), ...media] };
+      if (p.delivery === "steer") s.cueSteer?.abort();
       const reopening = publicStatus(s.meta) === "closed";
       if (reopening && !fs.existsSync(s.file("session.jsonl"))) fail("SESSION_NOT_FOUND", s.meta.session_id);
       const release = reopening && s.meta.station
@@ -924,10 +1049,11 @@ export class SessionSupervisor {
         if (BUSY.includes(s.meta.status)) {
           if (mode === "steer") return this.steer(s, p, content, rec, options);
           const queued = this.enqueueTurn(s, p, content, false, options);
-          rec({ turn_id: queued.turn_id });
+          rec({ turn_id: queued.turn_id, ...(queued.attachments ? { attachments: queued.attachments } : {}) });
           options.accepted?.();
           return { turn_id: queued.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
-            delivery: "queued", queued: true, queue_position: queued.position, queue_notice: QUEUE_NOTICE };
+            delivery: "queued", queued: true, queue_position: queued.position, queue_notice: QUEUE_NOTICE,
+            ...(queued.attachments ? { attachments: queued.attachments } : {}) };
         }
         // A failed session recovers on the same session.jsonl before the new turn (§16.9).
         const recovered = s.meta.status === "failed";
@@ -942,7 +1068,7 @@ export class SessionSupervisor {
           }
           if (recovered) this.noteRecoverSuccess(s.meta.session_id);
           return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
-            delivery: "started", ...(recovered ? { recovered: true } : {}) };
+            delivery: "started", ...mediaResult(readJson(s.file(`inbox/${turnId}.json`))?.attachments), ...(recovered ? { recovered: true } : {}) };
         } catch (error) {
           if (!recovered) throw error;
           const code = (error as { code?: string })?.code ?? "START_FAILED";
@@ -1277,9 +1403,24 @@ export class SessionSupervisor {
       const thinking = p.include_thinking === true ? "include" : "omit";
       const controlIntents = this.consoleTurnIntents(v.entries);
       const consoleIntents = consoleHistory ? this.consoleTurnIntents(v.entries) : undefined;
+      const mediaByParent = new Map(v.entries.filter(e => e.customType === "mcp_turn_intent" && e.data?.attachments?.length)
+        .map(e => [e.id, (e.data.attachments as AttachmentRecord[]).map(attachmentProjection)]));
       const history = window.map(e => {
-        const entry = this.toHistory(s, e, p.include_inline_images !== false, images, thinking);
+        let entry = this.toHistory(s, e, p.include_inline_images === true, images, thinking);
         if (e.message?.role !== "user") return entry;
+        const media = mediaByParent.get(e.parentId);
+        if (media?.length && "content" in entry) {
+          entry = { ...entry, content: [...(Array.isArray(entry.content) ? entry.content : [{ type: "text", text: entry.content }]), ...media] };
+          if (p.include_inline_images === true && options.attachmentPrincipal) {
+            for (const item of media) {
+              try {
+                const record = this.resolveMedia(item.attachment_id, fs.realpathSync(s.meta.workspace), options.attachmentPrincipal);
+                if (record && record.bytes <= 2 * MB && record.media_type.startsWith("image/"))
+                  images.push({ type: "image", data: readMedia(path.join(STATE, "attachment-objects"), record).toString("base64"), mimeType: record.media_type });
+              } catch { /* The metadata remains readable even if the preview cannot be produced. */ }
+            }
+          }
+        }
         if (consoleIntents?.has(e.parentId)) return { ...entry, ...consoleIntents.get(e.parentId) };
         const origin = controlIntents.get(e.parentId)?.origin;
         return origin ? { ...entry, origin } : entry;
@@ -1383,7 +1524,7 @@ export class SessionSupervisor {
   }
 
   private async createSession(agent: string, workspace: string, taskId: string | null, rec: Rec,
-    membership?: MemberStart, cueNewPending = false) {
+    membership?: MemberStart, cueNewPending = false, idle = false, media: AttachmentRecord[] = []) {
     const id = membership?.session_id ?? allocateSessionId();
     const dir = path.join(SESSIONS, id);
     for (const d of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(dir, d), { recursive: true });
@@ -1391,7 +1532,15 @@ export class SessionSupervisor {
       try {
         const snapshot = await store.snapshotRevision(agent, path.join(dir, "preset-snapshot"));
         membership?.validate();
-        return { ...snapshot, source: readSourceLayer(path.join(dir, "preset-snapshot"), snapshot.rev) };
+        const snapshotDir = path.join(dir, "preset-snapshot");
+        const source = readSourceLayer(snapshotDir, snapshot.rev);
+        if (media.length) await assertMediaSupported(source, snapshotDir, media);
+        if (idle) {
+          const file = path.join(dir, "session.jsonl");
+          const header = SessionManager.open(file, dir, workspace).getHeader();
+          fs.writeFileSync(file, JSON.stringify(header) + "\n", { flush: true });
+        }
+        return { ...snapshot, source };
       } catch (e) {
         fs.rmSync(dir, { recursive: true, force: true });
         throw e;
@@ -1401,7 +1550,7 @@ export class SessionSupervisor {
     const s = new ManagedSession(dir, {
       session_id: id, agent, workspace, task_id: taskId, preset_id: presetId, preset_revision: rev,
       source: { ...source, confirmed: true },
-      status: "closed", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: null,
+      status: idle ? "idle" : "closed", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: null,
       event_offset: 0, event_seq: 0, delivery: null, pending_request: null, pids: [], turn_seq: 0, created_at: Date.now(),
       queue: [], turn_outcomes: {}, abort_reason: null,
       ...(cueNewPending ? { cue_new_pending: true } : {}),
@@ -1421,13 +1570,15 @@ export class SessionSupervisor {
     if (queue.length >= MAX_QUEUED_TURNS + Number(front)) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     const turnId = `turn_${++s.meta.turn_seq}`;
     const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master);
+    const attachments = readJson(s.file(`inbox/${turnId}.json`))?.attachments as AttachmentRecord[] | undefined;
     writeJson(s.turnState(turnId), { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() });
     const master = options.master !== false;
     const follows = Boolean(params?.follows);
-    const item = { turn_id: turnId, params, master, follows };
-    s.set({ queue: front ? [item, ...queue] : [...queue, item] });
+    const { attachments: _input, ...deliveryParams } = publicMedia(params);
+    const item = { turn_id: turnId, params: deliveryParams, master, follows };
+    s.set({ queue: front ? [item, ...queue] : [...queue, item], pending_media: undefined, pending_text: undefined });
     if (master) this.noteDispatch(s, { queued: true, follows });
-    return { turn_id: turnId, position: front ? 1 : queue.length + 1 };
+    return { turn_id: turnId, position: front ? 1 : queue.length + 1, ...mediaResult(attachments) };
   }
 
   private currentRetries(s: ManagedSession): number | null {
@@ -1541,7 +1692,12 @@ export class SessionSupervisor {
         dispatch_meta = { format: "goal_refs_v2", goal: params.prompt };
       }
     }
-    writeJson(s.file(`inbox/${turnId}.json`), { turn_id: turnId, content, dispatchProjection, dispatch_meta });
+    const attachments = commitMedia(params?.[preparedMedia] ?? []).map(record => bindMedia(record, record.owner_binding.workspace, s.meta.session_id, turnId));
+    const content_fingerprint = attachments.length ? createHash("sha256").update(JSON.stringify(
+      [contentSha256(content), attachments.map(({ source, media_type, sha256 }) => [source, media_type, sha256])])).digest("hex") : undefined;
+    const envelope = { turn_id: turnId, content, dispatchProjection, dispatch_meta,
+      ...(attachments.length ? { attachments, content_fingerprint, client_request_id: params.client_request_id } : {}) };
+    writeJson(s.file(`inbox/${turnId}.json`), envelope, Boolean(attachments.length));
     return dispatch_meta;
   }
 
@@ -1765,7 +1921,7 @@ export class SessionSupervisor {
     }
     catch (error) { this.rejectQueued(s, next, queue.slice(1), error); return; }
     const envelope = readJson(path.join(s.dir, "inbox", `${next.turn_id}.json`));
-    if (!envelope?.content) { this.rejectQueued(s, next, queue.slice(1), new Error("Queued message envelope is missing")); return; }
+    if (envelope?.content === undefined) { this.rejectQueued(s, next, queue.slice(1), new Error("Queued message envelope is missing")); return; }
     s.set({ queue: queue.slice(1) });
     try {
       await this.deliver(s, envelope.content, next.params.resolve_unknown_turn, () => {}, "session_send", next.params, undefined, undefined,
@@ -1774,7 +1930,14 @@ export class SessionSupervisor {
         this.recordOutcome(s, next.turn_id, "not_delivered", s.meta.error_code ?? "START_FAILED", null);
         s.set({ last_turn_outcome: "not_delivered" });
       }
-    } catch (error) { this.rejectQueued(s, next, s.meta.queue ?? [], error, s.meta.status === "failed"); }
+    } catch (error) {
+      if (error instanceof OpError && error.code === "ATTACHMENT_UNSUPPORTED") {
+        this.recordOutcome(s, next.turn_id, "not_delivered", error.code, null);
+        s.set({ status: "idle", active_turn_id: next.turn_id, last_turn_outcome: "not_delivered", error_code: error.code, last_error: null });
+        return;
+      }
+      this.rejectQueued(s, next, s.meta.queue ?? [], error, s.meta.status === "failed");
+    }
   }
 
   private async requestInterrupt(s: ManagedSession, turnId: string, reason: "interrupt" | "steer") {
@@ -1817,10 +1980,10 @@ export class SessionSupervisor {
     const steeredTurnId = s.meta.active_turn_id;
     const queued = this.enqueueTurn(s, params, content, true, options);
     options.accepted?.();
-    rec({ turn_id: queued.turn_id });
+    rec({ turn_id: queued.turn_id, ...(queued.attachments ? { attachments: queued.attachments } : {}) });
     const { outcome, forced } = await this.settleSteer(s, steeredTurnId);
     await this.drainNext(s);
-    return { turn_id: queued.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, delivery: "steered",
+    return { turn_id: queued.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, delivery: "steered", ...(queued.attachments ? { attachments: queued.attachments } : {}),
       steered_turn_id: steeredTurnId, steered_turn_outcome: outcome, ...(forced ? { steer_forced: true } : {}) };
   }
 
@@ -1840,6 +2003,9 @@ export class SessionSupervisor {
       fail("INVALID_ARGUMENT", finished ? "The turn has already finished" : "The queued turn was not found",
         { turn_id: turnId, reason: finished ? "turn_already_finished" : "turn_not_found" });
     }
+    const attachments = readJson(s.file(`inbox/${turnId}.json`))?.attachments ?? [];
+    await this.checkSessionMedia(s, attachments);
+    s.cueSteer?.abort();
     const [promoted] = queue.splice(index, 1);
     s.set({ queue: [promoted, ...queue] });
     options.accepted?.();
@@ -2096,8 +2262,10 @@ export class SessionSupervisor {
     }
     if (BUSY.includes(s.meta.status)) fail("SESSION_BUSY", publicStatus(s.meta));
     await this.applyNativeBoundarySwitch(s);
+    const records = queuedId ? readJson(s.file(`inbox/${queuedId}.json`))?.attachments ?? [] : recordsFor(originalParams);
     const native = this.nativeSelection(s);
     if (native) {
+      await this.checkSessionMedia(s, records);
       if (s.meta.error_code === "DELIVERY_UNKNOWN") return fail("DELIVERY_UNKNOWN", "", { turn_id: s.meta.unknown_turn?.turn_id });
       return this.deliverNative(s, native, content, rec, originalParams, started, queuedId, dispatch, accepted, validateMembership);
     }
@@ -2110,10 +2278,15 @@ export class SessionSupervisor {
       // A switch that became due at this boundary runs before the turn that is about to start.
       this.requirePiSession(s);
       if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
+      await this.checkSessionMedia(s, records);
       this.gateSnapshot(s, operation, originalParams);
       if (s.meta.error_code === "DELIVERY_UNKNOWN") {
         const unknown = s.meta.unknown_turn.turn_id;
         if (resolve?.turn_id !== unknown) fail("DELIVERY_UNKNOWN", `resolve turn ${unknown} with resolve_unknown_turn first`);
+        if (resolve!.action === "retry") {
+          const attachments: AttachmentRecord[] = readJson(s.file(`inbox/${unknown}.json`))?.attachments ?? [];
+          await this.checkSessionMedia(s, attachments);
+        }
         s.set({ error_code: null, unknown_turn: null, last_error: null });
         if (resolve!.action === "retry") {
           writeJson(s.turnState(unknown), { ...readJson(s.turnState(unknown)), state: "staged", updated_at: Date.now() });
@@ -2139,7 +2312,8 @@ export class SessionSupervisor {
     const turnId = queuedId ?? `turn_${++s.meta.turn_seq}`;
     const dispatchMeta = queuedId ? undefined : this.writeBusinessEnvelope(s, turnId, content, originalParams, dispatch?.master);
     writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : { topic_input: this.topicUserInput(content, dispatchMeta) }), state: "staged", updated_at: Date.now() });
-    rec({ turn_id: turnId });
+    if (!queuedId && (s.meta.pending_media || s.meta.pending_text)) s.set({ pending_media: undefined, pending_text: undefined });
+    rec({ turn_id: turnId, ...mediaResult(records) });
     accepted?.();
     await this.submit(s, turnId, started);
     if (dispatch?.master && s.meta.turn_outcomes?.[turnId]?.outcome !== "not_delivered")
@@ -2396,7 +2570,8 @@ export class SessionSupervisor {
     };
     const timer = setTimeout(tick, Math.max(1, Math.ceil(call.deadline - performance.now()))).unref();
     s.latency = { turnId, call, timer };
-    if (!s.privateTerminal && hasPrivateDispatch(readJson(s.file(`inbox/${turnId}.json`))?.content)) {
+    const envelope = readJson(s.file(`inbox/${turnId}.json`));
+    if (!s.privateTerminal && (envelope?.attachments?.length || hasPrivateDispatch(envelope?.content))) {
       s.privateTerminal = true;
       s.lastScreen = undefined;
     }
@@ -2472,7 +2647,7 @@ export class SessionSupervisor {
     truncatePartialTail(spec.eventFile);
     s.ready = false;
     s.lastScreen = undefined;
-    s.privateTerminal = s.entries().some(entry => entry.message?.role === "user" && hasPrivateDispatch(entry.message.content));
+    s.privateTerminal = s.entries().some(entry => entry.data?.media_token || (entry.message?.role === "user" && hasPrivateDispatch(entry.message.content)));
     const effective = member ? this.beforeMemberLaunch?.(s.meta.station) : undefined;
     const station = member ? { ...(effective ?? stationRef(s.meta.station)),
       member_token_sha256: tokenHash(member.token).toString("hex") } : undefined;
@@ -2655,6 +2830,8 @@ export class SessionSupervisor {
         s.lastStop = ev.stop_reason;
         if (ev.error_message) { m.turn_error_raw = ev.error_message; m.last_error = null; }
         else if (ev.stop_reason !== "error") this.clearResumedTurnError(s);
+      } else if (ev.type === "settled" && BUSY.includes(m.status) && m.error_code === "ATTACHMENT_DELIVERY_FAILED") {
+        Object.assign(m, { status: "idle", pending_request: null, last_activity: Date.now() });
       } else if (ev.type === "settled" && BUSY.includes(m.status) && !m.last_turn_outcome) {
         if (this.expireTurnBudget(s)) break;
         const outcome = ev.aborted ? "aborted" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
@@ -2686,6 +2863,12 @@ export class SessionSupervisor {
         Object.assign(m, { status: "idle", last_turn_outcome: "aborted", last_error: "TURN_ALREADY_PERSISTED", last_activity: Date.now() });
         this.recordOutcome(s, m.active_turn_id, "aborted", "TURN_ALREADY_PERSISTED", m.abort_reason ?? null);
         if (m.delivery) m.delivery.stage = "persisted";
+      } else if (ev.type === "attachment_delivery_failed" && BUSY.includes(m.status)) {
+        this.finishLatency(s, m.active_turn_id, false);
+        const code = "ATTACHMENT_DELIVERY_FAILED";
+        const failure = failureForReason("attachment_delivery_failed", this.currentRetries(s), { message: code });
+        this.recordOutcome(s, m.active_turn_id, "model_error", code, null, failure);
+        Object.assign(m, { last_turn_outcome: "failed", error_code: code, last_error: code, turn_failure: failure });
       } else if (ev.type === "submit_error") {
         Object.assign(m, { status: "failed", error_code: "SUBMIT_ERROR", last_error: ev.error, last_turn_outcome: "not_delivered" });
         this.recordOutcome(s, m.active_turn_id, "not_delivered", "SUBMIT_ERROR", null);
@@ -3560,6 +3743,7 @@ export class SessionSupervisor {
     const images: Exclude<Content, string> = [];
     let total = 0;
     for (const [index, a] of attachments.entries()) {
+      if (a === null) continue;
       try {
         const snapshot = checked?.get(index);
         if (snapshot) {

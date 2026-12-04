@@ -14,7 +14,10 @@ export type NativeThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" 
 export const NATIVE_THINKING_LEVELS: readonly NativeThinkingLevel[] =
   Object.freeze(["off", "minimal", "low", "medium", "high", "xhigh"] as const);
 
+export const nativeMediaQualification = Object.freeze({ image: "BLOCKED_CLI_CAPABILITY", audio: "BLOCKED_CLI_CAPABILITY" } as const);
+
 export interface NativeCliCapabilities {
+  readonly media: typeof nativeMediaQualification;
   readonly kind: NativeCliKind;
   readonly cli_version?: string;
   /** Curated defaults shipped with this release; empty when none are documented. */
@@ -41,14 +44,14 @@ export function parseFlags(text: string): ReadonlySet<string> {
 export function nativeCapabilities(kind: NativeCliKind, cliVersion: string | undefined,
   flags: ReadonlySet<string>): NativeCliCapabilities {
   if (kind === "claude_code") return Object.freeze({
-    kind, cli_version: cliVersion,
+    kind, cli_version: cliVersion, media: nativeMediaQualification,
     models: claudeModelAliases,
     accepts_custom_model: flags.has("--model"),
     thinking: Object.freeze([] as NativeThinkingLevel[]),
     flags: Object.freeze([...flags].sort()),
   });
   return Object.freeze({
-    kind, cli_version: cliVersion, models: Object.freeze([] as string[]),
+    kind, cli_version: cliVersion, media: nativeMediaQualification, models: Object.freeze([] as string[]),
     accepts_custom_model: false, thinking: Object.freeze([] as NativeThinkingLevel[]),
     flags: Object.freeze([...flags].sort()),
   });

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
@@ -70,6 +70,7 @@ async function consoleAddress(wire: BackendWire, signal: AbortSignal) {
 class Bridge {
   private discovery = snapshot(JSON.parse(readFileSync(join(CODE_ROOT, "dist/api/mcp-discovery.json"), "utf8")));
   private readonly instance = randomUUID();
+  private readonly attachmentKey = randomBytes(32).toString("hex");
   private readonly supervision = new SupervisionGuard();
   private readonly stopped = new AbortController();
   private readonly subscriptions = new Set<string>();
@@ -172,7 +173,7 @@ class Bridge {
     this.attempt++;
     try {
       const endpoint = await probeMcpDaemon(signal, {
-        bridgeInstance: this.instance, first: !this.bound,
+        bridgeInstance: this.instance, attachmentKey: this.attachmentKey, first: !this.bound,
       });
       if (endpoint.phase) {
         const phase = endpoint.phase;

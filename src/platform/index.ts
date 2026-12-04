@@ -1,5 +1,5 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import type { Stats } from "node:fs";
+import { writeFileSync, chmodSync, unlinkSync, existsSync, type Stats } from "node:fs";
 import type { Server, Socket } from "node:net";
 import { linux } from "./linux.ts";
 import { darwin } from "./darwin.ts";
@@ -92,4 +92,15 @@ export const platform = process.platform === "linux" ? linux :
 
 export function assertSupportedPlatform() {
   if (platform !== linux && platform !== darwin && platform !== windows) throw unsupportedError(platform.tag);
+}
+
+export function writePrivateReadOnlyFile(file: string, bytes: Buffer) {
+  writeFileSync(file, bytes, { flag: "wx", mode: platform.tag === "win32" ? platform.privateFileMode : 0o400, flush: true });
+  if (platform.tag === "win32") chmodSync(file, 0o400);
+}
+
+export function discardPrivateReadOnlyFile(file: string) {
+  if (!existsSync(file)) return;
+  if (platform.tag === "win32") chmodSync(file, platform.privateFileMode);
+  unlinkSync(file);
 }

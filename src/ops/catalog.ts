@@ -8,11 +8,18 @@ const station = z.string();
 const expected_rev = z.string().optional();
 const owner = z.string().optional();
 const expected_version = z.number().int().min(0).optional();
-const attachments = z.array(z.union([
+const legacyAttachments = z.array(z.union([
   z.object({ type: z.literal("image_file"), path: z.string() }),
   z.object({ type: z.literal("image_base64"), mime_type: z.string(), data: z.string() }),
   z.object({ type: z.literal("text_file"), path: z.string(), text: z.string().optional(), content: z.string().optional() }),
 ])).optional();
+const mediaMime = z.string().regex(/^(image|audio)\/[a-z0-9][a-z0-9.+-]*$/);
+const attachments = z.array(z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("text_file"), path: z.string() }),
+  z.strictObject({ type: z.literal("media"), media_type: mediaMime, data_base64: z.string(), display_name: z.string().max(255).optional() }),
+  z.strictObject({ type: z.literal("media_file"), media_type: mediaMime, path: z.string(), display_name: z.string().max(255).optional() }),
+  z.strictObject({ type: z.literal("attachment_ref"), attachment_id: z.string() }),
+])).max(16).optional();
 const patch = z.record(z.string(), z.string().nullable()).optional();
 const resolveUnknown = z.object({ turn_id: z.string(), action: z.enum(["retry", "abandon"]) }).optional();
 const tools = z.array(z.string()).optional();
@@ -41,7 +48,7 @@ const defs = [
     agent: z.string(), workspace: z.string(), prompt: goal.optional().describe(goal.description!), text: goal.optional().describe(goal.description!), ...dispatchFields, attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
   } },
   { name: "session_duplicate", description: "Fork a session's byte-exact history through a settled leaf into an equal independent session. Without prompt it stays idle with a fresh usage ledger; preset_revision selects the source snapshot or CURRENT.", write: true, schema: {
-    source: z.string(), at_leaf: z.string().optional(), prompt: goal.optional().describe(goal.description!), text: goal.optional().describe(goal.description!), ...dispatchFields, workspace: z.string().optional(), task_id: z.string().optional(),
+    source: z.string(), at_leaf: z.string().optional(), prompt: goal.optional().describe(goal.description!), text: goal.optional().describe(goal.description!), ...dispatchFields, attachments, workspace: z.string().optional(), task_id: z.string().optional(),
     preset_revision: z.enum(["same", "latest"]).optional(), client_request_id: requestId,
   } },
   { name: "session_read", description: "Read a session after cursor (with interval activity_summary) and wait with event-driven checkpoints (default wait_until=\"checkpoint\", wait_ms capped at 240000). Wakes immediately on board/cue updates, write-phase entry, 3-step budget, drift/tool errors, or same-station events; start with wait_ms 20000–30000 and progressively lengthen (60000 -> 120000 -> 240000) during healthy long steps.", write: false, schema: {
@@ -79,7 +86,7 @@ const defs = [
   } },
   { name: "init_jaxon", description: "Initialize built-in JaXon once on cold start by binding a registered connection (by ID, label, or sole usable connection) or a credential-free loopback base_url (127.0.0.1/localhost/[::1]) with a required model, then verify readiness synchronously. Never pass credentials. Permanently locked once ready; use ask_jaxon thereafter.", write: true, schema: initJaxonSchema },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
-    text: z.string(), attachments, session_id: z.string().optional(), delivery: z.literal("steer").optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
+    text: z.string(), attachments: legacyAttachments, session_id: z.string().optional(), delivery: z.literal("steer").optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
   } },
   { name: "agent_list", description: "List presets with descriptions, connections and derived readiness.", write: false, schema: {} },
   { name: "agent_get", description: "Get a preset's redacted files, revisions, connection and readiness.", write: false, schema: { name: z.string() } },

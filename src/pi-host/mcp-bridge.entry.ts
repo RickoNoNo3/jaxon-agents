@@ -1,10 +1,14 @@
+import { randomUUID } from "node:crypto";
+import type { UserMessage } from "@earendil-works/pi-ai";
+import { readMedia } from "../sessions/attachment-object.ts";
+import type { AttachmentRecord } from "../sessions/attachments.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { RETRIES, RETRY_BASE_MS } from "../latency/retry.ts";
 import type { DispatchMeta } from "../dispatch/presentation.ts";
 import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
-import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, type ContextEventResult, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
 import { displayText, verifiedTurn, type ContextAck } from '../stations/context-blocks.ts';
 import { getBlockedTerms } from "../dispatch/settings.ts";
@@ -115,7 +119,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let lastCheckpointPreview = 0;
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
-  let pending: { turnId: string; matchKey: string; origin?: 'cue' | 'context_update'; context_baseline_ack?: ContextAck;
+  type MediaDescriptor = Pick<AttachmentRecord, "attachment_id" | "media_type" | "bytes" | "sha256" | "display_name">;
+  let activeMediaToken: string | undefined;
+  let acceptedMedia = false;
+  let mediaFailed = false;
+  let pending: { attachments?: MediaDescriptor[]; media_token?: string; turnId: string; matchKey: string; origin?: 'cue' | 'context_update'; context_baseline_ack?: ContextAck;
     baseline_epoch?: number; dispatchProjection?: string; dispatch_meta?: DispatchMeta; cueCommit?: Record<string, unknown> } | null = null;
   let syncTurn = false;
   let syncToolBlocked = false;
@@ -395,6 +403,46 @@ export default function mcpBridge(pi: ExtensionAPI) {
     await reconcileSource(ctx);
   };
 
+  const attachmentObjects = path.resolve(inboxDir, "../../../attachment-objects");
+  const failMedia = (ctx: ExtensionContext) => {
+    if (mediaFailed) return;
+    mediaFailed = true;
+    ctx.abort();
+    emit("attachment_delivery_failed", {}, ctx);
+  };
+
+  const hydrateMedia = (event: ContextWithSystemEvent, ctx: ExtensionContext): ContextEventResult | undefined => {
+    const users = event.messages.filter((message): message is UserMessage & { jaxonMediaToken: string } =>
+      message.role === "user" && typeof (message as UserMessage & { jaxonMediaToken?: unknown }).jaxonMediaToken === "string");
+    if (activeMediaToken && !users.some(message => message.jaxonMediaToken === activeMediaToken)) {
+      failMedia(ctx);
+      return;
+    }
+    if (!users.length) return;
+    const intents = new Map(ctx.sessionManager.getEntries().flatMap(entry => {
+      if (entry.type !== "custom" || entry.customType !== "mcp_turn_intent") return [];
+      const data = entry.data as { media_token?: string; attachments?: MediaDescriptor[] } | undefined;
+      return data?.media_token && data.attachments ? [[data.media_token, data.attachments] as const] : [];
+    }));
+    try {
+      if (!ctx.model?.input.includes("image")) throw new Error();
+      const hydrated = new Map<UserMessage, UserMessage>(users.map(message => {
+        const { jaxonMediaToken, ...clean } = message;
+        const records = intents.get(jaxonMediaToken);
+        if (!records?.length) throw new Error();
+        const content = typeof clean.content === "string" ? [{ type: "text" as const, text: clean.content }] : clean.content;
+        const images = records.map(record => ({ type: "image" as const, mimeType: record.media_type,
+          data: readMedia(attachmentObjects, record).toString("base64") }));
+        return [message, { ...clean, content: [...content.filter(part => part.type !== "text" || part.text.length), ...images] }] as const;
+      }));
+      if (users.some(message => message.jaxonMediaToken === activeMediaToken)) acceptedMedia = true;
+      return { messages: event.messages.map(message => message.role === "user" ? hydrated.get(message) ?? message : message) };
+    } catch {
+      failMedia(ctx);
+    }
+  };
+  pi.on("context_with_system", hydrateMedia);
+
   pi.registerCommand("jaxon-submit", {
     description: "Internal: submit a prompt envelope from the session inbox",
     handler: async (args: string, ctx: any) => {
@@ -416,6 +464,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
       await serialized(() => syncSource(ctx));
       writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
+      const attachments: MediaDescriptor[] | undefined = envelope.attachments?.map(
+        ({ attachment_id, media_type, bytes, sha256, display_name }: AttachmentRecord) => ({ attachment_id, media_type, bytes, sha256, display_name }));
+      activeMediaToken = attachments?.length ? randomUUID() : undefined;
+      acceptedMedia = false;
+      mediaFailed = false;
       managedRetry = { started: 0 };
       retryWaiting = null;
       lastStreamActivity = 0;
@@ -424,16 +477,32 @@ export default function mcpBridge(pi: ExtensionAPI) {
       syncTurn = envelope.origin === 'context_update';
       syncToolBlocked = false;
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
+        ...(activeMediaToken ? { attachments, media_token: activeMediaToken } : {}),
         ...(envelope.origin === 'cue' || syncTurn ? { origin: envelope.origin } : {}),
         ...(syncTurn ? { context_baseline_ack: envelope.context_baseline_ack, baseline_epoch: envelope.baseline_epoch } : {}),
         ...(envelope.dispatch_meta !== undefined ? { dispatch_meta: envelope.dispatch_meta } : {}),
         ...(envelope.dispatchProjection !== undefined ? { dispatchProjection: envelope.dispatchProjection } : {}),
         ...(envelope.origin === 'cue' && envelope.cue_commit ? { cueCommit: envelope.cue_commit } : {}) };
       try {
-        pi.sendUserMessage(envelope.content, { expandPromptTemplates: false });
+        const sending = pi.sendUserMessage(envelope.content, { expandPromptTemplates: false });
         emit("dispatched", {}, ctx);
+        if (activeMediaToken) {
+          const token = activeMediaToken;
+          void Promise.resolve(sending).then(() => {
+            if (activeMediaToken !== token || acceptedMedia || mediaFailed) return;
+            failMedia(ctx);
+            emit("settled", { aborted: true }, ctx);
+          }, () => {
+            if (activeMediaToken !== token || mediaFailed) return;
+            failMedia(ctx);
+            emit("settled", { aborted: true }, ctx);
+          });
+        }
       } catch (e) {
-        emit("dispatch_exception", { error: String(e) }, ctx);
+        if (activeMediaToken) {
+          failMedia(ctx);
+          emit("settled", { aborted: true }, ctx);
+        } else emit("dispatch_exception", { error: String(e) }, ctx);
       }
     },
   });
@@ -499,8 +568,10 @@ export default function mcpBridge(pi: ExtensionAPI) {
     if (activityPreview) try { fs.rmSync(activityPreview, { force: true }); } catch {}
     clearCheckpointPreview();
     runningTools.clear();
+    if (activeMediaToken && !acceptedMedia && !e.aborted) failMedia(ctx);
     emit("settled", { aborted: Boolean(e.aborted) && !syncToolBlocked,
       compaction_due: !syncTurn && needsCompaction(ctx) }, ctx);
+    activeMediaToken = undefined;
     syncTurn = syncToolBlocked = false;
   });
   pi.on("tool_execution_start", (e, ctx) => {
@@ -628,5 +699,6 @@ export default function mcpBridge(pi: ExtensionAPI) {
     if (attributes.origin === 'context_update') emit('context_update_before_append', { turn_id }, ctx);
     pending = null;
     emit("user_message_appended", {}, ctx);
+    if (attributes.media_token) return { message: { ...m, jaxonMediaToken: attributes.media_token } };
   });
 }

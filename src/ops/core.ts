@@ -1,3 +1,4 @@
+import { attachmentPrincipal, attachmentRequestIdentity } from "../sessions/attachments.ts";
 import * as store from "../agents/directory-store.ts";
 import { LatencyLearning } from "../latency/learning.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -339,8 +340,8 @@ export class OperationsCore {
     const station = name === "station_duplicate"
       ? [...this.currentBlockedTerms(ref!), ...(list ?? this.currentBlockedTerms(ref!, params.from_revision))]
       : list ?? (ref ? this.currentBlockedTerms(ref, name === "station_update" ? params.from_revision : undefined) : []);
-    if (name === "session_start" || name === "session_send") {
-      const workspace = name === "session_start" ? params.workspace : meta?.workspace;
+    if (dispatchOperation(name)) {
+      const workspace = name === "session_send" ? meta?.workspace : params.workspace ?? meta?.workspace;
       if (workspace && params.attachments?.some((a: any) => a.type === "text_file")) {
         const snapshots = this.supervisor.snapshotTextAttachments(params.attachments, workspace);
         params[checkedTextAttachments] = snapshots;
@@ -562,10 +563,15 @@ export class OperationsCore {
     if (name === "session_send" || name === "session_start" || name === "session_duplicate")
       for (const forbidden of ["force", "bypass", "skip_check"])
         if (params && Object.hasOwn(params, forbidden)) fail("INVALID_ARGUMENT", `${forbidden} is not a dispatch parameter`, { field: forbidden });
+    if (name === "session_send" && params && Object.hasOwn(params, "retry"))
+      fail("TURN_RESUBMIT_UNAVAILABLE", "", { reason: "not_eligible" });
     params = this.parse(name, params);
     const fields = front === "master" ? blockedInputFields(name, params) : [];
     // Keep supplied aliases in the request identity; dispatch uses only the canonical value.
-    const identityParams = params;
+    const mediaRequest = dispatchOperation(name) && params.attachments?.some((a: any) => a.type !== "text_file");
+    const principal = front === "master" ? options.attachmentPrincipal : front === "human" ? "human" : undefined;
+    const identityParams = dispatchOperation(name) && params.attachments
+      ? { ...params, attachments: attachmentRequestIdentity(params.attachments) } : params;
     if (dispatchOperation(name) && params.text !== undefined) {
       const { text, ...rest } = params;
       params = { ...rest, prompt: rest.prompt ?? text };
@@ -574,12 +580,20 @@ export class OperationsCore {
       const { text, reply, ...rest } = params;
       params = { ...rest, answer: { ...rest.answer, text: rest.answer?.text ?? text ?? reply } };
     }
-    if (name === "session_duplicate" && params.prompt === undefined &&
-        (params.refs !== undefined || params.limits !== undefined || params.user_mandates !== undefined))
-      fail("INVALID_ARGUMENT", "A dispatch envelope requires a prompt");
-    if (name === "session_send" && params.prompt === undefined &&
-        params.promote_turn_id === undefined && params.promote === undefined)
-      fail("INVALID_ARGUMENT", "session_send requires prompt unless promote_turn_id is provided");
+    if (dispatchOperation(name)) {
+      const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
+      const goal = typeof params.prompt === "string" && /\S/.test(params.prompt);
+      const hasAttachments = Boolean(params.attachments?.length);
+      const envelope = params.refs !== undefined || params.limits !== undefined || params.user_mandates !== undefined;
+      const absent = params.prompt === undefined;
+      const lifecycle = absent && !envelope && (name === "session_duplicate" || (name === "session_start" && !hasAttachments));
+      if (!promoting && !goal && !lifecycle) {
+        if (front === "master") fail("INVALID_ARGUMENT", "", { reason: "dispatch_goal_required" });
+        if (!hasAttachments || front !== "human" || envelope || name === "session_duplicate") fail("INVALID_ARGUMENT");
+        params = { ...params, prompt: "" };
+      }
+      params = { ...params, [attachmentPrincipal]: principal };
+    }
     if (name === "session_read" || name === "session_list") return (await this.poll(name, params, front, options)).result;
     if (front === "master" && name === "board_write" &&
       (params.session_id !== undefined || (params.owner !== undefined && params.owner !== "master")))
@@ -591,7 +605,7 @@ export class OperationsCore {
     try {
       const requestId = !nonIdempotent.has(name) ? params?.client_request_id : undefined;
       const ref = this.stationFor(name, params);
-      const hasTextAttachments = (name === "session_start" || name === "session_send") &&
+      const hasTextAttachments = dispatchOperation(name) &&
         params.attachments?.some((a: any) => a.type === "text_file");
       const preflight = front === "master" && (fields.length || hasTextAttachments)
         ? () => this.checkBlockedInput(name, params, fields, ref) : undefined;
@@ -641,7 +655,7 @@ export class OperationsCore {
         return result;
       };
       let result: any = requestId
-        ? await this.idempotency.execute(name, identityParams, execute, front, ref?.station_id, preflight)
+        ? await this.idempotency.execute(name, identityParams, execute, mediaRequest ? `${front}:${principal ?? "anonymous"}` : front, ref?.station_id, preflight)
         : (preflight?.(), await execute(() => {}));
       // A replay may come from an older daemon that attached a dispatch advisory.
       if (dispatchOperation(name) && Object.hasOwn(result, "advisory")) {
@@ -1064,7 +1078,8 @@ export class OperationsCore {
       if (options.onReplace) { check("replace"); return this.replaceSession(session, p, options.onReplace, summary, rec, claimRevised, work, renderedPrompt); }
       if (config.gate === "enforce") {
         check("blocked");
-        continuityLedger.record({ kind: "blocked", ...summary, original: { ...p, session_id: meta.session_id } });
+        const canRelease = !p.attachments?.some((a: any) => a.type !== "text_file");
+        continuityLedger.record({ kind: "blocked", ...summary, ...(canRelease ? { original: { ...p, session_id: meta.session_id } } : {}) });
         const quotas = this.supervisor.proceedQuotas(meta.session_id);
         const eligible = allowedProceedCodes(blocking.map((signal) => signal.code))
           .filter((code) => (quotas[code] ?? 0) < config.proceed_quota);
@@ -1116,7 +1131,7 @@ export class OperationsCore {
     let created: any;
     try {
       created = await this.supervisor.startSession({ agent: meta.agent, workspace: meta.workspace, prompt: p.prompt,
-        attachments: p.attachments, [checkedTextAttachments]: p[checkedTextAttachments], task_id: meta.task_id ?? undefined }, rec, {
+        attachments: p.attachments, [attachmentPrincipal]: p[attachmentPrincipal], [checkedTextAttachments]: p[checkedTextAttachments], task_id: meta.task_id ?? undefined }, rec, {
         ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
         validate: () => this.activity.validateAdmittedStart(ref, meta.agent), started: admission.release,
       }, { master: true, renderedPrompt });
