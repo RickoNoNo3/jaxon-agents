@@ -495,16 +495,14 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:calc(max(54px,env(safe-are
 .activity-session-stack:has(.activity-session-row,.activity-more:not([hidden])) { padding-top:.35rem; }
 .activity-session-row {
   display:flex; align-items:center; gap:.3rem; flex:none;
-  min-width:0; min-height:1.55rem; padding:0 .15rem 0 0; overflow:hidden;
-  border-block-start:1px solid #304250;
-  color:#e2edf4; font-size:.76rem; font-weight:500; line-height:1.3; text-align:start;
+  min-width:0; min-height:1.55rem; padding:0 .15rem 0 0; padding-block-start:1px; overflow:hidden;
+  color:#bdcbd5; font-size:.76rem; font-weight:500; line-height:1.3; text-align:start;
 }
 .activity-session-row > .activity-session { all:unset; display:flex; align-items:center; gap:.3rem; align-self:stretch; flex:1; min-width:0; padding:.1rem 0 .1rem .4rem; cursor:pointer; }
 .activity-session-details { display:grid; place-items:center; flex:0 0 1.5rem; align-self:stretch; border-radius:5px; color:#aebfcd; }
 .activity-session-details .ui-icon { width:.9rem; height:.9rem; }
-.activity-session-row > :is(a,button):is(:hover,:focus-visible) { color:#fff; background:#203341; text-decoration:none; }
+.activity-session-details:is(:hover,:focus-visible) { color:#fff; background:#203341; text-decoration:none; }
 .activity-session-row > :is(a,button):focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
-.activity-session.activity-fallback:not(:hover,:focus-visible) { color:#bdcbd5; }
 .activity-session-row.activity-start-pending { opacity:0; }
 .activity-more { padding:.14rem .35rem; color:#bdd0de; font-size:.7rem; }
 .activity-cue-origin { flex:none; color:#ddbcff; }
