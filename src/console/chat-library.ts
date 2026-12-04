@@ -299,10 +299,11 @@ export const CHAT_JS = String.raw`
         decorateMarkdown(olderPage);
         rec.thinking?.decorate(olderPage);
         rec.history.insertBefore(olderPage, anchor);
-        rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
         rec.before = page.before || null;
         rec.older.hidden = !rec.before;
         if (anchor) rec.scroll.scrollTop += anchor.getBoundingClientRect().top - top;
+        rec.thinking?.paint();
+        rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
       })
       .catch(function () { if (rec.open) showError(rec, "CONSOLE_NOT_AVAILABLE"); })
       .then(function () { rec.loadingOlder = false; rec.older.disabled = false; });

@@ -1746,10 +1746,10 @@ if (document.body.dataset.page === "session") {
       const anchor = history.firstElementChild;
       const top = anchor ? relativeTop(anchor) : 0;
       history.prepend(thinking.decorate(fragment(page.conversation)));
-      updateThinkingToggle();
       before = page.before;
       older.hidden = !before;
       if (anchor) scroll.scrollTop += relativeTop(anchor) - top;
+      thinking.paint();
       if (document.activeElement === older) scroll.focus({preventScroll:true});
       recordScrollPosition();
     } catch (e) {

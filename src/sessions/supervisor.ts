@@ -1332,6 +1332,7 @@ export class SessionSupervisor {
 
   private thinkingCache = new WeakMap<ManagedSession, { inode: number; mtime: number; state: ThinkingSnapshot }>();
   private thinkingStream(s: ManagedSession): ThinkingSnapshot | null {
+    if (!BUSY.includes(s.meta.status) || s.meta.last_turn_outcome) return null;
     try {
       const file = s.file("thinking-stream.json");
       const { ino, mtimeMs } = fs.statSync(file);
@@ -1342,7 +1343,6 @@ export class SessionSupervisor {
       }
       const state = cached.state;
       if (state.turn_id !== s.meta.active_turn_id || (s.meta.instance_id && state.instance_id !== s.meta.instance_id)) return null;
-      if (!BUSY.includes(s.meta.status) || s.meta.last_turn_outcome) return { ...state, blocks: state.blocks.filter(b => b.finalized), events: [] };
       return state;
     } catch { return null; }
   }

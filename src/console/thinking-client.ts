@@ -40,7 +40,8 @@ function subscribeThinking(id, notify) {
     let generation, announced, loading = false, needsSnapshot = true, pending = [];
     let lastSeq = 0, retryDelay = 250, retryTimer;
     let fetchedOnce = false;
-    const changed = () => { for (const watch of subscribers) watch([...blocks.values()]); };
+    const visible = () => generation === announced || announced === undefined ? [...blocks.values()] : [];
+    const changed = () => { for (const watch of subscribers) watch(visible()); };
     function drain() {
       let updated = false, gap = false;
       const keep = [];
@@ -109,7 +110,9 @@ function subscribeThinking(id, notify) {
       }
     }
     function onFrame(frame) {
+      const previous = announced;
       announced = frame.generation;
+      if (previous !== announced && announced !== generation) changed();
       for (const event of frame.events) pending.push({generation:frame.generation,event});
       if (pending.length > 512) { pending = pending.slice(-512); needsSnapshot = true; }
       const rollback = frame.generation === generation && frame.seq >= lastSeq && frame.watermarks?.some(mark => {
@@ -120,13 +123,13 @@ function subscribeThinking(id, notify) {
       if (loading) return;
       if (needsSnapshot || drain()) void recover();
     }
-    live = { subscribers, blocks, onFrame, fetched:() => fetchedOnce, refresh:() => { needsSnapshot = true; void recover(); },
+    live = { subscribers, visible, onFrame, fetched:() => fetchedOnce, refresh:() => { needsSnapshot = true; void recover(); },
       close:() => { clearTimeout(retryTimer); abort.abort(); } };
     thinkingStreams.set(id, live);
     updateThinkingSource();
   }
   live.subscribers.add(notify);
-  if (live.fetched()) notify([...live.blocks.values()]);
+  if (live.fetched()) notify(live.visible());
   live.refresh();
   return () => {
     live.subscribers.delete(notify);
@@ -139,6 +142,7 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
   const manual = new Map();
   try { for (const pair of JSON.parse(sessionStorage.getItem(key) || "[]")) manual.set(...pair); } catch {}
   let latest = [], detach;
+  target.hidden = true;
   function save() { try { sessionStorage.setItem(key, JSON.stringify([...manual].slice(-256))); } catch {} }
   function remember(block, open) { manual.set(block.dataset.thinkingKey, open); }
   const root = history.parentElement;
@@ -168,7 +172,7 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
     const top = anchor?.getBoundingClientRect().top;
     for (const block of latest) {
       const k = thinkingKey(block.watermark);
-      if (final.has(k)) continue;
+      if (block.finalized || final.has(k)) continue;
       let node = old.get(k);
       old.delete(k);
       const placeholder = block.omitted || block.redacted;
@@ -190,6 +194,7 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
       if (body && body._source !== block.text) { body._source = block.text; body.replaceChildren(renderMarkdown(block.text)); }
     }
     for (const node of old.values()) node.remove();
+    target.hidden = !target.firstElementChild;
     if (bottom) scroll.scrollTop = scroll.scrollHeight;
     else if (anchor?.isConnected) scroll.scrollTop += anchor.getBoundingClientRect().top - top;
     onPaint?.();
@@ -198,7 +203,12 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
     decorate, paint, all,
     setActive(active) {
       if (active && !detach) detach = subscribeThinking(id, blocks => { latest = blocks; paint(); });
-      else if (!active && detach) { detach(); detach = undefined; }
+      else if (!active && detach) {
+        detach(); detach = undefined;
+        latest = [];
+        target.replaceChildren();
+        target.hidden = true;
+      }
     },
     toggleAll(open) { for (const block of all()) { remember(block, open); block.open = open; } save(); },
   };
