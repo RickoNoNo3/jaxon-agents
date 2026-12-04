@@ -399,9 +399,14 @@ export class WebConsole {
       const thinkingMatch = pathname.match(/^\/sessions\/([^/]+)\/thinking(?:\/(events))?$/);
       if (thinkingMatch) {
         const id = decodeSegment(thinkingMatch[1]!);
-        const state = this.ops.supervisor.consoleThinking(id);
-        if (thinkingMatch[2]) this.thinkingEvents(response, id);
-        else sendJson(response, 200, this.thinkingFrame(state));
+        if (thinkingMatch[2]) {
+          const ids = [...new Set([id, ...url.searchParams.getAll("also")])];
+          if (ids.length > 8 || ids.some(id => !/^ses_[a-f0-9]{12}$/.test(id))) {
+            sendJson(response, 400, { error: { code: "INVALID_PARAMS" } });
+            return;
+          }
+          this.thinkingEvents(response, ids);
+        } else sendJson(response, 200, this.thinkingFrame(this.ops.supervisor.consoleThinking(id)));
         return;
       }
       const sessionMatch = pathname.match(/^\/sessions\/([^/]+)(?:\/(live|history))?$/);
@@ -536,26 +541,25 @@ export class WebConsole {
       : { generation: null, seq: 0, blocks: [] };
   }
 
-  private thinkingEvents(response: ServerResponse, id: string) {
+  private thinkingEvents(response: ServerResponse, ids: string[]) {
     this.sseHeaders(response);
-    let generation: string | null | undefined;
-    let seq = 0;
-    let shape = '';
+    const previous = new Map<string, { generation: string | null; seq: number; shape: string }>();
     const publish = () => {
-      try {
-        const state = this.ops.supervisor.consoleThinking(id);
+      for (const id of ids) {
+        let state: ReturnType<OperationsCore['supervisor']['consoleThinking']> = null;
+        try { state = this.ops.supervisor.consoleThinking(id); } catch { /* One removed session must not affect the other subscribers. */ }
         const frame = this.thinkingFrame(state);
-        const nextShape = frame.blocks.map(b => b.watermark.thinking_block_id + (b.finalized ? '!' : '')).join(',');
+        const old = previous.get(id);
+        const seq = old?.seq ?? 0;
+        const shape = frame.blocks.map(b => b.watermark.thinking_block_id + (b.finalized ? '!' : '')).join(',');
         const events = state?.events.filter(event => event.seq > seq) ?? [];
-        const reset = generation !== frame.generation || seq > frame.seq ||
-          (seq < frame.seq && events[0]?.seq !== seq + 1) || (seq === frame.seq && nextShape !== shape);
-        if (!reset && !events.length) return;
-        const payload = { generation: frame.generation, seq: frame.seq, reset, events: reset ? (state?.events ?? []) : events };
-        generation = frame.generation;
-        seq = frame.seq;
-        shape = nextShape;
-        if (!response.write(`event: thinking\ndata: ${JSON.stringify(payload)}\n\n`)) response.end();
-      } catch { response.end(); }
+        const reset = old?.generation !== frame.generation || seq > frame.seq ||
+          (seq < frame.seq && events[0]?.seq !== seq + 1) || (seq === frame.seq && shape !== old?.shape);
+        if (!reset && !events.length) continue;
+        const payload = { session_id: id, generation: frame.generation, seq: frame.seq, reset, events: reset ? (state?.events ?? []) : events };
+        previous.set(id, {generation:frame.generation, seq:frame.seq, shape});
+        if (!response.write(`event: thinking\ndata: ${JSON.stringify(payload)}\n\n`)) { response.end(); return; }
+      }
     };
     const timer = setInterval(publish, 150).unref();
     const heartbeat = setInterval(() => response.write(": keep-alive\n\n"), 15_000).unref();

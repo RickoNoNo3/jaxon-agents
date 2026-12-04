@@ -1,5 +1,29 @@
 export const THINKING_JS = String.raw`
 const thinkingStreams = new Map();
+let thinkingSource, thinkingReopen = false;
+function updateThinkingSource() {
+  if (thinkingReopen) return;
+  thinkingReopen = true;
+  queueMicrotask(() => {
+    thinkingReopen = false;
+    thinkingSource?.close();
+    thinkingSource = undefined;
+    const [first, ...rest] = thinkingStreams.keys();
+    if (!first) return;
+    const query = new URLSearchParams(rest.map(id => ["also", id]));
+    const source = new EventSource("/sessions/" + encodeURIComponent(first) + "/thinking/events" + (rest.length ? "?" + query : ""));
+    thinkingSource = source;
+    source.onopen = () => {
+      if (source !== thinkingSource) return;
+      for (const live of thinkingStreams.values()) live.refresh();
+    };
+    source.addEventListener("thinking", event => {
+      if (source !== thinkingSource) return;
+      const frame = JSON.parse(event.data);
+      thinkingStreams.get(frame.session_id ?? first)?.onFrame(frame);
+    });
+  });
+}
 const thinkingKey = mark => JSON.stringify([mark.turn_id, mark.thinking_block_id]);
 
 function subscribeThinking(id, notify) {
@@ -7,7 +31,6 @@ function subscribeThinking(id, notify) {
   if (!live) {
     const url = "/sessions/" + encodeURIComponent(id) + "/thinking";
     const subscribers = new Set();
-    const source = new EventSource(url + "/events");
     const abort = new AbortController();
     const blocks = new Map();
     let generation, announced, loading = false, needsSnapshot = true, pending = [];
@@ -67,25 +90,24 @@ function subscribeThinking(id, notify) {
         if (needsSnapshot && !abort.signal.aborted) setTimeout(recover, 250);
       }
     }
-    source.onopen = () => { needsSnapshot = true; void recover(); };
-    source.addEventListener("thinking", e => {
-      const frame = JSON.parse(e.data);
+    function onFrame(frame) {
       announced = frame.generation;
       for (const event of frame.events) pending.push({generation:frame.generation,event});
       if (pending.length > 512) { pending = pending.slice(-512); needsSnapshot = true; }
       if (frame.reset || frame.generation !== generation) needsSnapshot = true;
       if (loading) return;
       if (needsSnapshot || drain()) void recover();
-    });
-    live = { subscribers, blocks, refresh:() => { needsSnapshot = true; void recover(); }, close:() => { source.close(); abort.abort(); } };
+    }
+    live = { subscribers, blocks, onFrame, refresh:() => { needsSnapshot = true; void recover(); }, close:() => abort.abort() };
     thinkingStreams.set(id, live);
+    updateThinkingSource();
   }
   live.subscribers.add(notify);
   if (live.blocks.size) notify([...live.blocks.values()]);
   live.refresh();
   return () => {
     live.subscribers.delete(notify);
-    if (!live.subscribers.size) { live.close(); thinkingStreams.delete(id); }
+    if (!live.subscribers.size) { live.close(); thinkingStreams.delete(id); updateThinkingSource(); }
   };
 }
 
