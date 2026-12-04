@@ -11,7 +11,7 @@ import type { BoardStore } from "../stations/boards.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { dispatchDirectory, dispatchGate } from "./settings.ts";
 import { dispatchEnvelopeSize, renderDispatch, type DispatchInput } from "./envelope.ts";
-import { DISPATCH_RULESET_VERSION, inspectStructure, normalizeDispatchText, type DispatchFinding, type ClerkClass } from "./rules.ts";
+import { DISPATCH_RULESET_VERSION, inspectStructure, type DispatchFinding, type ClerkClass } from "./rules.ts";
 import { checkReferences, DispatchOutputIndex, type SessionSources } from "./references.ts";
 
 const DAY = 86_400_000;
@@ -218,10 +218,7 @@ export class DispatchGateService {
       if (!findings.length) {
         try {
           const binding = resolveClerk();
-          const norm = (value: string) => normalizeDispatchText(value).flat;
-          const payload = { target_role: { agent: target.agent, description: target.description },
-            active_turn_prior_texts: priorTexts.map(norm), dispatch: { text: norm(input.prompt),
-              user_mandates: mandates.map(norm), has_independent_size_limit: Boolean(input.limits?.size?.source) } };
+          const payload = { target_role: { agent: target.agent, description: target.description }, dispatch_text: input.prompt };
           clerkFingerprint = sha(JSON.stringify([binding.id, payload]));
           const decision = this.decide(binding, clerkFingerprint, payload, target, signal);
           clerkCached = decision.cached;
