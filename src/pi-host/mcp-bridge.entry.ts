@@ -81,6 +81,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let lastStreamActivity = 0;
   let lastPreviewBucket = -1;
   let lastPreviewWrite = 0;
+  let previewMessageTurn: string | null = null;
+  let previewMessageIndex = -1;
   let lastCheckpointPreview = 0;
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
@@ -131,7 +133,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
     lastPreviewBucket = bucket;
     lastPreviewWrite = now;
     const full = [...raw];
-    try { writeState(activityPreview, { active_turn_id:turnId, turn_id:turnId, text:full.slice(-600).join(""), chars:raw.length }); } catch {}
+    try { writeState(activityPreview, { active_turn_id:turnId, turn_id:turnId,
+      ...(previewMessageTurn === turnId && previewMessageIndex >= 0 ? { message_index: previewMessageIndex } : {}),
+      text:full.slice(-600).join(""), chars:raw.length }); } catch {}
   };
 
   const sessionDir = path.dirname(eventFile);
@@ -436,6 +440,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       await serialized(() => syncSource(ctx));
       writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
+      previewMessageTurn = id;
+      previewMessageIndex = -1;
       const attachments: MediaDescriptor[] | undefined = envelope.attachments?.map(
         ({ attachment_id, media_type, bytes, sha256, display_name }: AttachmentRecord) => ({ attachment_id, media_type, bytes, sha256, display_name }));
       activeMediaToken = attachments?.length ? randomUUID() : undefined;
@@ -566,6 +572,13 @@ export default function mcpBridge(pi: ExtensionAPI) {
     runningTools.delete(e.toolCallId);
     // The provider hook also checks before a next request, after Pi records tool results.
     setImmediate(() => stopForCue(ctx));
+  });
+  pi.on("message_start", (e) => {
+    if (!turnId || e.message.role !== "assistant") return;
+    if (previewMessageTurn !== turnId) {
+      previewMessageTurn = turnId;
+      previewMessageIndex = 0;
+    } else previewMessageIndex++;
   });
   pi.on("message_update", (e, ctx) => {
     // Lifecycle events remain text-free. The optional activity projection has its own bounded preview.

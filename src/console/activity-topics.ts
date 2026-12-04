@@ -99,7 +99,7 @@ function readFileTail(file: string, maxBytes: number): string | null {
 }
 
 /** The bridge writes this while a turn streams; adopt it only for the exact live instance and turn. */
-function currentPreview(meta: any): { text: string; chars: number; at: number } | null {
+function currentPreview(meta: any): { text: string; chars: number; at: number; messageIndex: number | null } | null {
   const raw = readFileTail(path.join(STATE, 'sessions', meta.session_id, 'activity-preview.json'), PREVIEW_MAX_BYTES);
   if (raw === null) return null;
   let preview: any;
@@ -111,7 +111,8 @@ function currentPreview(meta: any): { text: string; chars: number; at: number } 
   if (!text) return null;
   const chars = Number.isFinite(preview.chars) && preview.chars >= 0 ? Math.floor(preview.chars) : [...text].length;
   const at = millis(preview.updated_at);
-  return at ? { text, chars, at } : null;
+  const messageIndex = Number.isInteger(preview.message_index) && preview.message_index >= 0 ? preview.message_index : null;
+  return at ? { text, chars, at, messageIndex } : null;
 }
 
 function userText(message: any, dispatchMeta?: unknown) {
@@ -123,29 +124,24 @@ function userText(message: any, dispatchMeta?: unknown) {
 
 const entryTime = (entry: any) => millis(entry?.timestamp) || millis(entry?.message?.timestamp);
 
-type AssistantProjection = { index: number; at: number; content: string; text: string; tools: string[] };
-
-function assistantProjection(message: any, index: number): AssistantProjection | null {
+function assistantProjection(message: any): { content: string } | null {
   if (message?.role !== 'assistant') return null;
   const parts: string[] = [];
-  const texts: string[] = [];
-  const tools: string[] = [];
   if (typeof message.content === 'string') {
     const text = clean(message.content);
-    if (text) { parts.push(text); texts.push(text); }
+    if (text) parts.push(text);
   } else if (Array.isArray(message.content)) {
     for (const part of message.content) {
       if (part?.type === 'text' && typeof part.text === 'string') {
         const text = clean(part.text);
-        if (text) { parts.push(text); texts.push(text); }
+        if (text) parts.push(text);
       } else if (part?.type === 'toolCall' && typeof part.name === 'string') {
         const name = clean(part.name);
-        if (name) { tools.push(name); parts.push(`Tool call: ${name}`); }
+        if (name) parts.push(`Tool call: ${name}`);
       }
     }
   }
-  if (!parts.length) return null;
-  return { index, at: 0, content: chars(parts.join('\n'), 600), text: clean(texts.join('\n')), tools };
+  return parts.length ? { content: chars(parts.join('\n'), 600) } : null;
 }
 
 function businessUser(entries: any[], index: number) {
@@ -180,16 +176,17 @@ export function topicInput(meta: any, entries: any[], language: TopicLanguage, t
     : userText(user?.message, attribution);
   const hasUserAnchor = Boolean(pending) || persistedUserIndex >= 0;
   const firstAssistant = pending ? entries.length : hasUserAnchor ? persistedUserIndex + 1 : 0;
-  const assistants = entries.slice(firstAssistant).flatMap((entry, offset) => {
-    const projection = assistantProjection(entry.message, firstAssistant + offset);
-    return projection ? [{ ...projection, at: entryTime(entry) }] : [];
-  });
+  const assistants = entries.slice(firstAssistant).flatMap(entry => assistantProjection(entry.message) ?? []);
   const preview = !pending && tense === 'progressive' ? currentPreview(meta) : null;
   if (preview && (!hasUserAnchor || preview.at >= userAt)) {
-    const latest = assistants.at(-1);
-    const sameMessage = latest?.text && (latest.text.endsWith(preview.text) || preview.text.endsWith(latest.text) || latest.text.startsWith(preview.text));
-    if (latest && sameMessage) latest.content = chars([preview.text, ...latest.tools.map(name => `Tool call: ${name}`)].join('\n'), 600);
-    else if (!latest || preview.at >= latest.at) assistants.push({ index: entries.length, at: preview.at, content: chars(preview.text, 600), text: preview.text, tools: [] });
+    const turnStart = entries.findLastIndex(entry => entry.customType === 'mcp_turn_intent' && entry.data?.turn_id === meta.active_turn_id);
+    const persistedInTurn = turnStart < 0 ? [] : entries.slice(turnStart + 1).filter(entry => entry.message?.role === 'assistant');
+    // A preview is an additional message only when its ordinal is the next one not yet persisted.
+    // Legacy previews have no trustworthy identity, so only a turn with no settled assistant can use one.
+    const nextMessage = turnStart >= 0 && (preview.messageIndex === null
+      ? persistedInTurn.length === 0
+      : preview.messageIndex === persistedInTurn.length);
+    if (nextMessage) assistants.push({ content: chars(preview.text, 600) });
   }
   const selected = !hasUserAnchor || assistants.length >= 3 ? assistants.slice(-3) : assistants;
   const messages: { role: 'user' | 'assistant'; content: string }[] = [];
