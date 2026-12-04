@@ -36,6 +36,7 @@ import { initJaXon } from "./init-jaxon.ts";
 import type { Actor } from "../connections/types.ts";
 import { ActivityRegistry } from "../daemon/activity.ts";
 import { StationActivityGraph } from "../console/activity.ts";
+import { newObservationRequest, type ObservationOp } from "../stations/observations.ts";
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
@@ -133,6 +134,9 @@ export class OperationsCore {
     this.connections.onConnectionChanged = (id) => this.readiness.onConnectionChanged(id);
     this.activity.onChange = (id) => this.stationChanged(id);
     this.cues.onChange = (id) => this.stationChanged(id);
+    this.supervisor.onActivityStateChanged = ref => this.activityGraph.notify(ref.station_id);
+    this.supervisor.onActivityStart = (...event) => this.activityGraph.recordDispatchStart(...event);
+    this.supervisor.onActivityReport = (...event) => this.activityGraph.recordReport(...event);
     this.supervisor.onCueWoken = (ref, session_id, commit) => {
       const session = this.supervisor.sessions.get(session_id)?.meta;
       const now = Date.now();
@@ -147,6 +151,9 @@ export class OperationsCore {
       this.cues.event(ref, { session_id, cue_ids, woken_turn_id: commit.turn_id,
         ...(commit.steered_turn_id ? { steered_turn_id: commit.steered_turn_id } : {}), at: now });
       this.cues.event(ref, { session_id, cue_ids, delivered_at: now, at: now });
+      if (commit.delivery === "woken") {
+        for (const row of commit.cues) this.activityGraph.recordCueStart(ref, session_id, commit.turn_id, row.from.agent, row.to.agent, now);
+      }
     };
     this.activity.advise = (sessionId) => {
       if (continuityGate() === "off") return undefined;
@@ -461,8 +468,26 @@ export class OperationsCore {
     }) };
   }
 
-  private async poll(name: "session_read" | "session_list", params: any, front: Front, options: WaitOptions) {
+  private recordObservations(name: ObservationOp, requestId: string, ids: readonly string[]) {
+    const byStation = new Map<string, { agent: string; session_id: string }[]>();
+    for (const id of new Set(ids)) {
+      const meta = this.supervisor.sessions.get(id)?.meta;
+      const stationId = meta?.station?.station_id;
+      if (!stationId || meta.cue_new_pending || meta.agent === store.JAXON || meta.agent === "master") continue;
+      const members = byStation.get(stationId) ?? [];
+      members.push({ agent: meta.agent, session_id: id });
+      byStation.set(stationId, members);
+    }
+    const at = Date.now();
+    for (const [stationId, members] of byStation) {
+      const ref = this.findStation(stationId);
+      if (ref?.station_id === stationId) this.activityGraph.recordObservation(ref, requestId, name, members, at);
+    }
+  }
+
+  private async poll(name: ObservationOp, params: any, front: Front, options: WaitOptions) {
     const start = performance.now();
+    const observationRequest = front === "master" ? newObservationRequest() : undefined;
     try {
       const ref = this.counted(() => name === "session_list" && params.station !== undefined
         ? this.stations.resolve(params.station) : this.stationFor(name, params));
@@ -474,9 +499,10 @@ export class OperationsCore {
       const reply = name === "session_read" ? await this.supervisor.readSession(params, wait)
         : { result: await this.supervisor.listSessions(ref ? { ...params, station: ref.station_id } : params, wait), images: [] };
       const outcome: any = reply.result;
-      const observed = name === "session_read"
-        ? [this.supervisor.sessions.get(params.session_id)?.meta].filter(Boolean)
-        : outcome.sessions.map((row: any) => this.supervisor.sessions.get(row.session_id)?.meta).filter(Boolean);
+      const ids: string[] = name === "session_read"
+        ? (Array.isArray(outcome.history) && ["running", "idle", "closed"].includes(outcome.status) ? [params.session_id] : [])
+        : (Array.isArray(outcome.sessions) ? outcome.sessions.flatMap((row: any) => typeof row?.session_id === "string" ? [row.session_id] : []) : []);
+      const observed = ids.map(id => this.supervisor.sessions.get(id)?.meta).filter(Boolean);
       reply.result = this.counted(() => {
         const result = this.withActivitySummary(outcome, observed, options.callerId ?? front,
           name === "session_list" ? outcome.snapshot_at : Date.now());
@@ -502,16 +528,12 @@ export class OperationsCore {
         });
         return warnings.length ? { ...result, blocked_term_warnings: warnings } : result;
       });
-      if (ref && name === "session_read" && front === "master") this.activityGraph.recordReports(ref, params.session_id, reply.result);
       if (name === "session_read" && params.wait_ms !== undefined && "waited_ms" in outcome) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
         waited_ms: outcome.waited_ms, return_reason: outcome.return_reason }));
       options.signal?.throwIfAborted();
-      if (!ref) {
-        if (name === "session_list" && front === "master")
-          reply.result = this.counted(() => ({ ...reply.result, ...this.stationEvents(this.stations.all()) }));
-        return reply;
-      }
-      return this.counted(() => {
+      const response = this.counted(() => {
+        if (!ref) return name === "session_list" && front === "master"
+          ? { ...reply, result: { ...reply.result, ...this.stationEvents(this.stations.all()) } } : reply;
         const current = this.findStation(ref.station_id);
         let result: any = reply.result;
         if (current && name === "session_list" && "sessions" in result) {
@@ -520,6 +542,9 @@ export class OperationsCore {
         }
         return { ...reply, result: this.stationResult(name, result, front, current) };
       });
+      options.signal?.throwIfAborted();
+      if (observationRequest && ids.length) this.counted(() => this.recordObservations(name, observationRequest, ids));
+      return response;
     } catch (error) {
       if (params.wait_ms !== undefined) console.log(JSON.stringify({ op: name, wait_ms: params.wait_ms,
         waited_ms: Math.round(performance.now() - start), return_reason: options.signal?.aborted ? "canceled" : "error" }));
@@ -655,10 +680,12 @@ export class OperationsCore {
         }
         const meta = this.supervisor.sessions.get(sessionId)?.meta;
         if (ref && meta && result.delivery !== "not_delivered" &&
-            ["session_start", "session_duplicate", "session_send", "session_reply", "session_interrupt", "session_close"].includes(name)) {
-          this.activityGraph.recordDispatch(ref, { op: name as any, agent: meta.agent, session_id: sessionId,
+            (name === "session_duplicate" || name === "session_reply" || name === "session_interrupt" ||
+             (front === "human" && name === "session_start") ||
+             (name === "session_send" && (front === "human" || result.delivery === "queued" || result.delivery === "steered")))) {
+          this.activityGraph.recordDispatch(ref, { op: name, agent: meta.agent, session_id: sessionId,
             turn_id: result.turn_id ?? (name === "session_interrupt" && params.turn_ids ? undefined : meta.active_turn_id ?? undefined),
-            delivery: result.delivery ?? (name === "session_start" || name === "session_duplicate" ? "started" : undefined),
+            delivery: result.delivery ?? (name === "session_duplicate" && result.turn_id ? "started" : undefined),
             source: front === "human" ? "human" : "master" });
         }
         return result;

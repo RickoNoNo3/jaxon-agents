@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
 import { atomic, type StationRef } from './station-store.ts';
+import { isClosedActivity } from './interactions.ts';
 
 export interface Cue {
   cue_id: string;
@@ -227,6 +228,7 @@ export class StationCueStore {
     const rows: CueLog[] = [];
     const events = new Map<string, CueEventState & { reason?: CueSkipReason }>();
     for (const row of this.parseRows(content)) {
+      if (isClosedActivity(row as { op?: string; kind?: string; event?: string })) continue;
       if ('from' in row && row.to) {
         if ('reason' in row && row.delivery === 'undelivered') rows.push(row);
         else if ('cue_id' in row) {

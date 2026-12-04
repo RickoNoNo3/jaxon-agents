@@ -377,6 +377,8 @@ function readUserSegments(file: string): UserSegment[] {
   });
 }
 
+type ActivityStartOp = "session_start" | "session_send";
+
 class ManagedSession {
   dir: string;
   meta: any;
@@ -406,6 +408,14 @@ class ManagedSession {
   checkpointOutcomes: { turnId: string; outcome: string }[] = [];
   private queue: Promise<unknown> = Promise.resolve();
   private savedStatus: string;
+  private savedActivity = '';
+  activityChanged() {
+    const m = this.meta;
+    const next = JSON.stringify([m.status, m.active_turn_id, m.queue?.length ?? 0, m.delivery?.stage, m.turn_started_at, m.cue_new_pending]);
+    if (next === this.savedActivity) return false;
+    this.savedActivity = next;
+    return true;
+  }
   private onSave: (s: ManagedSession, before: string) => void;
 
   constructor(dir: string, meta: any, onSave: (s: ManagedSession, before: string) => void) {
@@ -459,6 +469,9 @@ export class SessionSupervisor {
   onCheckpointStatus?: (ref: StationRef, sessionId: string, agent: string, status: string, outcome?: string) => void;
   onCheckpointTurnEnd?: (ref: StationRef, sessionId: string, agent: string, status: string, outcome: string) => void;
   private readonly checkpointEpoch = randomUUID();
+  onActivityStateChanged?: (ref: StationRef) => void;
+  onActivityStart?: (ref: StationRef, agent: string, sessionId: string, turnId: string, op: ActivityStartOp) => void;
+  onActivityReport?: (ref: StationRef, agent: string, sessionId: string, turnId: string, at: number) => void;
   onCueWoken?: (ref: StationRef, sessionId: string, commit: CueCommit) => void;
 
   admitCueWake?: (ref: StationRef, agent: string, sessionId: string, reopening: boolean,
@@ -484,10 +497,12 @@ export class SessionSupervisor {
       }).catch(console.error);
     }
     for (const { turnId, outcome } of s.checkpointOutcomes.splice(0)) {
+      if (s.meta.station) this.onActivityReport?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, s.meta.turn_outcomes?.[turnId]?.at ?? Date.now());
       const failed = ["model_error", "failed", "max_tokens"].includes(outcome) && !(s.meta.queue ?? []).length;
       if (s.checkpoints.finish(turnId, failed) && s.meta.station)
         this.onCheckpointTurnEnd?.(s.meta.station, s.meta.session_id, s.meta.agent, this.effectiveStatus(s.meta), outcome);
     }
+    if (s.meta.station && s.activityChanged()) this.onActivityStateChanged?.(s.meta.station);
     if (s.meta.station && before !== after) this.onStationStatus?.(s.meta.station,
       publicStatus({ status: before }), publicStatus(s.meta));
     if (publicStatus(s.meta) === 'closed') {
@@ -2337,11 +2352,13 @@ export class SessionSupervisor {
     if (BUSY.includes(s.meta.status)) fail("SESSION_BUSY", publicStatus(s.meta));
     await this.applyNativeBoundarySwitch(s);
     const records = queuedId ? readJson(s.file(`inbox/${queuedId}.json`))?.attachments ?? [] : recordsFor(originalParams);
+    const activityStart = dispatch?.master && !queuedId && (operation === "session_start" || operation === "session_send")
+      ? operation : undefined;
     const native = this.nativeSelection(s);
     if (native) {
       await this.checkSessionMedia(s, records);
       if (s.meta.error_code === "DELIVERY_UNKNOWN") return fail("DELIVERY_UNKNOWN", "", { turn_id: s.meta.unknown_turn?.turn_id });
-      return this.deliverNative(s, native, content, rec, originalParams, started, queuedId, dispatch, accepted, validateMembership);
+      return this.deliverNative(s, native, content, rec, originalParams, started, queuedId, dispatch, accepted, validateMembership, activityStart);
     }
     const hadHost = Boolean(s.host);
     const priorStatus = s.meta.status;
@@ -2385,7 +2402,7 @@ export class SessionSupervisor {
     }
     const turnId = queuedId ?? `turn_${++s.meta.turn_seq}`;
     const dispatchMeta = queuedId ? undefined : this.writeBusinessEnvelope(s, turnId, content, originalParams, dispatch?.master);
-    writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : { topic_input: this.topicUserInput(content, dispatchMeta) }), state: "staged", updated_at: Date.now() });
+    writeJson(s.turnState(turnId), { ...(queuedId ? readJson(s.turnState(turnId)) : { topic_input: this.topicUserInput(content, dispatchMeta), activity_start: activityStart }), state: "staged", updated_at: Date.now() });
     if (!queuedId && (s.meta.pending_media || s.meta.pending_text)) s.set({ pending_media: undefined, pending_text: undefined });
     rec({ turn_id: turnId, ...mediaResult(records) });
     accepted?.();
@@ -2408,7 +2425,7 @@ export class SessionSupervisor {
 
   private async deliverNative(s: ManagedSession, native: NonNullable<ReturnType<SessionSupervisor["nativeSelection"]>>,
     content: Content, rec: Rec, params: unknown, started?: () => void, existing?: string,
-    dispatch?: { master?: boolean; follows?: boolean }, accepted?: () => void, validate?: () => unknown) {
+    dispatch?: { master?: boolean; follows?: boolean }, accepted?: () => void, validate?: () => unknown, activityStart?: ActivityStartOp) {
     const seq = s.meta.turn_seq + 1;
     const turn = existing ?? `turn_${seq}`;
     const previousStatus = s.meta.status;
@@ -2488,6 +2505,7 @@ export class SessionSupervisor {
         { type: "message", message: { role: "user", content, timestamp: Date.now() } }]);
       s.set({ status: "running", leaf_id: leaf, delivery: { turn_id: turn, stage: "persisted" },
         source: { ...s.meta.source, confirmed: true } });
+      if (activityStart && s.meta.station) this.onActivityStart?.(s.meta.station, s.meta.agent, s.meta.session_id, turn, activityStart);
       rec({ turn_id: turn });
       accepted?.();
       started?.();
@@ -2829,6 +2847,13 @@ export class SessionSupervisor {
       writeJson(s.turnState(d.turn_id), { ...state, state: state?.state === 'finished' ? 'finished' : 'persisted',
         user_entry_id: userId, updated_at: Date.now() });
       this.recordCueWake(s, d.turn_id, state);
+      if (s.meta.station && this.onActivityStart && (state?.activity_start === "session_start" || state?.activity_start === "session_send")) {
+        try {
+          const fd = fs.openSync(s.file("session.jsonl"), "r+");
+          try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+          this.onActivityStart(s.meta.station, s.meta.agent, s.meta.session_id, d.turn_id, state.activity_start);
+        } catch (error) { console.error("Recording committed activity start", s.meta.session_id, d.turn_id, error); }
+      }
     }
     const leaf = entries.at(-1)?.id ?? s.meta.leaf_id;
     if (userId || leaf !== s.meta.leaf_id) s.set({ leaf_id: leaf });
