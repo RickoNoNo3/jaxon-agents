@@ -17,7 +17,8 @@ import { lostRequest, unavailable, type Outage } from "./mcp-bridge-errors.ts";
 import { SupervisionGuard, type SupervisionAdmission } from "./supervision-guard.ts";
 
 const consoleUri = "jaxon://console";
-const backoff = [250, 500, 1000, 2000, 5000];
+const reconnectDelays = [1_000, 5_000, 10_000, 30_000, 60_000] as const;
+const offlineProbeDelay = 60_000;
 const connectBudget = 15_000;
 const statusMethod = "notifications/jaxon/daemon_admission";
 const lists = new Map<string, keyof Discovery>([
@@ -73,6 +74,7 @@ class Bridge {
   private readonly stopped = new AbortController();
   private readonly subscriptions = new Set<string>();
   private readonly forwarded = new Map<RpcId, { generation: Generation; backendId: number }>();
+  private readonly waiting = new Map<RpcId, Business>();
   private initializing?: InitParams;
   private awaitInitialize?: () => void;
   private initialized = false;
@@ -117,6 +119,7 @@ class Bridge {
     this.probing?.destroy();
     this.generation?.wire.destroy();
     this.subscriptions.clear();
+    this.waiting.clear();
     this.forwarded.clear();
     process.exit(0);
   }
@@ -163,6 +166,7 @@ class Bridge {
     const cycle = timeout(this.stopped.signal, connectBudget);
     const { signal } = cycle;
     let wire: BackendWire | undefined;
+    let published = false;
     let candidateStatus: Outage | undefined;
     let failed = "BACKEND_NOT_READY";
     this.attempt++;
@@ -231,22 +235,25 @@ class Bridge {
       wire.onSpecial = () => this.drop(generation);
       wire.onClose = () => this.drop(generation);
       this.generation = generation;
+      published = true;
       this.discovery = discovery;
       this.bound = true;
       this.failures = 0;
       this.log("mcp_bridge_state");
       this.attempt = 0;
       this.notifyGeneration(generation);
+      const waiting = [...this.waiting.values()];
+      this.waiting.clear();
+      for (const request of waiting) this.route(request);
     } catch (error) {
       failed = safeCode((error as NodeJS.ErrnoException | null)?.code, signal.aborted ? "PROBE_TIMEOUT" : failed);
     } finally {
       cycle.clear();
       this.probing = undefined;
       if (wire && this.generation?.wire !== wire) wire.destroy();
-      if (!this.generation && !this.stopped.signal.aborted) {
+      if (!published && !this.stopped.signal.aborted) {
         this.observe(candidateStatus ?? (this.outage.phase === "maintenance" ? this.outage : this.ordinary(failed)));
-        const delay = this.outage.phase === "blocked" ? 5000 : ["handoff", "rollback", "maintenance"].includes(this.outage.phase)
-          ? 500 : backoff[Math.min(this.failures++, backoff.length - 1)]!;
+        const delay = this.nextProbeDelay();
         if (performance.now() - this.lastFailed >= 10_000) {
           this.lastFailed = performance.now();
           this.log("mcp_bridge_probe_failed", { next_probe_in_ms: delay });
@@ -254,6 +261,33 @@ class Bridge {
         this.schedule(delay);
       }
     }
+  }
+
+  private ordinaryOutage() { return this.outage.phase === "connecting" || this.outage.phase === "restarting"; }
+
+  private settleWaiting() {
+    for (const request of this.waiting.values()) this.reject(request, unavailable(this.outage));
+    this.waiting.clear();
+  }
+
+  private nextProbeDelay() {
+    if (!this.ordinaryOutage()) {
+      this.failures = 0;
+      this.settleWaiting();
+      return this.outage.phase === "blocked" ? 5_000 : 500;
+    }
+    const retry = reconnectDelays[this.failures];
+    if (retry !== undefined) {
+      this.failures++;
+      return retry;
+    }
+    this.outage.retry_after_ms = offlineProbeDelay;
+    if (this.failures === reconnectDelays.length) {
+      this.failures++;
+      this.log("mcp_bridge_retries_exhausted", { next_probe_in_ms: offlineProbeDelay });
+      this.settleWaiting();
+    }
+    return offlineProbeDelay;
   }
 
   private daemonGate(params?: Record<string, unknown>): Outage {
@@ -371,7 +405,8 @@ class Bridge {
         if (method === "notifications/cancelled") {
           const cancelled = CancelledNotificationSchema.safeParse(notification.data);
           const id = cancelled.success ? cancelled.data.params.requestId : undefined;
-          const hit = id === undefined ? undefined : this.forwarded.get(id);
+          if (id === undefined || this.waiting.delete(id)) return;
+          const hit = this.forwarded.get(id);
           if (hit) hit.generation.wire.notify(method, { ...params, requestId: hit.backendId });
         } else this.generation?.wire.notify(method, params);
       }
@@ -394,8 +429,8 @@ class Bridge {
       this.awaitInitialize = undefined;
       return;
     }
+    if (this.forwarded.has(id) || this.waiting.has(id)) return;
     if (method === "ping") { this.write({ id, result: {} }); return; }
-    if (this.forwarded.has(id)) return;
     if (!this.initialized) { this.rpcError(id, -32600, "Invalid Request"); return; }
     const list = lists.get(method);
     if (list) { this.write({ id, result: { [list]: this.discovery[list] } }); return; }
@@ -406,6 +441,11 @@ class Bridge {
       if (decision.rejection) { this.write({ id, result: decision.rejection }); return; }
       request.admission = decision.admission;
     }
+    this.route(request);
+  }
+
+  private route(request: Business) {
+    const { id, method, params } = request;
     const generation = this.generation;
     const backendId = generation?.wire.send(method, params, response => this.complete(request, generation, response), () => {
       this.forwarded.delete(id);
@@ -414,7 +454,8 @@ class Bridge {
     if (generation && backendId !== undefined) this.forwarded.set(id, { generation, backendId });
     else {
       if (generation) this.drop(generation);
-      this.reject(request, unavailable(this.outage));
+      if (this.ordinaryOutage() && this.failures <= reconnectDelays.length) this.waiting.set(id, request);
+      else this.reject(request, unavailable(this.outage));
     }
   }
 
