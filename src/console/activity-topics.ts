@@ -144,6 +144,20 @@ function assistantProjection(message: any): { content: string } | null {
   return parts.length ? { content: chars(parts.join('\n'), 600) } : null;
 }
 
+function withoutSyncTurns(entries: any[]) {
+  const excluded = new Set<string>();
+  return entries.filter(entry => {
+    if (entry.type === 'custom' && entry.customType === 'mcp_turn_intent') {
+      const sync = ['cue', 'context_update'].includes(entry.data?.origin);
+      if (sync) excluded.add(entry.id);
+      return !sync;
+    }
+    if (!excluded.has(entry.parentId)) return true;
+    excluded.add(entry.id);
+    return false;
+  });
+}
+
 function businessUser(entries: any[], index: number) {
   const entry = entries[index];
   if (entry?.message?.role !== 'user') return false;
@@ -164,6 +178,7 @@ export function activityLanguage(): TopicLanguage {
 
 export function topicInput(meta: any, entries: any[], language: TopicLanguage, tense: TopicTense,
   board: { content: string; version: number }, staged?: { id: string; at: number; text: string; dispatch_meta?: unknown }): Pick<TopicCandidate, 'input' | 'fp' | 'fallback' | 'empty'> {
+  entries = withoutSyncTurns(entries);
   const persistedUserIndex = entries.findLastIndex((_, index) => businessUser(entries, index));
   const user = entries[persistedUserIndex];
   const storedAt = entryTime(user);
