@@ -34,7 +34,8 @@ function subscribeThinking(id, notify) {
     const abort = new AbortController();
     const blocks = new Map();
     let generation, announced, loading = false, needsSnapshot = true, pending = [];
-    let lastSeq = 0;
+    let lastSeq = 0, retryDelay = 250, retryTimer;
+    let fetchedOnce = false;
     const changed = () => { for (const watch of subscribers) watch([...blocks.values()]); };
     function drain() {
       let updated = false, gap = false;
@@ -70,6 +71,7 @@ function subscribeThinking(id, notify) {
     async function recover() {
       if (loading || abort.signal.aborted) return;
       loading = true;
+      clearTimeout(retryTimer);
       try {
         const response = await fetch(url, {cache:"no-store", signal:abort.signal});
         if (!response.ok) throw new Error(String(response.status));
@@ -82,28 +84,38 @@ function subscribeThinking(id, notify) {
         for (const block of frame.blocks) blocks.set(thinkingKey(block.watermark), block);
         const gap = drain();
         needsSnapshot ||= gap;
+        if (!needsSnapshot) retryDelay = 250;
+        fetchedOnce = true;
         changed();
       } catch {
         if (!abort.signal.aborted) needsSnapshot = true;
       } finally {
         loading = false;
-        if (needsSnapshot && !abort.signal.aborted) setTimeout(recover, 250);
+        if (needsSnapshot && !abort.signal.aborted) {
+          retryTimer = setTimeout(recover, retryDelay);
+          retryDelay = Math.min(5000, retryDelay * 2);
+        }
       }
     }
     function onFrame(frame) {
       announced = frame.generation;
       for (const event of frame.events) pending.push({generation:frame.generation,event});
       if (pending.length > 512) { pending = pending.slice(-512); needsSnapshot = true; }
-      if (frame.reset || frame.generation !== generation) needsSnapshot = true;
+      const rollback = frame.generation === generation && frame.seq >= lastSeq && frame.watermarks?.some(mark => {
+        const block = blocks.get(thinkingKey(mark));
+        return block && !block.finalized && mark.through_position < block.watermark.through_position;
+      });
+      if (frame.reset || frame.generation !== generation || rollback) needsSnapshot = true;
       if (loading) return;
       if (needsSnapshot || drain()) void recover();
     }
-    live = { subscribers, blocks, onFrame, refresh:() => { needsSnapshot = true; void recover(); }, close:() => abort.abort() };
+    live = { subscribers, blocks, onFrame, fetched:() => fetchedOnce, refresh:() => { needsSnapshot = true; void recover(); },
+      close:() => { clearTimeout(retryTimer); abort.abort(); } };
     thinkingStreams.set(id, live);
     updateThinkingSource();
   }
   live.subscribers.add(notify);
-  if (live.blocks.size) notify([...live.blocks.values()]);
+  if (live.fetched()) notify([...live.blocks.values()]);
   live.refresh();
   return () => {
     live.subscribers.delete(notify);

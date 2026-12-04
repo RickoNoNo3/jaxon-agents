@@ -543,7 +543,7 @@ export class WebConsole {
 
   private thinkingEvents(response: ServerResponse, ids: string[]) {
     this.sseHeaders(response);
-    const previous = new Map<string, { generation: string | null; seq: number; shape: string }>();
+    const previous = new Map<string, { generation: string | null; seq: number; shape: string; positions: Map<string, number> }>();
     const publish = () => {
       for (const id of ids) {
         let state: ReturnType<OperationsCore['supervisor']['consoleThinking']> = null;
@@ -552,12 +552,15 @@ export class WebConsole {
         const old = previous.get(id);
         const seq = old?.seq ?? 0;
         const shape = frame.blocks.map(b => b.watermark.thinking_block_id + (b.finalized ? '!' : '')).join(',');
+        const watermarks = frame.blocks.map(block => block.watermark);
+        const positions = new Map(watermarks.map(mark => [mark.thinking_block_id, mark.through_position]));
+        const rollback = old?.generation === frame.generation && [...positions].some(([key, position]) => position < (old.positions.get(key) ?? 0));
         const events = state?.events.filter(event => event.seq > seq) ?? [];
-        const reset = old?.generation !== frame.generation || seq > frame.seq ||
+        const reset = old?.generation !== frame.generation || seq > frame.seq || rollback ||
           (seq < frame.seq && events[0]?.seq !== seq + 1) || (seq === frame.seq && shape !== old?.shape);
         if (!reset && !events.length) continue;
-        const payload = { session_id: id, generation: frame.generation, seq: frame.seq, reset, events: reset ? (state?.events ?? []) : events };
-        previous.set(id, {generation:frame.generation, seq:frame.seq, shape});
+        const payload = { session_id: id, generation: frame.generation, seq: frame.seq, reset, watermarks, events: reset ? (state?.events ?? []) : events };
+        previous.set(id, {generation:frame.generation, seq:frame.seq, shape, positions});
         if (!response.write(`event: thinking\ndata: ${JSON.stringify(payload)}\n\n`)) { response.end(); return; }
       }
     };
