@@ -8,7 +8,7 @@ import { topologyContent } from "./topology.ts";
 import { CONTEXT_EXHAUSTED_LABEL, exhaustedCueTargets } from "./cue-state.ts";
 import { consoleIcon } from "./icons.ts";
 import type { CueLog, CueWake } from "../stations/cues.ts";
-import type { ContinuityEvent } from "../sessions/continuity.ts";
+import { CLERK_COPY } from "./clerk-copy.ts";
 import { duplicateDialog, duplicatedFromTag } from "./duplicate-forms.ts";
 import { blockedTermsEditor } from "./blocked-terms.ts";
 
@@ -35,7 +35,7 @@ interface MemberSession {
   advice?: "continue" | "check" | "replace";
   signals?: { code: string; fact: string }[];
   window_pct?: number;
-  loosened_after_block?: boolean;
+  loosened_after_advice?: boolean;
   source?: { provider: string; model: string; connection: string | null; preset_revision: string; current_revision: string | null;
     source_differs: boolean; confirmed: boolean; switch?: { state: string; reason?: string } };
 }
@@ -173,18 +173,6 @@ const cueWakeLabels: Record<CueWake, string> = {
   hop_limit: "Relay limit — next turn only", blocked: "Wake blocked", not_runnable: "Session cannot run",
 };
 
-function continuityBlocksContent(events: ContinuityEvent[], pages: PageQuery) {
-  return pages.list("continuity_blocks_page", "Continuity blocks", events, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr><th scope="col">Time</th><th scope="col">Session</th><th scope="col">Signals</th><th scope="col" class="row-action-cell">Action</th></tr></thead><tbody>${rows.map(event => {
-    const exhausted = (event.signals ?? []).some(signal => signal.code === "exhausted");
-    const original = event.original && typeof event.original === "object" ? event.original : undefined;
-    const releasable = event.can_release === true && !exhausted && original;
-    const action = releasable
-      ? `${form("continuity_release", 'data-confirm="Send the original dispatch into this session anyway?"')}<input type="hidden" name="blocked_at" value="${esc(event.at)}" data-number><button class="secondary" type="submit">Send anyway</button></form>`
-      : exhausted ? "Exhausted — use a new session" : event.can_release === false ? "Already released" : "Original dispatch unavailable";
-    return `<tr><td>${esc(formatTime(event.at))}</td><td><a href="${sessionUrl(String(event.session_id ?? ""))}"><code>${esc(event.session_id ?? "unknown")}</code></a><small>${esc(event.agent ?? "unknown")} · ${esc(event.tier ?? "unknown")}</small></td><td>${(event.signals ?? []).map(signal => `<small><code>${esc(signal.code)}</code>: ${esc(signal.fact)}</small>`).join("") || "—"}</td><td class="row-action-cell">${action}</td></tr>`;
-  }).join("")}</tbody></table></div>` : empty("No continuity blocks recorded for this Station."), "continuity-blocks");
-}
-
 function memberPresetsContent(station: StationDetails, members: MemberSession[], pages: PageQuery) {
   const roster = station.agents.map(a => a.name);
   const joining = new Set(station.station_pending?.join);
@@ -209,7 +197,8 @@ function memberPresetsContent(station: StationDetails, members: MemberSession[],
 }
 
 function continuityAdviceBadge(member: MemberSession) {
-  const advice = member.advice ?? "continue";
+  if (!member.advice) return "";
+  const advice = member.advice;
   const label = advice[0]!.toUpperCase() + advice.slice(1);
   const facts = (member.signals ?? []).map(signal => `${signal.code}: ${signal.fact}`).join("\n");
   return `<span class="badge ${esc(advice)}" title="${esc(facts || "No continuity signals")}">${esc(label)}</span>`;
@@ -229,7 +218,7 @@ function memberSessionsContent(station: StationDetails, members: MemberSession[]
   return `<section id="member-sessions"><div class="section-heading"><h2>Member sessions</h2><a href="/sessions?station=${encodeURIComponent(station.station_id)}">All sessions →</a></div>
     ${pages.list("members_page", "Member sessions", orderedMembers, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr>
     <th scope="col">Member session</th><th scope="col">Status</th><th scope="col">Updated</th><th scope="col">Turn progress</th></tr></thead>
-    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small>${m.source ? `<small>${esc(`${m.source.provider}/${m.source.model}`)} · ${esc(m.source.connection ?? "No bound connection")} · ${esc(m.source.preset_revision)}${m.source.source_differs ? " · differs from CURRENT" : ""}${m.source.confirmed === false ? " · unconfirmed" : ""}${m.source.switch ? ` · switch ${esc(m.source.switch.state)}` : ""}</small>` : ""}</td><td><div class="status-group">${badge(m.status)}${continuityAdviceBadge(m)}${m.window_pct !== undefined ? `<span class="badge" title="Current model context window use">${esc(Math.round(m.window_pct))}% window</span>` : ""}${m.loosened_after_block ? `<span class="badge warning" title="Tier was loosened within ten minutes of a continuity block">loosened_after_block</span>` : ""}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${exhausted.has(m.session_id) ? `<span class="badge warning" data-cue-context-exhausted>${CONTEXT_EXHAUSTED_LABEL}</span>` : ""}</div>${windowHint(m) ? `<small>${esc(windowHint(m))}</small>` : ""}</td>
+    <tbody>${rows.map(m => `<tr><td><a href="${sessionUrl(m.session_id)}">${esc(m.agent)}</a><small><code>${esc(m.session_id)}</code></small>${m.source ? `<small>${esc(`${m.source.provider}/${m.source.model}`)} · ${esc(m.source.connection ?? "No bound connection")} · ${esc(m.source.preset_revision)}${m.source.source_differs ? " · differs from CURRENT" : ""}${m.source.confirmed === false ? " · unconfirmed" : ""}${m.source.switch ? ` · switch ${esc(m.source.switch.state)}` : ""}</small>` : ""}</td><td><div class="status-group">${badge(m.status)}${continuityAdviceBadge(m)}${m.window_pct !== undefined ? `<span class="badge" title="Current model context window use">${esc(Math.round(m.window_pct))}% window</span>` : ""}${m.loosened_after_advice ? `<span class="badge warning" title="${esc(CLERK_COPY.loosenedAfterAdvice)}">loosened_after_advice</span>` : ""}${m.in_roster === false ? badge("Outside effective roster") : ""}${m.turn_progress?.origin === "cue" ? badge("Woken by cue") : ""}${exhausted.has(m.session_id) ? `<span class="badge warning" data-cue-context-exhausted>${CONTEXT_EXHAUSTED_LABEL}</span>` : ""}</div>${windowHint(m) ? `<small>${esc(windowHint(m))}</small>` : ""}</td>
     <td>${esc(formatTime(m.updated_at))}</td><td>${m.turn_progress ? `${esc(m.turn_progress.elapsed_ms)} ms · ${esc(m.turn_progress.tool_calls)} tool calls${m.turn_progress.last_tool ? `<small>Last tool: ${esc(m.turn_progress.last_tool)}</small>` : ""}` : "—"}</td></tr>`).join("")}</tbody></table></div>` : empty("No open member sessions."), "member-sessions")}</section>`;
 }
 
@@ -327,8 +316,7 @@ function overviewContent(station: StationDetails) {
 
 export const hasRosterControls = (view: string) => view === "overview" || view === "members";
 
-export function stationLiveRegions(station: StationDetails, members: MemberSession[], boards: Boards, pages: PageQuery, view: string, presetNames: string[],
-  continuityBlocks: ContinuityEvent[] = []): Record<string, string> {
+export function stationLiveRegions(station: StationDetails, members: MemberSession[], boards: Boards, pages: PageQuery, view: string, presetNames: string[]): Record<string, string> {
   const regions: Record<string, string> = {
     "station-state": stateBadges(station),
     "station-summary": esc(station.description),
@@ -341,7 +329,6 @@ export function stationLiveRegions(station: StationDetails, members: MemberSessi
     case "overview":
       regions["station-overview"] = overviewContent(station);
       regions["station-member-sessions"] = memberSessionsContent(station, members, pages);
-      regions["continuity-blocks-content"] = continuityBlocksContent(continuityBlocks, pages);
       regions["cue-activity-content"] = cueActivityContent(station, pages);
       break;
     case "topology": regions["station-topology"] = topologyContent(station.station_id, pages); break;
@@ -352,12 +339,11 @@ export function stationLiveRegions(station: StationDetails, members: MemberSessi
   return regions;
 }
 
-export function stationDetailPage(station: StationDetails, members: MemberSession[], boards: Boards, pages: PageQuery, view: string, presetNames: string[], openDuplicate = false,
-  continuityBlocks: ContinuityEvent[] = []) {
+export function stationDetailPage(station: StationDetails, members: MemberSession[], boards: Boards, pages: PageQuery, view: string, presetNames: string[], openDuplicate = false) {
   const { station_id, revision, name, agents, lint } = station;
   const id = field("station", station_id);
   const target = revisionTarget(station);
-  const regions = stationLiveRegions(station, members, boards, pages, view, presetNames, continuityBlocks);
+  const regions = stationLiveRegions(station, members, boards, pages, view, presetNames);
   let content;
   switch (view) {
     case "topology": content = `<div id="station-topology">${regions["station-topology"]}</div>`; break;
@@ -373,7 +359,6 @@ export function stationDetailPage(station: StationDetails, members: MemberSessio
       <details class="drawer destructive"><summary>Delete Station</summary><section class="card danger-zone"><p>Permanently delete this Station and its boards.</p>
       ${form("station_delete", 'data-redirect="/stations" data-confirm="Delete this Station and its boards?"')}${target}<button class="danger" type="submit">Delete Station</button></form></section></details>`; break;
     default: content = `<div id="station-member-sessions">${regions["station-member-sessions"]}</div>
-      <details class="drawer" id="continuity-blocks"><summary>Continuity blocks</summary><p class="muted">Rejected reuse dispatches. Only a human can send one again when it is not exhausted.</p><div id="continuity-blocks-content">${regions["continuity-blocks-content"]}</div></details>
       <div id="station-overview">${regions["station-overview"]}</div>
       ${stationBlockedTermsCard(station, pages)}
       <details class="drawer" id="cue-activity">

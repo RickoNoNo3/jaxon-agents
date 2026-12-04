@@ -6,7 +6,7 @@ interface BlockedTermsEditorOptions {
   terms?: readonly string[];
   pages: PageQuery;
   pageKey: string;
-  title: "Blocked Terms (Global)" | "Blocked Terms (Station)";
+  title: "Blocked Terms" | "Blocked Terms (Global)" | "Blocked Terms (Station)";
   description: string;
   anchor: string;
 }

@@ -8,8 +8,8 @@ import { ReadinessService } from "../readiness/service.ts";
 import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
 import { sameSourceFields, sourceOfRevision, type SessionSource } from "../sessions/source.ts";
 import {
-  allowedProceedCodes, continuityGate, continuityLedger, evaluateContinuity, healBlocking, loosened,
-  readContinuityConfig, sessionReplaceRequired, windowHighFor, boardObject, fileObject, sessionObject, urlObject,
+  allowedProceedCodes, continuityGate, continuityLedger, evaluateContinuity, loosened,
+  readContinuityConfig, windowHighFor, boardObject, fileObject, sessionObject, urlObject,
 } from "../sessions/continuity.ts";
 import type { UsageBounds } from "../sessions/dashboard-usage.ts";
 import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
@@ -149,6 +149,7 @@ export class OperationsCore {
       this.cues.event(ref, { session_id, cue_ids, delivered_at: now, at: now });
     };
     this.activity.advise = (sessionId) => {
+      if (continuityGate() === "off") return undefined;
       const session = this.supervisor.sessions.get(sessionId);
       return session ? this.supervisor.adviceOf(session).advice : undefined;
     };
@@ -602,6 +603,11 @@ export class OperationsCore {
       (params.session_id !== undefined || (params.owner !== undefined && params.owner !== "master")))
       fail("BOARD_FORBIDDEN", params.owner, { owner: params.owner });
     if (name === "service_status") return this.dispatch(name, params, () => {}, front);
+    // Continuity option shape and mutual exclusion precede every dispatch/content gate.
+    if (front === "master" && name === "session_send" && params.promote_turn_id === undefined && params.promote === undefined) {
+      const session = this.supervisor.sessions.get(params.session_id);
+      if (session) this.continuityOptions(session, params);
+    }
     const done = this.begin(name);
     let claimed: RevisedDelivery | undefined;
     const claim = front === "master" ? (ref: StationRef) => { claimed ??= this.activity.claimRevised(ref); } : undefined;
@@ -694,7 +700,9 @@ export class OperationsCore {
       const parsed: any = this.parse(name, { ...publicParams, station: ref.station_id });
       if (name === "board_read") {
         const result = this.boards.read(ref, parsed.owner, parsed.session_id);
-        if (result.board) this.supervisor.noteBoardRead(member.session_id, parsed.owner ?? result.board.owner, result.board.version);
+        const board: any = result.board;
+        if (board?.session_id) this.supervisor.noteBoardRead(member.session_id, board.session_id, board.version);
+        else if (Array.isArray(board?.sessions)) this.supervisor.noteBoardReads(member.session_id, board.sessions);
         return this.warnBoardRead(this.stations.resolve(ref.name), result);
       }
       const run = async (rec?: Rec) => {
@@ -1001,19 +1009,23 @@ export class OperationsCore {
 
   // ---------- continuity checkpoint (§22.11) ----------
 
-  /** Validate the three continuity-only parameters; invalid combinations never reach the gate. */
+  /** Validate continuity-only responses before evaluating any advice or independent gate. */
   private continuityOptions(session: any, p: any) {
     const follows = p.follows as string | undefined;
     const proceed = (p.proceed ?? []) as string[];
     const onReplace = p.on_replace as "start_new" | "start_new_close_old" | undefined;
+    const contextConfirmed = p.context_confirmed === true;
+    if (p.context_confirmed !== undefined && !contextConfirmed)
+      fail("INVALID_ARGUMENT", "context_confirmed accepts only true",
+        { field: "context_confirmed", reason: "context_confirmation_false" });
     if (follows !== undefined) this.supervisor.validateFollows(session.meta.session_id, follows);
     if (proceed.some((code) => code === "exhausted" || code === "new_task"))
       fail("INVALID_ARGUMENT", "proceed accepts only unrelated_goal or many_versions",
         { field: "proceed", reason: "proceed_not_allowed" });
-    if (onReplace !== undefined && (follows !== undefined || proceed.length))
-      fail("INVALID_ARGUMENT", "on_replace cannot be combined with follows or proceed",
+    if (onReplace !== undefined && (follows !== undefined || proceed.length || p.context_confirmed !== undefined))
+      fail("INVALID_ARGUMENT", "on_replace cannot be combined with follows, proceed or context_confirmed",
         { field: "on_replace", reason: "conflicting_continuity_options" });
-    return { follows, proceed, onReplace };
+    return { follows, proceed, onReplace, contextConfirmed };
   }
 
   /** Refs of the accepted dispatch envelope (§25). */
@@ -1025,14 +1037,22 @@ export class OperationsCore {
         out.push({ object: fileObject(meta.workspace ?? "/", ref.file), ...(typeof ref.sha256 === "string" ? { version: ref.sha256 } : {}) });
       else if (typeof ref?.board === "string" && ref.board) {
         const [owner, explicit] = String(ref.board).split("@");
-        // §22.9.4: an explicit version wins; otherwise the version at dispatch time is recorded.
-        let current: unknown;
-        if (!explicit && meta.station) {
-          try { current = this.boards.dispatchBoard(stationRef(meta.station), owner!)?.version; }
-          catch { /* an unknown board is a reference problem, not a continuity one */ }
+        let board: any;
+        if (meta.station) {
+          try { board = this.boards.dispatchBoard(stationRef(meta.station), owner!); }
+          catch { /* Reference validation owns unknown-board errors. */ }
         }
-        const version = explicit ?? (typeof current === "number" && current > 0 ? String(current) : undefined);
-        out.push({ object: boardObject(owner!), ...(version ? { version } : {}) });
+        if (owner === "master") {
+          out.push({ object: boardObject("master"), ...(explicit || board?.version ? { version: explicit ?? String(board.version) } : {}) });
+        } else if (owner!.includes("/") || owner!.startsWith("ses_")) {
+          const observed = board?.session_id ?? owner!.split("/").at(-1)!;
+          const version = explicit ?? (typeof board?.version === "number" && board.version > 0 ? String(board.version) : undefined);
+          out.push({ object: boardObject(observed), ...(version ? { version } : {}) });
+        } else {
+          // Aggregate role references fan out to every visible peer session board.
+          for (const entry of board?.sessions ?? []) if (entry.session_id !== meta.session_id)
+            out.push({ object: boardObject(entry.session_id), ...(entry.version > 0 ? { version: String(entry.version) } : {}) });
+        }
       } else if (typeof ref?.session === "string" && ref.session)
         out.push({ object: sessionObject(ref.session), ...(typeof ref.leaf === "string" ? { version: ref.leaf } : {}) });
       else if (typeof ref?.url === "string" && ref.url) out.push({ object: urlObject(ref.url) });
@@ -1040,10 +1060,7 @@ export class OperationsCore {
     return out;
   }
 
-  /**
-   * `session_send` from the master: evaluate the checkpoint, heal or reject (§22.11.3), replace
-   * (§22.11.5), then deliver with the `continuity` block of §22.10.
-   */
+  /** Evaluate advice once at enqueue time; continuity never rejects or requires a release. */
   private async sendWithContinuity(p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
     renderedPrompt?: string) {
     const session = this.supervisor.sessions.get(p.session_id);
@@ -1059,52 +1076,52 @@ export class OperationsCore {
 
     const options = this.continuityOptions(session, p);
     const config = readContinuityConfig();
-    const tier = this.supervisor.sessionTier(meta.agent);
-    const facts = this.supervisor.factsOf(session);
     const work = this.dispatchRefs(p, meta);
+    const tier = this.supervisor.sessionTier(meta.agent);
+    if (config.gate === "off") {
+      continuityLedger.record({ kind: "advice_observed", station_id: meta.station?.station_id,
+        agent: meta.agent, session_id: meta.session_id, tier, gate: "off", via: "off", actor: front });
+      return this.finishSend(session, p, rec, ref, { via: "off" }, [], work, renderedPrompt);
+    }
+
+    const facts = this.supervisor.factsOf(session);
     const evaluation = evaluateContinuity({ tier, facts, config, dispatch: {
       follows: options.follows !== undefined, refs: work.map((item) => item.object),
       work: this.supervisor.workObjects(meta.session_id), windowHigh: windowHighFor(tier, facts.load, config),
     } });
     const signals = evaluation.signals.map(({ code, fact }) => ({ code, fact }));
     const summary = { station_id: meta.station?.station_id, agent: meta.agent, session_id: meta.session_id,
-      tier, gate: config.gate, advice: evaluation.advice, signals };
-    const blocking = meta.station ? evaluation.blocking : [];
-    const healing = healBlocking({ blocking, follows: options.follows !== undefined, proceed: options.proceed,
-      quotas: this.supervisor.proceedQuotas(meta.session_id), quota: config.proceed_quota });
+      tier, gate: config.gate, advice: evaluation.advice, signals, actor: front };
     const lingering = evaluation.advice === "replace" && meta.status === "idle" &&
       (facts.load.idle_ms ?? 0) > config.linger_ms;
-    const check = (via: string) => continuityLedger.record({ kind: "check", ...summary, via,
-      follow_chain: facts.load.follow_chain, lingering });
+    const observe = (via: string) => {
+      continuityLedger.record({ kind: "advice_observed", ...summary, via,
+        follow_chain: facts.load.follow_chain, lingering });
+      if (evaluation.advice !== "replace") return;
+      const recent = continuityLedger.read(Date.now() - 10 * 60 * 1000)
+        .filter((event) => event.kind === "loosened_after_advice" && event.agent === meta.agent && event.loosened === true);
+      if (recent.some((event) => event.loosened_after_advice === false) && !recent.some((event) => event.loosened_after_advice === true))
+        continuityLedger.record({ kind: "loosened_after_advice", agent: meta.agent, tier,
+          actor: front, loosened: true, loosened_after_advice: true });
+    };
 
-    if (blocking.length && healing.unresolved.length) {
-      if (options.onReplace) { check("replace"); return this.replaceSession(session, p, options.onReplace, summary, rec, claimRevised, work, renderedPrompt); }
-      if (config.gate === "enforce") {
-        check("blocked");
-        const canRelease = !p.attachments?.some((a: any) => a.type !== "text_file");
-        continuityLedger.record({ kind: "blocked", ...summary, ...(canRelease ? { original: { ...p, session_id: meta.session_id } } : {}) });
-        const quotas = this.supervisor.proceedQuotas(meta.session_id);
-        const eligible = allowedProceedCodes(blocking.map((signal) => signal.code))
-          .filter((code) => (quotas[code] ?? 0) < config.proceed_quota);
-        fail("SESSION_REPLACE_REQUIRED", sessionReplaceRequired({ signals: blocking, proceedCodes: eligible }), {
-          signals, blocking: blocking.map(({ code, fact }) => ({ code, fact })),
-          options: { follows: !blocking.some((signal) => signal.code === "exhausted"), proceed: eligible,
-            on_replace: ["start_new", "start_new_close_old"] },
-        });
-      }
-      check("advisory");
-      continuityLedger.record({ kind: "healed", ...summary, via: "advisory" });
-      return this.finishSend(session, p, rec, ref, { advice: evaluation.advice, signals, via: "advisory" }, [], work, renderedPrompt);
+    if (options.onReplace && evaluation.advice === "replace") {
+      observe("replace");
+      return this.replaceSession(session, p, options.onReplace, summary, rec, claimRevised, work, renderedPrompt);
     }
 
-    const via = config.gate === "off" ? "off"
-      : config.gate === "advisory" ? "advisory"
-      : blocking.length ? (healing.proceed.length ? "proceed" : "follows")
-      : (!meta.station && evaluation.advice !== "continue" ? "advisory" : "clear");
-    check(via);
-    if (blocking.length) continuityLedger.record({ kind: "healed", ...summary, via });
+    const quotas = this.supervisor.proceedQuotas(meta.session_id);
+    const acknowledged = allowedProceedCodes(evaluation.signals.map((signal) => signal.code))
+      .filter((code) => options.proceed.includes(code) && (quotas[code] ?? 0) < config.proceed_quota);
+    const via = options.contextConfirmed && signals.length ? "context_confirmed"
+      : acknowledged.length ? "proceed"
+      : options.follows !== undefined && signals.length ? "follows"
+      : signals.length ? "advisory" : "clear";
+    observe(via);
+    if (["context_confirmed", "proceed", "follows"].includes(via))
+      continuityLedger.record({ kind: via as "context_confirmed" | "proceed" | "follows", ...summary, via });
     return this.finishSend(session, p, rec, ref,
-      { advice: evaluation.advice, ...(evaluation.advice !== "continue" ? { signals } : {}), via }, healing.proceed, work, renderedPrompt);
+      { advice: evaluation.advice, ...(signals.length ? { signals } : {}), via }, via === "proceed" ? acknowledged : [], work, renderedPrompt);
   }
 
   private async finishSend(session: any, p: any, rec: Rec, ref: StationRef | undefined, continuity: any,
@@ -1126,7 +1143,7 @@ export class OperationsCore {
     rec: Rec, claimRevised?: (ref: StationRef) => void, work: readonly { object: string; version?: string }[] = [], renderedPrompt?: string) {
     const meta = session.meta;
     const ref = this.stations.resolve(meta.station.station_id);
-    const closeOld = mode === "start_new_close_old" && ["idle", "closed", "failed"].includes(meta.status) && !(meta.queue ?? []).length;
+    const closeOld = mode === "start_new_close_old" && ["idle", "closed"].includes(meta.status) && !(meta.queue ?? []).length;
     await this.waitForPendingCueNew(ref, meta.agent);
     const session_id = allocateSessionId();
     const admission = this.activity.admitStart(ref, meta.agent, session_id, { reportPending: false,
@@ -1157,7 +1174,7 @@ export class OperationsCore {
         handoff = this.handoffFor(session);
       } catch (error) { console.error("Closing the replaced session", meta.session_id, error); }
     }
-    continuityLedger.record({ kind: "replaced", ...summary, via: "replace",
+    continuityLedger.record({ kind: "replace", ...summary, via: "replace",
       switched_from: meta.session_id, old_closed });
     return {
       ...created, delivery: "started", continuity: { advice: summary.advice, signals: summary.signals, via: "replace" },
@@ -1185,39 +1202,16 @@ export class OperationsCore {
   private withCopyAdvice(result: any) {
     const copy = this.supervisor.sessions.get(result?.session_id);
     if (!copy) return result;
+    if (continuityGate() === "off") return result;
     const advice = this.supervisor.adviceOf(copy);
     return { ...result, advice: advice.advice };
   }
 
-  /** Record a `session_switch` change; a loosening right after a block is flagged (§22.11.8). */
+  /** Remember a loosening; a later replace observation marks it within the ten-minute window. */
   private recordTierChange(agent: string, before: any, after: any, front: Front) {
     if (!before || !after || before === after) return;
-    const blockedRecently = continuityLedger.read(Date.now() - 10 * 60 * 1000)
-      .some((event) => event.kind === "blocked" && event.agent === agent);
-    continuityLedger.record({ kind: "tier_change", agent, tier: after, previous_tier: before, actor: front,
-      loosened_after_block: loosened(before, after) && blockedRecently });
-  }
-
-  /** Console only: deliver a dispatch the continuity gate blocked, recorded as released_by_human (§22.11.8). */
-  async releaseContinuityBlock(p: any) {
-    const session = this.supervisor.sessions.get(p.session_id);
-    if (!session) return fail("SESSION_NOT_FOUND", p.session_id);
-    const config = readContinuityConfig();
-    const facts = this.supervisor.factsOf(session);
-    const tier = this.supervisor.sessionTier(session.meta.agent);
-    const evaluation = evaluateContinuity({ tier, facts, config });
-    if (evaluation.signals.some((signal) => signal.code === "exhausted"))
-      fail("SESSION_REPLACE_REQUIRED", "An exhausted session cannot be released by hand.",
-        { session_id: p.session_id, signals: evaluation.signals.filter((signal) => signal.code === "exhausted"),
-          options: { on_replace: ["start_new", "start_new_close_old"] } });
-    const signals = evaluation.signals.map(({ code, fact }) => ({ code, fact }));
-    const ref = session.meta.station ? this.stations.resolve(session.meta.station.station_id) : undefined;
-    continuityLedger.record({ kind: "healed", via: "released_by_human", station_id: session.meta.station?.station_id,
-      agent: session.meta.agent, session_id: session.meta.session_id, tier, gate: config.gate,
-      advice: evaluation.advice, signals, ...(p.blocked_at !== undefined ? { blocked_at: p.blocked_at } : {}) });
-    return this.finishSend(session, p, () => {}, ref,
-      { advice: evaluation.advice, signals, via: "released_by_human" }, [], this.dispatchRefs(p, session.meta),
-      ref ? renderDispatch(p) : undefined, true);
+    continuityLedger.record({ kind: "loosened_after_advice", agent, tier: after, previous_tier: before,
+      actor: front, loosened: loosened(before, after), loosened_after_advice: false });
   }
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
@@ -1235,8 +1229,13 @@ export class OperationsCore {
         // One lock covers the per-role limit and creation; a full role fails before any session exists.
         const admission = this.activity.admitStart(ref, p.agent, session_id, { reportPending: front === "master" });
         try {
-          return await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
+          const result = await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
             validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release }, { master: front === "master", renderedPrompt });
+          const refs = this.dispatchRefs(p, { workspace: p.workspace, station: stationRef(ref), session_id }).map((item) => item.object);
+          const candidates = this.supervisor.reuseCandidates(session_id, refs);
+          if (candidates.length) continuityLedger.record({ kind: "reuse_missed", station_id: ref.station_id,
+            agent: p.agent, session_id, actor: front, candidates: candidates.map((candidate) => candidate.session_id) });
+          return { ...result, ...(candidates.length ? { reuse_candidates: candidates } : {}) };
         } catch (error) {
           const created = this.supervisor.sessions.get(session_id);
           if (created && created.meta.status !== "closed") {

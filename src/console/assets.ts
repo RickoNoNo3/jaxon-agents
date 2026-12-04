@@ -362,12 +362,18 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 .settings-page > .card { margin-block:0; }
 .settings-page { margin-block-end:1rem; }
 .settings-group { border:1px solid var(--line); border-radius:.65rem; padding:.75rem; min-width:0; }
-.settings-row { display:flex; flex-wrap:wrap; align-items:flex-end; gap:.6rem; }
+.settings-row { display:flex; flex-wrap:wrap; align-items:flex-start; gap:.6rem; }
 .settings-row[hidden] { display:none; }
 .settings-row > label { flex:1 1 9rem; min-width:0; margin:0; }
-.settings-row .clerk-custom { flex:1 1 16rem; min-width:0; }
+.settings-row > button { flex:0 0 auto; margin-top:1.8rem; }
+.settings-row .clerk-custom { flex:2 1 28rem; min-width:0; }
+.setting-field { flex:1 1 16rem; min-width:0; }
+.setting-field > label { display:grid; gap:.4rem; min-width:0; margin:0; }
+.setting-field select { width:100%; min-width:0; }
+.setting-description { display:block; margin-top:.35rem; color:var(--muted); font-size:.8rem; font-weight:400; }
 .clerk-inherited .details { margin:0; }
 .settings-row :is(select, input:not([type=checkbox]), button) { box-sizing:border-box; height:2.5rem; min-height:2.5rem; margin:0; border-radius:.55rem; }
+.settings-row > button { margin-top:1.8rem; }
 .blocked-terms-editor { min-width:0; margin:.75rem 0 1rem; padding:.85rem; border:1px solid var(--line); border-radius:.65rem; }
 .grid-form > .blocked-terms-editor { grid-column:1/-1; }
 .blocked-terms-editor > legend { padding:0 .3rem; font-size:1.05rem; font-weight:650; }
@@ -722,10 +728,30 @@ for (const form of document.querySelectorAll("[data-clerk-config]")) {
   inherit.addEventListener("change", refresh);
   connection.addEventListener("change", () => {
     const prior = model.value;
-    model.replaceChildren(new Option("—", ""), ...(catalog[connection.value] ?? []).map(id => new Option(id, id)));
+    model.replaceChildren(new Option("Select a model", ""), ...(catalog[connection.value] ?? []).map(id => new Option(id, id)));
     if ((catalog[connection.value] ?? []).includes(prior)) model.value = prior;
   });
   refresh();
+}
+for (const select of document.querySelectorAll("[data-setting-choice]")) {
+  const target = select.closest(".setting-field")?.querySelector("[data-setting-description]");
+  let descriptions = {};
+  try { descriptions = JSON.parse(select.dataset.descriptions || "{}"); } catch { /* Server-rendered description remains. */ }
+  const update = () => {
+    if (target) target.textContent = select.disabled && descriptions.disabled ? descriptions.disabled : (descriptions[select.value] || "");
+  };
+  select.addEventListener("change", update);
+  update();
+}
+for (const form of document.querySelectorAll("[data-activity-settings]")) {
+  const topics = form.elements.topics;
+  const background = form.elements.background;
+  const sync = () => {
+    background.disabled = topics.value === "off";
+    background.dispatchEvent(new Event("change"));
+  };
+  topics.addEventListener("change", sync);
+  sync();
 }
 for (const editor of document.querySelectorAll("[data-blocked-terms]")) {
   const value = editor.querySelector("[data-blocked-terms-value]");

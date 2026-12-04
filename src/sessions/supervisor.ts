@@ -38,7 +38,7 @@ import { branch, cueOriginEntries, findPersistedUser, readEntries, contentSha256
 import { sumUsage } from "./usage-ledger.ts";
 import {
   CONTINUITY_DEFAULTS, continuityLedger, evaluateContinuity, readContinuityConfig,
-  recordVersion, versionCounts, boardObject, fileObject, sessionObject, urlObject,
+  recordVersion, sharedObjects, versionCounts, boardObject, fileObject, sessionObject, urlObject,
   type ContinuityFacts, type ContinuityLoad, type ContinuitySignal,
 } from "./continuity.ts";
 import { defaultSessionSwitch, isSessionSwitch, type SessionSwitch } from "../agents/session-switch.ts";
@@ -298,9 +298,9 @@ async function modelContextWindow(provider: string, model: string, snapshotDir: 
   return window;
 }
 
-/** The work set without `master` and the session's own role board (§22.9.4). */
-function filterWork(work: Record<string, string[]>, agent: string): Record<string, string[]> {
-  const excluded = new Set([boardObject("master"), boardObject(agent)]);
+/** The work set without `master` and this session's own board (§22.9.4). */
+function filterWork(work: Record<string, string[]>, sessionId: string): Record<string, string[]> {
+  const excluded = new Set([boardObject("master"), boardObject(sessionId)]);
   return Object.fromEntries(Object.entries(work).filter(([object]) => !excluded.has(object)));
 }
 
@@ -970,7 +970,7 @@ export class SessionSupervisor {
       .filter((other) => other !== s && publicStatus(other.meta) !== "closed" && other.meta.agent === s.meta.agent && other.meta.station?.station_id === ref.station_id)
       .sort((a, b) => (a.meta.created_at ?? 0) - (b.meta.created_at ?? 0))
       .map((other) => ({ session_id: other.meta.session_id, status: this.effectiveStatus(other.meta), last_activity_at: other.meta.updated_at ?? null,
-        advice: this.adviceOf(other).advice }));
+        ...(readContinuityConfig().gate === "on" ? { advice: this.adviceOf(other).advice } : {}) }));
   }
 
   async askJaXon(p: any, rec: Rec) {
@@ -3105,7 +3105,7 @@ export class SessionSupervisor {
       recover_failures: continuity.recover_failures,
       follow_chain: continuity.follow_chain,
       // §22.9.4: `master` and the session's own role board are not part of the work set.
-      versions: versionCounts(filterWork(continuity.work ?? {}, meta.agent)),
+      versions: versionCounts(filterWork(continuity.work ?? {}, meta.session_id)),
     };
     const last_dispatch_completed = Boolean(!meta.active_turn_id && !queue.length && lastOutcome?.outcome === "completed");
     return { load, last_dispatch_completed };
@@ -3147,10 +3147,12 @@ export class SessionSupervisor {
     return evaluateContinuity({ tier: this.sessionTier(s.meta.agent), facts: this.factsOf(s) });
   }
 
-  /** The `session_read` continuity block: full load plus advice and signals. */
+  /** Off retains raw load facts while omitting advice and signals from the read surface. */
   continuityRead(s: ManagedSession) {
+    const facts = this.factsOf(s);
+    if (readContinuityConfig().gate === "off") return { load: facts.load };
     const evaluation = this.adviceOf(s);
-    return { load: this.factsOf(s).load, advice: evaluation.advice,
+    return { load: facts.load, advice: evaluation.advice,
       signals: evaluation.signals.map(({ code, fact }) => ({ code, fact })) };
   }
 
@@ -3175,11 +3177,12 @@ export class SessionSupervisor {
     };
   }
 
-  /** The compact `session_list` shape: advice always, signals and window only when not `continue`. */
+  /** The compact `session_list` shape; Off omits every advisory field. */
   private continuitySummary(s: ManagedSession) {
-    const facts = this.factsOf(s);
-    const evaluation = evaluateContinuity({ tier: this.sessionTier(s.meta.agent), facts });
     const config = readContinuityConfig();
+    if (config.gate === "off") return {};
+    const facts = this.factsOf(s);
+    const evaluation = evaluateContinuity({ tier: this.sessionTier(s.meta.agent), facts, config });
     const idle = facts.load.idle_ms;
     const lingering = evaluation.advice === "replace" && this.effectiveStatus(s.meta) === "idle" &&
       idle !== undefined && idle > config.linger_ms;
@@ -3208,23 +3211,44 @@ export class SessionSupervisor {
     if (!s || !work.length) return;
     const continuity = this.continuityMeta(s);
     for (const { object, version } of work) {
-      if (object === boardObject("master") || object === boardObject(s.meta.agent)) continue;
+      if (object === boardObject("master") || object === boardObject(s.meta.session_id)) continue;
       recordVersion(continuity.work, object, version);
     }
     s.save();
   }
 
-  /** A member read another role's board: that board joins its work set with the version it saw. */
-  noteBoardRead(sessionId: string, owner: string, version: number) {
+  /** A read of another session's board joins the work set with the version actually seen. */
+  noteBoardRead(sessionId: string, observedSessionId: string, version: number) {
     const s = this.sessions.get(sessionId);
-    if (!s?.meta.station || !owner || owner === "master" || owner === s.meta.agent) return;
-    this.noteDispatchWork(sessionId, [{ object: boardObject(owner), version: String(version) }]);
+    if (!s?.meta.station || !observedSessionId || observedSessionId === sessionId) return;
+    this.noteDispatchWork(sessionId, [{ object: boardObject(observedSessionId), version: String(version) }]);
+  }
+
+  noteBoardReads(sessionId: string, entries: readonly { session_id: string; version: number }[]) {
+    for (const entry of entries) this.noteBoardRead(sessionId, entry.session_id, entry.version);
   }
 
   /** The work-set object ids of one session (for dispatch/refs intersection). */
   workObjects(sessionId: string) {
     const s = this.sessions.get(sessionId);
-    return s ? Object.keys(filterWork(this.continuityMeta(s).work ?? {}, s.meta.agent)) : [];
+    return s ? Object.keys(filterWork(this.continuityMeta(s).work ?? {}, s.meta.session_id)) : [];
+  }
+
+  /** Up to three reusable idle/closed siblings whose continue-advice work set intersects refs. */
+  reuseCandidates(sessionId: string, refs: readonly string[]) {
+    if (readContinuityConfig().gate === "off" || !refs.length) return [];
+    const current = this.sessions.get(sessionId);
+    if (!current?.meta.station) return [];
+    const candidates: { session_id: string; shared_objects: string[] }[] = [];
+    for (const other of this.sessions.values()) {
+      if (other === current || other.meta.agent !== current.meta.agent ||
+          other.meta.station?.station_id !== current.meta.station.station_id ||
+          !["idle", "closed"].includes(this.effectiveStatus(other.meta)) || this.adviceOf(other).advice !== "continue") continue;
+      const shared_objects = sharedObjects(refs, this.workObjects(other.meta.session_id), current.meta.session_id);
+      if (shared_objects.length) candidates.push({ session_id: other.meta.session_id, shared_objects });
+      if (candidates.length === 3) break;
+    }
+    return candidates;
   }
 
   /** Proceed uses already spent per signal. */

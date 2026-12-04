@@ -13,6 +13,7 @@ import { isSessionSwitch, sessionSwitchKey, sessionSwitchValues } from "../agent
 import { duplicateDialog, duplicatedFromTag } from "./duplicate-forms.ts";
 import { dispatchGate } from "../dispatch/settings.ts";
 import { continuityGate } from "../sessions/continuity.ts";
+import { CLERK_COPY } from "./clerk-copy.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
 const CONSOLE_UI_VERSION = "station-ui-11";
@@ -49,7 +50,7 @@ export function layout(title: string, body: string, page = "") {
 <header class="rail"><a class="brand" href="/"><img class="brand-mark" src="${LOGO_SRC}" width="32" height="32" alt="">JaXon Agents</a>
 <nav aria-label="Console">${links}</nav></header>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-<main id="main" tabindex="-1">${gate === "enforce" ? "" : `<section class="banner warning dispatch-gate-banner" role="status"><strong>Dispatch checks are not enforced</strong><p>Current mode: <code>${esc(gate)}</code>. Master can micromanage roles, eroding independent judgment and output quality. <a href="/settings">Change dispatch policy</a></p></section>`}${sessionContinuityGate === "enforce" ? "" : `<section class="banner warning continuity-gate-banner" role="status"><strong>Continuity checks are not enforced</strong><p>Current mode: <code>${esc(sessionContinuityGate)}</code>. ${sessionContinuityGate === "advisory" ? "Stale or full sessions are warned only" : "Stale or full sessions are not checked"}, risking higher cost and confused outputs. <a href="/settings">Change continuity policy</a></p></section>`}${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
+<main id="main" tabindex="-1">${gate === "enforce" ? "" : `<section class="banner warning dispatch-gate-banner" role="status"><strong>Dispatch checks are off.</strong> ${esc(CLERK_COPY.dispatch.banner)} <a href="/settings">Change in Settings</a></section>`}${sessionContinuityGate === "on" ? "" : `<section class="banner warning continuity-gate-banner" role="status"><strong>Continuity is off.</strong> ${esc(CLERK_COPY.continuity.banner)} <a href="/settings">Change in Settings</a></section>`}${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
 <button id="jaxon-launch" type="button" aria-expanded="false" aria-controls="jaxon-panel">${consoleIcon("spark")} Ask JaXon</button>
 <section id="jaxon-panel" class="jaxon-conversation" role="dialog" aria-label="Ask JaXon" hidden>
 </section></aside></body></html>`;
@@ -91,7 +92,7 @@ function sessionSwitchSelect(value: unknown) {
   return `<label>Context redundancy tolerance<select name="session_switch" data-original="${current}">
     <option value=""${current === "" ? " selected" : ""}>Use default (Balanced)</option>
     ${sessionSwitchValues.map(choice => `<option value="${choice}"${choice === current ? " selected" : ""}>${sessionSwitchLabels[choice]}</option>`).join("")}
-  </select></label>`;
+  </select><small class="setting-description">${esc(CLERK_COPY.redundancyTolerance)}</small></label>`;
 }
 
 function agentCards(agents: any[], showActions = false) {
@@ -193,6 +194,12 @@ function createConnectionForm() {
 </form></section>`;
 }
 
+function connectionConsumers(consumers: unknown) {
+  const values = Array.isArray(consumers) ? consumers : [];
+  if (!values.length) return "None";
+  return `<div class="tag-list">${values.map((value) => `<span class="resource-tag"${String(value).startsWith("[SYS]") ? ' title="Built-in system consumer"' : ""}>${esc(value)}</span>`).join("")}</div>`;
+}
+
 function savedConnection(c: any, highlight = false) {
   const id = hidden("connection_id", c.connection_id);
   return `<details id="${esc(c.connection_id)}" class="conn-item${highlight ? " just-saved" : ""}"><summary>
@@ -201,7 +208,7 @@ function savedConnection(c: any, highlight = false) {
     <dl><dt>Connection ID</dt><dd><code>${esc(c.connection_id)}</code></dd>
     <dt>Generation</dt><dd>${esc(c.generation)}</dd>
     <dt>Last check</dt><dd>${esc(c.last_check?.result ?? "Not checked")} ${c.last_check?.at ? esc(formatTime(c.last_check.at)) : ""}</dd>
-    <dt>Used by</dt><dd>${esc((c.used_by ?? []).join(", ") || "No agents")}</dd></dl>
+    <dt>Used by</dt><dd>${connectionConsumers(c.used_by)}</dd></dl>
     <form method="post" action="/api/op" data-op="connection_test" data-success="reload">${id}${submit("Test connection", "secondary")}</form>
     <details><summary>Update credentials</summary><form method="post" action="/api/op" data-op="connection_relogin" data-redirect="/flows/{flow_id}">${id}
       ${c.method === "oauth" ? "" : `<label>Replacement API key<input type="password" name="customKey" autocomplete="new-password"></label><label>Environment variables (optional JSON)<textarea name="customEnv" data-json></textarea></label>`}
@@ -237,7 +244,7 @@ function connectionFeedback(flow: any, requested: boolean, connectionUrl: string
 export function connectionsPage(connections: any[], pages: PageQuery, flow?: any, resultRequested = false, focus?: string | null) {
   const index = connections.findIndex(c => c.connection_id === flow?.connection_id);
   const connectionUrl = index === -1 ? "" : pages.href({ page: index < PAGE_SIZE ? null : String(1 + Math.floor(index / PAGE_SIZE)) }, flow.connection_id);
-  const body = `<header class="conn-heading"><h1>Connections</h1><p>Manage the credentials your agents use to access models.</p></header>
+  const body = `<header class="conn-heading"><h1>Connections</h1><p>Manage the credentials your agents use to access models. Built-in system consumers are marked [SYS].</p></header>
   ${connectionFeedback(flow, resultRequested, connectionUrl)}<div class="conn-layout">${createConnectionForm()}
     <section id="saved-connections" class="conn-panel conn-list"><h2>Saved connections <span>${connections.length}</span></h2>
     ${pages.list("page", "Saved connections", connections, rows => rows.length ? rows.map(c => isNativeKind(c.kind) ? nativeConnectionCard(c, focus === c.connection_id) : savedConnection(c, flow?.status === "succeeded" && c.connection_id === flow.connection_id)).join("") : `<p class="conn-empty">No saved connections yet.</p>`, "saved-connections")}</section>
@@ -518,7 +525,6 @@ export function agentDetailPage(agent: any, connections: any[], pages: PageQuery
           <label>What does this agent do?<input name="description" required value="${esc(agent.description)}"></label>
           ${agent.name === "JaXon" ? "" : sessionSwitchSelect(settings[sessionSwitchKey])}
         </div>
-        ${agent.name === "JaXon" ? "" : '<p class="muted">Advisory only. This policy never closes, rejects, or starts sessions automatically.</p>'}
         <fieldset><legend>Model access</legend>${modelFields(connections, agent.connection, settings, agent.files?.["models.json"])}</fieldset>
         ${reasoningSelect(settings.defaultThinkingLevel)}${toolChoices(settings.defaultTools ?? TOOLS)}
         ${compactionFields(settings.compaction)}

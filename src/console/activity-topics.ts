@@ -137,10 +137,8 @@ function userText(message: any, dispatchMeta?: unknown) {
 const entryTime = (entry: any) => millis(entry?.timestamp) || millis(entry?.message?.timestamp);
 
 export function activityLanguage(): TopicLanguage {
-  let configured = '';
-  try { configured = JSON.parse(fs.readFileSync(path.join(DATA_ROOT, 'config.json'), 'utf8'))?.activity?.topic_language ?? ''; } catch {}
-  const value = configured && configured !== 'auto' ? configured
-    : process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || 'en';
+  // Historical config.activity.topic_language is intentionally ignored.
+  const value = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || 'en';
   return /^zh(?:[_-]|$)/i.test(value) ? 'zh-CN' : 'en';
 }
 

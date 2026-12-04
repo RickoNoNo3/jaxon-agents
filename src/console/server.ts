@@ -19,8 +19,8 @@ import {
   type StationSummary,
 } from "./station-pages.ts";
 import { PAGE_SIZE, PageQuery } from "./pagination.ts";
-import { dispatchGate, dispatchDirectory, setBlockedTerms, setDispatchGate } from "../dispatch/settings.ts";
-import { dispatchSettingsPage, setActivitySettings, setConsoleSettings, type DispatchPolicyEntry } from "./dispatch-settings.ts";
+import { dispatchGate, setBlockedTerms, setDispatchGate } from "../dispatch/settings.ts";
+import { dispatchSettingsPage, setActivitySettings } from "./dispatch-settings.ts";
 import { clerkSettingsCard } from "./clerk-settings.ts";
 import { setClerkConfig } from "../clerk/runtime.ts";
 import { continuityGate, continuityLedger, setContinuityGate } from "../sessions/continuity.ts";
@@ -30,17 +30,6 @@ const MCP_JSON_LIMIT = 4 * 1024 * 1024;
 const SESSION_JSON_LIMIT = 88 * 1024 * 1024;
 const attachmentOperations = new Set(["session_start", "session_send", "session_duplicate"]);
 
-function dispatchPolicyEntries(): DispatchPolicyEntry[] {
-  const file = path.join(dispatchDirectory, "policy.jsonl");
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, "utf8").split("\n").slice(-201).flatMap(line => {
-    if (!line.trim()) return [];
-    try {
-      const entry = JSON.parse(line);
-      return entry && typeof entry === "object" && !Array.isArray(entry) ? [entry as DispatchPolicyEntry] : [];
-    } catch { return []; }
-  }).reverse();
-}
 const MIME: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
   ".webp": "image/webp", ".gif": "image/gif",
@@ -49,7 +38,7 @@ const MIME: Record<string, string> = {
 const ALLOWED_OPERATIONS = new Set([
   "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
-  "connection_list", "service_status", "dispatch_settings", "blocked_terms_settings", "clerk_settings", "activity_settings", "console_settings", "continuity_settings", "continuity_release", "connection_create", "connection_relogin", "connection_test", "connection_delete",
+  "connection_list", "service_status", "dispatch_settings", "blocked_terms_settings", "clerk_settings", "activity_settings", "continuity_settings", "connection_create", "connection_relogin", "connection_test", "connection_delete",
   "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
   "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
@@ -177,17 +166,9 @@ export class WebConsole {
     // It is deliberately absent from OperationsCore and every agent tool registry.
     if (name === "clerk_settings") return sanitize({ clerk: setClerkConfig(params) });
     if (name === "activity_settings") return setActivitySettings(params);
-    if (name === "console_settings") return setConsoleSettings(params);
     if (name === "dispatch_settings") return sanitize({ dispatch_gate: setDispatchGate(params?.gate) });
     if (name === "blocked_terms_settings") return { blocked_terms: setBlockedTerms(params?.blocked_terms) };
     if (name === "continuity_settings") return sanitize({ continuity_gate: setContinuityGate(params?.gate, "human_console") });
-    if (name === "continuity_release") {
-      const blockedAt = Number(params?.blocked_at);
-      const blocked = continuityLedger.read().find(event => event.kind === "blocked" && event.at === blockedAt);
-      if (!blocked?.original || typeof blocked.original !== "object" || Array.isArray(blocked.original))
-        throw new Error("INVALID_ARGUMENT: the blocked dispatch no longer has its original request");
-      return sanitize(await this.ops.releaseContinuityBlock({ ...(blocked.original as object), blocked_at: blockedAt }));
-    }
     const result = await this.ops.execute("human", name, params, "human", { signal });
     return sanitize(result, secretValues(name, params));
   }
@@ -296,12 +277,9 @@ export class WebConsole {
 
     try {
       if (pathname === "/settings") {
-        const events = continuityLedger.read();
-        sendHtml(response, 200, dispatchSettingsPage(dispatchGate(), dispatchPolicyEntries(), pages, {
+        sendHtml(response, 200, dispatchSettingsPage(dispatchGate(), pages, {
           gate: continuityGate(),
-          changes: events.filter(event => event.kind === "gate_change").slice(-200).reverse(),
-          loosened: events.filter(event => event.kind === "tier_change" && event.loosened_after_block === true).slice(-200).reverse(),
-        }, clerkSettingsCard(this.ops.connections.listPi())));
+        }, clerkSettingsCard(this.ops.connections.listPi(), "Model")));
         return;
       }
       if (pathname === "/") {
@@ -384,8 +362,8 @@ export class WebConsole {
         if (revision) sendHtml(response, 200, stationRevisionPage(station, pages));
         else {
           const selected = stationView(view);
-          const { members, boards, presetNames, continuityBlocks } = await this.stationCollections(station.station_id, selected);
-          sendHtml(response, 200, stationDetailPage(station, members, boards, pages, selected, presetNames, url.searchParams.get("duplicate") === "1", continuityBlocks));
+          const { members, boards, presetNames } = await this.stationCollections(station.station_id, selected);
+          sendHtml(response, 200, stationDetailPage(station, members, boards, pages, selected, presetNames, url.searchParams.get("duplicate") === "1"));
         }
         return;
       }
@@ -600,30 +578,23 @@ export class WebConsole {
     void publish();
   }
 
-  private continuityBlocksFor(station: string) {
-    const released = new Set(continuityLedger.read()
-      .filter(event => event.kind === "healed" && event.via === "released_by_human" && typeof event.blocked_at === "number")
-      .map(event => event.blocked_at));
-    return continuityLedger.read().filter(event => event.kind === "blocked" && event.station_id === station).reverse()
-      .map(event => ({ ...event, can_release: !released.has(event.at) && Boolean(event.original && typeof event.original === "object") }));
-  }
-
   private async stationCollections(station: string, view: string) {
     const members = view === "members" || view === "overview" ? (await this.execute("session_list", { station })).sessions.filter((m: any) => m.status !== "closed") : [];
     if (members.length) {
       // Tier changes belong to a preset, so many events have no Station id.
       // Match that preset against this Station's effective role roster instead.
       const roster = new Set(this.ops.activity.roster(this.ops.stations.resolve(station)));
-      const loosened = new Set(continuityLedger.read(Date.now() - 10 * 60 * 1000)
-        .filter(event => event.kind === "tier_change" && event.loosened_after_block === true && roster.has(event.agent ?? ""))
-        .map(event => event.agent));
-      for (const member of members) if (loosened.has(member.agent)) member.loosened_after_block = true;
+      if (continuityGate() === "on") {
+        const loosened = new Set(continuityLedger.read(Date.now() - 10 * 60 * 1000)
+          .filter(event => event.kind === "loosened_after_advice" && event.loosened_after_advice === true && roster.has(event.agent ?? ""))
+          .map(event => event.agent));
+        for (const member of members) if (loosened.has(member.agent)) member.loosened_after_advice = true;
+      }
     }
     const boards = view === "boards" ? sanitize(this.ops.stationBoardSnapshot(station)) : [];
     const presetNames = hasRosterControls(view) || view === "settings" ? listPresets().map(({ name }) => name)
       .filter(name => name !== JAXON && name !== "master").sort((a, b) => a.localeCompare(b)) : [];
-    const continuityBlocks = view === "overview" ? this.continuityBlocksFor(station) : [];
-    return { members, boards, presetNames, continuityBlocks };
+    return { members, boards, presetNames };
   }
 
   private stationEvents(response: ServerResponse, station: string, pages: PageQuery, view: string) {
@@ -636,10 +607,10 @@ export class WebConsole {
       if (running) { dirty = true; return; }
       running = true;
       try {
-        const [details, { members, boards, presetNames, continuityBlocks }] = await Promise.all([
+        const [details, { members, boards, presetNames }] = await Promise.all([
           this.execute("station_get", { station }), this.stationCollections(station, view),
         ]);
-        const regions = stationLiveRegions(details, members, boards, pages, view, presetNames, continuityBlocks);
+        const regions = stationLiveRegions(details, members, boards, pages, view, presetNames);
         if (!closed) response.write(`event: station\ndata: ${JSON.stringify(regions)}\n\n`);
       } catch (error) {
         if (!closed) response.write(`event: console_error\ndata: ${JSON.stringify(sanitize(errorData(error)))}\n\n`);

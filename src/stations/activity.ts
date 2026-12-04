@@ -102,12 +102,15 @@ export class StationActivity {
     const existing = this.inUse(ref.station_id).filter((m) => m.agent === agent && !excluded.has(m.session_id));
     const limit = maxSessionsPerRole();
     if (existing.length >= limit) {
-      const advice = existing.map((m) => ({ session_id: m.session_id, status: m.status, ...(this.advise ? { advice: this.advise(m.session_id) } : {}) }));
+      const sessions = existing.map((m) => {
+        const advice = this.advise?.(m.session_id);
+        return { session_id: m.session_id, status: m.status, ...(advice ? { advice } : {}) };
+      });
       const close_candidates = existing
         .filter((m) => m.status === 'idle' && this.advise?.(m.session_id) === 'replace')
         .map((m) => m.session_id);
       fail('STATION_SESSION_LIMIT', `${agent} already has ${existing.length} open sessions`, {
-        limit, sessions: advice, close_candidates,
+        limit, sessions, ...(close_candidates.length ? { close_candidates } : {}),
       });
     }
     const admission: MemberSession = { session_id, agent, status: 'running', station: ref };

@@ -11,6 +11,7 @@ import {
   connectionAuthFile,
   connectionMeta,
   listPresets,
+  JAXON,
   snapshotConnection,
   STATE,
   writeJson,
@@ -18,6 +19,7 @@ import {
 import { fail, OpError } from "../ops/errors.ts";
 import { RELEASE } from "../root.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
+import { clerkConfig, inheritedBinding } from "../clerk/runtime.ts";
 import { healthCheckProvider, type HealthCheckResult } from "./health.ts";
 import type {
   ConnectionMeta,
@@ -185,12 +187,19 @@ export class ConnectionManager {
 
   private listConnections(includeNative: boolean): Array<PublicConnection | PublicNativeConnection> {
     const usedBy = new Map<string, string[]>();
-    for (const preset of listPresets()) {
-      if (!preset.connection) continue;
-      const names = usedBy.get(preset.connection) ?? [];
-      names.push(preset.name);
-      usedBy.set(preset.connection, names);
+    const add = (connection: string | null | undefined, consumer: string) => {
+      if (!connection) return;
+      const names = usedBy.get(connection) ?? [];
+      if (!names.includes(consumer)) names.push(consumer);
+      usedBy.set(connection, names);
+    };
+    for (const preset of listPresets()) add(preset.connection, preset.name === JAXON ? "[SYS]JaXon" : preset.name);
+    const clerk = clerkConfig();
+    let clerkConnection = clerk.connection;
+    if (clerk.same_as_jaxon) {
+      try { clerkConnection = inheritedBinding().connection; } catch { clerkConnection = null; }
     }
+    add(clerkConnection, "[SYS]Clerk");
     if (!fs.existsSync(CONNECTIONS)) return [];
     return fs.readdirSync(CONNECTIONS).sort().flatMap<PublicConnection | PublicNativeConnection>((entry) => {
       const native = includeNative ? this.getNative(entry) : null;

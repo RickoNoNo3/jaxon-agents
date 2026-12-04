@@ -11,12 +11,12 @@ import { DATA_ROOT, STATE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { isSessionSwitch, type SessionSwitch } from "../agents/session-switch.ts";
 
-export type ContinuityGate = "enforce" | "advisory" | "off";
+export type ContinuityGate = "on" | "off";
 export type ContinuityAdvice = "continue" | "check" | "replace";
 export type ContinuitySignalCode =
   | "exhausted" | "many_versions" | "window_high" | "task_delivered" | "follow_chain" | "new_task" | "unrelated_goal";
 
-export const continuityGates: readonly ContinuityGate[] = ["enforce", "advisory", "off"];
+export const continuityGates: readonly ContinuityGate[] = ["on", "off"];
 
 export interface ContinuityConfig {
   gate: ContinuityGate;
@@ -31,7 +31,7 @@ export interface ContinuityConfig {
 }
 
 export const CONTINUITY_DEFAULTS: ContinuityConfig = {
-  gate: "enforce",
+  gate: "on",
   window_high: { eager: 30, balanced: 50 },
   exhausted: { window_pct: 95, post_compaction_pct: 80, recover_failures: 2 },
   many_versions: 3,
@@ -79,13 +79,11 @@ export interface ContinuitySignal {
   code: ContinuitySignalCode;
   fact: string;
   advice: "replace" | "check";
-  blocking: boolean;
 }
 
 export interface ContinuityEvaluation {
   advice: ContinuityAdvice;
   signals: ContinuitySignal[];
-  blocking: ContinuitySignal[];
 }
 
 const round = (value: number) => Math.round(value);
@@ -115,7 +113,7 @@ function exhausted(load: ContinuityLoad, config: ContinuityConfig) {
 
 /**
  * Signals of §22.9.2/22.9.3. State signals always apply; dispatch signals only at the checkpoint.
- * `blocking` marks the signals that must be healed before a dispatch may enter this session.
+ * Every signal is advisory; no evaluation result is a delivery gate.
  */
 export function evaluateContinuity(input: {
   tier: SessionSwitch; facts: ContinuityFacts; dispatch?: ContinuityDispatch; config?: ContinuityConfig;
@@ -126,55 +124,51 @@ export function evaluateContinuity(input: {
   const signals: ContinuitySignal[] = [];
 
   const spent = exhausted(load, config);
-  if (spent) signals.push({ code: "exhausted", fact: spent, advice: "replace", blocking: true });
+  if (spent) signals.push({ code: "exhausted", fact: spent, advice: "replace" });
 
   // `conservative` keeps only `exhausted` (§22.9.3 note).
   const many = tier === "conservative" ? undefined : manyVersions(load, config);
   if (many) signals.push({ code: "many_versions", fact: `${many.count} versions of ${many.object}`,
-    advice: tier === "balanced" ? "replace" : "check", blocking: tier === "balanced" });
+    advice: tier === "balanced" ? "replace" : "check" });
 
   if (tier === "eager" || tier === "balanced") {
     if (windowHighFor(tier, load, config))
-      signals.push({ code: "window_high", fact: `window_pct ${round(load.window_pct!)}`, advice: "check", blocking: false });
+      signals.push({ code: "window_high", fact: `window_pct ${round(load.window_pct!)}`, advice: "check" });
   }
 
   if (tier === "strictly_eager" && last_dispatch_completed)
-    signals.push({ code: "task_delivered", fact: `dispatches ${load.dispatches}, queued 0`, advice: "replace", blocking: false });
+    signals.push({ code: "task_delivered", fact: `dispatches ${load.dispatches}, queued 0`, advice: "replace" });
 
   if (tier !== "conservative" && tier !== "strictly_eager" || tier === "strictly_eager") {
     const threshold = tier === "strictly_eager" ? config.follow_chain.strictly_eager
       : tier === "eager" || tier === "balanced" ? config.follow_chain[tier] : undefined;
     if (threshold !== undefined && load.follow_chain >= threshold)
-      signals.push({ code: "follow_chain", fact: `follow_chain ${load.follow_chain}`, advice: "check", blocking: false });
+      signals.push({ code: "follow_chain", fact: `follow_chain ${load.follow_chain}`, advice: "check" });
   }
 
   const dispatch = input.dispatch;
   const existing = load.dispatches + load.queued_dispatches;
   if (dispatch) {
     if (tier === "strictly_eager" && existing >= 1 && !dispatch.follows)
-      signals.push({ code: "new_task", fact: `${existing} dispatches to this session, this one has no follows`, advice: "replace", blocking: true });
+      signals.push({ code: "new_task", fact: `${existing} dispatches to this session, this one has no follows`, advice: "replace" });
 
     if (tier === "eager" || tier === "balanced") {
       const unrelated = existing >= 1 && !dispatch.follows && dispatch.windowHigh &&
         (dispatch.refs.length === 0 || !dispatch.refs.some((object) => dispatch.work.includes(object)));
       if (unrelated)
         signals.push({ code: "unrelated_goal", fact: `${existing} dispatches to this session, this one shares no object with its ${dispatch.work.length} objects`,
-          advice: "replace", blocking: true });
+          advice: "replace" });
     }
   }
 
   const advice: ContinuityAdvice = signals.some((signal) => signal.advice === "replace") ? "replace"
     : signals.some((signal) => signal.advice === "check") ? "check" : "continue";
-  return { advice, signals, blocking: signals.filter((signal) => signal.blocking) };
+  return { advice, signals };
 }
 
 /** A state-only advice for `session_list` / `session_start` / limits, where no dispatch is checked. */
 export function stateAdvice(input: { tier: SessionSwitch; facts: ContinuityFacts; config?: ContinuityConfig }): ContinuityEvaluation {
   return evaluateContinuity(input);
-}
-
-export function isHealableByFollows(code: ContinuitySignalCode) {
-  return code === "new_task" || code === "unrelated_goal";
 }
 
 export function isHealableByProceed(code: ContinuitySignalCode) {
@@ -184,56 +178,6 @@ export function isHealableByProceed(code: ContinuitySignalCode) {
 /** `proceed` only accepts these names; anything else is ignored (no quota use). */
 export function allowedProceedCodes(codes: readonly ContinuitySignalCode[]) {
   return codes.filter(isHealableByProceed);
-}
-
-export interface ContinuityHeal {
-  /** Signals healed by `follows`. */
-  follows: ContinuitySignalCode[];
-  /** Signals healed by `proceed` (each costs one quota). */
-  proceed: ContinuitySignalCode[];
-  /** Signals that could not be healed. */
-  unresolved: ContinuitySignalCode[];
-}
-
-/** Which blocking signals the supplied options heal (quota is not deducted here). */
-export function healBlocking(input: {
-  blocking: readonly ContinuitySignal[];
-  follows?: boolean;
-  proceed?: readonly string[];
-  quotas: Readonly<Record<string, number>>;
-  quota: number;
-}): ContinuityHeal {
-  const valid = new Set(input.proceed ?? []);
-  const healed: ContinuityHeal = { follows: [], proceed: [], unresolved: [] };
-  for (const signal of input.blocking) {
-    const used = input.quotas[signal.code] ?? 0;
-    if (input.follows && isHealableByFollows(signal.code)) healed.follows.push(signal.code);
-    else if (valid.has(signal.code) && isHealableByProceed(signal.code) && used < input.quota) healed.proceed.push(signal.code);
-    else healed.unresolved.push(signal.code);
-  }
-  return healed;
-}
-
-/** The fixed English error text of §22.11.4, byte for byte. */
-export function sessionReplaceRequired(input: {
-  signals: readonly ContinuitySignal[];
-  proceedCodes: readonly string[];
-}): string {
-  const lines = [
-    "SESSION_REPLACE_REQUIRED: this session's history is a poor fit for this dispatch.",
-    `signals: [${input.signals.map((signal) => `{ code: "${signal.code}", fact: "${signal.fact}" }`).join(", ")}]`,
-    "options (only those that apply):",
-  ];
-  // `exhausted` cannot be healed: then only `on_replace` applies.
-  const healable = !input.signals.some((signal) => signal.code === "exhausted");
-  if (healable) {
-    lines.push('  follows: "<turn_id>"                this dispatch continues that turn of this session');
-    if (input.proceedCodes.length)
-      lines.push('  proceed: ["' + input.proceedCodes.join('", "') + '"]            send into this session anyway (2 per signal per session)');
-  }
-  lines.push('  on_replace: "start_new"             deliver to a new session of the same role; the old one stays open');
-  lines.push('  on_replace: "start_new_close_old"   the same, and close the old session if it is idle');
-  return lines.join("\n");
 }
 
 // ---------------------------------------------------------------- work set (§22.9.4)
@@ -284,9 +228,9 @@ export function versionCounts(work: Record<string, string[]>) {
   return counts;
 }
 
-/** Objects shared by a dispatch and a session's work set, ignoring `master` and the role's own board. */
-export function sharedObjects(refs: readonly string[], work: readonly string[], agent: string): string[] {
-  const excluded = new Set([boardObject("master"), boardObject(agent)]);
+/** Objects shared by a dispatch and a work set, ignoring `master` and the current session board. */
+export function sharedObjects(refs: readonly string[], work: readonly string[], sessionId: string): string[] {
+  const excluded = new Set([boardObject("master"), boardObject(sessionId)]);
   const known = new Set(work.filter((object) => !excluded.has(object)));
   return [...new Set(refs)].filter((object) => known.has(object));
 }
@@ -319,7 +263,7 @@ function loadContinuityConfig(): ContinuityConfig {
   const exhaustedRaw = raw.exhausted && typeof raw.exhausted === "object" ? raw.exhausted : {};
   const chain = raw.follow_chain && typeof raw.follow_chain === "object" ? raw.follow_chain : {};
   return {
-    gate: continuityGates.includes(raw.gate) ? raw.gate : base.gate,
+    gate: raw.gate === "off" ? "off" : "on",
     window_high: {
       eager: bounded(windowHigh.eager, base.window_high.eager, 1, 100),
       balanced: bounded(windowHigh.balanced, base.window_high.balanced, 1, 100),
@@ -353,12 +297,13 @@ export function setContinuityGate(next: ContinuityGate, actor: string) {
   let config: any = {};
   try { config = JSON.parse(fs.readFileSync(file, "utf8")) ?? {}; } catch { /* first write */ }
   if (!config || typeof config !== "object" || Array.isArray(config)) config = {};
-  const previous = continuityGates.includes(config.continuity?.gate) ? config.continuity.gate : CONTINUITY_DEFAULTS.gate;
+  const previous: ContinuityGate = config.continuity?.gate === "off" ? "off" : "on";
   if (next === previous) return previous;
   config.continuity = { ...(config.continuity ?? {}), gate: next };
   platform.createPrivateDirectory(path.dirname(file));
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(config, null, 2) + "\n", { mode: platform.privateFileMode });
   fs.renameSync(`${file}.tmp`, file);
+  configCache = { at: Date.now(), value: loadContinuityConfig() };
   continuityLedger.record({ kind: "gate_change", actor, previous, gate: next });
   return next;
 }
@@ -367,7 +312,9 @@ export function setContinuityGate(next: ContinuityGate, actor: string) {
 
 export interface ContinuityEvent {
   at: number;
-  kind: "check" | "blocked" | "healed" | "replaced" | "reuse_candidates" | "tier_change" | "gate_change" | "released_by_human";
+  kind: "advice_observed" | "follows" | "proceed" | "context_confirmed" | "replace" | "reuse_missed" | "loosened_after_advice" | "gate_change"
+    // Legacy rows remain readable but never participate in current metrics or decisions.
+    | "check" | "blocked" | "healed" | "replaced" | "reuse_candidates" | "tier_change" | "released_by_human";
   station_id?: string;
   agent?: string;
   session_id?: string;
@@ -419,26 +366,20 @@ export class ContinuityLedger {
     } catch { return []; }
   }
 
-  /** Counters of §22.12 over a window; the console renders them. */
-  metrics(since = Date.now() - 7 * 24 * 60 * 60 * 1000) {
-    const events = this.read(since);
-    const dispatches = events.filter((event) => event.kind === "check").length;
-    const blocked = events.filter((event) => event.kind === "blocked");
-    const resolved_by: Record<string, number> = { follows: 0, proceed: 0, replace: 0, released_by_human: 0, abandoned: 0 };
-    for (const event of events) if (event.kind === "healed" && typeof event.via === "string")
-      resolved_by[event.via] = (resolved_by[event.via] ?? 0) + 1;
-    for (const event of events) if (event.kind === "replaced") resolved_by.replace++;
-    const over = events.filter((event) => event.kind === "check" && event.advice === "replace" &&
-      ["proceed", "advisory", "off", "released_by_human"].includes(String(event.via))).length;
+  /** Current §22.12 counters; legacy rejection/release rows are deliberately excluded. */
+  metrics(since = Date.now() - 30 * 24 * 60 * 60 * 1000, stationId?: string) {
+    const events = this.read(since).filter((event) => stationId === undefined || event.station_id === stationId);
+    const observed = events.filter((event) => event.kind === "advice_observed" && event.gate === "on");
+    const replacements = observed.filter((event) => event.advice === "replace");
+    const denominator = replacements.length;
+    const responses = (kind: ContinuityEvent["kind"]) => events.filter((event) => event.kind === kind && event.advice === "replace").length;
     return {
-      dispatches_to_existing: dispatches,
-      blocked_by_signal: blocked.length,
-      resolved_by,
-      over_reuse_rate: dispatches ? over / dispatches : 0,
-      lingering_sessions: events.filter((event) => event.kind === "check" && event.lingering === true).length,
-      reuse_missed: events.filter((event) => event.kind === "reuse_candidates").length,
-      tier_loosened_after_block: events.filter((event) => event.kind === "tier_change" && event.loosened_after_block === true).length,
-      follow_chain_sessions: new Set(events.filter((event) => Number(event.follow_chain ?? 0) >= 4).map((event) => event.session_id)).size,
+      replace_advice_rate: observed.length ? denominator / observed.length : 0,
+      replace_followed_rate: denominator ? (responses("follows") + responses("proceed")) / denominator : 0,
+      context_confirmed_rate: denominator ? responses("context_confirmed") / denominator : 0,
+      on_replace_rate: denominator ? responses("replace") / denominator : 0,
+      reuse_missed: events.filter((event) => event.kind === "reuse_missed").length,
+      continuity_off_dispatches: events.filter((event) => event.kind === "advice_observed" && event.gate === "off").length,
     };
   }
 }

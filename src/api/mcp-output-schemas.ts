@@ -61,8 +61,8 @@ const gate = z.enum(["enforce", "off"]);
 const advice = z.enum(["continue", "check", "replace"]);
 const signal = object({ code: str, fact: str });
 const signals = z.array(signal);
-const continuity = object({ advice, signals: signals.optional(),
-  via: z.enum(["off", "clear", "follows", "proceed", "replace", "advisory", "released_by_human"]) });
+const continuity = object({ advice: advice.optional(), signals: signals.optional(),
+  via: z.enum(["off", "clear", "follows", "proceed", "replace", "advisory", "context_confirmed"]) });
 const continuityLoad = object({
   tokens: num.optional(), estimated: bool.optional(), window_pct: num.optional(), dispatches: count, queued_dispatches: count,
   compactions: count, post_compaction_pct: num.optional(), idle_ms: num.optional(), cache_warm: bool.optional(),
@@ -124,7 +124,7 @@ const sessionListItem = stationMember.extend({
   waiting_input: bool.optional(), closed_at: num.nullable().optional(), has_pending_request: bool, updated_at: num, last_activity_at: num.nullable(), source: sourceView.optional(),
   queue, queued_turns: count, last_turn_outcome: nullableText, abort_reason: nullableText,
   station: stationRef.extend({ session_switch: sessionSwitch }).optional(), in_roster: bool.optional(),
-  turn_progress: turnProgress, activity_summary: activitySummary, advice, signals: signals.optional(), turn_failure: turnFailure.optional(),
+  turn_progress: turnProgress, activity_summary: activitySummary, advice: advice.optional(), signals: signals.optional(), turn_failure: turnFailure.optional(),
   window_pct: num.optional(), lingering: bool.optional(), error_code: nullableText.optional(), last_error: nullableText.optional(),
 });
 const blockedWarnings = z.array(object({
@@ -134,7 +134,7 @@ const blockedWarnings = z.array(object({
 })).optional();
 const sessionRead = object({
   blocked_term_warnings: blockedWarnings,
-  status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice, signals,
+  status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice: advice.optional(), signals: signals.optional(),
   source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
   turn_failure: turnFailure.optional(),
   queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.enum(['cue', 'context_update']).optional(),
@@ -153,7 +153,7 @@ const sessionRead = object({
 const turnResult = turnId.extend({ status: sessionStatus, waiting_input: bool.optional(), leaf_id: nullableText });
 const sessionStart = turnResult.extend({ turn_id: str.nullable(), session_id: str, workspace: str, preset_revision: str, task_id: nullableText,
   station: stationRef.optional(),
-  same_role_sessions: z.array(sessionId.extend({ status: sessionStatus, last_activity_at: num.nullable(), advice })).optional(),
+  same_role_sessions: z.array(sessionId.extend({ status: sessionStatus, last_activity_at: num.nullable(), advice: advice.optional() })).optional(),
   reuse_candidates: z.array(sessionId.extend({ shared_objects: names })).max(3).optional(),
   station_hint: object({ stations: z.array(object({ station_id: str, name: str })), advice: str }).optional(),
   ...stationFields,
@@ -190,7 +190,7 @@ const update = object({ state: str, target: nullableText, latest: nullableText, 
   details: data.optional(), plan: data.optional() });
 const stationTerms = z.array(str);
 const serviceFields = { console_url: str, sessions: counts, dispatch_gate: gate, dispatch_gate_clerk: z.enum(["ready", "degraded"]),
-  continuity_gate: gate, blocked_terms: stationTerms };
+  continuity_gate: z.enum(["on", "off"]), blocked_terms: stationTerms };
 const daemonFields = { version: str, fingerprint: str, port: count, bind: str, daemon_instance: str };
 const serviceStatus = z.union([
   z.strictObject({ ...serviceFields, ...daemonFields, mode: z.literal("source") }),
