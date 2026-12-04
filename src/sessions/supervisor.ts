@@ -411,7 +411,8 @@ class ManagedSession {
   private savedActivity = '';
   activityChanged() {
     const m = this.meta;
-    const next = JSON.stringify([m.status, m.active_turn_id, m.queue?.length ?? 0, m.delivery?.stage, m.turn_started_at, m.cue_new_pending]);
+    const next = JSON.stringify([m.status, m.active_turn_id, m.queue?.length ?? 0, m.delivery?.stage, m.turn_started_at,
+      m.turn_event_at, m.last_turn_outcome, m.cue_new_pending]);
     if (next === this.savedActivity) return false;
     this.savedActivity = next;
     return true;
@@ -1152,6 +1153,7 @@ export class SessionSupervisor {
     s.userSegments().push(segment);
     try { fs.appendFileSync(s.file("activity.jsonl"), JSON.stringify(segment) + "\n", { mode: platform.privateFileMode }); }
     catch (error) { console.error("Writing session activity", sessionId, error); }
+    if (s.meta.station) this.onActivityStateChanged?.(s.meta.station);
   }
 
   userSegments(sessionId: string): readonly UserSegment[] {

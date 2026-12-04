@@ -14,8 +14,11 @@ import { ActivityTopicGenerator, activityLanguage, topicInput, type TopicCandida
 
 const WINDOWS: Record<string, number> = { '1m': 60_000, '10m': 600_000, '1h': 3_600_000, '1d': 86_400_000 };
 const isRunning = (meta: { status: string }) => meta.status === 'running';
-const time = (value: unknown) => typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) || 0 : 0;
+const time = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : typeof value === 'string' ? Date.parse(value) || 0 : 0;
 const iso = (value: number) => value ? new Date(value).toISOString() : null;
+const turnStart = (meta: any) => time(meta.turn_started_at) || time(meta.turn_progress?.started_at);
+const turnActivity = (meta: any) => Object.values(meta.turn_outcomes ?? {}).reduce<number>(
+  (latest, outcome: any) => Math.max(latest, time(outcome?.at)), Math.max(turnStart(meta), time(meta.turn_event_at)));
 const intervalFor = (window: string) => window === '1m' || window === '10m' ? 5_000 : 30_000;
 const boundedWait = (ms: number) => Number.isFinite(ms) ? Math.max(0, Math.min(55_000, ms)) : 0;
 function delay(ms: number, signal?: AbortSignal) {
@@ -101,7 +104,7 @@ export class StationActivityGraph {
     if (blocked() || this.ops.admission.closed) return;
     const latest = new Map<string, number>();
     for (const meta of this.ops.supervisor.allMetadata()) {
-      if (meta.station) latest.set(meta.station.station_id, Math.max(latest.get(meta.station.station_id) ?? 0, time(meta.updated_at)));
+      if (meta.station) latest.set(meta.station.station_id, Math.max(latest.get(meta.station.station_id) ?? 0, this.sessionActivity(meta)));
     }
     const stations = this.ops.stations.all().map(station => ({
       station, last: Math.max(latest.get(station.station_id) ?? 0, time(this.interactions.list(station).at(-1)?.at),
@@ -236,19 +239,31 @@ export class StationActivityGraph {
     return { ...snapshot, changed, animations };
   }
 
+  private sessionActivity(meta: any) {
+    const id = meta.session_id;
+    return this.ops.supervisor.userSegments(id).reduce(
+      (latest, segment) => Math.max(latest, time(segment.at)), Math.max(turnActivity(meta), time(this.topics.generatedAt(id))));
+  }
+
   private build(ref: StationRef, window: string, now: number, trigger?: 'on_demand' | 'background', issuedAt = now): Built {
     const windowMs = WINDOWS[window]!;
     const interactions = this.interactions.list(ref);
     const cues = this.ops.cues.list(ref, 20_000);
-    const observations = [...this.observations.since(ref, now - windowMs, now)];
+    const observations = [];
+    const recentObservations = this.observations.since(ref, now - WINDOWS['1d']!, now);
     const exhausted = exhaustedCueTargets(cues);
     const latestSignals = new Map<string, number>();
-    for (const row of interactions) latestSignals.set(row.session_id, Math.max(latestSignals.get(row.session_id) ?? 0, time(row.at)));
+    const note = (id: string, at: number) => latestSignals.set(id, Math.max(latestSignals.get(id) ?? 0, at));
+    for (const row of interactions) note(row.session_id, time(row.at));
     for (const row of cues) {
       if (!successfulCue(row)) continue;
       const at = time(row.delivered_at ?? row.at);
-      latestSignals.set(row.from.session_id, Math.max(latestSignals.get(row.from.session_id) ?? 0, at));
-      if (row.to.session_id) latestSignals.set(row.to.session_id, Math.max(latestSignals.get(row.to.session_id) ?? 0, at));
+      note(row.from.session_id, at);
+      if (row.to.session_id) note(row.to.session_id, at);
+    }
+    for (const row of recentObservations) {
+      for (const member of row.members) note(member.session_id, row.at);
+      if (now - row.at < windowMs) observations.push(row);
     }
 
     const language = activityLanguage();
@@ -258,13 +273,11 @@ export class StationActivityGraph {
     let expiry = now + windowMs;
     for (const meta of sessionsForStation) {
       const active = isRunning(meta) || (meta.queue?.length ?? 0) > 0;
-      const closedAt = meta.status === 'closed' ? time(meta.closed_at ?? meta.updated_at) : 0;
-      if (closedAt && now - closedAt >= windowMs) continue;
-      const outcomes = Object.values(meta.turn_outcomes ?? {}).map((value: any) => time(value.at));
-      const startedAt = time(meta.turn_started_at) || time(meta.turn_progress?.started_at);
-      const lastAt = Math.max(time(meta.updated_at), startedAt, time(meta.turn_event_at), ...outcomes, latestSignals.get(meta.session_id) ?? 0);
-      if (!active && now - lastAt >= windowMs) continue;
-      if (!active) expiry = Math.min(expiry, (closedAt || lastAt) + windowMs);
+      const closedAt = meta.status === 'closed' ? time(meta.closed_at) : 0;
+      const startedAt = turnStart(meta);
+      const lastAt = Math.max(this.sessionActivity(meta), latestSignals.get(meta.session_id) ?? 0);
+      if (!active && (!lastAt || now - lastAt >= windowMs)) continue;
+      if (!active) expiry = Math.min(expiry, lastAt + windowMs);
       const entries = recentSessionEntries(meta.session_id);
       const tense: TopicTense = active ? 'progressive' : 'past';
       const board = this.ops.boards.sessionEntry(ref, meta.agent, meta.session_id);
@@ -388,9 +401,9 @@ export class StationActivityGraph {
     const metrics = stations.map((station) => {
       const sessions = this.ops.supervisor.allMetadata().filter((meta) => meta.station?.station_id === station.station_id);
       const interactions = this.interactions.list(station);
-      const cues = this.ops.cues.list(station, 1);
-      const last = Math.max(0, ...sessions.map((meta) => Math.max(time(meta.updated_at), time(meta.turn_started_at),
-        ...Object.values(meta.turn_outcomes ?? {}).map((outcome: any) => time(outcome.at)))), time(interactions.at(-1)?.at), time(cues.at(-1)?.at));
+      const cue = this.ops.cues.list(station, 20_000).findLast(successfulCue);
+      const last = sessions.reduce((latest, meta) => Math.max(latest, this.sessionActivity(meta)),
+        Math.max(time(interactions.at(-1)?.at), time(cue?.delivered_at ?? cue?.at)));
       const active = sessions.some((meta) => isRunning(meta) || (meta.queue?.length ?? 0) > 0);
       let updated = 0;
       try { updated = fs.statSync(path.join(this.ops.stations.root, station.name, 'CURRENT')).mtimeMs; } catch {}
