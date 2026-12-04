@@ -15,7 +15,7 @@ function mountStationActivity() {
   const buttons = [...root.querySelectorAll('[data-activity-window]')];
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const cards = new Map(), edges = new Map(), watchTopics = new Map(), departures = new Map(), moves = new Map(), pulses = new Set();
-  const animated = new Set(), cueArrivals = new Map();
+  const animated = new Set(), pendingStarts = new Map(), seenAnimations = new Set(), animationOrder = [];
   let windowName = '10m', snapshot, cursor, clock = 0, offline = false, ghost, tooltipOwner;
   let generation = 0, controller, timer, lastStart = -Infinity, failures = 0, frame = 0, needsLayout = false, motionUntil = 0;
   const svgNode = name => document.createElementNS('http://www.w3.org/2000/svg', name);
@@ -32,11 +32,12 @@ function mountStationActivity() {
   const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
   const dates = value => Date.parse(value) || 0;
   const edgeKey = edge => [edge.from, edge.to, edge.kind].join('\0');
+  const closedEvent = event => !event || event.op === 'closed' || event.kind === 'closed' || event.event === 'closed' ||
+    event.last?.op === 'closed' || event.last?.kind === 'closed' || event.last?.event === 'closed';
   const hues = [204, 266, 172, 325, 218, 28];
   const hueFor = id => hues[[...id].reduce((hash, ch) => (31 * hash + ch.codePointAt(0)) >>> 0, 0) % hues.length];
   const tooltip = el('div', {className:'activity-tooltip', attrs:{'aria-hidden':'true'}});
   tooltip.hidden = true;
-  root.append(tooltip);
 
   function animate(element, keyframes, options, finish) {
     if (motion.matches) { finish?.(); return; }
@@ -67,6 +68,7 @@ function mountStationActivity() {
   }
 
   function toggleTopic(row, over, focus) {
+    if (row.tooltipSuppressed && (over === true || focus === true)) return;
     if (over !== undefined) row.over = over;
     if (focus !== undefined) row.focus = focus;
     if (row.scroll) {
@@ -76,11 +78,18 @@ function mountStationActivity() {
     if ((over === true || focus === true) && row.text) {
       tooltipOwner = row;
       setText(tooltip, row.description);
+      if (!tooltip.isConnected) root.append(tooltip);
       tooltip.hidden = false;
       locateTooltip();
     } else if (tooltipOwner === row && !row.over && !row.focus) hideTooltip();
   }
-  function hideTooltip() { tooltip.hidden = true; tooltipOwner = undefined; }
+  function hideTooltip() { tooltip.hidden = true; tooltip.remove(); tooltipOwner = undefined; }
+  function suppressTooltip(row) {
+    if (!row) { hideTooltip(); return; }
+    row.tooltipSuppressed = true; row.tooltipPointerLeft = false;
+    row.over = false; row.focus = false;
+    if (tooltipOwner === row) hideTooltip();
+  }
   function locateTooltip() {
     if (!tooltipOwner) return;
     const box = tooltipOwner.trigger.getBoundingClientRect(), bounds = root.getBoundingClientRect();
@@ -139,9 +148,18 @@ function mountStationActivity() {
       'data-session-id':session.session_id, 'aria-haspopup':'dialog'}}, [badge, cueIcon, exhaustedBadge, viewport]);
     const row = {trigger, badge, cueIcon, exhaustedBadge, track, viewport};
     trigger.addEventListener('pointermove', event => {
-      if (!row.over && event.pointerType !== 'touch') toggleTopic(row, true);
+      if (event.pointerType === 'touch') return;
+      if (row.tooltipSuppressed) {
+        if (!row.tooltipPointerLeft) return;
+        row.tooltipSuppressed = false; row.tooltipPointerLeft = false; row.over = false;
+      }
+      if (!row.over) toggleTopic(row, true);
     });
-    trigger.addEventListener('pointerleave', () => toggleTopic(row, false));
+    trigger.addEventListener('pointerleave', () => {
+      if (row.tooltipSuppressed) row.tooltipPointerLeft = true;
+      else toggleTopic(row, false);
+      if (tooltipOwner === row) hideTooltip();
+    });
     trigger.addEventListener('focus', () => toggleTopic(row, undefined, true));
     trigger.addEventListener('blur', () => toggleTopic(row, undefined, false));
     watchTopics.set(viewport, row); resize.observe(viewport);
@@ -149,18 +167,13 @@ function mountStationActivity() {
   }
   function clearRow(row) {
     if (tooltipOwner === row) hideTooltip();
+    const start = pendingStarts.get(row.latestSession?.session_id);
+    if (start?.row === row) finishStart(start, false);
     resize.unobserve(row.viewport); watchTopics.delete(row.viewport);
     row.scroll?.cancel(); row.trigger.remove();
   }
   function updateRow(row, session) {
     row.latestSession = session;
-    const arrival = cueArrivals.get(session.session_id);
-    const startingCue = session.origin === 'cue' && !row.cueOrigin;
-    if (arrival && row.text !== undefined && startingCue) {
-      arrival.startsTurn = startingCue;
-      arrival.row = row;
-      return false;
-    }
     const [state, name] = sessionState(session), topic = session.topic;
     const topicText = topic?.text || 'Session';
     const summary = topic?.state === 'generating' || topic?.stale ? 'Updating summary'
@@ -181,7 +194,6 @@ function mountStationActivity() {
       row.distance = undefined;
     }
     if (tooltipOwner === row) setText(tooltip, row.description);
-    return true;
   }
 
   function createCard(node) {
@@ -256,6 +268,7 @@ function mountStationActivity() {
       const ids = new Set(node.sessions.map(session => session.session_id));
       for (const [id, row] of view.rows) {
         if (!ids.has(id)) {
+          if (tooltipOwner === row) hideTooltip();
           const clear = () => { clearRow(row); view.rows.delete(id); };
           if (motion.matches) clear();
           else leave(row.trigger, () => fitSessions(view, clear));
@@ -270,12 +283,17 @@ function mountStationActivity() {
         if (fresh) { row = sessionRow(session); view.rows.set(session.session_id, row); }
         revive(row.trigger);
         setChatTarget(row.trigger, node.id, session);
-        if (!updateRow(row, session)) cueArrivals.get(session.session_id).view = view;
+        updateRow(row, session);
+        const starting = pendingStarts.get(session.session_id);
+        if (starting) { starting.row = row; starting.view = view; }
         if (fresh || row.trigger.nextElementSibling !== next) {
           if (!fresh && typeof view.stack.moveBefore === 'function') view.stack.moveBefore(row.trigger, next);
           else view.stack.insertBefore(row.trigger, next);
         }
-        if (fresh) fadeIn(row.trigger);
+        if (fresh) {
+          if (starting && !motion.matches) row.trigger.classList.add('activity-start-pending');
+          else fadeIn(row.trigger);
+        }
         if (row.distance === undefined) measureTopic(row);
         next = row.trigger;
       }
@@ -284,8 +302,7 @@ function mountStationActivity() {
     cueCardActivity(view);
   }
   function cueCardActivity(view) {
-    const delayed = view.node.sessions.filter(session => session.origin === 'cue' &&
-      cueArrivals.get(session.session_id)?.startsTurn).length;
+    const delayed = view.node.sessions.filter(session => pendingStarts.has(session.session_id)).length;
     view.card.classList.toggle('active', view.node.active_sessions > delayed);
   }
   function compactCard(view) {
@@ -316,7 +333,7 @@ function mountStationActivity() {
   function route(edge, boxes) {
     const a = boxes.get(edge.from), b = boxes.get(edge.to);
     if (!a || !b) return null;
-    const report = edge.kind === 'report';
+    const report = edge.kind === 'report' || edge.kind === 'observe_return';
     const port = box => Math.min(box.bottom - 6, box.top + (edge.kind === 'cue' ? 25 : report ? 20 : 11));
     const master = boxes.get('master');
     if (edge.from === edge.to || (a.lane !== hub && b.lane !== hub && Math.abs(a.left - b.left) < 2)) {
@@ -366,49 +383,49 @@ function mountStationActivity() {
   function flash(view, kind) {
     if (!view || !view.card.isConnected) return;
     view.flash?.cancel();
-    const color = kind === 'cue' ? '#cbafff' : kind === 'steer' ? '#ffb97c' : kind === 'dispatch' ? '#ffd592' : '#9ceceb';
+    const color = kind === 'cue' ? '#cbafff' : kind === 'steer' ? '#ffb97c' : kind === 'dispatch' ? '#ffd592'
+      : kind === 'observe_return' ? '#b6ffdc' : '#9ceceb';
     view.flash = animate(view.card, [{outline:'2px solid ' + color, outlineOffset:'-1px'},
       {outline:'2px solid transparent', outlineOffset:'5px'}], {duration:490, easing:'ease-out'});
   }
-  function finishCueArrival(arrival) {
-    if (!arrival || cueArrivals.get(arrival.sessionId) !== arrival) return;
-    cueArrivals.delete(arrival.sessionId);
-    const { row, view } = arrival;
+  function finishStart(start, effects = true) {
+    if (!start || pendingStarts.get(start.event.session_id) !== start) return;
+    pendingStarts.delete(start.event.session_id);
+    const { row, view } = start;
     if (row?.trigger.isConnected) {
-      updateRow(row, row.latestSession);
-      if (row.distance === undefined) measureTopic(row);
+      row.trigger.classList.remove('activity-start-pending');
+      if (effects && !motion.matches) {
+        fadeIn(row.trigger);
+        animate(row.trigger, [{backgroundColor:'#294b3e'}, {backgroundColor:'transparent'}], {duration:600, easing:'ease-out'});
+      }
     }
     if (view?.card.isConnected) { cueCardActivity(view); decay(); }
   }
   function clearPulses() {
     for (const {point} of pulses) point.remove();
     pulses.clear();
-    for (const arrival of cueArrivals.values()) finishCueArrival(arrival);
+    for (const start of [...pendingStarts.values()]) finishStart(start, false);
   }
-  function launch(item, count) {
-    const edge = item.edge;
-    const arrival = edge.kind === 'cue' ? cueArrivals.get(edge.last?.to_session) : undefined;
-    const matchingArrival = arrival?.cueId === edge.last?.cue_id ? arrival : undefined;
-    const kind = edge.kind === 'dispatch' && edge.last?.delivery === 'steered' ? 'steer' : edge.kind;
+  function launch(item, count, animation) {
+    const edge = animation ?? item.edge;
+    const kind = !animation && edge.kind === 'dispatch' && edge.last?.delivery === 'steered' ? 'steer' : edge.kind;
     for (let i = 0; i < count; i++) {
       const point = svgNode('circle');
       point.setAttribute('class', 'activity-pulse ' + kind);
-      point.setAttribute('r', kind === 'cue' ? '3.5' : '3');
+      point.setAttribute('r', kind === 'cue' || kind === 'observe_return' ? '3.5' : '3');
       point.setAttribute('visibility', 'hidden');
       pulseLayer.append(point);
-      pulses.add({point, item, target:cards.get(edge.to), kind, start:performance.now() + i * 135, last:i === count - 1,
-        arrival:i === 0 ? matchingArrival : undefined});
+      pulses.add({point, item, target:cards.get(edge.to), kind, start:performance.now() + i * 135, last:i === count - 1});
     }
     scheduleFrame(true);
   }
   function movePulses(now) {
     for (const pulse of pulses) {
-      const {point, item, target, kind, last, arrival} = pulse, p = item.curve;
+      const {point, item, target, kind, last} = pulse, p = item.curve;
       const t = (now - pulse.start) / 890;
       if (t < 0) continue;
       if (t >= 1 || !p || !item.path.isConnected) {
         point.remove(); pulses.delete(pulse);
-        finishCueArrival(arrival);
         if (t >= 1 && last) flash(target, kind);
         continue;
       }
@@ -432,7 +449,37 @@ function mountStationActivity() {
     return old ? dates(edge.last_at) > dates(old.last_at) || edge.count > old.count
       : dates(edge.last_at) >= dates(previous.now);
   }
-  function syncEdges(previous, effects) {
+  function collectAnimations(effects) {
+    const animations = [];
+    if (!effects || !Array.isArray(snapshot.animations)) return animations;
+    const sessions = new Map();
+    for (const node of snapshot.nodes) for (const session of node.sessions ?? []) {
+      sessions.set(session.session_id, {session, agent:node.id});
+    }
+    for (const start of [...pendingStarts.values()]) {
+      if (sessions.get(start.event.session_id)?.session.turn_id !== start.event.turn_id) finishStart(start, false);
+    }
+    for (const event of snapshot.animations) {
+      if (!event || typeof event.event_id !== 'string') continue;
+      animations.push(event);
+      if (seenAnimations.has(event.event_id)) continue;
+      seenAnimations.add(event.event_id); animationOrder.push(event.event_id);
+      const current = sessions.get(event.session_id);
+      if (motion.matches || !current || current.agent !== event.to || current.session.status !== 'running'
+          || current.session.turn_id !== event.turn_id) continue;
+      let start = pendingStarts.get(event.session_id);
+      if (!start) {
+        start = {event, events:new Set()};
+        pendingStarts.set(event.session_id, start);
+      }
+      start.events.add(event);
+    }
+    while (animationOrder.length > 2048) seenAnimations.delete(animationOrder.shift());
+    return animations;
+  }
+  function syncEdges(previous, effects, animations) {
+    const animationCounts = new Map();
+    for (const event of animations) animationCounts.set(edgeKey(event), (animationCounts.get(edgeKey(event)) ?? 0) + 1);
     const nextKeys = new Set(snapshot.edges.map(edgeKey));
     for (const [key, item] of edges) {
       if (!nextKeys.has(key)) leave(item.path, () => { item.path.remove(); edges.delete(key); });
@@ -449,12 +496,36 @@ function mountStationActivity() {
         item = {edge, path}; edges.set(key, item);
       }
       revive(item.path); item.edge = edge;
-      if (fresh) fadeIn(item.path);
+      if (fresh && !animationCounts.has(key)) fadeIn(item.path);
       if (!effects || motion.matches) continue;
       const old = prior.get(key);
-      if (newEdgeEvent(edge, old, previous)) launch(item, old ? Math.min(3, Math.max(1, edge.count - old.count)) : 1);
+      if (newEdgeEvent(edge, old, previous)) {
+        const total = old ? Math.max(1, edge.count - old.count) : Math.max(1, edge.count ?? 1);
+        const aggregate = Math.max(0, total - (animationCounts.get(key) ?? 0));
+        if (aggregate) launch(item, Math.min(3, aggregate));
+      }
     }
     scheduleFrame(true);
+  }
+  function launchAnimations(animations) {
+    layoutEdges();
+    const starts = new Set();
+    for (const event of animations) {
+      const start = pendingStarts.get(event.session_id);
+      if (!start?.events.has(event)) continue;
+      starts.add(start);
+    }
+    // Let the newly routed paths reach a painted frame before activating any session row.
+    if (starts.size) requestAnimationFrame(() => requestAnimationFrame(() => {
+      for (const start of starts) {
+        if (pendingStarts.get(start.event.session_id) !== start) continue;
+        for (const event of start.events) {
+          const item = edges.get(edgeKey(event));
+          if (item?.curve && !motion.matches) launch(item, 1, event);
+        }
+        finishStart(start);
+      }
+    }));
   }
 
   function brightness(at, now) {
@@ -513,6 +584,7 @@ function mountStationActivity() {
   }
   function render(previous, effects) {
     if (overview && previous && snapshot._selected?.station_id !== previous._selected?.station_id) crossFade();
+    if (!effects && pendingStarts.size) clearPulses();
     updateStatus();
     if (overview) {
       setText(title, snapshot._selected?.name ?? 'Activity');
@@ -525,19 +597,13 @@ function mountStationActivity() {
     else if (!snapshot.edges.length && !snapshot.nodes.some(node => node.window_sessions)) {
       setText(empty, 'No activity in this window.');
     } else empty.hidden = true;
-    if (effects && !motion.matches) {
-      const prior = new Map(previous.edges.map(edge => [edgeKey(edge), edge]));
-      const visible = new Set(snapshot.nodes.map(node => node.id));
-      for (const edge of snapshot.edges) {
-        const sessionId = edge.last?.to_session, cueId = edge.last?.cue_id;
-        if (edge.kind !== 'cue' || !sessionId || !visible.has(edge.from) || !visible.has(edge.to)
-            || !newEdgeEvent(edge, prior.get(edgeKey(edge)), previous) || cueArrivals.has(sessionId)) continue;
-        cueArrivals.set(sessionId, { sessionId, cueId });
-      }
-    }
+    const animations = collectAnimations(effects);
     const ids = new Set(snapshot.nodes.map(node => node.id));
     for (const [id, view] of cards) {
-      if (!ids.has(id)) leave(view.card, () => compactCard(view));
+      if (!ids.has(id)) {
+        if (tooltipOwner?.trigger.closest('.activity-node') === view.card) hideTooltip();
+        leave(view.card, () => compactCard(view));
+      }
     }
     for (const node of snapshot.nodes) {
       let view = cards.get(node.id);
@@ -546,7 +612,8 @@ function mountStationActivity() {
       revive(view.card); updateCard(view, node, fresh);
       if (fresh) fadeIn(view.card);
     }
-    syncEdges(previous, effects);
+    syncEdges(previous, effects, animations);
+    launchAnimations(animations);
     decay();
   }
 
@@ -568,7 +635,10 @@ function mountStationActivity() {
       if (!response.ok) throw new Error('activity_unavailable');
       const body = await response.json();
       if (version !== generation) return;
-      const next = overview ? {...(body.snapshot ?? {nodes:[], edges:[], topic_language:body.topic_language}), _selected:body.selected} : body;
+      const received = overview ? {...(body.snapshot ?? {nodes:[], edges:[], topic_language:body.topic_language}), _selected:body.selected} : body;
+      const next = {...received,
+        edges:(received.edges ?? []).filter(edge => edge && ['dispatch', 'report', 'cue', 'observe_return'].includes(edge.kind) && !closedEvent(edge)),
+        animations:(received.animations ?? []).filter(event => event && ['dispatch', 'cue'].includes(event.kind) && !closedEvent(event))};
       const changed = !snapshot || body.changed !== false;
       const recovered = offline;
       offline = false; failures = 0;
@@ -622,10 +692,17 @@ function mountStationActivity() {
     for (const row of watchTopics.values()) measureTopic(row);
     scheduleFrame(true);
   });
+  root.addEventListener('click', event => {
+    const trigger = event.target.closest?.('.activity-session,.activity-name-chat');
+    if (!trigger || !root.contains(trigger)) return;
+    if (tooltipOwner && (tooltipOwner.trigger === trigger || tooltipOwner.trigger.dataset.sessionId === trigger.dataset.jaxonChat)) {
+      suppressTooltip(tooltipOwner);
+    }
+  }, true);
   document.addEventListener('jaxon-chat-open', event => {
     const { trigger, sessionId } = event.detail;
     if ((trigger && root.contains(trigger)) || tooltipOwner?.trigger.dataset.sessionId === sessionId) {
-      hideTooltip();
+      suppressTooltip(tooltipOwner);
     }
   });
   root.addEventListener('scroll', () => { if (tooltipOwner) hideTooltip(); }, true);
