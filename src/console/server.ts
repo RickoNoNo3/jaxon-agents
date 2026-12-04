@@ -228,7 +228,7 @@ export class WebConsole {
 
     if (pathname === "/api/diagnostics/agent-latency") {
       if (method !== "GET") { sendJson(response, 405, { error: { code: "METHOD_NOT_ALLOWED" } }); return; }
-      sendJson(response, 200, { agents: await this.ops.latency.diagnostics() });
+      sendJson(response, 200, await this.ops.executions.snapshot());
       return;
     }
 

@@ -23,7 +23,7 @@ import { JAXON, STATE } from "../agents/directory-store.ts";
 import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
-import { JAXON_LATENCY_KEY, type LatencyCall, type LatencyLearning } from "../latency/learning.ts";
+import { monotonicMs, type ExecutionDiagnostics } from "../latency/execution.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
@@ -399,7 +399,7 @@ class ManagedSession {
   contextCompaction?: ContextBlock[];
   contextProjected?: Map<string, ContextAck>;
   lastStop: string | null = null;
-  latency?: { turnId: string; call: LatencyCall; timer: ReturnType<typeof setTimeout> };
+  execution?: { turnId: string; call: ReturnType<ExecutionDiagnostics["start"]>; timer: ReturnType<typeof setTimeout> };
   deadlineCleanup?: Promise<void>;
   lastScreen?: string;
   // The PTY can echo and wrap the agent's full input; expose only the projected conversation in that case.
@@ -473,7 +473,7 @@ export class SessionSupervisor {
   readContext?: (ref: StationRef, agent: string, session: string) => ContextSnapshot;
   readContextAck?: (ref: StationRef, agent: string, session: string, epoch: number, visible: ReadonlySet<string>) => ContextAck | undefined;
   private readonly admission: ActivityRegistry;
-  private readonly latency: LatencyLearning;
+  private readonly executions: ExecutionDiagnostics;
   private readonly activeLeases = new Map<string, () => void>();
   private readonly endpointProbes = new Map<string, { at: number; reachable: boolean }>();
   private onSave = (s: ManagedSession, before: string) => {
@@ -509,8 +509,8 @@ export class SessionSupervisor {
   private readiness: ReadinessService;
   private readonly sources = new SessionSourceRouter();
   constructor(connections: ConnectionManager, readiness: ReadinessService, admission: ActivityRegistry,
-    latency: LatencyLearning) {
-    this.latency = latency;
+    executions: ExecutionDiagnostics) {
+    this.executions = executions;
     this.admission = admission;
     this.connections = connections;
     this.readiness = readiness;
@@ -1162,7 +1162,7 @@ export class SessionSupervisor {
         if (s.meta.turn_origin === "cue" && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome &&
             s.meta.delivery?.stage !== "sent_to_terminal")
           this.recordOutcome(s, s.meta.active_turn_id, "aborted", null, s.meta.abort_reason ?? null);
-        this.finishLatency(s, s.meta.active_turn_id, false);
+        this.finishExecution(s, s.meta.active_turn_id, "cancelled");
         s.set({ status: "closed", pending_request: null });
         store.releaseOrphanCredentials(s.meta.preset_id);
       }
@@ -1600,7 +1600,8 @@ export class SessionSupervisor {
     const previous = s.meta.turn_outcomes?.[turnId];
     // A turn has one terminal decision, even if settlement and recovery race across a crash window.
     if (previous) return;
-    this.finishLatency(s, turnId, outcome === "completed", errorCode === TURN_DEADLINE_EXCEEDED);
+    this.finishExecution(s, turnId, errorCode === TURN_DEADLINE_EXCEEDED ? "deadline_exceeded" :
+      outcome === "completed" ? "completed" : outcome === "aborted" ? "cancelled" : outcome === "not_delivered" ? "not_delivered" : "failed");
     const state = readJson(s.turnState(turnId));
     const queued = Boolean(state?.queued || state?.state === "queued" || previous?.queued);
     const origin = state?.origin ?? previous?.origin;
@@ -1942,6 +1943,8 @@ export class SessionSupervisor {
 
   private async requestInterrupt(s: ManagedSession, turnId: string, reason: "interrupt" | "steer") {
     if (s.meta.active_turn_id !== turnId || !BUSY.includes(s.meta.status)) return;
+    if (this.expireTurnBudget(s)) return;
+    this.finishExecution(s, turnId, "cancelled");
     s.set({ abort_reason: reason });
     if (s.nativeRun) {
       const active = s.nativeRun;
@@ -2356,8 +2359,8 @@ export class SessionSupervisor {
         writeJson(s.turnState(turn), { state: "staged", topic_input: this.topicUserInput(content, meta), updated_at: Date.now() });
       }
       s.set({ status: "starting", active_turn_id: turn, delivery: { turn_id: turn, stage: "sent_to_terminal" },
-        turn_started_at: Date.now(), turn_event_at: null, last_turn_outcome: null, error_code: null, last_error: null,
-        turn_retry: { retries: 0 }, turn_failure: null, abort_reason: null, turn_origin: readJson(s.turnState(turn))?.origin ?? null });
+        turn_started_at: null, turn_event_at: null, last_turn_outcome: null, error_code: null, last_error: null,
+        turn_retry: { retries: null }, turn_failure: null, abort_reason: null, turn_origin: readJson(s.turnState(turn))?.origin ?? null });
     };
     const bound = s.meta.native_backend;
     if (bound && (bound.connection !== connection || bound.kind !== kind)) throw failure("BACKEND_SESSION_MISMATCH", { outcome: "not_executed" });
@@ -2378,6 +2381,7 @@ export class SessionSupervisor {
               try { if (validate?.() === false) return refuse("dispatch_membership_changed"); }
               catch { return refuse("dispatch_membership_changed"); }
               stage();
+              this.beginExecution(s, turn);
               return null;
             },
           },
@@ -2390,6 +2394,10 @@ export class SessionSupervisor {
         const handle = bound?.backend_session_id ? await route.resume({ ...request, backend_session_id: bound.backend_session_id }) : await route.send(request);
         return { route, handle };
       });
+      if (s.meta.active_turn_id === turn && s.meta.error_code === TURN_DEADLINE_EXCEEDED) {
+        if (handle.accepted) void route.stop(handle.execution_id, "deadline").catch(() => {});
+        return turn;
+      }
       if (!handle.accepted) {
         if (handle.failure?.outcome === "unknown") {
           stage();
@@ -2420,6 +2428,7 @@ export class SessionSupervisor {
       if (staged && s.meta.error_code !== "DELIVERY_UNKNOWN" && !s.nativeRun) {
         const code = (error as { code?: string }).code ?? "BACKEND_UNAVAILABLE";
         if (!existing) this.recordOutcome(s, turn, "not_delivered", code, null, this.deliveryFailure(error));
+        else this.finishExecution(s, turn, "not_delivered");
         s.set({ status: previousStatus, delivery: null, last_turn_outcome: "not_delivered", error_code: code });
       }
       throw error;
@@ -2427,10 +2436,11 @@ export class SessionSupervisor {
   }
 
   private pollNative(s: ManagedSession) {
+    if (this.expireTurnBudget(s)) return;
     const active = s.nativeRun;
     if (!active) return;
     const observation = active.route.observe(active.execution);
-    if (observation.state === "running") return;
+    if (observation.state === "running" || this.expireTurnBudget(s)) return;
     s.nativeRun = undefined;
     const backend = { ...s.meta.native_backend, backend_session_id: observation.backend_session_id ?? s.meta.native_backend?.backend_session_id };
     if (observation.state === "unknown") {
@@ -2438,12 +2448,12 @@ export class SessionSupervisor {
       this.markUnknown(s, active.turn, observation.failure.code);
       return;
     }
-    const code = observation.state === "failed" ? observation.failure.code : null;
+    const code = s.meta.abort_reason ? "TURN_STOPPED" : observation.state === "failed" ? observation.failure.code : null;
     const outcome = code === "TURN_STOPPED" ? "aborted" : code ? "model_error" : "completed";
-    const leaf = observation.state === "completed" ? this.appendNativeHistory(s, [{ type: "message",
+    const leaf = outcome === "completed" && observation.state === "completed" ? this.appendNativeHistory(s, [{ type: "message",
       message: { role: "assistant", content: [{ type: "text", text: observation.final_result.text }], timestamp: Date.now() } }]) : s.meta.leaf_id;
     this.recordOutcome(s, active.turn, outcome, code, s.meta.abort_reason ?? null);
-    s.set({ status: "idle", leaf_id: leaf, native_backend: backend, last_turn_outcome: outcome, error_code: code });
+    s.set({ status: "idle", leaf_id: leaf, native_backend: backend, last_turn_outcome: outcome === "model_error" ? "failed" : outcome, error_code: code });
   }
 
   /**
@@ -2507,30 +2517,38 @@ export class SessionSupervisor {
     catch (error) { console.error("Recording committed cue", s.meta.session_id, turnId, error); }
   }
 
-  private latencyKey(s: ManagedSession): string {
-    return s.meta.agent === JAXON ? JAXON_LATENCY_KEY : s.meta.preset_id;
+  private beginExecution(s: ManagedSession, turnId: string, start?: number, startedAt?: number) {
+    if (s.execution || s.meta.turn_outcomes?.[turnId] || s.meta.abort_reason) return;
+    const call = this.executions.start("chat", start, startedAt);
+    const tick = () => {
+      const active = s.execution;
+      if (!active || active.call !== call) return;
+      const remaining = call.deadline - monotonicMs();
+      if (remaining > 0) active.timer = setTimeout(tick, Math.ceil(remaining)).unref();
+      else this.expireTurnBudget(s);
+    };
+    s.execution = { turnId, call, timer: setTimeout(tick, Math.max(1, Math.ceil(call.deadline - monotonicMs()))).unref() };
+    s.set({ turn_started_at: call.started_at });
   }
 
-  private latencyRef(s: ManagedSession, turnId: string) { return `${s.meta.session_id}:${turnId}`; }
-
-  private finishLatency(s: ManagedSession, turnId: string, completed: boolean, deadline = false) {
-    const active = s.latency;
+  private finishExecution(s: ManagedSession, turnId: string, outcome: Parameters<ExecutionDiagnostics["finish"]>[1]) {
+    const active = s.execution;
     if (!active || active.turnId !== turnId) return;
-    s.latency = undefined;
+    s.execution = undefined;
     clearTimeout(active.timer);
-    const end = performance.now();
-    void this.latency.finish(active.call, completed, end, deadline || (completed && end >= active.call.deadline))
-      .catch(() => console.error("LATENCY_FINALIZE_FAILED"));
+    this.executions.finish(active.call, outcome, this.currentRetries(s));
   }
 
   private expireTurnBudget(s: ManagedSession) {
-    const active = s.latency;
-    if (!active || performance.now() < active.call.deadline) return false;
+    const active = s.execution;
+    if (!active || monotonicMs() < active.call.deadline) return false;
     const { turnId } = active;
     const done = this.admission.enter(`session_deadline:${s.meta.session_id}`);
     try { killOwned(s.meta.instance_id, registeredChildren(STATE), s.meta.pids); }
     catch { console.error("TURN_DEADLINE_STOP_FAILED"); }
-    const cleanup = this.stopProcess(s, "close_pty");
+    const native = s.nativeRun;
+    s.nativeRun = undefined;
+    const cleanup = native ? native.route.stop(native.execution, "deadline") : this.stopProcess(s, "close_pty");
     const retries = this.currentRetries(s);
     const failure = failureForReason("deadline_exceeded", retries);
     this.recordOutcome(s, turnId, "model_error", TURN_DEADLINE_EXCEEDED, null, failure);
@@ -2554,22 +2572,6 @@ export class SessionSupervisor {
     await s.deadlineCleanup;
     const file = s.turnState(turnId);
     const state = readJson(file);
-    let call: LatencyCall;
-    try { call = await this.latency.admit(this.latencyKey(s), { path: "chat", turnRef: this.latencyRef(s, turnId) }); }
-    catch (error) {
-      this.recordOutcome(s, turnId, "not_delivered", "LATENCY_ADMISSION_FAILED", null);
-      s.set({ status: s.host ? "idle" : "failed", last_turn_outcome: "not_delivered", error_code: "LATENCY_ADMISSION_FAILED" });
-      throw error;
-    }
-    const tick = () => {
-      const active = s.latency;
-      if (!active || active.call !== call) return;
-      const remaining = call.deadline - performance.now();
-      if (remaining > 0) active.timer = setTimeout(tick, Math.ceil(remaining)).unref();
-      else this.expireTurnBudget(s);
-    };
-    const timer = setTimeout(tick, Math.max(1, Math.ceil(call.deadline - performance.now()))).unref();
-    s.latency = { turnId, call, timer };
     const envelope = readJson(s.file(`inbox/${turnId}.json`));
     if (!s.privateTerminal && (envelope?.attachments?.length || hasPrivateDispatch(envelope?.content))) {
       s.privateTerminal = true;
@@ -2577,15 +2579,14 @@ export class SessionSupervisor {
     }
     s.lastStop = null;
     s.set({ turn_origin: state?.origin ?? null, cue_starting: false,
-      status: "running", active_turn_id: turnId, turn_started_at: Date.now(), turn_event_at: null, last_turn_outcome: null,
-      turn_retry: { retries: 0 }, turn_failure: null, turn_error_raw: null,
+      status: "running", active_turn_id: turnId, turn_started_at: null, turn_event_at: null, last_turn_outcome: null,
+      turn_retry: { retries: null }, turn_failure: null, turn_error_raw: null,
       abort_reason: null, error_code: null, last_error: null, pending_request: null, delivery: { turn_id: turnId, stage: "sent_to_terminal" } });
     started?.();
-    if (this.expireTurnBudget(s)) return;
     try { await s.host!.submit(turnId); }
     catch (error) {
       if (s.meta.error_code === TURN_DEADLINE_EXCEEDED && s.meta.active_turn_id === turnId) return;
-      this.finishLatency(s, turnId, false);
+      this.finishExecution(s, turnId, "failed");
       throw error;
     }
     if (await this.waitFor(s, () => s.meta.delivery.stage !== "sent_to_terminal" || s.meta.status !== "running", ACK_TIMEOUT_MS)) return;
@@ -2643,7 +2644,7 @@ export class SessionSupervisor {
     await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s.meta.session_id, error));
     if (member && !fs.existsSync(s.file('embedded-system.txt'))) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id);
     if (member) this.configureMemberCompaction(s);
-    const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member, this.latencyKey(s));
+    const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     truncatePartialTail(spec.eventFile);
     s.ready = false;
     s.lastScreen = undefined;
@@ -2651,7 +2652,7 @@ export class SessionSupervisor {
     const effective = member ? this.beforeMemberLaunch?.(s.meta.station) : undefined;
     const station = member ? { ...(effective ?? stationRef(s.meta.station)),
       member_token_sha256: tokenHash(member.token).toString("hex") } : undefined;
-    s.set({ status: "starting", instance_id: instanceId, turn_started_at: Date.now(), turn_event_at: null,
+    s.set({ status: "starting", instance_id: instanceId, turn_started_at: null, turn_event_at: null,
       ...(station ? { station } : {}), ...(RELEASE ? { last_runtime_release: RELEASE.id } : {}), event_offset: fs.existsSync(spec.eventFile) ? fs.statSync(spec.eventFile).size : 0, error_code: null, last_error: null });
     started?.();
     this.watch(s);
@@ -2818,24 +2819,16 @@ export class SessionSupervisor {
       } else if (ev.type === "ui_prompt_end" && m.status === "waiting_input") {
         m.status = "running";
         m.pending_request = null;
-      } else if (ev.type === "network_attempt_start") {
-        m.turn_retry = { retries: this.currentRetries(s) ?? 0,
-          network: { attempt: ev.attempt, tolerance_ms: ev.tolerance_ms,
-            ...(ev.network_attempt === undefined ? {} : { network_attempt: ev.network_attempt }) } };
-      } else if (ev.type === "network_first_event") {
-        if (typeof ev.network_key === "string" && Number.isFinite(ev.elapsed_ms))
-          void this.latency.networkSample(ev.network_key, ev.elapsed_ms).catch(() => console.error("NETWORK_LATENCY_FINALIZE_FAILED"));
+      } else if (ev.type === "model_execution_start" && ev.turn_id === m.active_turn_id && BUSY.includes(m.status)) {
+        if (!m.last_turn_outcome && Number.isFinite(ev.monotonic_ms)) this.beginExecution(s, ev.turn_id, ev.monotonic_ms, ev.ts);
       } else if (ev.type === "auto_retry_start") {
-        m.turn_retry = { retries: this.currentRetries(s) ?? 0,
-          retry: { attempt: ev.attempt, max_attempts: ev.max_attempts, delay_ms: ev.delay_ms,
-            ...(ev.reason ? { reason: ev.reason } : {}),
-            ...(ev.network_attempt === undefined ? {} : { network_attempt: ev.network_attempt }) } };
+        m.turn_retry = { retries: this.currentRetries(s),
+          retry: { attempt: ev.attempt, max_attempts: ev.max_attempts, delay_ms: ev.delay_ms } };
       } else if (ev.type === "retry_attempt_start") {
-        m.turn_retry = { retries: (this.currentRetries(s) ?? 0) + 1,
-          ...(m.turn_retry?.network ? { network: m.turn_retry.network } : {}) };
+        m.turn_retry = { retries: (this.currentRetries(s) ?? 0) + 1 };
         this.clearResumedTurnError(s);
       } else if (ev.type === "auto_retry_end") {
-        if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s) ?? 0 };
+        if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s) };
       } else if (ev.type === "assistant_message_end") {
         s.lastStop = ev.stop_reason;
         if (ev.error_message) { m.turn_error_raw = ev.error_message; m.last_error = null; }
@@ -2844,13 +2837,13 @@ export class SessionSupervisor {
         Object.assign(m, { status: "idle", pending_request: null, last_activity: Date.now() });
       } else if (ev.type === "settled" && BUSY.includes(m.status) && !m.last_turn_outcome) {
         if (this.expireTurnBudget(s)) break;
-        const outcome = ev.aborted ? "aborted" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
+        const outcome = ev.aborted || ["steer", "interrupt"].includes(m.abort_reason) ? "aborted" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
         m.last_turn_outcome = outcome === "model_error" || outcome === "max_tokens" ? "failed" : outcome;
-        if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s) ?? 0 };
+        if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s) };
         if (ev.compaction_due) m.context_compaction_due = true;
         if (outcome !== "aborted") m.abort_reason = null;
         if (outcome === "model_error") {
-          this.finishLatency(s, m.active_turn_id, false);
+          this.finishExecution(s, m.active_turn_id, "failed");
           // Do not expose a final idle state until the connection check has decided AUTH_EXPIRED.
           m.pending_request = null;
           const key = `${m.session_id}:${m.active_turn_id}`;
@@ -2861,7 +2854,7 @@ export class SessionSupervisor {
             queueMicrotask(() => void this.finalizeModelError(s, turnId, key).finally(done).catch(console.error));
           }
         } else {
-          const failure = outcome === "max_tokens" ? failureForReason("output_limit", this.currentRetries(s) ?? 0) : undefined;
+          const failure = outcome === "max_tokens" ? failureForReason("output_limit", this.currentRetries(s)) : undefined;
           const code = outcome === "max_tokens" ? "TURN_OUTPUT_LIMIT" : null;
           this.recordOutcome(s, m.active_turn_id, outcome, code, m.abort_reason ?? null, failure);
           if (outcome === "completed" || (outcome === "aborted" && ["steer", "interrupt"].includes(m.abort_reason)))
@@ -2874,7 +2867,7 @@ export class SessionSupervisor {
         this.recordOutcome(s, m.active_turn_id, "aborted", "TURN_ALREADY_PERSISTED", m.abort_reason ?? null);
         if (m.delivery) m.delivery.stage = "persisted";
       } else if (ev.type === "attachment_delivery_failed" && BUSY.includes(m.status)) {
-        this.finishLatency(s, m.active_turn_id, false);
+        this.finishExecution(s, m.active_turn_id, "failed");
         const code = "ATTACHMENT_DELIVERY_FAILED";
         const failure = failureForReason("attachment_delivery_failed", this.currentRetries(s), { message: code });
         this.recordOutcome(s, m.active_turn_id, "model_error", code, null, failure);
@@ -2907,7 +2900,7 @@ export class SessionSupervisor {
       this.verifying.delete(key);
       await s.run(async () => {
         if (s.meta.active_turn_id !== turnId || !BUSY.includes(s.meta.status)) return;
-        const retries = this.currentRetries(s) ?? 0;
+        const retries = this.currentRetries(s);
         const classified = errorCode === "AUTH_EXPIRED" ? failureForReason("authentication", retries)
           : modelFailure(s.meta.turn_error_raw ?? s.meta.last_error, retries);
         const console_url = ["authentication", "billing_or_quota"].includes(classified.reason) ? `${this.connections.consoleUrl}/connections`
@@ -2952,7 +2945,7 @@ export class SessionSupervisor {
       return;
     }
     if (state?.state === "staged") {
-      if (await this.latency.wasAdmitted(this.latencyKey(s), this.latencyRef(s, turnId))) {
+      if (m.delivery?.turn_id === turnId) {
         this.recordOutcome(s, turnId, "not_delivered", reason, null);
         return s.set({ status: s.meta.queue?.length ? "idle" : "failed", instance_id: null, pids: [],
           pending_request: null, last_turn_outcome: "not_delivered", error_code: reason });
@@ -2987,7 +2980,7 @@ export class SessionSupervisor {
   }
 
   private markUnknown(s: ManagedSession, turnId: string, why: string) {
-    this.finishLatency(s, turnId, false);
+    this.finishExecution(s, turnId, "failed");
     const env = readJson(path.join(s.dir, "inbox", `${turnId}.json`));
     const text = typeof env?.content === "string" ? env.content : env?.content?.find((c: any) => c.type === "text")?.text ?? "";
     s.set({ status: "failed", error_code: "DELIVERY_UNKNOWN", last_error: why, pending_request: null, last_turn_outcome: "not_delivered",

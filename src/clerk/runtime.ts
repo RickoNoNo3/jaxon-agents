@@ -1,9 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
-import { performance } from "node:perf_hooks";
-import { CLERK_LATENCY_KEY, NETWORK_LATENCY_PREFIX, type LatencyLearning } from "../latency/learning.ts";
-import { AttemptBudget, NETWORK_CONNECT_MAX_MS, isNetworkFailure, networkBackoff } from "../latency/network.ts";
+import { CLERK_EXECUTION_MS, monotonicMs, type ExecutionDiagnostics } from "../latency/execution.ts";
 import { JAXON, connectionAuthFile, connectionMeta, current, harnessOf, listPresets, revisionForConnection, settingsOf } from "../agents/directory-store.ts";
 import { runPi } from "../connections/health.ts";
 import { hasLocalModelEndpoint, isLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
@@ -160,17 +158,11 @@ export function resolveClerk() {
 }
 
 export type ClerkBinding = ReturnType<typeof resolveClerk>;
-const TRANSIENT_TRANSPORT = /\b(?:ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET)\b/;
-const TEMPORARY_FAILURE = /\b(?:fetch failed|network error|connection (?:reset|refused|closed|lost)|socket hang up|timed? out|timeout|temporary failure|temporarily unavailable|overloaded|rate limit(?:ed| exceeded)?|websocket.*(?:closed|failed|disconnect))\b/i;
-const HARD_QUOTA = /\b(?:insufficient[_ ]quota|billing|hard[_ ]quota|quota exhausted)\b/i;
-export const retryableClerkError = (error: unknown) => ["timeout", "clerk_transport"].includes((error as { code?: string })?.code ?? "");
-const TRANSIENT_HTTP = /(?:^\s*|\b(?:HTTP|status(?: code)?)\s*[:=]?\s*)(?:429|5\d\d)\b/i;
 export class ClerkRuntime {
   private degraded = false;
 
-  private readonly latency: LatencyLearning;
-
-  constructor(latency: LatencyLearning) { this.latency = latency; }
+  private readonly executions: ExecutionDiagnostics;
+  constructor(executions: ExecutionDiagnostics) { this.executions = executions; }
 
   status(): "ready" | "degraded" {
     if (this.degraded) return "degraded";
@@ -180,32 +172,11 @@ export class ClerkRuntime {
 
   mark(success: boolean) { this.degraded = !success; }
 
-  async run(binding: ClerkBinding, system: string, input: string, maxTokens: number,
+  async run<T>(binding: ClerkBinding, system: string, input: string, maxTokens: number,
     onUsage: (model: string, usage: Record<string, any>) => void,
-    options: { path: "dispatch" | "topic"; signal?: AbortSignal; check?: () => void; onStart?: () => void; attempts: AttemptBudget }) {
+    decode: (text: string, model: string) => T,
+    options: { path: "dispatch" | "topic"; signal?: AbortSignal; check?: () => void; onStart?: () => void }) {
     const check = () => { options.signal?.throwIfAborted(); options.check?.(); };
-    check();
-    const call = await this.latency.admit(CLERK_LATENCY_KEY, options);
-    let completed = false;
-    let timedOut = false;
-    try {
-      check();
-      const result = await this.execute(binding, system, input, maxTokens, onUsage, call.deadline, check, options.attempts, options.signal, options.onStart);
-      check();
-      if (performance.now() >= call.deadline) fail("timeout");
-      completed = true;
-      return result;
-    } catch (error) {
-      timedOut = ["timeout", "network_connect_timeout", "network_resume_timeout"].includes((error as { code?: string })?.code ?? "");
-      throw error;
-    } finally {
-      await this.latency.finish(call, completed, performance.now(), timedOut).catch(() => console.error("LATENCY_FINALIZE_FAILED"));
-    }
-  }
-
-  private async execute(binding: ClerkBinding, system: string, input: string, maxTokens: number,
-    onUsage: (model: string, usage: Record<string, any>) => void, deadline: number, check: () => void, attempts: AttemptBudget,
-    signal?: AbortSignal, onStart?: () => void) {
     check();
     const root = scratchDirectory("clerk");
     const { connection, provider, model } = binding;
@@ -214,7 +185,7 @@ export class ClerkRuntime {
       platform.createPrivateDirectory(agentDir);
       if (connection) (platform.createCredentialLink ?? fs.symlinkSync)(connectionAuthFile(connection), path.join(agentDir, "auth.json"));
       fs.writeFileSync(path.join(agentDir, "settings.json"), json({ defaultProvider: provider, defaultModel: model,
-        defaultThinkingLevel: "off", retry: { enabled: false } }));
+        defaultThinkingLevel: "off" }));
       const models = binding.modelData ? JSON.parse(binding.modelData) : {};
       const providers = (models.providers = Object.assign(Object.create(null), models.providers));
       const definition = providers[provider] ??= {};
@@ -226,88 +197,67 @@ export class ClerkRuntime {
       const args = [...piExec(), "--print", "--mode", "json", "--no-session", "--no-tools", "--no-approve", "--no-context-files",
         "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes", "--thinking", "off", "-e", HARNESS_EXTENSION,
         "--system-prompt", system, "--", input];
-      let networkRecovery = false;
-      let started = false;
-      for (;;) {
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let execution: ReturnType<ExecutionDiagnostics["start"]> | undefined;
+      let response: any;
+      let retries: number | null = null;
+      let waitingRetry = false;
+      let outcome: Parameters<ExecutionDiagnostics["finish"]>[1] = "failed";
+      const expired = () => execution !== undefined && monotonicMs() >= execution.deadline;
+      try {
         check();
-        const claim = attempts.claim(networkRecovery ? "network_recovery" : "model");
-        if (!claim) fail(networkRecovery ? "network" : "clerk_unavailable");
-        if (!started) { started = true; onStart?.(); }
-        let response: any;
-        let sawStream = false;
-        let connected = false;
-        let connectExpired = false;
-        const controller = new AbortController();
-        const abort = () => controller.abort();
-        if (signal?.aborted) controller.abort();
-        else signal?.addEventListener("abort", abort, { once: true });
-        const tolerance = networkRecovery ? NETWORK_CONNECT_MAX_MS
-          : await this.latency.networkTolerance(`${NETWORK_LATENCY_PREFIX}${CLERK_LATENCY_KEY}`);
-        const remaining = Math.ceil(deadline - performance.now());
-        if (remaining <= 0) { signal?.removeEventListener("abort", abort); fail("timeout"); }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const clearConnectTimer = () => { if (timer) clearTimeout(timer); timer = undefined; };
-        const attemptStarted = performance.now();
-        timer = setTimeout(() => {
-          if (connected) return;
-          connectExpired = true;
-          controller.abort();
-        }, Math.max(1, Math.min(NETWORK_CONNECT_MAX_MS, tolerance, remaining)));
-        timer.unref?.();
-        const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), remaining, {
+        options.signal?.addEventListener("abort", abort, { once: true });
+        const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), null, {
           JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model,
         }, line => {
+          if (controller.signal.aborted || expired()) return;
           try {
             const event = JSON.parse(line);
-            if (event.message?.role !== "assistant" || signal?.aborted || performance.now() >= deadline) return;
-            if (["message_start", "message_update", "message_end"].includes(event.type)) {
-              if (!connected && event.type !== "message_end") {
-                const elapsed = Math.max(0, performance.now() - attemptStarted);
-                void this.latency.networkSample(`${NETWORK_LATENCY_PREFIX}${CLERK_LATENCY_KEY}`, elapsed).catch(() => {});
+            if (event.type === "agent_start") {
+              if (!execution) {
+                execution = this.executions.start(options.path);
+                const expire = () => {
+                  const remaining = execution!.deadline - monotonicMs();
+                  if (remaining > 0) timer = setTimeout(expire, Math.ceil(remaining));
+                  else abort();
+                };
+                timer = setTimeout(expire, CLERK_EXECUTION_MS);
+                try { options.onStart?.(); } catch (error) { controller.abort(error); }
+              } else if (waitingRetry) {
+                retries = (retries ?? 0) + 1;
+                waitingRetry = false;
               }
-              connected = true;
-              clearConnectTimer();
-              if (event.type !== "message_end") sawStream = true;
+            } else if (event.type === "auto_retry_start") waitingRetry = true;
+            else if (event.type === "auto_retry_end") waitingRetry = false;
+            else if (event.type === "message_end" && event.message?.role === "assistant") {
+              response = event.message;
+              if (response.usage) onUsage(response.model ?? model, response.usage);
             }
-            if (event.type !== "message_end") return;
-            response = event.message;
-            if (response.usage) onUsage(response.model ?? model, response.usage);
-          } catch {}
-        }, controller.signal, deadline);
-        clearConnectTimer();
-        signal?.removeEventListener("abort", abort);
+          } catch { /* Ignore lines outside the JSON event stream. */ }
+        }, controller.signal);
+        if (expired()) { outcome = "deadline_exceeded"; fail("timeout"); }
         check();
-        // The owning model deadline wins ties with either connection-window result.
-        if (performance.now() >= deadline) fail("timeout");
-        const retryNetwork = async (code: "network" | "network_connect_timeout") => {
-          if (!sawStream) {
-            const next = attempts.nextNetworkDelay();
-            if (next) {
-              await networkBackoff(next.network_attempt, signal, deadline);
-              networkRecovery = true;
-              return true;
-            }
-          }
-          return fail(code);
-        };
-        if (connectExpired) {
-          if (await retryNetwork("network_connect_timeout")) continue;
-        }
-        if (run.timed_out) fail("timeout");
+        controller.signal.throwIfAborted();
         if (run.error || run.code !== 0 || !response || ["error", "aborted"].includes(response.stopReason)) {
           const reason = String(response?.errorMessage ?? (run.stderr || run.error) ?? "");
           if (/(?:\b401\b|\b403\b|unauthori[sz]ed|invalid api key|no api key)/i.test(reason)) return fail("NEEDS_HUMAN_AUTH");
           if (/^(?:Configured model was not found|Pi did not select the configured model):/m.test(run.stderr)) return fail("CLERK_NOT_READY");
-          if (HARD_QUOTA.test(reason)) return fail("clerk_unavailable");
-          const diagnosticNetwork = Array.isArray(response?.diagnostics) && response.diagnostics.some((diagnostic: any) =>
-            TRANSIENT_TRANSPORT.test(String(diagnostic?.error?.code ?? "")));
-          if (isNetworkFailure(reason) || diagnosticNetwork) {
-            if (await retryNetwork("network")) continue;
-          }
-          if (TEMPORARY_FAILURE.test(reason) || TRANSIENT_TRANSPORT.test(reason) || TRANSIENT_HTTP.test(reason)) return fail("clerk_transport");
           return fail("clerk_unavailable");
         }
-        return { text: assistantText(response), model: response.model ?? model };
+        const result = decode(assistantText(response), response.model ?? model);
+        if (expired()) { outcome = "deadline_exceeded"; fail("timeout"); }
+        check();
+        outcome = "completed";
+        return result;
+      } catch (error) {
+        if (error instanceof Error && !options.signal?.aborted) Object.assign(error, { clerk_retries: retries });
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", abort);
+        if (execution) this.executions.finish(execution, outcome === "failed" && options.signal?.aborted ? "cancelled" : outcome, retries);
       }
     } finally { void fs.promises.rm(root, { recursive: true, force: true }).catch(() => {}); }
   }

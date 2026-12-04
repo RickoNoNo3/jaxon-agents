@@ -151,7 +151,7 @@ export const CHAT_JS = String.raw`
     var summary = failure || { message: "The agent did not report a specific failure reason.", retries: null, retryable: false };
     var text = summary.message;
     if (summary.retries > 0) text += " Retried " + summary.retries + " time" + (summary.retries === 1 ? "" : "s") + ".";
-    text += summary.retryable
+    if (summary.reason !== "deadline_exceeded") text += summary.retryable
       ? " This kind of failure can usually be retried, but this turn has stopped and will not continue automatically."
       : " This failure is outside the automatic retry range.";
     text += " Check existing output and actions before sending a new instruction.";

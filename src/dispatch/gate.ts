@@ -2,9 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { RETRIES, retryBackoff } from "../latency/retry.ts";
-import { AttemptBudget } from "../latency/network.ts";
-import { ClerkRuntime, resolveClerk, retryableClerkError, type ClerkBinding } from "../clerk/runtime.ts";
+import { ClerkRuntime, resolveClerk, type ClerkBinding } from "../clerk/runtime.ts";
 import { DISPATCH_PROMPT } from "../clerk/dispatch-prompt.ts";
 import { parseJsonCandidates } from "../clerk/json-output.ts";
 import { fail } from "../ops/errors.ts";
@@ -77,7 +75,7 @@ function clerkFailureReason(error: unknown) {
   switch (code) {
     case "NEEDS_HUMAN_AUTH": return "auth_required";
     case "CLERK_NOT_READY": case "PRESET_NOT_FOUND": return "not_ready";
-    case "timeout": case "network_connect_timeout": case "network_resume_timeout": return "timeout";
+    case "timeout": return "timeout";
     case "invalid_json": return "invalid_output";
     default: return "error";
   }
@@ -175,23 +173,9 @@ export class DispatchGateService {
   }
 
   private async runClerk(binding: ClerkBinding, payload: string, target: DispatchTarget, signal?: AbortSignal): Promise<Verdict> {
-    const attempts = new AttemptBudget();
-    for (let retry = 0; ; retry++) {
-      if (retry) await retryBackoff(Math.max(retry, attempts.used), signal);
-      signal?.throwIfAborted();
-      try {
-        const response = await this.clerk.run(binding, DISPATCH_PROMPT, payload, 160, (model, usage) => {
-          append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
-        }, { path: "dispatch", signal, attempts });
-        const decision = verdict(response.text);
-        signal?.throwIfAborted();
-        return decision;
-      } catch (error) {
-        const code = (error as { code?: unknown })?.code;
-        signal?.throwIfAborted();
-        if (attempts.exhausted || retry === RETRIES || (!retryableClerkError(error) && code !== "invalid_json")) throw error;
-      }
-    }
+    return this.clerk.run(binding, DISPATCH_PROMPT, payload, 160, (model, usage) => {
+      append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
+    }, verdict, { path: "dispatch", signal });
   }
 
   apply(input: DispatchInput & { attachments?: readonly { type: string }[]; client_request_id?: string }, target: DispatchTarget,
@@ -222,6 +206,7 @@ export class DispatchGateService {
     const mandates = input.user_mandates ?? [];
     const findings: DispatchFinding[] = [];
     let clerkRejected = false, clerkCached = false, clerkFingerprint: string | undefined;
+    let clerkRetries: number | null = null;
     let clerkFailure: ReturnType<typeof clerkFailureReason> | undefined;
     if (mode !== "off") {
       findings.push(...inspectStructure({ text: input.prompt, mandates, envelopeSize: dispatchEnvelopeSize(input), priorTexts, corpus: () => target.station ? [
@@ -248,6 +233,7 @@ export class DispatchGateService {
           signal?.throwIfAborted();
           this.clerk.mark(false);
           clerkFailure = clerkFailureReason(error);
+          clerkRetries = (error as { clerk_retries?: number | null })?.clerk_retries ?? null;
         }
       }
     }
@@ -259,9 +245,9 @@ export class DispatchGateService {
       const code = "DISPATCH_GATE_UNAVAILABLE";
       const reason = clerkFailure;
       const needsHuman = reason === "auth_required" || reason === "not_ready";
-      append(files.rejected, { ...audit, code, clerk_degraded: true, reason });
+      append(files.rejected, { ...audit, code, clerk_degraded: true, reason, retries: clerkRetries });
       fail(code, `semantic dispatch check failed because JaXon's clerk is unavailable (${reason}); the dispatch was not delivered.`,
-        { reason, retryable: !needsHuman, ...(needsHuman ? { console_url: this.recoveryUrl(reason) } : {}) });
+        { reason, retries: clerkRetries, retryable: !needsHuman, ...(needsHuman ? { console_url: this.recoveryUrl(reason) } : {}) });
     }
     if (clerkRejected || findings.length) {
       const code = "DISPATCH_PRESCRIPTIVE";

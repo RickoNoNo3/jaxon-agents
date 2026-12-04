@@ -1,6 +1,6 @@
 import { attachmentPrincipal, attachmentRequestIdentity } from "../sessions/attachments.ts";
 import * as store from "../agents/directory-store.ts";
-import { LatencyLearning } from "../latency/learning.ts";
+import { ExecutionDiagnostics } from "../latency/execution.ts";
 import { isDeepStrictEqual } from "node:util";
 import { sessionSwitchKey } from "../agents/session-switch.ts";
 import { ConnectionManager } from "../connections/manager.ts";
@@ -72,14 +72,14 @@ const stationColdOps = new Set(["session_start", "session_duplicate", "session_s
 /** Single implementation behind MCP, console and JaXon. */
 export class OperationsCore {
   readonly admission = new ActivityRegistry();
-  readonly latency = new LatencyLearning();
+  readonly executions = new ExecutionDiagnostics();
   connections = new ConnectionManager(this.admission);
   readiness = new ReadinessService(this.connections, this.admission);
-  supervisor = new SessionSupervisor(this.connections, this.readiness, this.admission, this.latency);
+  supervisor = new SessionSupervisor(this.connections, this.readiness, this.admission, this.executions);
   stations = new StationStore();
   activity = new StationActivity(this.stations, () => this.supervisor.allMetadata(), undefined, this.admission);
   boards = new BoardStore(this.activity);
-  readonly clerk = new ClerkRuntime(this.latency);
+  readonly clerk = new ClerkRuntime(this.executions);
   private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions, this.clerk,
     reason => `${this.connections.consoleUrl}${reason === "auth_required" ? "/connections" : "/settings"}`);
   cues = new StationCueStore(this.activity.root);
@@ -186,7 +186,6 @@ export class OperationsCore {
         own: this.boards.sessionEntry(ref, agent, sessionId) };
     };
     this.supervisor.readContextAck = (...args) => this.boards.selfWriteAck(...args);
-    void this.latency.restore().catch(() => console.error("LATENCY_RESTORE_FAILED"));
     this.supervisor.recoverOnStartup();
     // Every finished turn and every blocking/failed transition is reported by the supervisor itself.
     this.supervisor.onCheckpointTurnEnd = (ref, sessionId, agent, status, outcome) =>
@@ -1495,7 +1494,6 @@ export class OperationsCore {
       }
       case "agent_delete": {
         const result = await store.deletePreset(p.name, p.expected_rev);
-        await this.latency.retire(result.preset_id);
         return result;
       }
       case "agent_test": {

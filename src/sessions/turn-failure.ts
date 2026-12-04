@@ -45,13 +45,8 @@ export function failureForReason(reason: TurnFailureReason, retries: number | nu
 }
 
 /** Reporting only: Pi's own classifier remains the sole authority that starts a native retry. */
-export function modelFailure(errorMessage: unknown, retries: number): TurnFailure {
+export function modelFailure(errorMessage: unknown, retries: number | null): TurnFailure {
   const raw = typeof errorMessage === "string" ? errorMessage : "";
-  if (raw.includes("JAXON_NETWORK_RESUME_MISMATCH")) return failureForReason("network_resume_mismatch", retries);
-  if (raw.includes("JAXON_NETWORK_RESUME_TIMEOUT")) return failureForReason("network_resume_timeout", retries, { retryable: true });
-  if (raw.includes("JAXON_NETWORK_CONNECT_TIMEOUT")) return failureForReason("network_connect_timeout", retries, { retryable: true });
-  if (raw.includes("JAXON_NETWORK_UNRESUMABLE")) return failureForReason("network", retries);
-  if (raw.includes("JAXON_NETWORK")) return failureForReason("network", retries, { retryable: true });
   if (CONTEXT_EXHAUSTED.test(raw)) return failureForReason("context_exhausted", retries);
   let reason: keyof typeof TURN_FAILURE_MESSAGES = "unknown";
   if (AUTHENTICATION.test(raw)) reason = "authentication";

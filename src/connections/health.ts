@@ -35,7 +35,7 @@ export function runPi(
   agentDir: string,
   home: string,
   cwd: string,
-  timeout: number,
+  timeout: number | null,
   extraEnv: Record<string, string> = {},
   onStdoutLine?: (line: string) => void,
   signal?: AbortSignal,
@@ -97,7 +97,9 @@ export function runPi(
       }
     };
     signal?.addEventListener("abort", expire, { once: true });
-    const timer = setTimeout(expire, Math.max(1, Math.min(timeout, deadline === undefined ? Infinity : deadline - performance.now())));
+    const remaining = Math.min(timeout ?? Infinity, deadline === undefined ? Infinity : deadline - performance.now());
+    const timer = Number.isFinite(remaining) ? setTimeout(expire, Math.max(1, remaining)) : undefined;
+    if (expired()) expire();
     child.once("close", (code, exitSignal) => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", expire);
