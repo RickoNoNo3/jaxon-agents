@@ -254,7 +254,7 @@ function boardsContent(station: StationDetails, boards: Boards, pages: PageQuery
     return `<section class="card board-role" data-board-role="${esc(board.owner)}"><h3>${esc(board.owner)}</h3>${sessions.length
       ? `<div class="board-layout"><nav class="board-tabs" role="tablist" aria-label="Active session boards" aria-orientation="vertical"></nav><div class="board-selected"></div></div>${sessions.map(session => {
           let short = session.session_id.slice(-8);
-          while (sessions.some(other => other.session_id !== session.session_id && other.session_id.endsWith(short))) {
+          while (short.length < session.session_id.length && sessions.some(other => other.session_id !== session.session_id && other.session_id.endsWith(short))) {
             short = session.session_id.slice(-short.length - 1);
           }
           return `<template data-board-option="${esc(session.session_id)}" data-topic="${esc(session.topic?.trim() || board.owner)}" data-short-id="${esc(short)}">${panel({ ...session, owner: board.owner, key: session.session_id })}</template>`;
