@@ -5,6 +5,7 @@ export interface HistoryFork {
   bytes: Buffer;
   leaf: string | null;
   entries: number;
+  prefixEntries: any[];
   turnSeq: number;
   tokensEst?: number;
 }
@@ -74,6 +75,6 @@ export function readHistoryFork(file: string, atLeaf: string | undefined, active
     const match = typeof id === "string" ? /^turn_(\d+)$/.exec(id) : null;
     if (match) turnSeq = Math.max(turnSeq, Number(match[1]));
   }
-  return { bytes: prefix, leaf: copied.at(-1)?.entry.id ?? null, entries: copied.length, turnSeq,
+  return { bytes: prefix, leaf: copied.at(-1)?.entry.id ?? null, entries: copied.length, prefixEntries: copied.map(line => line.entry), turnSeq,
     ...(tokensEst !== undefined ? { tokensEst } : {}) };
 }

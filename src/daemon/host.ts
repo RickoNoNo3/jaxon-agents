@@ -4,7 +4,7 @@ import { platform } from "../platform/index.ts";
 import { ipcProof } from "../platform/ipc.ts";
 import { forgetSelfOnExit, registeredChildren } from "../platform/children.ts";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   acquireLock,
@@ -32,6 +32,7 @@ interface ConnectionHeader extends MemberCredentials {
   identity?: string;
   relay_protocol?: number;
   bridge_instance?: string;
+  attachment_key?: string;
   ipc_token?: string;
   nonce?: string;
   offer?: { node?: string };
@@ -273,6 +274,8 @@ export async function main() {
 
       const connection = new AbortController();
       const caller = typeof header.bridge_instance === "string" && /^[0-9a-f-]{36}$/.test(header.bridge_instance) ? header.bridge_instance : undefined;
+      const attachmentPrincipal = typeof header.attachment_key === "string" && /^[a-f0-9]{64}$/.test(header.attachment_key)
+        ? createHash("sha256").update(header.attachment_key).digest("hex") : undefined;
       const sendGate = (phase: typeof ops.admission.phase) => {
         if (!socket.destroyed && socket.writable) socket.write(JSON.stringify({ jsonrpc: "2.0",
           method: "notifications/jaxon/daemon_admission", params: { phase, ...(phase === "maintenance" ? { retry_after_ms: 500 } : {}) },
@@ -280,7 +283,7 @@ export async function main() {
       };
       let stopObserving: (() => void) | undefined;
       const server = createMcpServer(ops, connection.signal, updater ? () => updater?.availableUpdate() : undefined,
-        caller ? { caller, release: RELEASE?.id, onInitialized: () => {
+        caller ? { caller, attachmentPrincipal, release: RELEASE?.id, onInitialized: () => {
           stopObserving?.();
           stopObserving = ops.admission.observeGate(sendGate);
           if (ops.admission.closed) sendGate(ops.admission.phase);

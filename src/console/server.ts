@@ -27,6 +27,8 @@ import { continuityGate, continuityLedger, setContinuityGate } from "../sessions
 
 const JSON_LIMIT = 2 * 1024 * 1024;
 const MCP_JSON_LIMIT = 4 * 1024 * 1024;
+const SESSION_JSON_LIMIT = 88 * 1024 * 1024;
+const attachmentOperations = new Set(["session_start", "session_send", "session_duplicate"]);
 
 function dispatchPolicyEntries(): DispatchPolicyEntry[] {
   const file = path.join(dispatchDirectory, "policy.jsonl");
@@ -83,7 +85,7 @@ function decodeSegment(value: string) {
 
 async function readBody(request: IncomingMessage): Promise<{ text: string; bytes: number }> {
   const declared = Number(request.headers["content-length"] ?? 0);
-  if (declared > MCP_JSON_LIMIT) {
+  if (declared > SESSION_JSON_LIMIT) {
     request.resume();
     throw Object.assign(new Error("JSON body is too large"), { status: 413 });
   }
@@ -93,7 +95,7 @@ async function readBody(request: IncomingMessage): Promise<{ text: string; bytes
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytes += buffer.length;
-    if (bytes > MCP_JSON_LIMIT) { tooLarge = true; break; }
+    if (bytes > SESSION_JSON_LIMIT) { tooLarge = true; break; }
     chunks.push(buffer);
   }
   if (tooLarge) {
@@ -483,7 +485,8 @@ export class WebConsole {
         sendJson(response, 400, { ok: false, error: { code: "INVALID_PARAMS", message: "params must be a JSON object." } });
         return;
       }
-      const limit = operation === "mcp_auth_set" ? MCP_JSON_LIMIT : JSON_LIMIT;
+      const limit = attachmentOperations.has(operation) && Array.isArray(params.attachments) ? SESSION_JSON_LIMIT
+        : operation === "mcp_auth_set" ? MCP_JSON_LIMIT : JSON_LIMIT;
       if (body.bytes > limit) {
         sendJson(response, 413, { ok: false, error: { code: "BODY_TOO_LARGE", message: `This operation is limited to ${limit} bytes.` } });
         return;

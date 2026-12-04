@@ -13,7 +13,7 @@ import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
 
 export type DaemonHeader =
-  | { type: "mcp"; bridge_instance?: string }
+  | { type: "mcp"; bridge_instance?: string; attachment_key?: string }
   | { type: "control"; identity: string };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -178,7 +178,7 @@ function startMcpDaemon(release?: string) {
 }
 
 export async function probeMcpDaemon(signal: AbortSignal,
-  { first, bridgeInstance }: { first: boolean; bridgeInstance: string }): Promise<McpProbe> {
+  { first, bridgeInstance, attachmentKey }: { first: boolean; bridgeInstance: string; attachmentKey?: string }): Promise<McpProbe> {
   const selected = RELEASE ? readCurrent(DATA_ROOT) : null;
   const release = selected?.marker.id;
   if (RELEASE) {
@@ -196,7 +196,7 @@ export async function probeMcpDaemon(signal: AbortSignal,
   }
 
   try {
-    const socket = await connect({ type: "mcp", bridge_instance: bridgeInstance }, signal);
+    const socket = await connect({ type: "mcp", bridge_instance: bridgeInstance, attachment_key: attachmentKey }, signal);
     try {
       const info = RELEASE ? readOptional<{ release?: string }>(path.join(STATE, "daemon.json")) : null;
       return { socket, release: info?.release };

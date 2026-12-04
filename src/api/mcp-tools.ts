@@ -26,8 +26,9 @@ const err = (e: unknown) => {
 export { SERVER_INSTRUCTIONS };
 
 export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal, availableUpdate?: () => UpdateNotice | undefined,
-  bridge?: { caller: string; release?: string; onInitialized: () => void }) {
+  bridge?: { caller: string; attachmentPrincipal?: string; release?: string; onInitialized: () => void }) {
   const callerId = bridge?.caller ?? randomUUID();
+  const attachmentPrincipal = bridge?.attachmentPrincipal ?? randomUUID();
   const blockedWarningObserver = new BlockedWarningObserver();
   const notifiedVersions = new Set<string>();
   const withUpdateNotice = (name: string, result: Record<string, unknown>) => {
@@ -56,7 +57,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const client = server.server.getClientVersion();
       const options = {
         dispatchClient: client ? { name: client.name, version: client.version } : undefined,
-        callerId, blockedWarningObserver,
+        callerId, attachmentPrincipal, blockedWarningObserver,
         signal: connectionSignal ? AbortSignal.any([connectionSignal, extra.signal]) : extra.signal,
         progress: token === undefined ? undefined : (progress: number, summary: unknown) => {
           void extra.sendNotification({ method: "notifications/progress", params: {
