@@ -241,7 +241,7 @@ function boardsContent(station: StationDetails, boards: Boards, pages: PageQuery
     return `<details class="card station-board" id="board-${esc(b.key)}" data-board="${esc(b.key)}" data-version="${b.version}">
       <summary class="board-summary"><span class="section-heading" data-board-title><strong>${esc(b.owner)}</strong>${b.session_id ? `<code>${esc(b.session_id)}</code>` : ""}<span class="status-group"></span></span>
       <span class="muted board-version" data-board-meta>Version ${b.version}${esc(by)}${b.updated_at ? ` · ${esc(formatTime(b.updated_at))}` : ""}</span></summary>
-      <div class="board-detail"><p class="muted" data-board-unsaved hidden>Unsaved draft</p><p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><div class="jaxon-markdown" data-board-content></div>
+      <div class="board-detail"><p class="muted" data-board-unsaved hidden>Unsaved draft</p><p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><p class="warning" data-board-conflict hidden>Board changed while you were editing. Load the latest version and review before saving.</p><div class="jaxon-markdown" data-board-content></div>
       <details class="form-advanced"><summary>Edit board</summary>
       ${form("board_write", 'data-success="none"')}${id}${field("owner", b.owner)}${b.session_id ? field("session_id", b.session_id) : ""}<input type="hidden" name="expected_version" value="${b.version}" data-number>
       <label>Content<textarea name="content" rows="5" data-keep-empty>\n${esc(b.content)}</textarea></label>

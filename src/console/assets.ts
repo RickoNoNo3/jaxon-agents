@@ -1220,8 +1220,11 @@ document.addEventListener("submit", async event => {
       window.JaxonChat.paintError(requestError, e.code);
       return;
     }
-    toast(e.code === "BOARD_VERSION_CONFLICT" ? "Board changed while you were editing. Load the latest version and review before saving."
-      : (e.code ? e.code + ": " : "") + e.message, true);
+    if (operation === "board_write" && e.code === "BOARD_VERSION_CONFLICT") {
+      form.dispatchEvent(new CustomEvent("board-conflict", { detail: { expected: params.expected_version } }));
+      return;
+    }
+    toast((e.code ? e.code + ": " : "") + e.message, true);
   } finally {
     buttons.forEach(b => { b.disabled = false; });
   }
@@ -1341,13 +1344,15 @@ if (liveStation) {
     const stored = storageGet(key);
     if (stored) { area.value = stored.content; version.value = stored.version; }
     const stale = node.querySelector("[data-board-stale]");
+    const conflict = node.querySelector("[data-board-conflict]");
+    conflict.hidden = !stored?.conflict;
     const unsaved = node.querySelector("[data-board-unsaved]");
     const save = () => {
       const dirty = area.value !== area.defaultValue || Number(version.value) < Number(node.dataset.version);
       stale.hidden = Number(version.value) >= Number(node.dataset.version);
       unsaved.hidden = !dirty;
       area.closest("details").classList.toggle("board-dirty", dirty);
-      storageSet(key, dirty ? { content: area.value, version: Number(version.value) } : null);
+      storageSet(key, dirty ? { content: area.value, version: Number(version.value), conflict: !conflict.hidden } : null);
     };
     if (stored) area.closest("details").open = true;
     save();
@@ -1355,11 +1360,25 @@ if (liveStation) {
     node.querySelector("[data-board-load]").onclick = () => {
       area.value = area.defaultValue;
       version.value = node.dataset.version;
+      conflict.hidden = true;
       save();
     };
-    node.querySelector('[data-op="board_write"]').addEventListener("board-saved", event => {
+    const activeBoard = () => boards.querySelector('[data-board="' + CSS.escape(node.dataset.board) + '"]');
+    const boardForm = node.querySelector('[data-op="board_write"]');
+    boardForm.addEventListener("board-conflict", event => {
+      const current = storageGet(key);
+      if (!current || current.version !== event.detail.expected) return;
+      const active = activeBoard();
+      if (active && active !== node) {
+        active.querySelector('[data-op="board_write"]').dispatchEvent(new CustomEvent("board-conflict", { detail:event.detail }));
+      } else if (active) {
+        conflict.hidden = false;
+        save();
+      } else storageSet(key, { ...current, conflict: true });
+    });
+    boardForm.addEventListener("board-saved", event => {
       const { version: saved, content: text, expected } = event.detail;
-      const active = boards.querySelector('[data-board="' + CSS.escape(node.dataset.board) + '"]');
+      const active = activeBoard();
       if (active && active !== node) {
         active.querySelector('[data-op="board_write"]').dispatchEvent(new CustomEvent("board-saved", { detail:event.detail }));
         return;
@@ -1379,6 +1398,7 @@ if (liveStation) {
       }
       area.value = draft === committed ? area.defaultValue : draft;
       version.value = draft === committed ? node.dataset.version : saved;
+      conflict.hidden = true;
       save();
     });
   }
