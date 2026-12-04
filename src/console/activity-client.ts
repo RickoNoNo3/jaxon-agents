@@ -20,6 +20,7 @@ function mountStationActivity() {
   let generation = 0, controller, timer, lastStart = -Infinity, failures = 0, frame = 0, needsLayout = false, motionUntil = 0;
   const svgNode = name => document.createElementNS('http://www.w3.org/2000/svg', name);
   const icons = {
+    chat: ${JSON.stringify(consoleIcon("chat"))},
     spark: ${JSON.stringify(consoleIcon("spark"))},
     settings: ${JSON.stringify(consoleIcon("settings"))},
     cue: ${JSON.stringify(consoleIcon("cue"))},
@@ -144,9 +145,14 @@ function mountStationActivity() {
     const exhaustedBadge = el('span', {className:'badge warning activity-context-exhausted', text:'!',
       attrs:{'aria-hidden':'true', 'data-cue-context-exhausted':''}});
     exhaustedBadge.hidden = true;
-    const trigger = el('a', {className:'activity-session', attrs:{
-      'data-session-id':session.session_id, 'aria-haspopup':'dialog'}}, [badge, cueIcon, exhaustedBadge, viewport]);
-    const row = {trigger, badge, cueIcon, exhaustedBadge, track, viewport};
+    const details = el('a', {className:'activity-session', attrs:{'data-session-id':session.session_id,
+      target:'_blank', rel:'noopener'}}, [badge, cueIcon, exhaustedBadge, viewport]);
+    const chat = el('a', {className:'activity-session-chat', attrs:{'aria-haspopup':'dialog'}}, [icon('chat')]);
+    const trigger = el('div', {className:'activity-session-row'}, [details, chat]);
+    const row = {trigger, details, chat, badge, cueIcon, exhaustedBadge, track, viewport};
+    trigger.addEventListener('click', event => {
+      if (event.target.closest?.('.activity-session,.activity-session-chat')) suppressTooltip(row);
+    }, true);
     trigger.addEventListener('pointermove', event => {
       if (event.pointerType === 'touch') return;
       if (row.tooltipSuppressed) {
@@ -160,8 +166,8 @@ function mountStationActivity() {
       else toggleTopic(row, false);
       if (tooltipOwner === row) hideTooltip();
     });
-    trigger.addEventListener('focus', () => toggleTopic(row, undefined, true));
-    trigger.addEventListener('blur', () => toggleTopic(row, undefined, false));
+    trigger.addEventListener('focusin', () => toggleTopic(row, undefined, true));
+    trigger.addEventListener('focusout', event => { if (!trigger.contains(event.relatedTarget)) toggleTopic(row, undefined, false); });
     watchTopics.set(viewport, row); resize.observe(viewport);
     return row;
   }
@@ -178,16 +184,17 @@ function mountStationActivity() {
     const topicText = topic?.text || 'Session';
     const summary = topic?.state === 'generating' || topic?.stale ? 'Updating summary'
       : topic?.source === 'fallback' ? 'No model summary yet' : '';
-    row.trigger.dataset.state = row.badge.dataset.state = state;
-    row.trigger.classList.toggle('activity-fallback', topic?.source === 'fallback');
-    row.trigger.dataset.topicSource = topic?.source ?? 'fallback';
+    row.details.dataset.state = row.badge.dataset.state = state;
+    row.details.classList.toggle('activity-fallback', topic?.source === 'fallback');
+    row.details.dataset.topicSource = topic?.source ?? 'fallback';
     row.cueOrigin = session.origin === 'cue';
     row.cueIcon.hidden = !row.cueOrigin;
     const origin = row.cueOrigin ? 'Woken by a cue' : '';
     row.exhaustedBadge.hidden = !session.cue_context_exhausted;
     const exhausted = session.cue_context_exhausted ? ${JSON.stringify(CONTEXT_EXHAUSTED_LABEL)} : '';
     row.description = [topicText, name, origin, exhausted, summary, session.session_id].filter(Boolean).join(' · ');
-    row.trigger.setAttribute('aria-label', ['Open chat', topicText, name, origin, exhausted].filter(Boolean).join(' · '));
+    row.details.setAttribute('aria-label', ['Open details', topicText, name, origin, exhausted].filter(Boolean).join(' · '));
+    row.chat.setAttribute('aria-label', ['Open chat', topicText, name].join(' · '));
     if (row.text !== topicText) {
       row.text = topicText;
       setText(row.track, topicText);
@@ -282,7 +289,8 @@ function mountStationActivity() {
         const fresh = !row;
         if (fresh) { row = sessionRow(session); view.rows.set(session.session_id, row); }
         revive(row.trigger);
-        setChatTarget(row.trigger, node.id, session);
+        setChatTarget(row.chat, node.id, session);
+        row.details.href = session.url ?? row.chat.href;
         updateRow(row, session);
         const starting = pendingStarts.get(session.session_id);
         if (starting) { starting.row = row; starting.view = view; }
@@ -696,15 +704,15 @@ function mountStationActivity() {
     scheduleFrame(true);
   });
   root.addEventListener('click', event => {
-    const trigger = event.target.closest?.('.activity-session,.activity-name-chat');
+    const trigger = event.target.closest?.('.activity-name-chat');
     if (!trigger || !root.contains(trigger)) return;
-    if (tooltipOwner && (tooltipOwner.trigger === trigger || tooltipOwner.trigger.dataset.sessionId === trigger.dataset.jaxonChat)) {
+    if (tooltipOwner?.latestSession.session_id === trigger.dataset.jaxonChat) {
       suppressTooltip(tooltipOwner);
     }
   }, true);
   document.addEventListener('jaxon-chat-open', event => {
     const { trigger, sessionId } = event.detail;
-    if ((trigger && root.contains(trigger)) || tooltipOwner?.trigger.dataset.sessionId === sessionId) {
+    if ((trigger && root.contains(trigger)) || tooltipOwner?.latestSession.session_id === sessionId) {
       suppressTooltip(tooltipOwner);
     }
   });

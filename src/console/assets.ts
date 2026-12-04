@@ -491,16 +491,19 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:calc(max(54px,env(safe-are
 .activity-gear:hover,.activity-gear:focus-visible { color:#eafaff; background:#263846; }
 .activity-sessions { max-height:5.6rem; overflow:auto; scrollbar-width:thin; scrollbar-color:#4a6070 transparent; scrollbar-gutter:stable; }
 .activity-session-stack { display:flex; flex-direction:column; gap:.2rem; }
-.activity-session-stack:has(.activity-session,.activity-more:not([hidden])) { padding-top:.35rem; }
-.activity-session {
+.activity-session-stack:has(.activity-session-row,.activity-more:not([hidden])) { padding-top:.35rem; }
+.activity-session-row {
   display:flex; align-items:center; gap:.3rem; flex:none;
-  min-width:0; min-height:1.55rem; padding:.1rem .4rem; overflow:hidden;
+  min-width:0; min-height:1.55rem; padding:0 .15rem 0 0; overflow:hidden;
   border-block-start:1px solid #304250;
   color:#e2edf4; font-size:.76rem; font-weight:500; line-height:1.3; text-align:start;
 }
+.activity-session { display:flex; align-items:center; gap:.3rem; align-self:stretch; flex:1; min-width:0; padding:.1rem 0 .1rem .4rem; color:inherit; }
+.activity-session-chat { display:grid; place-items:center; flex:0 0 1.5rem; align-self:stretch; border-radius:5px; color:#aebfcd; }
+.activity-session-chat .ui-icon { width:.9rem; height:.9rem; }
+.activity-session-row > a:is(:hover,:focus-visible) { color:#fff; background:#203341; text-decoration:none; outline-offset:-2px; }
 .activity-session.activity-fallback:not(:hover,:focus-visible) { color:#bdcbd5; }
-.activity-session.activity-start-pending { opacity:0; }
-.activity-session:is(:hover,:focus-visible) { color:#fff; background:#203341; text-decoration:none; outline-offset:-2px; }
+.activity-session-row.activity-start-pending { opacity:0; }
 .activity-more { padding:.14rem .35rem; color:#bdd0de; font-size:.7rem; }
 .activity-cue-origin { flex:none; color:#ddbcff; }
 .activity-cue-origin .ui-icon { display:block; width:.73rem; height:.73rem; }
