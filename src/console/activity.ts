@@ -159,11 +159,6 @@ export class StationActivityGraph {
       event_id: `cue:${session_id}:${turn_id}:${from}`, from, to, session_id, turn_id });
   }
 
-  recordReport(ref: StationRef, agent: string, session_id: string, turn_id: string, at: number) {
-    this.interactions.append(ref, { at: new Date(at).toISOString(), kind: 'report', op: 'turn_finalized', agent,
-      session_id, turn_id, source: 'master' });
-  }
-
   recordObservation(ref: StationRef, requestId: string, op: ObservationOp, members: { agent: string; session_id: string }[], at: number) {
     try {
       if (this.observations.append(ref, requestId, op, members, at)) this.notify(ref.station_id);
@@ -310,8 +305,8 @@ export class StationActivityGraph {
 
     const sessionAgents = new Map(sessionsForStation.map(meta => [meta.session_id, meta.agent]));
     const edgeMap = new Map<string, any>();
-    const addEdge = (from: string, to: string, kind: string, at: number, last: any, unique?: string, start = false) => {
-      if (!at || now - at >= windowMs) return;
+    const addEdge = (from: string, to: string, kind: 'dispatch' | 'cue' | 'observe_return', at: number, last: any, unique?: string, start = false) => {
+      if (!at || now - at >= windowMs || (to === 'master' && kind !== 'observe_return')) return;
       expiry = Math.min(expiry, at + windowMs);
       const key = `${from}\0${to}\0${kind}`;
       const edge = edgeMap.get(key) ?? { from, to, kind, last_at: 0, count: 0, _ids: new Set(), last: null };
@@ -330,10 +325,8 @@ export class StationActivityGraph {
     };
     for (const row of interactions) {
       const at = time(row.at);
-      if (row.kind === 'dispatch' && row.source === 'master') addEdge('master', row.agent, 'dispatch', at,
+      if (row.source === 'master') addEdge('master', row.agent, 'dispatch', at,
         { op: row.op, session_id: row.session_id, delivery: row.delivery ?? null }, row.event_id, Boolean(row.event_id));
-      else if (row.kind === 'report') addEdge(row.agent, 'master', 'report', at,
-        { op: row.op, session_id: row.session_id, turn_id: row.turn_id ?? null }, row.turn_id ? `${row.session_id}:${row.turn_id}` : undefined);
     }
     for (const row of cues) {
       if (!successfulCue(row)) continue;

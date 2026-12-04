@@ -472,7 +472,6 @@ export class SessionSupervisor {
   private readonly checkpointEpoch = randomUUID();
   onActivityStateChanged?: (ref: StationRef) => void;
   onActivityStart?: (ref: StationRef, agent: string, sessionId: string, turnId: string, op: ActivityStartOp) => void;
-  onActivityReport?: (ref: StationRef, agent: string, sessionId: string, turnId: string, at: number) => void;
   onCueWoken?: (ref: StationRef, sessionId: string, commit: CueCommit) => void;
 
   admitCueWake?: (ref: StationRef, agent: string, sessionId: string, reopening: boolean,
@@ -498,7 +497,6 @@ export class SessionSupervisor {
       }).catch(console.error);
     }
     for (const { turnId, outcome } of s.checkpointOutcomes.splice(0)) {
-      if (s.meta.station) this.onActivityReport?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, s.meta.turn_outcomes?.[turnId]?.at ?? Date.now());
       const failed = ["model_error", "failed", "max_tokens"].includes(outcome) && !(s.meta.queue ?? []).length;
       if (s.checkpoints.finish(turnId, failed) && s.meta.station)
         this.onCheckpointTurnEnd?.(s.meta.station, s.meta.session_id, s.meta.agent, this.effectiveStatus(s.meta), outcome);

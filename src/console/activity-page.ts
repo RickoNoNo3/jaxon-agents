@@ -11,7 +11,7 @@ export function activityPanel(stationId = '', overview = false) {
     </div>
   </header>
   <div class="activity-meta">
-    <div class="activity-legend" aria-label="Connection types"><span data-link="dispatch">Dispatch</span><span data-link="report">Report</span><span data-link="cue">Cue</span></div>
+    <div class="activity-legend" aria-label="Connection types"><span data-link="dispatch">Dispatch</span><span data-link="cue">Cue</span></div>
     <div class="activity-batch" data-activity-status role="status">Loading activity…</div>
   </div>
   <p class="activity-empty" data-activity-empty hidden></p>

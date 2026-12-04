@@ -136,7 +136,6 @@ export class OperationsCore {
     this.cues.onChange = (id) => this.stationChanged(id);
     this.supervisor.onActivityStateChanged = ref => this.activityGraph.notify(ref.station_id);
     this.supervisor.onActivityStart = (...event) => this.activityGraph.recordDispatchStart(...event);
-    this.supervisor.onActivityReport = (...event) => this.activityGraph.recordReport(...event);
     this.supervisor.onCueWoken = (ref, session_id, commit) => {
       const session = this.supervisor.sessions.get(session_id)?.meta;
       const now = Date.now();

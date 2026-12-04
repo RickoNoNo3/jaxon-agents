@@ -345,8 +345,8 @@ function mountStationActivity() {
   function route(edge, boxes) {
     const a = boxes.get(edge.from), b = boxes.get(edge.to);
     if (!a || !b) return null;
-    const report = edge.kind === 'report' || edge.kind === 'observe_return';
-    const port = box => Math.min(box.bottom - 6, box.top + (edge.kind === 'cue' ? 25 : report ? 20 : 11));
+    const returning = edge.kind === 'observe_return';
+    const port = box => Math.min(box.bottom - 6, box.top + (edge.kind === 'cue' ? 25 : returning ? 20 : 11));
     const master = boxes.get('master');
     if (edge.from === edge.to || (a.lane !== hub && b.lane !== hub && Math.abs(a.left - b.left) < 2)) {
       // Same-column cues stay outside the lane rather than crossing other cards.
@@ -361,9 +361,8 @@ function mountStationActivity() {
     const toMaster = edge.to === 'master';
     const agent = toMaster ? a : b;
     if (master && (toMaster || edge.from === 'master') && master.left < agent.right && master.right > agent.left) {
-      // The stacked mobile layout has a left gutter for dispatch and report.
-      const x = master.left + (report ? 17 : 8), y = master.bottom, end = port(agent);
-      const rail = agent.left - (report ? 11 : 18);
+      const x = master.left + (returning ? 17 : 8), y = master.bottom, end = port(agent);
+      const rail = agent.left - (returning ? 11 : 18);
       const curve = [x, y, rail, y + 9, rail, end, agent.left, end];
       return toMaster ? [curve[6], curve[7], curve[4], curve[5], curve[2], curve[3], x, y] : curve;
     }
@@ -652,7 +651,7 @@ function mountStationActivity() {
       if (version !== generation) return;
       const received = overview ? {...(body.snapshot ?? {nodes:[], edges:[], topic_language:body.topic_language}), _selected:body.selected} : body;
       const next = {...received,
-        edges:(received.edges ?? []).filter(edge => edge && ['dispatch', 'report', 'cue', 'observe_return'].includes(edge.kind) && !closedEvent(edge)),
+        edges:(received.edges ?? []).filter(edge => edge && ['dispatch', 'cue', 'observe_return'].includes(edge.kind) && !closedEvent(edge)),
         animations:(received.animations ?? []).filter(event => event && ['dispatch', 'cue'].includes(event.kind) && !closedEvent(event))};
       const changed = !snapshot || body.changed !== false;
       const recovered = offline;
