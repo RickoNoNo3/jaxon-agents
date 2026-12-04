@@ -297,7 +297,7 @@ export class StationActivityGraph {
 
     const sessionAgents = new Map(sessionsForStation.map(meta => [meta.session_id, meta.agent]));
     const edgeMap = new Map<string, any>();
-    const addEdge = (from: string, to: string, kind: string, at: number, last: any, unique?: string) => {
+    const addEdge = (from: string, to: string, kind: string, at: number, last: any, unique?: string, start = false) => {
       if (!at || now - at >= windowMs) return;
       expiry = Math.min(expiry, at + windowMs);
       const key = `${from}\0${to}\0${kind}`;
@@ -305,13 +305,20 @@ export class StationActivityGraph {
       if (unique && edge._ids.has(unique)) return;
       if (unique) edge._ids.add(unique);
       edge.count++;
+      if (kind === 'dispatch' || kind === 'cue') {
+        const pulse = edge.pulse ??= { count: 0, last_at: 0, last: null };
+        if (!start) {
+          pulse.count++;
+          if (at >= pulse.last_at) { pulse.last_at = at; pulse.last = last; }
+        }
+      }
       if (at >= edge.last_at) { edge.last_at = at; edge.last = last; }
       edgeMap.set(key, edge);
     };
     for (const row of interactions) {
       const at = time(row.at);
       if (row.kind === 'dispatch' && row.source === 'master') addEdge('master', row.agent, 'dispatch', at,
-        { op: row.op, session_id: row.session_id, delivery: row.delivery ?? null }, row.event_id);
+        { op: row.op, session_id: row.session_id, delivery: row.delivery ?? null }, row.event_id, Boolean(row.event_id));
       else if (row.kind === 'report') addEdge(row.agent, 'master', 'report', at,
         { op: row.op, session_id: row.session_id, turn_id: row.turn_id ?? null }, row.turn_id ? `${row.session_id}:${row.turn_id}` : undefined);
     }
@@ -320,7 +327,7 @@ export class StationActivityGraph {
       const to = row.to.agent || (row.to.session_id && sessionAgents.get(row.to.session_id)) || row.to.target;
       addEdge(row.from.agent, to, 'cue', time(row.delivered_at ?? row.at), { cue_id: row.cue_id, from_session: row.from.session_id,
         to_session: row.to.session_id, delivery: row.delivery, steered_turn_id: row.steered_turn_id ?? null,
-        woken_turn_id: row.woken_turn_id ?? null, message: row.message ?? null, board: row.board }, row.cue_id ? `${row.cue_id}:${row.from.agent}:${to}:cue` : undefined);
+        woken_turn_id: row.woken_turn_id ?? null, message: row.message ?? null, board: row.board }, row.cue_id ? `${row.cue_id}:${row.from.agent}:${to}:cue` : undefined, row.delivery === 'woken');
     }
     for (const row of observations) {
       const byRole = new Map<string, string[]>();
@@ -340,7 +347,8 @@ export class StationActivityGraph {
       return start && start.turnId === session.turn_id ? [...start.events.values()].filter(event =>
         now - time(event.committed_at) < windowMs && edgeMap.has(`${event.from}\0${event.to}\0${event.kind}`)) : [];
     }));
-    const edges = [...edgeMap.values()].sort((a, b) => b.last_at - a.last_at).map(({ _ids, ...edge }) => ({ ...edge, last_at: iso(edge.last_at) }));
+    const edges = [...edgeMap.values()].sort((a, b) => b.last_at - a.last_at).map(({ _ids, pulse, ...edge }) => ({ ...edge, last_at: iso(edge.last_at),
+      ...(pulse ? { pulse: { ...pulse, last_at: iso(pulse.last_at) } } : {}) }));
     const topicsBatch = this.topics.batchStatus(ref);
     const stationPending = this.ops.activity.pending(ref);
     const fp = createHash('sha256').update(JSON.stringify({ name: ref.name, nodes, edges, stationPending, topics: { state: topicsBatch.state, pending: topicsBatch.pending }, language })).digest('hex');

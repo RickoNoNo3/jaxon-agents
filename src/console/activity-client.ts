@@ -406,9 +406,9 @@ function mountStationActivity() {
     pulses.clear();
     for (const start of [...pendingStarts.values()]) finishStart(start, false);
   }
-  function launch(item, count, animation) {
-    const edge = animation ?? item.edge;
-    const kind = !animation && edge.kind === 'dispatch' && edge.last?.delivery === 'steered' ? 'steer' : edge.kind;
+  function launch(item, count, event, start = false) {
+    const edge = event ?? item.edge;
+    const kind = !start && edge.kind === 'dispatch' && edge.last?.delivery === 'steered' ? 'steer' : edge.kind;
     for (let i = 0; i < count; i++) {
       const point = svgNode('circle');
       point.setAttribute('class', 'activity-pulse ' + kind);
@@ -499,10 +499,13 @@ function mountStationActivity() {
       if (fresh && !animationCounts.has(key)) fadeIn(item.path);
       if (!effects || motion.matches) continue;
       const old = prior.get(key);
-      if (newEdgeEvent(edge, old, previous)) {
-        const total = old ? Math.max(1, edge.count - old.count) : Math.max(1, edge.count ?? 1);
-        const aggregate = Math.max(0, total - (animationCounts.get(key) ?? 0));
-        if (aggregate) launch(item, Math.min(3, aggregate));
+      // The server separates generic traffic from starts, including completed turns that cannot animate.
+      const pulse = edge.pulse ? {...edge, ...edge.pulse} : edge;
+      const priorPulse = edge.pulse ? (old?.pulse ?? { count:0, last_at:null }) : old;
+      if (pulse.count && newEdgeEvent(pulse, priorPulse, previous)) {
+        const total = priorPulse ? Math.max(1, pulse.count - priorPulse.count) : Math.max(1, pulse.count);
+        const aggregate = Math.max(0, total - (edge.pulse ? 0 : animationCounts.get(key) ?? 0));
+        if (aggregate) launch(item, Math.min(3, aggregate), pulse);
       }
     }
     scheduleFrame(true);
@@ -521,7 +524,7 @@ function mountStationActivity() {
         if (pendingStarts.get(start.event.session_id) !== start) continue;
         for (const event of start.events) {
           const item = edges.get(edgeKey(event));
-          if (item?.curve && !motion.matches) launch(item, 1, event);
+          if (item?.curve && !motion.matches) launch(item, 1, event, true);
         }
         finishStart(start);
       }
