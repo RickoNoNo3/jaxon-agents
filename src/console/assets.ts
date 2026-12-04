@@ -1,3 +1,4 @@
+import { THINKING_JS } from "./thinking-client.ts";
 import { ACTIVITY_JS } from "./activity-client.ts";
 
 export const JAXON_LOGO_URL = "/assets/jaxon-logo.svg";
@@ -169,7 +170,8 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 .tool-summary { min-width: 0; color: var(--muted); font-size: .82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-status { color: var(--muted); font-size: .72rem; font-weight: 600; }
 .tool-status.completed { color: #8ff0bc; }
-.session-thinking .tool-output { color:#b4c3d0; }
+.session-thinking .tool-output, .thinking-markdown { color:#b4c3d0; }
+.thinking-markdown { max-height:28rem; overflow:auto; overflow-wrap:anywhere; }
 .session-thinking-placeholder { display:flex; flex-wrap:wrap; gap:.35rem .75rem; padding:.55rem .65rem; color:var(--muted); }
 .tool-status.failed { color: #ffb3ad; }
 .tool-call > pre, .tool-detail { margin: 0 .55rem .55rem; }
@@ -641,7 +643,20 @@ label.preset-option input[type=checkbox] { width:auto; margin:0; }
 .station-board > summary .section-heading { flex:1 1 auto; margin:0; }
 .board-version { white-space:nowrap; font-size:.75rem; }
 .board-detail { padding:.75rem .9rem .9rem; }
-.board-detail [data-board-content] { max-height:24rem; }
+.board-detail [data-board-content] { max-height:24rem; overflow:auto; overflow-wrap:anywhere; }
+.board-layout { display:grid; grid-template-columns:minmax(10rem, 1fr) minmax(0, 3fr); gap:.65rem; }
+.board-tabs { display:grid; align-content:start; gap:.3rem; }
+.board-tabs button { white-space:normal; overflow-wrap:anywhere; text-align:left; }
+.board-tabs button[aria-selected="true"] { outline:2px solid var(--accent); }
+.board-select { display:none; }
+.board-session-pages { display:flex; gap:.4rem; margin-block:.35rem; }
+.board-dirty > summary::after { content:" *"; color:var(--accent); }
+@media (max-width:767px), (pointer:coarse) {
+  .board-layout { display:flex; flex-direction:column; }
+  .board-tabs { display:none; }
+  .board-select { display:block; order:-2; width:100%; min-width:0; }
+  .board-session-pages { order:-1; }
+}
 `;
 
 export const APP_JS = String.raw`
@@ -1185,7 +1200,7 @@ document.addEventListener("submit", async event => {
     if (form.dataset.kind === "flow-response") toast("Response submitted");
     else if (operation === "board_write" && result.warning?.code === "BOARD_SOFT_LIMIT") toast(result.warning.message);
     else toast(publishMessage || "Operation completed");
-    if (operation === "board_write") form.dispatchEvent(new CustomEvent("board-saved", { detail: { content: params.content, version: result.version } }));
+    if (operation === "board_write") form.dispatchEvent(new CustomEvent("board-saved", { detail: { content: params.content, version: result.version, expected: params.expected_version } }));
     const redirect = redirectFor(form, result);
     if (redirect) { window.location.assign(redirect); return; }
     if (form.dataset.success !== "none" && form.dataset.kind !== "flow-response") {
@@ -1205,7 +1220,7 @@ document.addEventListener("submit", async event => {
       window.JaxonChat.paintError(requestError, e.code);
       return;
     }
-    toast(e.code === "BOARD_VERSION_CONFLICT" ? "Board changed while you were editing. Your draft was not saved. Use the latest version before retrying."
+    toast(e.code === "BOARD_VERSION_CONFLICT" ? "Board changed while you were editing. Load the latest version and review before saving."
       : (e.code ? e.code + ": " : "") + e.message, true);
   } finally {
     buttons.forEach(b => { b.disabled = false; });
@@ -1310,82 +1325,161 @@ if (liveStation) {
   const id = liveStation.dataset.stationLive;
   const connection = liveStation.querySelector("[data-station-connection]");
   const boards = document.getElementById("station-board-content");
-  const latest = new WeakMap();
-  const detachedDrafts = new Map();
+  const boardDraftKey = id => "jaxon-board-draft:" + id;
+  const selectedKey = owner => "jaxon-board-selected:" + id + ":" + owner;
+  const storageGet = key => { try { return JSON.parse(sessionStorage.getItem(key)); } catch { return null; } };
+  const storageSet = (key, value) => { try {
+    if (value === null) sessionStorage.removeItem(key); else sessionStorage.setItem(key, JSON.stringify(value));
+  } catch {} };
   const editorFields = node => ({ area: node.querySelector("textarea"), version: node.querySelector("[name=expected_version]") });
-  function boardSnapshot(node) {
-    return { version: Number(node.dataset.version), content: node.querySelector("textarea").defaultValue };
+  function bindBoard(node) {
+    const {area, version} = editorFields(node);
+    const key = boardDraftKey(node.dataset.board === "master" ? id + ":master" : node.dataset.board);
+    const content = node.querySelector("[data-board-content]");
+    const draw = () => content.replaceChildren(renderMarkdown(area.defaultValue || "No board content yet."));
+    draw();
+    const stored = storageGet(key);
+    if (stored) { area.value = stored.content; version.value = stored.version; }
+    const stale = node.querySelector("[data-board-stale]");
+    const unsaved = node.querySelector("[data-board-unsaved]");
+    const save = () => {
+      const dirty = area.value !== area.defaultValue || Number(version.value) < Number(node.dataset.version);
+      stale.hidden = Number(version.value) >= Number(node.dataset.version);
+      unsaved.hidden = !dirty;
+      area.closest("details").classList.toggle("board-dirty", dirty);
+      storageSet(key, dirty ? { content: area.value, version: Number(version.value) } : null);
+    };
+    if (stored) area.closest("details").open = true;
+    save();
+    area.addEventListener("input", save);
+    node.querySelector("[data-board-load]").onclick = () => {
+      area.value = area.defaultValue;
+      version.value = node.dataset.version;
+      save();
+    };
+    node.querySelector('[data-op="board_write"]').addEventListener("board-saved", event => {
+      const { version: saved, content: text, expected } = event.detail;
+      const active = boards.querySelector('[data-board="' + CSS.escape(node.dataset.board) + '"]');
+      if (active && active !== node) {
+        active.querySelector('[data-op="board_write"]').dispatchEvent(new CustomEvent("board-saved", { detail:event.detail }));
+        return;
+      }
+      const current = storageGet(key);
+      if (current && current.version !== expected) return;
+      const committed = text.replace(/\r\n?/g, "\n");
+      const draft = current?.content ?? committed;
+      if (!active) {
+        storageSet(key, draft === committed ? null : {content:draft, version:saved});
+        return;
+      }
+      if (saved >= Number(node.dataset.version)) {
+        area.defaultValue = committed;
+        node.dataset.version = saved;
+        draw();
+      }
+      area.value = draft === committed ? area.defaultValue : draft;
+      version.value = draft === committed ? node.dataset.version : saved;
+      save();
+    });
   }
-  function showStale(node, version) {
-    node.querySelector("[data-board-stale]").hidden = Number(editorFields(node).version.value) >= version;
+  function setupRole(role) {
+    const options = [...role.querySelectorAll("template[data-board-option]")];
+    if (!options.length) return;
+    const key = selectedKey(role.dataset.boardRole), nav = role.querySelector(".board-tabs");
+    const target = role.querySelector(".board-selected");
+    const select = el("select", { attrs:{"aria-label":"Session board"} });
+    const pageSize = 8;
+    let index = Math.max(0, options.findIndex(item => item.dataset.boardOption === storageGet(key)));
+    const hash = options.findIndex(item => "#board-" + item.dataset.boardOption === location.hash);
+    if (!storageGet(key) && hash >= 0) index = hash;
+    function paint(i) {
+      index = i;
+      const item = options[i], start = Math.floor(i / pageSize) * pageSize;
+      storageSet(key, item.dataset.boardOption);
+      const view = item.content.cloneNode(true);
+      const node = view.querySelector("[data-board]");
+      node.open = true;
+      target.setAttribute("role", "tabpanel");
+      target.setAttribute("aria-labelledby", "board-tab-" + item.dataset.boardOption);
+      target.replaceChildren(view);
+      bindBoard(node);
+      nav.replaceChildren();
+      select.replaceChildren();
+      for (let j = start; j < Math.min(start + pageSize, options.length); j++) {
+        const row = options[j];
+        const button = el("button", {text:row.dataset.label, attrs:{type:"button", role:"tab", "aria-selected":j === i, tabindex:j === i ? 0 : -1,
+          id:"board-tab-" + row.dataset.boardOption, "aria-controls":"board-" + row.dataset.boardOption}});
+        button.onclick = () => choose(j);
+        nav.append(button);
+        select.append(el("option", {text:row.dataset.label, attrs:{value:j}}));
+      }
+      select.value = String(i);
+      const pager = el("div", {className:"board-session-pages"});
+      if (start > 0) pager.append(pageButton("Previous", start - pageSize));
+      if (start + pageSize < options.length) pager.append(pageButton("Next", start + pageSize));
+      nav.after(select, pager);
+      role.querySelectorAll(".board-session-pages").forEach(node => { if (node !== pager) node.remove(); });
+    }
+    function choose(i) {
+      paint(i);
+      (select.offsetWidth ? select : nav.querySelector('[aria-selected="true"]')).focus();
+    }
+    nav.onkeydown = event => {
+      const i = ({ArrowDown:Math.min(options.length - 1, index + 1), ArrowUp:Math.max(0, index - 1), Home:0, End:options.length - 1})[event.key];
+      if (!Number.isInteger(i)) return;
+      event.preventDefault(); choose(i);
+    };
+    function pageButton(label, i) {
+      const button = el("button", {text:label, attrs:{type:"button"}});
+      button.onclick = () => choose(i);
+      return button;
+    }
+    select.className = "board-select";
+    select.onchange = () => paint(Number(select.value));
+    paint(index);
   }
-  function loadDraft(node, board) {
-    const { area, version } = editorFields(node);
-    area.defaultValue = board.content;
-    area.value = board.content;
-    version.value = board.version;
-    showStale(node, board.version);
+  function mountBoards() {
+    boards?.querySelectorAll("[data-board-list] > [data-board]").forEach(bindBoard);
+    boards?.querySelectorAll("[data-board-role]").forEach(setupRole);
   }
   function refreshBoards(html) {
     if (!boards || regionSnapshots.get(boards) === html) return;
     regionSnapshots.set(boards, html);
     const next = fragment(html);
     const list = boards.querySelector("[data-board-list]");
-    const incoming = [...next.querySelectorAll("[data-board]")];
-    const visible = new Map([...list.querySelectorAll("[data-board]")].map(node => [node.dataset.board, node]));
-    for (const [owner, node] of visible) {
-      if (incoming.some(item => item.dataset.board === owner)) continue;
-      const { area } = editorFields(node);
-      if (area.value !== area.defaultValue) detachedDrafts.set(owner, node);
-      node.remove();
-    }
-    if (incoming.length) list.querySelector(":scope > .empty")?.remove();
-    else if (!list.firstElementChild) list.append(next.querySelector("[data-board-list] > .empty"));
-    incoming.forEach((item, i) => {
-      const owner = item.dataset.board;
-      const node = visible.get(owner) || detachedDrafts.get(owner) || item;
-      detachedDrafts.delete(owner);
-      const board = boardSnapshot(item);
-      latest.set(node, board);
-      if (node !== item) {
-        node.dataset.version = item.dataset.version;
-        const { area, version } = editorFields(node);
-        if (Number(version.value) <= board.version && area.value === area.defaultValue &&
-            (Number(version.value) !== board.version || area.value !== board.content)) loadDraft(node, board);
-        for (const selector of ["[data-board-title]", "[data-board-meta]", "[data-board-content]"]) {
-          const old = node.querySelector(selector), incoming = item.querySelector(selector);
-          if (!old.isEqualNode(incoming)) old.replaceWith(incoming);
-        }
-        showStale(node, board.version);
+    const newList = next.querySelector("[data-board-list]");
+    const visible = new Map([...list.children].map(node => [node.dataset.boardRole ?? node.dataset.board, node]));
+    const snapshots = new Map();
+    Array.from(newList.children).forEach((node, i) => {
+      const key = node.dataset.boardRole ?? node.dataset.board;
+      const old = visible.get(key);
+      snapshots.set(key, node.outerHTML);
+      visible.delete(key);
+      if (old && boardSnapshots.get(key) === node.outerHTML) {
+        if (list.children[i] !== old) list.insertBefore(old, list.children[i] || null);
+        return;
       }
-      if (node === item) bindBoard(node);
-      if (list.children[i] !== node) list.insertBefore(node, list.children[i] || null);
+      const focused = old?.contains(document.activeElement) ? document.activeElement : null;
+      const sel = focused?.tagName === "TEXTAREA" ? [focused.selectionStart, focused.selectionEnd] : null;
+      if (old) old.remove();
+      list.insertBefore(node, list.children[i] || null);
+      if (node.matches("[data-board-role]")) setupRole(node);
+      else if (node.matches("[data-board]")) { node.open = old?.open || false; bindBoard(node); }
+      if (sel) {
+        const oldBoard = focused.closest("[data-board]");
+        const area = node.querySelector('[data-board="' + CSS.escape(oldBoard.dataset.board) + '"] textarea') ??
+          (node.dataset.board === oldBoard.dataset.board ? node.querySelector("textarea") : null);
+        if (area) { area.closest("details").open = true; area.focus({preventScroll:true}); area.setSelectionRange(...sel); }
+      }
     });
-    const nav = boards.querySelector(":scope > .pagination"), nextNav = next.lastElementChild;
-    if (!nav.isEqualNode(nextNav)) {
-      const href = nav.contains(document.activeElement) && document.activeElement.getAttribute("href");
-      nav.replaceWith(nextNav);
-      if (href) [...nextNav.querySelectorAll("a")].find(a => a.getAttribute("href") === href)?.focus({preventScroll:true});
-    }
+    for (const node of visible.values()) node.remove();
+    boardSnapshots = snapshots;
+    const nav = boards.querySelector(":scope > .pagination"), nextNav = next.querySelector(".pagination");
+    if (nav && nextNav && !nav.isEqualNode(nextNav)) nav.replaceWith(nextNav);
   }
-  boards?.addEventListener("click", event => {
-    const node = event.target.closest("[data-board-load]")?.closest("[data-board]");
-    if (node) loadDraft(node, latest.get(node) || boardSnapshot(node));
-  });
-  function bindBoard(node) {
-    node.querySelector('[data-op="board_write"]').addEventListener("board-saved", event => {
-      const { area, version } = editorFields(node);
-      const current = latest.get(node) || boardSnapshot(node);
-      const saved = event.detail;
-      const normalized = saved.content.replace(/\r\n?/g, "\n");
-      if (area.value === normalized && current.version >= saved.version) loadDraft(node, current);
-      else { area.defaultValue = normalized; version.value = saved.version; showStale(node, current.version); }
-    });
-  }
-  boards?.querySelectorAll("[data-board]").forEach(node => {
-    latest.set(node, boardSnapshot(node));
-    bindBoard(node);
-  });
+  let boardSnapshots = new Map([...(boards?.querySelector("[data-board-list]")?.children ?? [])]
+    .map(node => [node.dataset.boardRole ?? node.dataset.board, node.outerHTML]));
+  mountBoards();
   const source = new EventSource("/stations/" + encodeURIComponent(id) + "/events" + window.location.search);
   source.addEventListener("station", event => {
     const regions = JSON.parse(event.data);
@@ -1474,6 +1568,7 @@ function renderUsage(usage) {
   for (const key of ["current_turn", "session_total", "task_total", ...(usage?.by_origin?.cue ? ["by_origin"] : [])]) grid.append(el("div", {}, [el("h3", {text: key.replaceAll("_", " ")}), el("pre", {text: JSON.stringify(usage?.[key] || {}, null, 2)})]));
   target.append(grid);
 }
+${THINKING_JS}
 if (document.body.dataset.page === "session") {
   const root = document.getElementById("session-root");
   const id = root.dataset.sessionId;
@@ -1485,35 +1580,27 @@ if (document.body.dataset.page === "session") {
   const older = document.getElementById("session-older");
   const latest = document.getElementById("session-latest");
   const thinkingToggle = document.getElementById("session-thinking-toggle");
-  const thinkingBlocks = area => [...area.querySelectorAll("details.session-thinking")];
-  const thinkingKey = block => block.closest("[data-entry-id]").dataset.entryId + ":" + block.dataset.thinkingIndex;
-  let thinkingDefault = false;
-  const thinkingOverrides = new Map();
+  const thinking = makeThinkingView(id, history, document.getElementById("session-live-thinking"), scroll, updateThinkingToggle);
   function updateThinkingToggle() {
-    const blocks = thinkingBlocks(history);
+    const blocks = [...thinking.all()];
     thinkingToggle.hidden = !blocks.length;
+    emptyHistory.hidden = Boolean(history.firstElementChild || document.getElementById("session-live-thinking").firstElementChild);
     thinkingToggle.textContent = blocks.length && blocks.every(block => block.open)
       ? thinkingToggle.dataset.collapse : thinkingToggle.dataset.expand;
   }
-  function prepareThinking(area) {
-    for (const block of thinkingBlocks(area)) block.open = thinkingOverrides.get(thinkingKey(block)) ?? thinkingDefault;
-    return area;
-  }
-  history.addEventListener("toggle", event => {
-    if (!event.target.matches("details.session-thinking")) return;
-    thinkingOverrides.set(thinkingKey(event.target), event.target.open);
-    updateThinkingToggle();
-  }, true);
+  thinking.decorate(history);
   thinkingToggle.onclick = () => {
-    const blocks = thinkingBlocks(history);
-    thinkingDefault = !blocks.every(block => block.open);
-    thinkingOverrides.clear();
-    for (const block of blocks) block.open = thinkingDefault;
+    thinking.toggleAll(![...thinking.all()].every(block => block.open));
     updateThinkingToggle();
     recordScrollPosition();
   };
   updateThinkingToggle();
   const cueTurn = conversation.dataset.cueTurn;
+  const syncThinking = () => thinking.setActive(!cueTurn && !document.hidden);
+  document.addEventListener("visibilitychange", syncThinking);
+  window.addEventListener("pagehide", () => thinking.setActive(false));
+  window.addEventListener("pageshow", syncThinking);
+  syncThinking();
   let cursor = conversation.dataset.cursor;
   let before = conversation.dataset.before;
   let generation = 0;
@@ -1573,7 +1660,7 @@ if (document.body.dataset.page === "session") {
       // Measure after the fetch, so scrolling or live appends during the request are respected.
       const anchor = history.firstElementChild;
       const top = anchor ? relativeTop(anchor) : 0;
-      history.prepend(prepareThinking(fragment(page.conversation)));
+      history.prepend(thinking.decorate(fragment(page.conversation)));
       updateThinkingToggle();
       before = page.before;
       older.hidden = !before;
@@ -1589,14 +1676,7 @@ if (document.body.dataset.page === "session") {
   }
 
   function replaceConversation(read, messages, followLatest) {
-    const offsets = new Map();
-    for (const block of thinkingBlocks(history)) {
-      const key = thinkingKey(block);
-      thinkingOverrides.set(key, block.open);
-      const text = block.querySelector("pre");
-      if (block.open && text.scrollTop) offsets.set(key, text.scrollTop);
-    }
-    const next = prepareThinking(fragment(messages));
+    const next = thinking.decorate(fragment(messages));
     let anchor, top;
     if (!followLatest) {
       const byId = new Map(Array.from(next.children, node => [node.dataset.entryId, node]));
@@ -1614,12 +1694,7 @@ if (document.body.dataset.page === "session") {
     generation++;
     before = read.history_before;
     history.replaceChildren(next);
-    for (const block of thinkingBlocks(history)) {
-      const top = offsets.get(thinkingKey(block));
-      if (top !== undefined) block.querySelector("pre").scrollTop = top;
-    }
-    updateThinkingToggle();
-    emptyHistory.hidden = Boolean(history.firstElementChild);
+    thinking.paint();
     updateOlderButton();
     if (anchor) {
       scroll.scrollTop += relativeTop(anchor) - top;
@@ -1646,9 +1721,8 @@ if (document.body.dataset.page === "session") {
       cursor = read.cursor;
       if (!requestedCursor || read.history_reset) replaceConversation(read, messages, followLatest);
       else if (messages) {
-        history.append(prepareThinking(fragment(messages)));
-        updateThinkingToggle();
-        emptyHistory.hidden = true;
+        history.append(thinking.decorate(fragment(messages)));
+        thinking.paint();
         if (followLatest) jumpToLatest();
         else updateLatestButton();
       }
@@ -1697,7 +1771,7 @@ if (document.body.dataset.page === "session") {
       window.JaxonChat?.notify("session_interrupt", id, result);
     } catch (e) { stop.disabled = false; toast(e.message, true); }
   });
-  setInterval(poll, 1000);
+  setInterval(() => { if (!document.hidden) void poll(); }, 5000);
   document.addEventListener("console-operation", event => {
     if (!["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation) || event.detail.sessionId !== id) return;
     if (running) refreshQueued = true;
@@ -1751,8 +1825,9 @@ function markdownTable(lines, index) {
   return {headers, separators};
 }
 
-function renderMarkdown(text) {
+function renderMarkdown(text, depth = 0) {
   const output = document.createDocumentFragment();
+  if (depth >= 32) { output.append(document.createTextNode(text)); return output; }
   const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
   const startsBlock = index => {
     const line = lines[index] || "";
@@ -1812,7 +1887,7 @@ function renderMarkdown(text) {
     if (/^\s*>\s?/.test(lines[i])) {
       const quote = [];
       while (i < lines.length && /^\s*>\s?/.test(lines[i])) quote.push(lines[i++].replace(/^\s*>\s?/, ""));
-      const node = el("blockquote"); node.append(renderMarkdown(quote.join("\n"))); output.append(node); continue;
+      const node = el("blockquote"); node.append(renderMarkdown(quote.join("\n"), depth + 1)); output.append(node); continue;
     }
     const paragraph = [lines[i++]];
     while (i < lines.length && !startsBlock(i)) paragraph.push(lines[i++]);
@@ -1821,5 +1896,5 @@ function renderMarkdown(text) {
   return output;
 }
 // The shared conversation surface consumes the same Markdown and prompt helpers.
-window.JaxonConversation = { renderMarkdown, renderPending };
+window.JaxonConversation = { renderMarkdown, renderPending, makeThinkingView };
 ` + ACTIVITY_JS + `\nmountStationActivity();\n`;

@@ -270,7 +270,11 @@ export class OperationsCore {
 
   /** Read-only console SSE view; index and Board bodies must come from the same state. */
   stationBoardSnapshot(station: string) {
-    return this.counted(() => this.boards.snapshot(this.stations.resolve(station)));
+    return this.counted(() => this.boards.snapshot(this.stations.resolve(station)).map(board => ({ ...board,
+      sessions: board.sessions.map(session => ({ ...session,
+        ...this.supervisor.consoleBoardSession(session.session_id), topic: this.activityGraph.boardTopic(session.session_id),
+      })),
+    })));
   }
 
   /** The console starts with a bounded tail and uses the same cursor as MCP for live updates. */

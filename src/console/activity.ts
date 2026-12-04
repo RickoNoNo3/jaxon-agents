@@ -335,5 +335,17 @@ export class StationActivityGraph {
       stations_count: count, list_url: '/stations', diagnostics: { pinned_missing: Boolean(pinned && !pinnedRef) }, snapshot, projection: snapshot };
   }
 
+  onBoardActivity(id: string, listener: () => void) {
+    const listeners = this.listeners.get(id) ?? new Set<() => void>();
+    this.listeners.set(id, listeners);
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size && this.listeners.get(id) === listeners) this.listeners.delete(id);
+    };
+  }
+
+  boardTopic(id: string) { return this.topics.boardTopic(id); }
+
   topicUsage() { return this.topics.usage(); }
 }

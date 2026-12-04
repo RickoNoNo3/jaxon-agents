@@ -1,3 +1,4 @@
+import { thinkingBlockId, thinkingPrefix, type ThinkingSnapshot } from "../pi-host/thinking-stream.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { nativeMediaQualification } from "../native-cli/capabilities.ts";
 import { attachmentPrincipal, attachmentProjection, bindMedia, commitMedia, prepareMedia, readMedia,
@@ -184,13 +185,7 @@ function thinkingPart(part: any) {
   if (part.redacted === true) return { type: "thinking", redacted: true };
   const text = typeof part.thinking === "string" ? part.thinking : "";
   if (Buffer.byteLength(text) <= THINKING_BLOCK_BYTES) return { type: "thinking", text, redacted: false };
-  let bytes = 0, end = 0, chars = 0;
-  for (const char of text) {
-    chars++;
-    bytes += Buffer.byteLength(char);
-    if (bytes <= THINKING_BLOCK_BYTES) end += char.length;
-  }
-  return { type: "thinking", text: text.slice(0, end), redacted: false, truncated: true, original_chars: chars };
+  return { type: "thinking", text: thinkingPrefix(text, THINKING_BLOCK_BYTES), redacted: false, truncated: true, original_chars: [...text].length };
 }
 
 function limitThinking(history: { id: unknown; content?: unknown }[]) {
@@ -209,7 +204,8 @@ function limitThinking(history: { id: unknown; content?: unknown }[]) {
     if (total <= THINKING_RESPONSE_BYTES) break;
     if (!bytes) continue;
     const part = content[index];
-    content[index] = { type: "thinking", omitted: true, chars: part.original_chars ?? [...part.text].length };
+    const { text: _, ...meta } = part;
+    content[index] = { ...meta, omitted: true, chars: part.chars ?? part.original_chars ?? [...part.text].length };
     total -= bytes;
   }
 }
@@ -1189,6 +1185,11 @@ export class SessionSupervisor {
       (!p.task_id || m.task_id === p.task_id) && (p.station === undefined || m.station?.station_id === p.station));
   }
 
+  consoleBoardSession(id: string) {
+    const session = this.sessions.get(id);
+    return { last_activity_at: session ? this.lastActivityAt(session.meta) : null };
+  }
+
   private lastActivityAt(m: any, startedAt?: number) {
     return Math.max(milliseconds(m.updated_at) || 0, startedAt ?? (milliseconds(m.turn_started_at) || 0),
       m.turn_event_at ?? 0, m.last_activity ?? 0) || null;
@@ -1299,16 +1300,65 @@ export class SessionSupervisor {
       [entry.id, { turn_id: entry.data?.turn_id, ...(['cue', 'context_update'].includes(entry.data?.origin) ? { origin: entry.data.origin } : {}) }]));
   }
 
+  consoleThinking(id: string) {
+    const session = this.get(id);
+    return this.thinkingStream(session, false);
+  }
+
+  private thinkingCache = new WeakMap<ManagedSession, { inode: number; mtime: number; state: ThinkingSnapshot }>();
+  private thinkingStream(s: ManagedSession, history: boolean): ThinkingSnapshot | null {
+    try {
+      const file = s.file("thinking-stream.json");
+      const { ino, mtimeMs } = fs.statSync(file);
+      let cached = this.thinkingCache.get(s);
+      if (!cached || cached.inode !== ino || cached.mtime !== mtimeMs) {
+        cached = { inode: ino, mtime: mtimeMs, state: JSON.parse(fs.readFileSync(file, "utf8")) };
+        this.thinkingCache.set(s, cached);
+      }
+      const state = cached.state;
+      if (history) return state;
+      if (state.turn_id !== s.meta.active_turn_id || state.instance_id !== s.meta.instance_id) return null;
+      if (!BUSY.includes(s.meta.status) || s.meta.last_turn_outcome) return { ...state, blocks: state.blocks.filter(b => b.finalized), events: [] };
+      return state;
+    } catch { return null; }
+  }
+
+  private consoleThinkingHistory(s: ManagedSession, branchEntries: any[]) {
+    const stream = this.thinkingStream(s, true);
+    const projected = new Map(stream?.blocks.filter(b => b.finalized).map(b => [b.watermark.thinking_block_id, b]));
+    const turns = new Map<string, string>();
+    let turn: string | undefined;
+    for (const e of branchEntries) {
+      if (e.customType === "mcp_turn_intent") turn = e.data?.turn_id;
+      if (e.message?.role === "assistant" && turn) turns.set(e.id, turn);
+    }
+    return (entry: ReturnType<SessionSupervisor["toHistory"]>, raw: any) => {
+      if (raw.message?.role !== "assistant" || !("content" in entry) || !Array.isArray(entry.content)) return entry;
+      const turn_id = turns.get(raw.id) ?? raw.id;
+      const content = entry.content.map((part: any, index: number) => {
+        if (part.type !== "thinking") return part;
+        const thinking_block_id = thinkingBlockId(raw.parentId ?? null, index);
+        const found = projected.get(thinking_block_id);
+        const block = found?.watermark.turn_id === turn_id ? found : undefined;
+        return { ...part, ...(block ?? {}), finalized: true,
+          watermark: block?.watermark ?? { turn_id, thinking_block_id, through_position: 0 } };
+      });
+      return { ...entry, content };
+    };
+  }
+
   consoleHistoryBefore(sessionId: string, before: string, atLeaf?: string) {
     const s = this.get(sessionId);
     const entries = s.entries();
-    const history = historyEntries(branch(entries, atLeaf ?? entries.at(-1)?.id ?? null));
+    const br = branch(entries, atLeaf ?? entries.at(-1)?.id ?? null);
+    const history = historyEntries(br);
+    const decorate = this.consoleThinkingHistory(s, br);
     const end = history.findIndex((e) => e.id === before);
     if (end < 0) return { history: [], history_before: null, history_reset: true };
     const start = Math.max(0, end - CONSOLE_HISTORY_SIZE);
     const intents = this.consoleTurnIntents(entries);
     const page = history.slice(start, end).map((e) => ({
-      ...this.toHistory(s, e, false, [], "include"), ...(e.message?.role === "user" ? intents.get(e.parentId) : undefined),
+      ...decorate(this.toHistory(s, e, false, [], "include"), e), ...(e.message?.role === "user" ? intents.get(e.parentId) : undefined),
     }));
     limitThinking(page);
     return {
@@ -1405,8 +1455,10 @@ export class SessionSupervisor {
       const consoleIntents = consoleHistory ? this.consoleTurnIntents(v.entries) : undefined;
       const mediaByParent = new Map(v.entries.filter(e => e.customType === "mcp_turn_intent" && e.data?.attachments?.length)
         .map(e => [e.id, (e.data.attachments as AttachmentRecord[]).map(attachmentProjection)]));
+      const decorate = consoleHistory ? this.consoleThinkingHistory(s, v.br) : undefined;
       const history = window.map(e => {
         let entry = this.toHistory(s, e, p.include_inline_images === true, images, thinking);
+        if (decorate) entry = decorate(entry, e);
         if (e.message?.role !== "user") return entry;
         const media = mediaByParent.get(e.parentId);
         if (media?.length && "content" in entry) {

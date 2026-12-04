@@ -15,7 +15,7 @@ import { dispatchGate } from "../dispatch/settings.ts";
 import { continuityGate } from "../sessions/continuity.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const CONSOLE_UI_VERSION = "station-ui-10";
+const CONSOLE_UI_VERSION = "station-ui-11";
 const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {
@@ -604,14 +604,15 @@ const thinkingLabels = { title: "Thinking", expand: "Expand all", collapse: "Col
 function thinkingChars(chars: number) { return `${chars.toLocaleString("en-US")} ${chars === 1 ? "char" : "chars"}`; }
 function thinkingHtml(part: any, index: number, language: SessionLanguage) {
   const heading = `<span class="tool-heading"><strong>${thinkingLabels.title}</strong></span>`;
+  const identity = part.watermark ? ` data-thinking-key="${attrJson([part.watermark.turn_id, part.watermark.thinking_block_id])}" data-watermark="${attrJson(part.watermark)}" data-finalized="true"` : "";
   const text = typeof part.text === "string" ? part.text : "";
   const chars = Number(part.chars ?? part.original_chars ?? [...text].length);
   const count = thinkingChars(Number.isFinite(chars) ? chars : 0);
   if (part.redacted === true || part.omitted === true) {
     const status = part.redacted === true ? "· redacted by provider" : `· omitted (${count})`;
-    return `<div class="tool-result session-thinking-placeholder" lang="${language}">${heading} <span class="tool-summary">${esc(status)}</span></div>`;
+    return `<div class="tool-result session-thinking-placeholder"${identity} lang="${language}">${heading} <span class="tool-summary">${esc(status)}</span></div>`;
   }
-  return `<details class="tool-result session-thinking" data-thinking-index="${index}" lang="${language}"><summary>${heading} <span class="tool-summary">${esc(`· ${count}`)}${part.truncated ? " · truncated" : ""}</span></summary><div class="tool-detail"><pre class="tool-output">${esc(text)}</pre></div></details>`;
+  return `<details class="tool-result session-thinking" data-thinking-index="${index}"${identity} lang="${language}"><summary>${heading} <span class="tool-summary">${esc(`· ${count}`)}${part.truncated ? " · truncated" : ""}</span></summary><div class="tool-detail"><pre class="tool-output" data-thinking-raw>${esc(text)}</pre></div></details>`;
 }
 
 function historyPartHtml(sessionId: string, part: any, toolOutput: boolean, index: number, language: SessionLanguage) {
@@ -691,6 +692,7 @@ ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href=
     <button type="button" class="secondary" id="session-older"${read.history_before ? "" : " hidden"}>Load earlier messages</button>
     <p class="empty" id="session-history-empty"${read.history.length ? " hidden" : ""}>No messages yet.</p>
     <div id="session-history">${sessionHistoryContent(sessionId, read.history, language)}</div>
+    <div id="session-live-thinking"></div>
   </div>
 </section>
 ${isJaXon ? `<button type="button" data-ask-jaxon="${esc(sessionId)}">Open in Ask JaXon</button>` : `<section class="card" id="pending-prompt"${read.pending_request ? "" : " hidden"}><h2>Pending prompt</h2><div id="pending-body" data-signature="${esc(JSON.stringify(read.pending_request || null))}">${pendingPromptHtml(read.pending_request, sessionId)}</div></section>

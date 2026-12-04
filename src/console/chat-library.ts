@@ -10,7 +10,7 @@ export const CHAT_JS = String.raw`
   if (window.JaxonChat) return;
   var MOBILE = "(max-width: 767px), (pointer: coarse)";
   var MAX_WINDOWS = 4;
-  var POLL_MS = 1000;
+  var POLL_MS = 5000;
   var PREFIX = "jaxon-chat:";
   var GEOM = "jaxon-chat:geom";
   var NOTE = "Images and attachments are not supported yet. Put files in the workspace and tell it the path.";
@@ -198,9 +198,11 @@ export const CHAT_JS = String.raw`
       while (content.firstChild && content.firstChild !== start) content.removeChild(content.firstChild);
     }
     decorateMarkdown(content);
+    rec.thinking?.decorate(content);
     rec.history.replaceChildren(content);
+    rec.thinking?.paint();
     rec.empty.textContent = "No messages yet.";
-    rec.empty.hidden = !!rec.history.firstElementChild;
+    rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
     rec.before = anchor || read.history_before || null;
     rec.older.hidden = !rec.before;
     rec.scroll.scrollTop = rec.scroll.scrollHeight;
@@ -219,8 +221,10 @@ export const CHAT_JS = String.raw`
       var atBottom = rec.scroll.scrollHeight - rec.scroll.scrollTop - rec.scroll.clientHeight <= 48;
       var appended = frag(html);
       decorateMarkdown(appended);
+      rec.thinking?.decorate(appended);
       rec.history.appendChild(appended);
-      rec.empty.hidden = !!rec.history.firstElementChild;
+      rec.thinking?.paint();
+      rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
       if (atBottom) rec.scroll.scrollTop = rec.scroll.scrollHeight;
     }
     rec.cursor = initial ? (read.cursor || null) : (read.cursor || rec.cursor);
@@ -272,6 +276,7 @@ export const CHAT_JS = String.raw`
   }
 
   function poll(rec) {
+    syncThinking(rec);
     if (!rec.id || !rec.open || rec.minimized || rec.el.hidden || document.hidden || rec.loading) return;
     if (Date.now() - rec.lastPoll < POLL_MS) return;
     rec.lastPoll = Date.now();
@@ -292,8 +297,9 @@ export const CHAT_JS = String.raw`
         var top = anchor ? anchor.getBoundingClientRect().top : 0;
         var olderPage = frag(page.conversation);
         decorateMarkdown(olderPage);
+        rec.thinking?.decorate(olderPage);
         rec.history.insertBefore(olderPage, anchor);
-        rec.empty.hidden = !!rec.history.firstElementChild;
+        rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
         rec.before = page.before || null;
         rec.older.hidden = !rec.before;
         if (anchor) rec.scroll.scrollTop += anchor.getBoundingClientRect().top - top;
@@ -317,6 +323,7 @@ export const CHAT_JS = String.raw`
         if (!rec.id && result.session_id) {
           rec.id = result.session_id;
           rec.onSession(rec.id);
+          syncThinking(rec);
         }
         if (result.status) {
           rec.status = result.status;
@@ -409,12 +416,13 @@ export const CHAT_JS = String.raw`
     var emblem = h("span", { class: "jaxon-chat-emblem" }, frag(${JSON.stringify(consoleIcon("chat"))}));
     head.append(emblem, identity, h("div", { class: "jaxon-chat-tools" }, options.tools));
     var history = h("div", { class: "jaxon-chat-history" });
+    var liveThinking = h("div", { class: "jaxon-chat-live-thinking" });
     var older = h("button", { class: "secondary jaxon-chat-older", text: "Load earlier messages", attrs: { type: "button" } });
     older.hidden = true;
     var empty = h("p", { class: "jaxon-chat-empty", text: "Loading conversation…" });
     var question = h("div", { class: "jaxon-chat-question", attrs: { hidden: "" } });
     var pending = h("div"); question.appendChild(pending);
-    var scroll = h("div", { class: "jaxon-chat-scroll", attrs: { role: "region", tabindex: "0", "aria-label": "Conversation" } }, [older, empty, history, question]);
+    var scroll = h("div", { class: "jaxon-chat-scroll", attrs: { role: "region", tabindex: "0", "aria-label": "Conversation" } }, [older, empty, history, liveThinking, question]);
     var queueEl = h("div", { class: "jaxon-chat-queue" }); queueEl.hidden = true;
     var error = h("div", { class: "jaxon-chat-error", attrs: { hidden: "" } });
     var failure = h("div", { class: "jaxon-chat-error jaxon-turn-failure", attrs: { hidden: "" } });
@@ -427,7 +435,7 @@ export const CHAT_JS = String.raw`
     el.replaceChildren(head, scroll, footer);
     var rec = { el: el, head: head, id: options.id, agent: agentName, transport: options.transport,
       save: options.save, onSession: options.onSession, retry: options.retry,
-      history: history, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
+      history: history, liveThinking: liveThinking, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
       queueEl: queueEl, error: error, failure: failure, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
       cursor: null, before: null, status: options.id ? "unknown" : "idle",
       turnId: null, busy: false, closed: false, queued: 0, queue: [], minimized: false, open: true, loading: false,
@@ -457,6 +465,15 @@ export const CHAT_JS = String.raw`
     if (!rec.id) empty.textContent = "No messages yet.";
     updateControls(rec);
     return rec;
+  }
+
+  function syncThinking(rec) {
+    if (!rec.id) return;
+    var makeView = window.JaxonConversation?.makeThinkingView;
+    if (!rec.thinking && makeView) rec.thinking = makeView(rec.id, rec.history, rec.liveThinking, rec.scroll, function () {
+      if (rec.history.firstElementChild || rec.liveThinking.firstElementChild) rec.empty.hidden = true;
+    });
+    rec.thinking?.setActive(rec.open && !rec.minimized && !rec.el.hidden && !document.hidden);
   }
 
   var memberTransport = {
@@ -532,6 +549,7 @@ export const CHAT_JS = String.raw`
     if (!value && rec.minimized && !rec.el.classList.contains("drawer") && openCount() >= MAX_WINDOWS) minimizeOldestExcept(rec.id);
     if (value) saveFrame(rec, true);
     paintMinimized(rec, value);
+    syncThinking(rec);
     saveState(rec.id, { minimized: value });
     if (!value) {
       if (!rec.el.classList.contains("drawer")) {
@@ -556,6 +574,7 @@ export const CHAT_JS = String.raw`
 
   function removeWindow(rec) {
     rec.open = false;
+    syncThinking(rec);
     if (rec.resizeObserver) rec.resizeObserver.disconnect();
     rec.el.remove();
     delete wins[rec.id];
@@ -594,6 +613,7 @@ export const CHAT_JS = String.raw`
       wins[id] = rec;
       touch(id, opts.restore);
       saveState(id, { open: true, agent: rec.agent, minimized: rec.minimized });
+      syncThinking(rec);
       refresh(rec, true);
     }
     if (existing || !opts.restore) focusWindow(rec);
@@ -611,7 +631,7 @@ export const CHAT_JS = String.raw`
       try { sessionStorage.setItem(key, JSON.stringify(state)); } catch (e) {}
     }
     function render() {
-      if (dockConversation) dockConversation.open = false;
+      if (dockConversation) { dockConversation.open = false; syncThinking(dockConversation); }
       if (events) events.abort();
       events = new AbortController();
       var fresh = h("button", { class: "secondary jaxon-chat-new", text: "New chat", attrs: { type: "button" } });
@@ -636,11 +656,13 @@ export const CHAT_JS = String.raw`
       launch.setAttribute("aria-expanded", "true");
       sizeDraft(dockConversation.input);
       (dockConversation.closed ? dockConversation.newChat : dockConversation.input).focus({ preventScroll: true });
+      syncThinking(dockConversation);
       refresh(dockConversation, false);
     }
     function hideDock() {
       save({ open: false });
       panel.hidden = true; launch.hidden = false;
+      syncThinking(dockConversation);
       launch.setAttribute("aria-expanded", "false");
       (opener.isConnected ? opener : launch).focus({ preventScroll: true });
     }
@@ -686,7 +708,10 @@ export const CHAT_JS = String.raw`
   window.setInterval(pollAll, 1000);
   document.addEventListener("visibilitychange", pollAll);
   // Capture the live frame even if navigation beats the last resize or drag callback.
-  window.addEventListener("pagehide", function () { openIds().forEach(function (id) { saveFrame(wins[id], true); }); });
+  window.addEventListener("pagehide", function () {
+    openIds().forEach(function (id) { saveFrame(wins[id], true); wins[id].thinking?.setActive(false); });
+    dockConversation?.thinking?.setActive(false);
+  });
 
   function notify(operation, id, result) {
     if (channel) channel.postMessage({ session_id: id });

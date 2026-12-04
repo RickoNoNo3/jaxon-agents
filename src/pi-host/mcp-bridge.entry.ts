@@ -8,6 +8,7 @@ import type { DispatchMeta } from "../dispatch/presentation.ts";
 import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
 import { AgentSession, type ContextEventResult, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { ThinkingStream } from "./thinking-stream.ts";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
 import { displayText, verifiedTurn, type ContextAck } from '../stations/context-blocks.ts';
 import { getBlockedTerms } from "../dispatch/settings.ts";
@@ -111,6 +112,13 @@ export default function mcpBridge(pi: ExtensionAPI) {
     fs.writeFileSync(`${p}.tmp.${process.pid}`, JSON.stringify({ ...rec, instance_id: instanceId, updated_at: Date.now() }));
     fs.renameSync(`${p}.tmp.${process.pid}`, p);
   };
+  const thinking = new ThinkingStream(state => {
+    const file = path.join(path.dirname(eventFile), 'thinking-stream.json');
+    try {
+      fs.writeFileSync(`${file}.tmp.${process.pid}`, JSON.stringify({ ...state, instance_id: instanceId }), {mode:0o600});
+      fs.renameSync(`${file}.tmp.${process.pid}`, file);
+    } catch {}
+  });
   // The preview feeds coarse topic fingerprints: write it at most once a second, but always
   // the moment the streamed length crosses a 400-character bucket (chunks alone must not).
   const writePreview = (message: any) => {
@@ -574,6 +582,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
         }
       }
     } else if (update.type !== "thinking_delta" || !update.delta) return;
+    else {
+      const part = e.message.content[update.contentIndex];
+      if (part?.type === "thinking" && !part.redacted)
+        thinking.delta(turnId, ctx.sessionManager.getLeafId(), update.contentIndex, update.delta);
+    }
     if (now - lastStreamActivity < 1_000) return;
     lastStreamActivity = now;
     emit("stream_activity", {}, ctx);
@@ -648,7 +661,10 @@ export default function mcpBridge(pi: ExtensionAPI) {
     const m = e.message;
     if (m.role === "assistant") {
       refreshOutputTurn();
-      if (turnId) outputs.push(m.content);
+      if (turnId) {
+        outputs.push(m.content);
+        if (Array.isArray(m.content)) thinking.finish(turnId, ctx.sessionManager.getLeafId(), m.content);
+      }
       clearCheckpointPreview();
       writePreview(m);
       return void emit("assistant_message_end", { stop_reason: m.stopReason ?? null, error_message: m.errorMessage ?? null,

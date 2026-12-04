@@ -291,6 +291,10 @@ export class ActivityTopicGenerator {
     return config?.topics !== 'off' && config?.background !== 'off';
   }
 
+  boardTopic(sessionId: string) {
+    return this.config()?.topics === 'off' ? undefined : this.cache(sessionId)?.text;
+  }
+
   private cache(sessionId: string): CachedTopic | null {
     try { return JSON.parse(fs.readFileSync(path.join(STATE, 'sessions', sessionId, 'topic.json'), 'utf8')); } catch { return null; }
   }

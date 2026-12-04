@@ -396,6 +396,14 @@ export class WebConsole {
         sendHtml(response, 200, sessionsPage(sessionResult?.sessions ?? [], agentResult?.agents ?? [], pages, filters, view, historyAgents));
         return;
       }
+      const thinkingMatch = pathname.match(/^\/sessions\/([^/]+)\/thinking(?:\/(events))?$/);
+      if (thinkingMatch) {
+        const id = decodeSegment(thinkingMatch[1]!);
+        const state = this.ops.supervisor.consoleThinking(id);
+        if (thinkingMatch[2]) this.thinkingEvents(response, id);
+        else sendJson(response, 200, this.thinkingFrame(state));
+        return;
+      }
       const sessionMatch = pathname.match(/^\/sessions\/([^/]+)(?:\/(live|history))?$/);
       if (sessionMatch) {
         const id = decodeSegment(sessionMatch[1]!);
@@ -523,6 +531,38 @@ export class WebConsole {
     response.write("retry: 3000\n\n");
   }
 
+  private thinkingFrame(state: ReturnType<OperationsCore['supervisor']['consoleThinking']>) {
+    return state ? { generation: `${state.instance_id}:${state.turn_id}`, seq: state.seq, blocks: state.blocks }
+      : { generation: null, seq: 0, blocks: [] };
+  }
+
+  private thinkingEvents(response: ServerResponse, id: string) {
+    this.sseHeaders(response);
+    let generation: string | null | undefined;
+    let seq = 0;
+    let shape = '';
+    const publish = () => {
+      try {
+        const state = this.ops.supervisor.consoleThinking(id);
+        const frame = this.thinkingFrame(state);
+        const nextShape = frame.blocks.map(b => b.watermark.thinking_block_id + (b.finalized ? '!' : '')).join(',');
+        const events = state?.events.filter(event => event.seq > seq) ?? [];
+        const reset = generation !== frame.generation || seq > frame.seq ||
+          (seq < frame.seq && events[0]?.seq !== seq + 1) || (seq === frame.seq && nextShape !== shape);
+        if (!reset && !events.length) return;
+        const payload = { generation: frame.generation, seq: frame.seq, reset, events: reset ? (state?.events ?? []) : events };
+        generation = frame.generation;
+        seq = frame.seq;
+        shape = nextShape;
+        if (!response.write(`event: thinking\ndata: ${JSON.stringify(payload)}\n\n`)) response.end();
+      } catch { response.end(); }
+    };
+    const timer = setInterval(publish, 150).unref();
+    const heartbeat = setInterval(() => response.write(": keep-alive\n\n"), 15_000).unref();
+    response.once('close', () => { clearInterval(timer); clearInterval(heartbeat); });
+    publish();
+  }
+
   private dashboardEvents(response: ServerResponse, pages: PageQuery) {
     this.sseHeaders(response);
     let active = true;
@@ -593,11 +633,12 @@ export class WebConsole {
         if (dirty) { dirty = false; queueMicrotask(() => void publish()); }
       }
     };
-    const unsubscribe = this.ops.onStationChange((id) => { if (id === station) queueMicrotask(() => void publish()); });
+    const unsubscribe = view === "boards" ? this.ops.activityGraph.onBoardActivity(station, () => queueMicrotask(() => void publish()))
+      : this.ops.onStationChange((id) => { if (id === station) queueMicrotask(() => void publish()); });
     const heartbeat = setInterval(() => {
       if (closed) return;
       // Preset installs/deletions (including those by JaXon) don't emit Station events.
-      if (hasRosterControls(view)) void publish();
+      if (view === "boards" || hasRosterControls(view)) void publish();
       else response.write(": keep-alive\n\n");
     }, 20_000).unref();
     response.once("close", () => { closed = true; unsubscribe(); clearInterval(heartbeat); });

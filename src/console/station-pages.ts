@@ -1,5 +1,5 @@
 import type { StationPending, StationStatus } from "../stations/activity.ts";
-import type { BoardStore } from "../stations/boards.ts";
+import type { OperationsCore } from "../ops/core.ts";
 import { badge, layout, sessionSwitchTag, viewNav } from "./pages.ts";
 import { PageQuery } from "./pagination.ts";
 import { esc, formatTime } from "./util.ts";
@@ -50,7 +50,7 @@ export interface StationDetails extends Omit<StationSummary, "agents"> {
   cue_log?: CueLog[];
 }
 
-type Boards = ReturnType<BoardStore["snapshot"]>;
+type Boards = ReturnType<OperationsCore["stationBoardSnapshot"]>;
 export type StationFilters = { query: string; status: string; agent: string };
 export const stationViews: [string, string][] = [
   ["overview", "Overview"], ["members", "Members"], ["boards", "Boards"], ["topology", "Topology"], ["revisions", "Revisions"], ["settings", "Settings"],
@@ -235,21 +235,28 @@ function memberSessionsContent(station: StationDetails, members: MemberSession[]
 
 function boardsContent(station: StationDetails, boards: Boards, pages: PageQuery) {
   const id = field("station", station.station_id);
-  const entries = boards.flatMap((board): (Boards[number] & { session_id?: string; key: string })[] => board.owner === "master"
-    ? [{ ...board, key: board.owner }]
-    : board.sessions.map(session => ({ ...board, ...session, key: session.session_id })));
-  return pages.list("boards_page", "Boards", entries, rows => `<div data-board-list>${rows.length ? rows.map(b => {
-    const by = b.updated_by ? ` · ${b.updated_by.kind}${b.updated_by.kind === "member" ? ` (${b.updated_by.session_id})` : ""}` : "";
+  type Entry = Pick<Boards[number], "owner" | "content" | "version" | "updated_at" | "updated_by"> & { session_id?: string; key: string };
+  function panel(b: Entry) {
+    const by = b.updated_by ? ` · Updated by ${b.updated_by.kind}${b.updated_by.kind === "member" ? ` (${b.updated_by.session_id})` : ""}` : "";
     return `<details class="card station-board" id="board-${esc(b.key)}" data-board="${esc(b.key)}" data-version="${b.version}">
-      <summary class="board-summary"><span class="section-heading" data-board-title><strong>${esc(b.owner)}</strong>${b.session_id ? `<code>${esc(b.session_id)}</code>` : ""}<span class="status-group">${b.in_roster ? "" : badge("Former member")}${badge(b.owner_active ? "Active owner" : "No active owner")}</span></span>
+      <summary class="board-summary"><span class="section-heading" data-board-title><strong>${esc(b.owner)}</strong>${b.session_id ? `<code>${esc(b.session_id)}</code>` : ""}<span class="status-group"></span></span>
       <span class="muted board-version" data-board-meta>Version ${b.version}${esc(by)}${b.updated_at ? ` · ${esc(formatTime(b.updated_at))}` : ""}</span></summary>
-      <div class="board-detail"><p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><pre data-board-content>\n${esc(b.content || "(empty)")}</pre>
+      <div class="board-detail"><p class="muted" data-board-unsaved hidden>Unsaved draft</p><p class="warning" data-board-stale hidden>Your draft is based on an older version.</p><div class="jaxon-markdown" data-board-content></div>
       <details class="form-advanced"><summary>Edit board</summary>
       ${form("board_write", 'data-success="none"')}${id}${field("owner", b.owner)}${b.session_id ? field("session_id", b.session_id) : ""}<input type="hidden" name="expected_version" value="${b.version}" data-number>
       <label>Content<textarea name="content" rows="5" data-keep-empty>\n${esc(b.content)}</textarea></label>
       <div class="actions"><button type="submit">Save board</button><button type="button" class="secondary" data-board-load>Load latest into editor</button></div></form>
       ${b.session_id ? "" : `${form("board_clear", 'data-success="none" data-confirm="Clear this board?"')}${id}<input type="hidden" name="owners" value="${esc(JSON.stringify([b.owner]))}" data-json><button type="submit" class="secondary">Clear board</button></form>`}</details></div></details>`;
-  }).join("") : empty("No boards available.")}</div>`, "station-boards");
+  }
+  return pages.list("boards_page", "Boards", boards, rows => `<div data-board-list>${rows.length ? rows.map(board => {
+    if (board.owner === "master") return panel({ ...board, key: board.owner });
+    const sessions = [...board.sessions].sort((a, b) => (b.last_activity_at ?? 0) - (a.last_activity_at ?? 0) || a.session_id.localeCompare(b.session_id));
+    return `<section class="card board-role" data-board-role="${esc(board.owner)}"><h3>${esc(board.owner)}</h3>${sessions.length
+      ? `<div class="board-layout"><nav class="board-tabs" role="tablist" aria-label="Active session boards" aria-orientation="vertical"></nav><div class="board-selected"></div></div>${sessions.map(session => {
+          const short = session.session_id.slice(-8);
+          return `<template data-board-option="${esc(session.session_id)}" data-label="${esc(`${session.topic?.trim() || board.owner} (${short})`)}">${panel({ ...session, owner: board.owner, key: session.session_id })}</template>`;
+        }).join("")}` : empty("No active session boards for this role.")}</section>`;
+  }).join("") : empty("No active boards available.")}</div>`, "station-boards");
 }
 
 function duplicateStationForm(station: StationDetails, pages: PageQuery, presetNames: string[], open: boolean) {
