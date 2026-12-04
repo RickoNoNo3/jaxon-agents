@@ -210,7 +210,7 @@ export class ClerkRuntime {
         check();
         options.signal?.addEventListener("abort", abort, { once: true });
         const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), null, {
-          JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model,
+          JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model, JAXON_CLERK: "1",
         }, line => {
           if (controller.signal.aborted || expired()) return;
           try {

@@ -53,6 +53,13 @@ export default function mcpBridge(pi: ExtensionAPI) {
     pi.on("before_agent_start", checkModel);
   }
 
+  // Clerk is a stateless one-shot consumer: its explicit custom prompt is the complete system input.
+  // Other Pi sessions retain the normal working-directory and structured prompt sections.
+  if (process.env.JAXON_CLERK === "1") pi.on("before_agent_start", (event: any) => {
+    const options = event.systemPromptOptions;
+    if (typeof options.customPrompt === "string") options.forceSystemPrompt = options.customPrompt;
+  });
+
   // Pi appends a system message whenever a structured prompt section changes. The harness `mcp_servers`
   // section alternates between with/without its one-line server descriptions while codemode
   // connections settle, which otherwise adds an empty system entry on every turn. Canonicalise it to
