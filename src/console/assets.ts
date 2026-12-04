@@ -503,6 +503,7 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:calc(max(54px,env(safe-are
   color:#bdcbd5; font-size:.76rem; font-weight:500; line-height:1.3; text-align:start;
 }
 .activity-session-row > button.activity-session { all:unset; display:flex; align-items:center; gap:.3rem; align-self:stretch; flex:1; min-width:0; padding:.1rem 0 .1rem .4rem; cursor:pointer; }
+.activity-session-row > button.activity-session:is(:hover,:focus-visible) { background:#ffffff30; }
 .activity-session-details { display:grid; place-items:center; flex:0 0 1.5rem; align-self:stretch; border-radius:5px; color:#aebfcd; }
 .activity-session-details .ui-icon { width:.9rem; height:.9rem; }
 .activity-session-details:is(:hover,:focus-visible) { color:#fff; background:#203341; text-decoration:none; }
