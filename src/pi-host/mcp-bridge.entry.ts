@@ -8,6 +8,7 @@ import type { DispatchMeta } from "../dispatch/presentation.ts";
 import { createHash } from "node:crypto";
 import { forgetSelfOnExit, registerChild } from "../platform/children.ts";
 import { AgentSession, type ContextEventResult, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { BATCH_TRIGGER, type BatchState } from "../sessions/merged-batch.ts";
 import { ThinkingStream } from "./thinking-stream.ts";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
 import { displayText, verifiedTurn, type ContextAck } from '../stations/context-blocks.ts';
@@ -18,9 +19,11 @@ import { blockedAssistantText, blockedTermPolicy, blockedToolText, blockedWarnin
 
 let nativeRetryEvent: ((event: any) => void) | undefined;
 const retryBridgedSessions = new WeakSet<AgentSession>();
+const sessionsByFile = new Map<string, WeakRef<AgentSession>>();
 // Observes native events without participating in the retry decision or changing stream options.
 const subscribe = AgentSession.prototype.subscribe;
 AgentSession.prototype.subscribe = function (listener) {
+  if (this.sessionFile) sessionsByFile.set(this.sessionFile, new WeakRef(this));
   if (!retryBridgedSessions.has(this)) {
     retryBridgedSessions.add(this);
     subscribe.call(this, event => nativeRetryEvent?.(event));
@@ -90,12 +93,14 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let mediaFailed = false;
   let pending: { attachments?: MediaDescriptor[]; media_token?: string; turnId: string; matchKey: string; origin?: 'cue' | 'context_update'; context_baseline_ack?: ContextAck;
     baseline_epoch?: number; dispatchProjection?: string; dispatch_meta?: DispatchMeta; cueCommit?: Record<string, unknown> } | null = null;
+  let batchRun: { id: string; attempt: string; seenSettled: boolean } | undefined;
   let syncTurn = false;
   let syncToolBlocked = false;
   let flushedSyncTurn: string | null = null;
+  let pendingCueFlush = false;
   const emit = (type: string, data: Record<string, unknown> = {}, ctx?: any) => {
     try {
-      const rec = { seq: ++seq, ts: Date.now(), instance_id: instanceId, turn_id: turnId, type, leaf_id: ctx?.sessionManager.getLeafId() ?? null, ...data };
+      const rec = { seq: ++seq, ts: Date.now(), instance_id: instanceId, turn_id: turnId, ...(batchRun ? { batch_id: batchRun.id, attempt_id: batchRun.attempt } : {}), type, leaf_id: ctx?.sessionManager.getLeafId() ?? null, ...data };
       fs.appendFileSync(eventFile, JSON.stringify(rec) + "\n");
     } catch {}
   };
@@ -179,6 +184,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       },
     });
   }
+  pi.on('session_before_compact', () => batchRun ? { cancel: true } : undefined);
   pi.on('context', (event, ctx) => {
     if (!process.env.MCP_INSTANCE_ID) return;
     const entries = ctx.sessionManager.getBranch();
@@ -204,15 +210,38 @@ export default function mcpBridge(pi: ExtensionAPI) {
     }
     const mapText = (content: any, project: (value: string) => string) => typeof content === 'string' ? project(content)
       : Array.isArray(content) ? content.map(part => part.type === 'text' ? { ...part, text: project(part.text) } : part) : content;
+    let pendingGroup: string | undefined;
+    try { pendingGroup = JSON.parse(fs.readFileSync(metaFile, 'utf8')).cue_group?.id; } catch { /* no precommitted group */ }
+    const triggered = new Set(entries.flatMap(entry => entry.type === 'custom_message' && entry.customType === BATCH_TRIGGER
+      && typeof (entry.details as { batch_id?: unknown })?.batch_id === 'string' ? [(entry.details as { batch_id: string }).batch_id] : []));
+    const deferred = new Map<string, UserMessage>();
+    let skippingFailedAttempt = false;
     return { messages: event.messages.flatMap((message): typeof event.messages => {
+      if (message.role === 'custom' && message.customType === BATCH_TRIGGER) {
+        const details = message.details as { batch_id?: string; attempt_id?: string } | undefined;
+        if (batchRun && details?.batch_id === batchRun.id) skippingFailedAttempt = details.attempt_id !== batchRun.attempt;
+        const user = details?.batch_id ? deferred.get(details.batch_id) : undefined;
+        if (user && details?.batch_id) deferred.delete(details.batch_id);
+        return user ? [user] : [];
+      }
+      if (skippingFailedAttempt) return [];
       if (message.role === 'custom' && message.customType === 'jaxon.station_delta') return [];
       if (message.role === 'user') {
         const record = byKey.get(key(message));
+        const batch = record?.data.merged_batch;
+        const current = batch && batch.batch_id === batchRun?.id;
+        let output: UserMessage;
         if (record?.visible && (record.data.origin === 'context_update' ||
-            (record.data.origin === 'cue' && record.data.turn_id === turnId))) return [message];
-        const content = mapText(message.content, record?.data.dispatchProjection !== undefined
-          ? () => record.data.dispatchProjection : displayText);
-        return [{ ...message, content }];
+            (record.data.origin === 'cue' && (current || !batch && record.data.turn_id === turnId)))) output = message;
+        else if (record?.visible && current && record.data.batchOutboundParts) output = { ...message, content: record.data.batchOutboundParts };
+        else if (record?.data.batchOutboundParts) output = { ...message, content: mapText(record.data.batchOutboundParts, displayText) };
+        else output = { ...message, content: mapText(message.content, record?.data.dispatchProjection !== undefined
+          ? () => record.data.dispatchProjection : displayText) };
+        if (record?.visible && batch?.independent && (batch.independent.group === pendingGroup || triggered.has(batch.batch_id))) {
+          deferred.set(batch.batch_id, output);
+          return [];
+        }
+        return [output];
       }
       const copiedText = (value: unknown): typeof event.messages => [{ role: 'user', timestamp: message.timestamp,
         content: [{ type: 'text', text: displayText(JSON.stringify({ session_id: duplicate?.session_id, board_write: value })) }] }];
@@ -415,6 +444,50 @@ export default function mcpBridge(pi: ExtensionAPI) {
   };
   pi.on("context_with_system", hydrateMedia);
 
+  const usedBatchAttempts = new Set<string>();
+  pi.registerCommand("jaxon-execute-batch", {
+    description: "Internal",
+    handler: async (args, ctx) => {
+      const [id, attempt] = args.trim().split(/\s+/);
+      if (!id || !attempt || !/^[0-9a-f-]{36}$/.test(id) || !/^[0-9a-f-]{36}$/.test(attempt) || usedBatchAttempts.has(attempt)) return;
+      const entries = ctx.sessionManager.getBranch();
+      const intent = entries.find(entry => entry.type === 'custom' && entry.customType === 'mcp_turn_intent' &&
+        (entry.data as any)?.merged_batch?.batch_id === id);
+      if (!intent || intent.type !== 'custom') return;
+      const data = intent.data as any;
+      if (attempt !== id && attempt !== data.merged_batch.retry_attempt_id) return;
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+        const state: BatchState = JSON.parse(fs.readFileSync(path.join(inboxDir, `batch-${id}.json`), 'utf8'));
+        if (meta.instance_id !== instanceId || meta.active_batch?.batch_id !== id || state.terminal ||
+          (attempt === id ? state.batch_retry_state !== 'eligible' || state.first_dispatch_state !== 'sent_or_unknown'
+            : state.batch_retry_state !== 'running' || state.retry_dispatch_state !== 'sent_or_unknown')) return;
+      } catch { return; }
+      const user = entries.find(entry => entry.parentId === intent.id && entry.type === 'message' && entry.message.role === 'user');
+      if (!user || user.type !== 'message' || user.message.role !== 'user' || contentSha256(user.message.content) !== data.content_sha256) return;
+      try {
+        await ctx.waitForIdle();
+        await serialized(() => syncSource(ctx));
+        usedBatchAttempts.add(attempt);
+        turnId = data.turn_id;
+        batchRun = { id, attempt, seenSettled: false };
+        activeMediaToken = data.media_token;
+        acceptedMedia = false;
+        mediaFailed = false;
+        retryWaiting = null;
+        stoppedForCue = null;
+        syncTurn = data.origin === 'context_update';
+        syncToolBlocked = false;
+        emit('batch_started', {}, ctx);
+        const run = batchRun;
+        const host = sessionsByFile.get(ctx.sessionManager.getSessionFile() ?? "")?.deref();
+        if (!host) throw new Error("BATCH_HOST_MISSING");
+        void host.sendCustomMessage({ customType: BATCH_TRIGGER, content: [], display: false, details: { batch_id: id, attempt_id: attempt } }, { triggerTurn: true })
+          .catch(() => { if (batchRun === run && !run.seenSettled) emit('batch_error', {}, ctx); });
+      } catch { emit('batch_error', { batch_id: id, attempt_id: attempt, turn_id: data.turn_id }, ctx); }
+    },
+  });
+
   pi.registerCommand("jaxon-submit", {
     description: "Internal: submit a prompt envelope from the session inbox",
     handler: async (args: string, ctx: any) => {
@@ -436,6 +509,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       await serialized(() => syncSource(ctx));
       writeState(statePath, { ...prev, state: "dispatched", content_sha256: contentSha256(envelope.content) });
       turnId = id;
+      batchRun = undefined;
+      stoppedForCue = null;
       const attachments: MediaDescriptor[] | undefined = envelope.attachments?.map(
         ({ attachment_id, media_type, bytes, sha256, display_name }: AttachmentRecord) => ({ attachment_id, media_type, bytes, sha256, display_name }));
       activeMediaToken = attachments?.length ? randomUUID() : undefined;
@@ -446,6 +521,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       lastPreviewBucket = -1;
       lastPreviewWrite = 0;
       syncTurn = envelope.origin === 'context_update';
+      pendingCueFlush = envelope.origin === 'cue';
       syncToolBlocked = false;
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
         ...(activeMediaToken ? { attachments, media_token: activeMediaToken } : {}),
@@ -514,16 +590,17 @@ export default function mcpBridge(pi: ExtensionAPI) {
       retryWaiting = null;
       emit("retry_attempt_start", { attempt }, ctx);
     }
-    if (!syncTurn || !turnId || flushedSyncTurn === turnId) return;
+    if ((!syncTurn && !pendingCueFlush) || !turnId || flushedSyncTurn === turnId) return;
     try {
       const user_entry_id = findPersistedUser(ctx.sessionManager.getEntries(), turnId);
       if (!user_entry_id) throw new Error('CONTEXT_UPDATE_NOT_PERSISTED');
       flushHistory();
       flushedSyncTurn = turnId;
-      emit('context_update_flushed', { user_entry_id }, ctx);
+      if (syncTurn) emit('context_update_flushed', { user_entry_id }, ctx);
+      pendingCueFlush = false;
     } catch (error) {
       ctx.abort();
-      emit('submit_error', { error: String(error) }, ctx);
+      emit(batchRun ? 'batch_error' : 'submit_error', { error: String(error) }, ctx);
     }
   });
   pi.on('tool_call', (_event, ctx) => {
@@ -541,9 +618,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
     clearCheckpointPreview();
     runningTools.clear();
     if (activeMediaToken && !acceptedMedia && !e.aborted) failMedia(ctx);
+    if (batchRun) batchRun.seenSettled = true;
     emit("settled", { aborted: Boolean(e.aborted) && !syncToolBlocked,
       compaction_due: !syncTurn && needsCompaction(ctx) }, ctx);
     activeMediaToken = undefined;
+    batchRun = undefined;
     syncTurn = syncToolBlocked = false;
   });
   pi.on("tool_execution_start", (e, ctx) => {
