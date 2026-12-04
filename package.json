@@ -1,11 +1,16 @@
 {
   "name": "jaxon-agents",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Your AI coding CLI as Master of a persistent multi-model team on shared boards (no DAG / no DSL) | 让你的 AI 编码 CLI 坐镇主控（Master），统领常驻多模型团队：拒绝死板流程图，看板留痕、现场研判",
   "jaxon": {
     "upgrade": {
       "format": 1,
       "from": [
+        {
+          "id": "from-0-7-2",
+          "range": "=0.7.2",
+          "kind": "replace"
+        },
         {
           "id": "from-0-7-1",
           "range": "=0.7.1",
