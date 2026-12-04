@@ -1402,6 +1402,26 @@ if (liveStation) {
       save();
     });
   }
+  const boardMeasure = boards ? document.createElement("canvas").getContext("2d") : null;
+  function fitBoardSelect(select) {
+    if (!select.offsetWidth || !boardMeasure) return;
+    const style = getComputedStyle(select);
+    boardMeasure.font = style.font || style.fontSize + " " + style.fontFamily;
+    const budget = select.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0) - 28;
+    for (const option of select.options) {
+      const {topic, suffix} = option.dataset;
+      const points = Array.from(topic);
+      let label = topic + suffix;
+      while (points.length && boardMeasure.measureText(label).width > budget) {
+        points.pop();
+        label = points.length ? points.join("").trimEnd() + "…" + suffix : suffix.trim();
+      }
+      if (option.textContent !== label) option.textContent = label;
+    }
+  }
+  if (boards && window.ResizeObserver) {
+    new ResizeObserver(() => boards.querySelectorAll(".board-select").forEach(fitBoardSelect)).observe(boards);
+  }
   function setupRole(role) {
     const options = [...role.querySelectorAll("template[data-board-option]")];
     if (!options.length) return;
@@ -1427,17 +1447,23 @@ if (liveStation) {
       select.replaceChildren();
       for (let j = start; j < Math.min(start + pageSize, options.length); j++) {
         const row = options[j];
-        const button = el("button", {text:row.dataset.label, attrs:{type:"button", role:"tab", "aria-selected":j === i, tabindex:j === i ? 0 : -1,
+        const suffix = " (" + row.dataset.shortId + ")";
+        const label = row.dataset.topic + suffix;
+        const button = el("button", {text:label, attrs:{type:"button", role:"tab", "aria-selected":j === i, tabindex:j === i ? 0 : -1,
           id:"board-tab-" + row.dataset.boardOption, "aria-controls":"board-" + row.dataset.boardOption}});
         button.onclick = () => choose(j);
         nav.append(button);
-        select.append(el("option", {text:row.dataset.label, attrs:{value:j}}));
+        const option = el("option", {text:label, attrs:{value:j, title:label}});
+        option.dataset.topic = row.dataset.topic;
+        option.dataset.suffix = suffix;
+        select.append(option);
       }
       select.value = String(i);
       const pager = el("div", {className:"board-session-pages"});
       if (start > 0) pager.append(pageButton("Previous", start - pageSize));
       if (start + pageSize < options.length) pager.append(pageButton("Next", start + pageSize));
       nav.after(select, pager);
+      fitBoardSelect(select);
       role.querySelectorAll(".board-session-pages").forEach(node => { if (node !== pager) node.remove(); });
     }
     function choose(i) {
