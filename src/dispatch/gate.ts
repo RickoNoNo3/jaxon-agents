@@ -54,12 +54,13 @@ export const dispatchAudit = (stationId: string) => ({
   rejected: rows(files.rejected).filter(row => row.target?.station_id === stationId && row.at > Date.now() - RETENTION && row.kind !== "clerk_degraded"),
 });
 
-function verdict(text: string): Verdict {
+function verdict(text: string, dispatchText: string): Verdict {
   let passed = false;
   for (const value of parseJsonCandidates(text)) {
     if (typeof value?.pass !== "boolean" || !Array.isArray(value.findings) ||
       !value.findings.every((item: any) => item && typeof item.class === "string" && /^D[1-4]$/.test(item.class) &&
         (item.rule === undefined || item.rule === `CLERK_${item.class}`) && typeof item.span === "string" && item.span.trim())) continue;
+    if (!value.findings.every((item: any) => dispatchText.includes(item.span))) return fail("invalid_json");
     if (!value.pass || value.findings.length) {
       const findings = value.findings.map(({ class: category, span, reason }: { class: ClerkClass; span: string; reason?: unknown }): DispatchFinding =>
         ({ class: category, rule: `CLERK_${category}`, span, ...(typeof reason === "string" ? { reason } : {}) }));
@@ -154,7 +155,7 @@ export class DispatchGateService {
       (!item.retry || item.at > now - WINDOW) && this.unfinished(item));
   }
 
-  private decide(binding: ClerkBinding, fp: string, payload: object, target: DispatchTarget, signal?: AbortSignal): ClerkDecision {
+  private decide(binding: ClerkBinding, fp: string, payload: { dispatch_text: string }, target: DispatchTarget, signal?: AbortSignal): ClerkDecision {
     signal?.throwIfAborted();
     const cached = this.cache.get(fp);
     if (cached) {
@@ -162,7 +163,7 @@ export class DispatchGateService {
       this.cache.set(fp, cached);
       return { cached: true, result: Promise.resolve(cached) };
     }
-    const result = this.runClerk(binding, JSON.stringify(payload), target, signal).then(decision => {
+    const result = this.runClerk(binding, JSON.stringify(payload), payload.dispatch_text, target, signal).then(decision => {
       signal?.throwIfAborted();
       this.cache.set(fp, decision);
       if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value!);
@@ -172,10 +173,10 @@ export class DispatchGateService {
     return { cached: false, result };
   }
 
-  private async runClerk(binding: ClerkBinding, payload: string, target: DispatchTarget, signal?: AbortSignal): Promise<Verdict> {
+  private async runClerk(binding: ClerkBinding, payload: string, dispatchText: string, target: DispatchTarget, signal?: AbortSignal): Promise<Verdict> {
     return this.clerk.run(binding, DISPATCH_PROMPT, payload, 160, (model, usage) => {
       append(files.usage, { at: Date.now(), agent: "JaXon", task_id: "dispatch-gate", station_id: target.station?.station_id, model, ...usage });
-    }, verdict, { path: "dispatch", signal });
+    }, text => verdict(text, dispatchText), { path: "dispatch", signal });
   }
 
   apply(input: DispatchInput & { attachments?: readonly { type: string }[]; client_request_id?: string }, target: DispatchTarget,
@@ -234,7 +235,7 @@ export class DispatchGateService {
         }
       }
     }
-    const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" || item.rule.startsWith("CLERK_") ||
+    const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" ||
       item.span.startsWith("user_mandates ")) ? { class: item.class, rule: item.rule, span: "" } : item);
     const checked = { ...summary(), clerk_cached: clerkCached, clerk_fingerprint: clerkFingerprint };
     const audit = { ...checked, original, active_turn_prior_texts: priorTexts, user_mandates_count: mandates.length };
