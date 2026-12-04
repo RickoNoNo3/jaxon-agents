@@ -544,7 +544,15 @@ export class WebConsole {
   private thinkingEvents(response: ServerResponse, ids: string[]) {
     this.sseHeaders(response);
     const previous = new Map<string, { generation: string | null; seq: number; shape: string; positions: Map<string, number> }>();
+    let blocked = false;
+    const write = (data: string) => {
+      if (response.write(data)) return true;
+      blocked = true;
+      response.once("drain", () => { blocked = false; });
+      return false;
+    };
     const publish = () => {
+      if (blocked || response.destroyed) return;
       for (const id of ids) {
         let state: ReturnType<OperationsCore['supervisor']['consoleThinking']> = null;
         try { state = this.ops.supervisor.consoleThinking(id); } catch { /* One removed session must not affect the other subscribers. */ }
@@ -561,11 +569,11 @@ export class WebConsole {
         if (!reset && !events.length) continue;
         const payload = { session_id: id, generation: frame.generation, seq: frame.seq, reset, watermarks, events: reset ? (state?.events ?? []) : events };
         previous.set(id, {generation:frame.generation, seq:frame.seq, shape, positions});
-        if (!response.write(`event: thinking\ndata: ${JSON.stringify(payload)}\n\n`)) { response.end(); return; }
+        if (!write(`event: thinking\ndata: ${JSON.stringify(payload)}\n\n`)) return;
       }
     };
     const timer = setInterval(publish, 150).unref();
-    const heartbeat = setInterval(() => response.write(": keep-alive\n\n"), 15_000).unref();
+    const heartbeat = setInterval(() => { if (!blocked && !response.destroyed) write(": keep-alive\n\n"); }, 15_000).unref();
     response.once('close', () => { clearInterval(timer); clearInterval(heartbeat); });
     publish();
   }
