@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sha256-95d8eaebbb5324b4abb2f0ed69f080452b7951085c4a85312aa7d9475f932c61",
+  "filename": "jaxon-agents-0.3.0.tgz",
+  "bytes": 356343,
+  "sha256": "95d8eaebbb5324b4abb2f0ed69f080452b7951085c4a85312aa7d9475f932c61",
+  "commit": "ee3802a4dd4bad6fdf7e7c15813097e030120338",
+  "provenance": {
+    "version": "0.3.0",
+    "kind": "candidate",
+    "commit": "ee3802a4dd4bad6fdf7e7c15813097e030120338",
+    "tag": null,
+    "tree_dirty": false
+  }
+}
