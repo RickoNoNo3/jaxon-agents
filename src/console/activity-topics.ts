@@ -162,10 +162,7 @@ function businessUser(entries: any[], index: number) {
   const parent = entries[index - 1];
   if (parent?.type === 'custom' && parent.customType === 'mcp_turn_intent' && parent.id === entry.parentId &&
     ['cue', 'context_update'].includes(parent.data?.origin)) return false;
-  const content = entry.message.content;
-  const text = typeof content === 'string' ? content : Array.isArray(content)
-    ? content.filter(part => part?.type === 'text').map(part => part.text).join('\n') : '';
-  return !/^\s*(?:<|&lt;)(?:cues\b|jaxon_block\b)/i.test(text);
+  return true;
 }
 
 export function activityLanguage(): TopicLanguage {
