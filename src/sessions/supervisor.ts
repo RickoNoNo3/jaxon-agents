@@ -394,7 +394,7 @@ class ManagedSession {
   drainScheduled = false;
   sourceSwitchScheduled = false;
   cueWaking = false;
-  steering?: { turnId: string; boundary: boolean; segmentLeaf?: string };
+  steering?: { turnId: string; transitionId: string; boundary: boolean; segmentLeaf?: string };
   drainRetry?: ReturnType<typeof setTimeout>;
   batchScheduled = false;
   cueBatch?: { cues: Map<string, CueBatchEntry> };
@@ -603,9 +603,11 @@ export class SessionSupervisor {
     for (const child of children) forgetExitedChild(STATE, child);
     for (const s of [...this.sessions.values()]) {
       const own = this.ownEntries(s);
-      const committedCueTurns = own.filter(entry => entry.customType === "mcp_turn_intent" &&
-        entry.data?.origin === "cue" && (!entry.data.merged_batch || entry.data.merged_batch.independent) && findPersistedUser(own, entry.data.turn_id))
-        .map(entry => entry.data.turn_id as string);
+      const paired = new Map(own.filter(entry => entry.type === "message" && entry.message?.role === "user").map(entry => [entry.parentId, entry]));
+      const committed = own.filter(entry => entry.type === "custom" && entry.customType === "mcp_turn_intent" &&
+        paired.has(entry.id) && contentSha256(paired.get(entry.id).message.content) === entry.data?.content_sha256);
+      const committedCueTurns = committed.filter(entry => entry.data?.origin === "cue" &&
+        (!entry.data.merged_batch || entry.data.merged_batch.independent));
       if (s.meta.cue_new_pending && !committedCueTurns.length) {
         killOwned(s.meta.instance_id, children, s.meta.pids);
         this.activeLeases.get(s.meta.session_id)?.();
@@ -615,10 +617,14 @@ export class SessionSupervisor {
         continue;
       }
       if (s.meta.cue_new_pending) killOwned(s.meta.instance_id, children, s.meta.pids);
-      for (const turnId of committedCueTurns) this.recordCueWake(s, turnId, readJson(s.turnState(turnId)));
-      if (s.meta.active_batch || own.some(entry => entry.data?.merged_batch)) {
+      for (const { data } of committedCueTurns) {
+        if (data.cue_commit && data.merged_batch) this.recordCueCommit(s, data.cue_commit, data.merged_batch.batch_id);
+        else this.recordCueWake(s, data.turn_id, readJson(s.turnState(data.turn_id)));
+      }
+      const batches = committed.filter(entry => entry.data?.merged_batch);
+      if (s.meta.active_batch || batches.length) {
         killOwned(s.meta.instance_id, children, s.meta.pids);
-        if (this.restoreCueGroup(s) || this.restoreBatches(s)) continue;
+        if (this.restoreBatches(s, batches) || this.restoreCueGroup(s, batches)) continue;
       }
       if (!LIVE.includes(s.meta.status)) {
         if (s.meta.cue_starting) s.set({ cue_starting: false });
@@ -631,6 +637,7 @@ export class SessionSupervisor {
       }
       const done = this.admission.enter(`session_recovery:${s.meta.session_id}`);
       s.run(async () => {
+        if (s.meta.segment_transition) return this.recover(s, "HOST_RESTARTED");
         this.pump(s);
         if (s.meta.status === "idle") {
           s.set({ instance_id: null, pids: [], ...(this.idleExpired(s) ? { status: "closed" } : {}) });
@@ -2120,7 +2127,7 @@ export class SessionSupervisor {
       ...(options.instructionId ? { instruction_turn_id: options.instructionId } : {}),
       ...(s.steering?.segmentLeaf ? { segment_leaf_id: s.steering.segmentLeaf } : {}), absorbed_turn_ids } : undefined;
     const commit: BatchCommit = { batch_id: randomUUID(), turn_id, allocated_seq: s.meta.turn_seq, absorbed_turn_ids,
-      ...(event ? { event } : {}), retry_attempt_id: randomUUID(),
+      ...(event ? { event, transition_id: s.steering?.transitionId } : {}), retry_attempt_id: randomUUID(),
       authorization: { turn_ids: [...absorbed_turn_ids, ...(options.instructionId && options.input ? [options.instructionId] : [])], committed_at: at } };
     const media_token = attachments.length ? randomUUID() : undefined;
     this.commitHistory(s, [{ type: "custom", customType: "mcp_turn_intent", data: {
@@ -2159,7 +2166,7 @@ export class SessionSupervisor {
     const retained = events.filter(event => byTurn.has(event.turn_id) || !(s.meta.read_steer_events ?? []).includes(event.event_id));
     if (commit.event && !retained.some(event => event.event_id === commit.event!.event_id)) retained.push(commit.event);
     Object.assign(s.meta, { segment_transition: null, turn_seq: Math.max(s.meta.turn_seq, commit.allocated_seq), queue: (s.meta.queue ?? []).filter((item: any) => !absorbed.has(item.turn_id)), turn_events: retained });
-    s.set({ active_batch: commit, active_turn_id: commit.turn_id, turn_origin: commit.independent?.origin ?? (cue ? "cue" : null), cue_hop: cue?.cue_hop ?? s.meta.cue_group?.hop ?? null,
+    s.set({ active_batch: commit, ...(!commit.independent ? { cue_group: null } : {}), batch_ack: null, active_turn_id: commit.turn_id, turn_origin: commit.independent?.origin ?? (cue ? "cue" : null), cue_hop: cue?.cue_hop ?? s.meta.cue_group?.hop ?? null,
       turn_started_at: null, turn_event_at: null, status: "running", abort_reason: null, last_turn_outcome: null,
       pending_request: null, error_code: null, last_error: null, turn_retry: { retries: null }, turn_failure: null,
       turn_error_raw: null, delivery: { turn_id: commit.turn_id, stage: "persisted" }, pending_media: undefined, pending_text: undefined });
@@ -2176,16 +2183,16 @@ export class SessionSupervisor {
   }
 
   private scheduleBatch(s: ManagedSession) {
-    if (!s.meta.active_batch || s.steering || s.cueWaking || s.batchScheduled) return;
+    if (!s.meta.active_batch || s.meta.segment_transition || s.steering || s.cueWaking || s.batchScheduled) return;
     const batch: BatchCommit = s.meta.active_batch;
     const state = this.batchState(s, batch);
-    if (state.batch_retry_state === "eligible" && state.first_dispatch_state !== "not_sent" ||
-      state.batch_retry_state === "running" && state.retry_dispatch_state !== "not_sent" || state.terminal) return;
+    if (state.terminal || !(state.batch_retry_state === "eligible" && state.first_dispatch_state === "not_sent" ||
+      state.batch_retry_state === "running" && state.retry_dispatch_state === "not_sent")) return;
     const done = this.admission.tryEnter(`session_batch:${s.meta.session_id}`);
     if (!done) return;
     s.batchScheduled = true;
     queueMicrotask(() => void s.run(async () => {
-      if (s.meta.active_batch?.batch_id !== batch.batch_id) return;
+      if (s.meta.active_batch?.batch_id !== batch.batch_id || s.meta.segment_transition) return;
       await this.runBatch(s, batch);
     }).catch(console.error).finally(() => {
       s.batchScheduled = false;
@@ -2320,16 +2327,14 @@ export class SessionSupervisor {
     return commit;
   }
 
-  private restoreCueGroup(s: ManagedSession) {
-    const entries = this.ownEntries(s);
-    const last = entries.findLast(entry => entry.data?.merged_batch?.independent && entry.data?.cue_commit &&
-      findPersistedUser(entries, entry.data.turn_id));
+  private restoreCueGroup(s: ManagedSession, entries: ReturnType<ManagedSession["entries"]>) {
+    const last = entries.findLast(entry => entry.data.merged_batch.independent && entry.data.cue_commit);
     if (!last) return false;
     const batch: BatchCommit = last.data.merged_batch;
     const group = batch.independent!.group;
-    const units = entries.filter(entry => entry.data?.merged_batch?.independent?.group === group &&
-      findPersistedUser(entries, entry.data.turn_id)).map(entry => entry.data.merged_batch as BatchCommit);
-    this.recordCueCommit(s, last.data.cue_commit, batch.batch_id);
+    if (s.meta.segment_transition?.turn_id === batch.turn_id) return false;
+    const units = entries.filter(entry => entry.data.merged_batch.independent?.group === group)
+      .map(entry => entry.data.merged_batch as BatchCommit);
     if (s.meta.cue_group?.id !== group && (batch.allocated_seq < s.meta.turn_seq || this.batchState(s, batch).terminal)) return false;
     s.meta.instance_id = null;
     s.meta.pids = [];
@@ -2350,11 +2355,8 @@ export class SessionSupervisor {
     return true;
   }
 
-  private restoreBatches(s: ManagedSession) {
-    const entries = this.ownEntries(s);
-    const paired = new Map(entries.filter(entry => entry.message?.role === "user").map(entry => [entry.parentId, entry]));
-    const batches = entries.filter(entry => entry.customType === "mcp_turn_intent" && entry.data?.merged_batch && !entry.data.merged_batch.independent &&
-      paired.has(entry.id) && contentSha256(paired.get(entry.id).message.content) === entry.data.content_sha256);
+  private restoreBatches(s: ManagedSession, entries: ReturnType<ManagedSession["entries"]>) {
+    const batches = entries.filter(entry => !entry.data.merged_batch.independent);
     for (const entry of batches) {
       const batch: BatchCommit = entry.data.merged_batch;
       const ids = new Set(batch.absorbed_turn_ids);
@@ -2362,17 +2364,28 @@ export class SessionSupervisor {
       if (entry.data.cue_commit) this.recordCueCommit(s, entry.data.cue_commit, batch.batch_id);
     }
     const entry = batches.at(-1);
-    if (!entry) return false;
+    if (!entry || entry !== entries.at(-1)) return false;
     const batch: BatchCommit = entry.data.merged_batch;
     const state = this.batchState(s, batch);
     const settled = s.meta.turn_outcomes?.[batch.turn_id];
-    const active = s.meta.active_batch?.batch_id === batch.batch_id || batch.allocated_seq >= s.meta.turn_seq && !settled;
-    if (!active || s.meta.segment_transition?.turn_id === batch.turn_id) return false;
+    const installed = s.meta.active_batch?.batch_id === batch.batch_id;
+    const boundary = s.meta.segment_transition;
+    // The pre-commit marker can survive the history rename. Only a commit for this
+    // exact segment consumes it; an older batch on the same turn cannot resume.
+    if (boundary?.turn_id === batch.turn_id) {
+      if (boundary.transition_id ? batch.transition_id !== boundary.transition_id :
+        !batch.event || batch.event.at < boundary.at || batch.event.segment_leaf_id !== boundary.segment_leaf_id) return false;
+    } else if (!installed && (batch.allocated_seq < s.meta.turn_seq || settled)) return false;
+    const stopped = installed && s.meta.abort_reason === "interrupt";
     s.meta.instance_id = null;
     s.meta.pids = [];
+    s.meta.leaf_id = s.entries().at(-1)?.id ?? s.meta.leaf_id;
     this.installBatch(s, batch, entry.data.cue_commit);
     if (state.terminal) this.settleBatch(s, state.terminal.outcome, state.terminal.error_code, state.terminal.failure);
-    else if (state.batch_retry_state === "running" && state.retry_dispatch_state !== "not_sent" ||
+    else if (stopped) this.settleBatch(s, "stopped");
+    else if (state.batch_retry_state === "consumed" || state.retry_dispatch_state === "settled") {
+      this.settleBatch(s, "failed", "HOST_RESTARTED", failureForReason("runtime_exit", null), false);
+    } else if (state.batch_retry_state === "running" && state.retry_dispatch_state !== "not_sent" ||
       state.batch_retry_state === "eligible" && state.first_dispatch_state !== "not_sent") {
       this.settleBatch(s, "failed", "HOST_RESTARTED", failureForReason("runtime_exit", null));
     }
@@ -2407,7 +2420,7 @@ export class SessionSupervisor {
   }
 
   private async settleSteer(s: ManagedSession, turnId: string, cueSignal?: AbortSignal) {
-    const segment: NonNullable<ManagedSession["steering"]> = { turnId, boundary: false };
+    const segment: NonNullable<ManagedSession["steering"]> = { turnId, transitionId: randomUUID(), boundary: false };
     s.steering = segment;
     try {
       if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome) {
@@ -2432,7 +2445,7 @@ export class SessionSupervisor {
     if (!s.steering) return;
     s.steering.boundary = true;
     s.steering.segmentLeaf = segmentLeaf;
-    s.set({ segment_transition: { turn_id: s.steering.turnId, segment_leaf_id: segmentLeaf, at: Date.now() },
+    s.set({ segment_transition: { turn_id: s.steering.turnId, transition_id: s.steering.transitionId, segment_leaf_id: segmentLeaf, at: Date.now() },
       status: "running", pending_request: null, stop_deadline: null });
   }
 
