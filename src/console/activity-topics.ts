@@ -8,7 +8,6 @@ import { DATA_ROOT, STATE } from '../root.ts';
 import { atomic, json, type StationRef } from '../stations/station-store.ts';
 import type { OperationsCore } from '../ops/core.ts';
 import { parseJsonCandidates } from '../clerk/json-output.ts';
-import { topicDispatchText } from '../dispatch/presentation.ts';
 
 export type TopicLanguage = 'en' | 'zh-CN';
 export type TopicTense = 'progressive' | 'past';
@@ -115,11 +114,10 @@ function currentPreview(meta: any): { text: string; chars: number; at: number; m
   return at ? { text, chars, at, messageIndex } : null;
 }
 
-function userText(message: any, dispatchMeta?: unknown) {
+function userText(message: any) {
   const content = message?.content;
-  const text = typeof content === 'string' ? content : Array.isArray(content)
+  return typeof content === 'string' ? content : Array.isArray(content)
     ? content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : '';
-  return clean(topicDispatchText(text, dispatchMeta));
 }
 
 const entryTime = (entry: any) => millis(entry?.timestamp) || millis(entry?.message?.timestamp);
@@ -177,23 +175,17 @@ export function activityLanguage(): TopicLanguage {
 }
 
 export function topicInput(meta: any, entries: any[], language: TopicLanguage, tense: TopicTense,
-  board: { content: string; version: number }, staged?: { id: string; at: number; text: string; dispatch_meta?: unknown }): Pick<TopicCandidate, 'input' | 'fp' | 'fallback' | 'empty'> {
+  board: { content: string; version: number }): Pick<TopicCandidate, 'input' | 'fp' | 'fallback' | 'empty'> {
   entries = withoutContextUpdates(entries);
   const persistedUserIndex = entries.findLastIndex((_, index) => businessUser(entries, index));
   const user = entries[persistedUserIndex];
   const storedAt = entryTime(user);
-  const pending = staged && staged.at >= storedAt ? staged : undefined;
-  const parent = entries[persistedUserIndex - 1];
-  const attribution = parent?.type === 'custom' && parent.customType === 'mcp_turn_intent' && parent.id === user?.parentId
-    ? parent.data?.dispatch_meta : undefined;
-  const userAt = pending?.at ?? storedAt;
-  const userInput = pending ? (pending.dispatch_meta === undefined ? clean(pending.text) : clean(topicDispatchText('', pending.dispatch_meta)))
-    : userText(user?.message, attribution);
-  const hasUserAnchor = Boolean(pending) || persistedUserIndex >= 0;
-  const firstAssistant = pending ? entries.length : hasUserAnchor ? persistedUserIndex + 1 : 0;
+  const userInput = userText(user?.message);
+  const hasUserAnchor = persistedUserIndex >= 0;
+  const firstAssistant = hasUserAnchor ? persistedUserIndex + 1 : 0;
   const assistants = entries.slice(firstAssistant).flatMap(entry => assistantProjection(entry.message) ?? []);
-  const preview = !pending && tense === 'progressive' ? currentPreview(meta) : null;
-  if (preview && (!hasUserAnchor || preview.at >= userAt)) {
+  const preview = tense === 'progressive' ? currentPreview(meta) : null;
+  if (preview && (!hasUserAnchor || preview.at >= storedAt)) {
     const turnStart = entries.findLastIndex(entry => entry.customType === 'mcp_turn_intent' && entry.data?.turn_id === meta.active_turn_id);
     const persistedInTurn = turnStart < 0 ? [] : entries.slice(turnStart + 1).filter(entry => entry.message?.role === 'assistant');
     // A preview is an additional message only when its ordinal is the next one not yet persisted.

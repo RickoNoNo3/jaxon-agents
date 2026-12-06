@@ -276,7 +276,7 @@ export class StationActivityGraph {
       const entries = recentSessionEntries(meta.session_id);
       const tense: TopicTense = active ? 'progressive' : 'past';
       const board = this.ops.boards.sessionEntry(ref, meta.agent, meta.session_id);
-      const input = topicInput(meta, entries, language, tense, board, this.ops.supervisor.topicInputInFlight(meta.session_id));
+      const input = topicInput(meta, entries, language, tense, board);
       rows.push({ meta, active, closedAt, startedAt, lastAt, language, tense, ...input });
     }
     rows.sort((a, b) => Number(isRunning(b.meta)) - Number(isRunning(a.meta)) ||
