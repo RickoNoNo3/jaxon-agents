@@ -31,7 +31,7 @@ const readinessStatus = object({ readiness, reason: str.optional(),
   retry: readinessRetry.optional() });
 const sessionStatus = z.enum(['running', 'idle', 'closed']);
 const stationMember = sessionId.extend({ agent: str, status: sessionStatus });
-const abort = object({ abort_id: str, reason: str, source: z.enum(["member", "failure"]), created_at: str, turn_id: str.optional() });
+const abort = object({ abort_id: str, reason: str, source: z.literal("failure"), created_at: str, turn_id: str.optional() });
 const aborts = z.array(abort);
 const boardWriter = z.union([
   sessionId.extend({ kind: z.enum(["member", "human"]) }),

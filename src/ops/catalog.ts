@@ -88,7 +88,7 @@ const defs = [
     agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(),
     station: station.optional(),
   } },
-  { name: "session_abort_resolve", description: "Resolve one or more member or failure aborts by ID. Each result is resolved, already_resolved, or not_found; inaccessible IDs return not_found.", write: true, schema: {
+  { name: "session_abort_resolve", description: "Resolve one or more failures blocking further work. Each ID returns resolved, already_resolved, or not_found; inaccessible IDs return not_found.", write: true, schema: {
     abort_ids: z.array(z.string().min(1)).min(1),
   } },
   { name: "init_jaxon", description: "Initialize built-in JaXon once on cold start by binding a registered connection (by ID, label, or sole usable connection) or a credential-free loopback base_url (127.0.0.1/localhost/[::1]) with a required model, then verify readiness synchronously. Never pass credentials. Permanently locked once ready; use ask_jaxon thereafter.", write: true, schema: initJaxonSchema },

@@ -111,19 +111,17 @@ function sessionRows(sessions: any[]) {
   return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Agent</th><th>Task / workspace</th><th>Status</th><th>Updated</th></tr></thead><tbody>${sessions.map((s) => `<tr><td><a href="/sessions/${encodeURIComponent(s.session_id)}">${esc(s.session_id)}</a>${s.has_pending_request ? `<small>input required</small>` : ""}${duplicatedFromTag(s.duplicated_from, `/sessions/${encodeURIComponent(s.duplicated_from?.session_id ?? "")}`)}<small><a href="/sessions/${encodeURIComponent(s.session_id)}?duplicate=1#duplicate-session">Duplicate</a></small></td><td>${esc(s.agent)}</td><td>${esc(s.task_id ?? "—")}<small>${esc(s.workspace)}</small></td><td>${badge(s.status)}${s.aborts?.length ? `<small><a href="/sessions/${encodeURIComponent(s.session_id)}#session-aborts">${esc(s.aborts.length)} unresolved abort${s.aborts.length === 1 ? "" : "s"}</a></small>` : ""}</td><td>${esc(formatTime(s.updated_at))}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
-type AbortWork = { session_id: string; agent?: string; abort_id: string; reason: string; source: "member" | "failure"; created_at: string | number; turn_id?: string };
+type AbortWork = { session_id: string; agent?: string; abort_id: string; reason: string; created_at: string | number; turn_id?: string };
 const abortWork = (sessions: any[]): AbortWork[] => sessions.flatMap(session => (session.aborts ?? []).map((abort: any) => ({
   session_id: session.session_id, agent: session.agent, abort_id: abort.abort_id, reason: abort.reason,
-  source: abort.source, created_at: abort.created_at, ...(abort.turn_id ? { turn_id: abort.turn_id } : {}),
+  created_at: abort.created_at, ...(abort.turn_id ? { turn_id: abort.turn_id } : {}),
 })));
-const resolveAbortForm = (abortId: string) => `<form method="post" action="/api/op" data-op="session_abort_resolve" data-success="reload" data-confirm="Resolve this abort and allow eligible queued work to resume?">
-  <input type="hidden" name="abort_ids" value="${esc(JSON.stringify([abortId]))}" data-json>${submit("Resolve", "secondary")}</form>`;
 function abortWorkTable(rows: AbortWork[]) {
-  if (!rows.length) return empty("No unresolved aborts.");
-  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Abort</th><th>Reason</th><th>Created</th><th>Action</th></tr></thead><tbody>${rows.map(row => `<tr>
+  if (!rows.length) return empty("No unresolved failures.");
+  return `<div class="table-wrap"><table class="resource-list"><thead><tr><th>Session</th><th>Failure ID</th><th>Reason</th><th>Created</th></tr></thead><tbody>${rows.map(row => `<tr>
     <td><a href="/sessions/${encodeURIComponent(row.session_id)}#session-aborts">${esc(row.agent ?? row.session_id)}</a><small><code>${esc(row.session_id)}</code></small></td>
-    <td><code>${esc(row.abort_id)}</code><small>${badge(row.source)}${row.turn_id ? ` · turn <code>${esc(row.turn_id)}</code>` : ""}</small></td>
-    <td>${esc(row.reason)}</td><td>${esc(formatTime(row.created_at))}</td><td>${resolveAbortForm(row.abort_id)}</td></tr>`).join("")}</tbody></table></div>`;
+    <td><code>${esc(row.abort_id)}</code>${row.turn_id ? `<small>Turn <code>${esc(row.turn_id)}</code></small>` : ""}</td>
+    <td>${esc(row.reason)}</td><td>${esc(formatTime(row.created_at))}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 export function dashboardContent(data: { service: any; agents: any[]; sessions: any[] }, pages: PageQuery) {
@@ -134,9 +132,9 @@ export function dashboardContent(data: { service: any; agents: any[]; sessions: 
   <a href="/sessions"><strong>${active.length}</strong><span>Active sessions</span></a>
   <a href="/agents"><strong>${data.agents.length}</strong><span>Installed agents</span></a>
   <a href="/sessions?status=waiting_input"><strong>${needsInput.length}</strong><span>Awaiting input</span></a>
-  <a href="#needs-resolution"><strong>${needsResolution.length}</strong><span>Needs resolution</span></a>
+  <a href="#needs-resolution"><strong>${needsResolution.length}</strong><span>Unresolved failures</span></a>
 </div>
-<section id="needs-resolution"><div class="section-heading"><h2>Needs resolution</h2></div>${pages.list("aborts_page", "Needs resolution", needsResolution, abortWorkTable, "needs-resolution")}</section>
+<section id="needs-resolution"><div class="section-heading"><h2>Unresolved failures</h2></div>${pages.list("aborts_page", "Unresolved failures", needsResolution, abortWorkTable, "needs-resolution")}</section>
 <section id="active-sessions"><div class="section-heading"><h2>Active sessions</h2><a href="/sessions">All sessions →</a></div>${pages.list("sessions_page", "Active sessions", active, rows => rows.length ? sessionRows(rows) : empty("No active sessions."), "active-sessions")}</section>
 <section id="agent-readiness"><div class="section-heading"><h2>Agent readiness</h2><a href="/agents">Manage agents →</a></div>${pages.list("agents_page", "Agent readiness", data.agents, rows => agentCards(rows), "agent-readiness")}</section>
 <details class="drawer"><summary>Service details</summary><dl class="details">
@@ -721,7 +719,7 @@ ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href=
   error_code: read.error_code, turn_failure: read.turn_failure,
 })}" hidden></div>
 <div id="session-request-error" class="jaxon-chat-error" hidden></div>
-<section id="session-aborts" class="card" data-aborts="${attrJson(read.aborts ?? [])}"${read.aborts?.length ? "" : " hidden"}><div class="section-heading"><h2>Unresolved aborts</h2></div>${pages.list("session_aborts_page", "Unresolved aborts", abortWork([{ session_id: sessionId, aborts: read.aborts ?? [] }]), abortWorkTable, "session-aborts")}</section>
+<section id="session-aborts" class="card" data-aborts="${attrJson(read.aborts ?? [])}"${read.aborts?.length ? "" : " hidden"}><div class="section-heading"><h2>Unresolved failures</h2></div>${pages.list("session_aborts_page", "Unresolved failures", abortWork([{ session_id: sessionId, aborts: read.aborts ?? [] }]), abortWorkTable, "session-aborts")}</section>
 <section id="conversation" data-cursor="${esc(read.cursor)}" data-before="${esc(read.history_before)}"${cueTurn ? ` data-cue-turn="${esc(cueTurn)}"` : ""}>
   <div class="section-heading"><h2 id="conversation-heading">Conversation</h2><div class="actions"><button type="button" class="secondary" id="session-thinking-toggle" aria-controls="session-history" lang="en" data-expand="${labels.expand}" data-collapse="${labels.collapse}" hidden>${labels.expand}</button><button type="button" class="secondary" id="session-latest" hidden>Jump to latest</button></div></div>
   <div id="session-scroll" role="region" aria-labelledby="conversation-heading" tabindex="0">

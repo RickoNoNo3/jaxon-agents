@@ -6,7 +6,7 @@ export type AbortItem = {
   session_id: string;
   turn_id?: string;
   reason: string;
-  source: "member" | "failure";
+  source: "failure";
   fingerprint: string;
   created_at: string;
   resolution?: { actor: string; at: string };
@@ -15,7 +15,7 @@ export type AbortItem = {
 export type RecoveryAttempt = { id: string; kind: "queue" | "host" };
 
 export function abortItems(meta: { abort_items?: AbortItem[] }): AbortItem[] {
-  return meta.abort_items ?? [];
+  return (meta.abort_items ?? []).filter(item => item.source === "failure");
 }
 
 export function paused(meta: { abort_items?: AbortItem[] }): boolean {
@@ -27,10 +27,10 @@ export function abortProjection(meta: { abort_items?: AbortItem[] }) {
     ({ abort_id, reason, source, created_at, ...(turn_id ? { turn_id } : {}) }));
 }
 
-export function makeAbort(session_id: string, kind: "member" | "terminal" | RecoveryAttempt["kind"],
+export function makeAbort(session_id: string, kind: "terminal" | RecoveryAttempt["kind"],
   identity: string[], reason: string, turn_id?: string): AbortItem {
   const fingerprint = createHash("sha256").update(JSON.stringify([session_id, kind, ...identity])).digest("hex");
-  return { abort_id: `abort_${randomUUID()}`, session_id, reason, source: kind === "member" ? "member" : "failure",
+  return { abort_id: `abort_${randomUUID()}`, session_id, reason, source: "failure",
     fingerprint, created_at: new Date().toISOString(), ...(turn_id ? { turn_id } : {}) };
 }
 

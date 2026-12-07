@@ -773,7 +773,9 @@ export class OperationsCore {
       if (name === "abort") {
         const parsed = memberAbortSchema.safeParse(params);
         if (!parsed.success) fail("INVALID_PARAMS", parsed.error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; "), { issues: parsed.error.issues });
-        const result = await this.supervisor.abortMember(member.session_id, parsed.data!.reason);
+        const result = await this.supervisor.abortMember(member.session_id, parsed.data!.reason, () => {
+          this.supervisor.memberIdentity(credentials);
+        });
         this.stationChanged(ref.station_id);
         return result;
       }
@@ -1386,7 +1388,7 @@ export class OperationsCore {
           if (stationId) stations.add(stationId);
           return true;
         };
-        const result = await this.supervisor.resolveAborts(p.abort_ids, front === "human" ? "human_console" : "master", authorize);
+        const result = await this.supervisor.resolveAborts(p.abort_ids, "master", authorize);
         for (const stationId of stations) this.stationChanged(stationId);
         return result;
       }

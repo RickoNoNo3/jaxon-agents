@@ -509,7 +509,7 @@ class ManagedSession {
       this.meta.last_error ||= this.meta.error_code;
       this.meta.pending_request = null;
     }
-    const durable = Boolean(this.meta.abort_items?.length || this.meta.recovery_attempt || this.meta.explicitly_closed);
+    const durable = Boolean(this.meta.abort_items?.length || this.meta.member_abort_stop || this.meta.recovery_attempt || this.meta.explicitly_closed);
     if (this.archive) {
       platform.createPrivateDirectory(ARCHIVE_META);
       writeJson(archiveMetaFile(this.meta.session_id), { archive: this.archive.identity, meta: diskMeta(this.meta) }, durable);
@@ -1332,18 +1332,19 @@ export class SessionSupervisor {
   abortMember(sessionId: string, reason: string, validate?: () => void) {
     if (typeof reason !== "string" || !reason.trim()) fail("INVALID_ARGUMENT");
     const s = this.get(sessionId);
+    const turn = s.meta.active_turn_id;
     return s.run(async () => {
       this.pollNative(s);
       this.pump(s);
       validate?.();
       if (!s.meta.station || s.meta.agent === JAXON) fail("MEMBER_NOT_ACTIVE");
-      const turn = s.meta.active_turn_id;
-      const live = turn && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome && !s.meta.turn_outcomes?.[turn] &&
+      const live = turn && turn === s.meta.active_turn_id && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome && !s.meta.turn_outcomes?.[turn] &&
         !this.verifying.has(`${sessionId}:${turn}`) && !s.meta.explicitly_closed;
-      const item = makeAbort(sessionId, "member", [randomUUID()], reason, turn ?? undefined);
-      s.set({ abort_items: [...abortItems(s.meta), item], ...(live ? { abort_reason: MEMBER_ABORT, member_abort_stop: turn } : {}) });
-      if (live) this.finishExecution(s, turn, "cancelled");
-      if (live) queueMicrotask(() => void s.run(async () => {
+      if (!live) return { turn_id: turn ?? null, stopping: false };
+      if (s.meta.member_abort_stop === turn) return { turn_id: turn, stopping: true };
+      s.set({ abort_reason: MEMBER_ABORT, member_abort_stop: turn });
+      this.finishExecution(s, turn, "cancelled");
+      queueMicrotask(() => void s.run(async () => {
         if (s.meta.member_abort_stop !== turn || s.meta.active_turn_id !== turn || !BUSY.includes(s.meta.status)) return;
         try { await this.requestInterrupt(s, turn, MEMBER_ABORT); }
         catch {
@@ -1352,7 +1353,7 @@ export class SessionSupervisor {
           this.finishMemberStop(s);
         }
       }).catch(console.error));
-      return { abort_id: item.abort_id };
+      return { turn_id: turn, stopping: true };
     });
   }
 
@@ -1384,7 +1385,7 @@ export class SessionSupervisor {
       if (s.meta.active_batch) this.settleBatch(s, "stopped", undefined, undefined, false, MEMBER_ABORT);
       else {
         this.recordOutcome(s, turn, "stopped", null, MEMBER_ABORT);
-        s.set({ status: s.host || s.nativeRun ? "idle" : "closed", last_turn_outcome: "stopped", pending_request: null,
+        s.set({ status: s.host || s.nativeRun || s.meta.queue?.length ? "idle" : "closed", last_turn_outcome: "stopped", pending_request: null,
           error_code: null, last_error: null, abort_reason: MEMBER_ABORT, turn_failure: null });
       }
     }
@@ -2904,16 +2905,20 @@ export class SessionSupervisor {
     const error = failureForReason("runtime_exit", null);
     for (const unit of units) {
       const terminal = this.batchState(s, unit).terminal;
+      const memberStopped = unit.turn_id === s.meta.member_abort_stop;
       if (!terminal) this.saveBatchState(s, unit, { ...this.batchState(s, unit), batch_retry_state: "consumed", retry_dispatch_state: "settled",
-        terminal: { outcome: "failed", error_code: "HOST_RESTARTED", failure: error } });
+        terminal: memberStopped ? { outcome: "stopped", stop_reason: MEMBER_ABORT }
+          : { outcome: "failed", error_code: "HOST_RESTARTED", failure: error } });
       const result = this.batchState(s, unit).terminal!;
       s.meta.turn_origin = unit.independent!.origin;
       s.meta.active_batch = unit;
-      this.recordOutcome(s, unit.turn_id, result.outcome, result.error_code, result.outcome === "stopped" ? "interrupt" : null, result.failure);
+      this.recordOutcome(s, unit.turn_id, result.outcome, result.error_code,
+        result.outcome === "stopped" ? result.stop_reason ?? "interrupt" : null, result.failure);
     }
     const final = this.batchState(s, batch).terminal!;
     s.set({ active_batch: null, cue_group: null, active_turn_id: batch.turn_id, pending_request: null, status: "idle",
-      last_turn_outcome: final.outcome, error_code: final.error_code ?? null, last_error: final.failure?.message ?? null, turn_failure: final.failure ?? null });
+      last_turn_outcome: final.outcome, abort_reason: final.stop_reason ?? null, member_abort_stop: null,
+      error_code: final.error_code ?? null, last_error: final.failure?.message ?? null, turn_failure: final.failure ?? null });
     return true;
   }
 
@@ -2992,10 +2997,12 @@ export class SessionSupervisor {
 
   private async settleSteer(s: ManagedSession, turnId: string, cueSignal?: AbortSignal) {
     const segment: NonNullable<ManagedSession["steering"]> = { turnId, transitionId: randomUUID(), boundary: false };
+    const memberStopping = s.meta.member_abort_stop === turnId;
     s.steering = segment;
     try {
       if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome) {
-        if (!s.host && !s.nativeRun && s.meta.active_batch) this.steerBoundary(s);
+        if (memberStopping) await this.requestInterrupt(s, turnId, MEMBER_ABORT);
+        else if (!s.host && !s.nativeRun && s.meta.active_batch) this.steerBoundary(s);
         else if (cueSignal && !s.nativeRun && s.meta.status === "running") await this.stopAtCueBoundary(s, turnId, cueSignal);
         else await this.requestInterrupt(s, turnId, "steer");
       }
@@ -3003,7 +3010,8 @@ export class SessionSupervisor {
       if (!settled) {
         await this.stopProcess(s, "close_pty");
         s.meta.instance_id = null;
-        this.steerBoundary(s);
+        if (memberStopping) this.finishMemberStop(s);
+        else this.steerBoundary(s);
       }
       return { continuing: segment.boundary, forced: !settled };
     } catch (error) {
@@ -3819,6 +3827,7 @@ export class SessionSupervisor {
     }
     if (Date.now() < request.expires_at) return false;
     await this.stopProcess(s, "close_pty");
+    if (m.member_abort_stop) { this.finishMemberStop(s); return true; }
     if (m.active_batch) { this.settleBatch(s, "failed", "INPUT_TIMEOUT", failureForReason("input_timeout", this.currentRetries(s))); return true; }
     this.recordOutcome(s, m.active_turn_id, "failed", "INPUT_TIMEOUT", null);
     s.set({
