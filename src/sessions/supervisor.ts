@@ -527,6 +527,8 @@ export class SessionSupervisor {
   onCheckpointTurnEnd?: (ref: StationRef, sessionId: string, agent: string, status: string, outcome: string) => void;
   private readonly checkpointEpoch = randomUUID();
   onActivityStateChanged?: (ref: StationRef) => void;
+  private readonly preparingDispatchActivity = new WeakSet<ManagedSession>();
+  onActivityDispatch?: (ref: StationRef, agent: string, sessionId: string, turnId: string, delivery: "queued" | "steered") => void;
   onActivityStart?: (ref: StationRef, agent: string, sessionId: string, turnId: string, op: ActivityStartOp) => void;
   onCueWoken?: (ref: StationRef, sessionId: string, commit: CueCommit) => void;
 
@@ -993,8 +995,8 @@ export class SessionSupervisor {
     }
     this.gatePreset(p.agent, "session_start", p);
     const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership, false, content === undefined, media.map(m => m.record));
-    const turnId = content === undefined ? undefined : await s.run(() => this.deliver(s, content, undefined, rec, "session_start",
-      { ...p, [preparedMedia]: media }, membership?.started, membership?.validate, undefined, { master: options.master, follows: false }));
+    const turnId = content === undefined ? undefined : await s.run(() => this.withDispatchActivity(s, options.master, () => this.deliver(s, content, undefined, rec, "session_start",
+      { ...p, [preparedMedia]: media }, membership?.started, membership?.validate, undefined, { master: options.master, follows: false })));
     return { session_id: s.meta.session_id, turn_id: turnId ?? null, ...mediaResult(turnId ? readJson(s.file(`inbox/${turnId}.json`))?.attachments : undefined), task_id: s.meta.task_id, workspace: s.meta.workspace,
       preset_revision: s.meta.preset_revision, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
       ...(s.meta.station ? { station: stationRef(s.meta.station), same_role_sessions: this.sameRoleSessions(s) } : {}) };
@@ -1246,8 +1248,9 @@ export class SessionSupervisor {
         if (recovered) await this.stopProcess(s);
         if (s.meta.explicitly_closed) s.set({ explicitly_closed: false });
         try {
-          const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "session_send", p, started, undefined, undefined,
-            { master: options.master, follows: Boolean(p.follows) }, options.accepted);
+          const turnId = await this.withDispatchActivity(s, options.master && !p.resolve_unknown_turn, () =>
+            this.deliver(s, content, p.resolve_unknown_turn, rec, "session_send", p, started, undefined, undefined,
+              { master: options.master, follows: Boolean(p.follows) }, options.accepted));
           if (s.meta.status === "failed") {
             const code = s.meta.error_code ?? "START_FAILED";
             if (recovered) this.noteRecoverFailure(s.meta.session_id);
@@ -2045,6 +2048,7 @@ export class SessionSupervisor {
     const item = { turn_id: turnId, params: deliveryParams, master, follows, mode: "queued",
       public_queue_text: this.publicQueueText(content, params, master) };
     s.set({ queue: [...queue, item], pending_media: undefined, pending_text: undefined });
+    if (options.master && s.meta.station) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
     if (master) this.noteDispatch(s, { queued: true, follows });
     return { turn_id: turnId, position: queue.length + 1, ...mediaResult(attachments) };
   }
@@ -2396,6 +2400,26 @@ export class SessionSupervisor {
         ...(reset ? { prev_context_tokens: reset.tokensBefore, summary_tokens: summaryTokens, cache_write_est: summaryTokens + rebuiltTokens } : {}) }] }));
   }
 
+  activityAwaitingDispatch(sessionId: string) {
+    const s = this.sessions.get(sessionId);
+    return Boolean(s && this.preparingDispatchActivity.has(s));
+  }
+
+  private async withDispatchActivity<T>(s: ManagedSession, master: boolean | undefined, action: () => Promise<T>) {
+    if (!master || !s.meta.station) return action();
+    this.preparingDispatchActivity.add(s);
+    try { return await action(); }
+    finally {
+      if (this.preparingDispatchActivity.delete(s) && s.meta.station) this.onActivityStateChanged?.(s.meta.station);
+    }
+  }
+
+  private committedDispatchActivity(s: ManagedSession, turnId: string, op: ActivityStartOp) {
+    if (!s.meta.station) return;
+    this.onActivityStart?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, op);
+    this.preparingDispatchActivity.delete(s);
+  }
+
   private async alignContext(s: ManagedSession) {
     if (!s.meta.station || !isPiSessionSource(s.meta.source)) return;
     await this.drainContext(s);
@@ -2586,7 +2610,7 @@ export class SessionSupervisor {
   }
 
   private commitBatch(s: ManagedSession, queue: Array<{ turn_id: string }>, options: { active?: string; instructionId?: string;
-    input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true } = {}) {
+    input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean } = {}) {
     const absorbed_turn_ids = queue.map(item => item.turn_id);
     const turn_id = options.resume ? queue[0]!.turn_id : options.active ?? `turn_${++s.meta.turn_seq}`;
     const cue = options.cue?.(turn_id);
@@ -2609,6 +2633,11 @@ export class SessionSupervisor {
       ...(attachments.length ? { attachments, media_token } : {}), dispatchProjectionParts: projection, batchOutboundParts: outbound,
       ...(cue ? { origin: "cue", cue_commit: cue } : {}),
     } }, { type: "message", message: { role: "user", content, timestamp: at, ...(media_token ? { jaxonMediaToken: media_token } : {}) } }]);
+    if (options.masterDispatch && s.meta.station) {
+      if (event && options.instructionId)
+        this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, options.instructionId, "steered");
+      else this.onActivityStart?.(s.meta.station, s.meta.agent, s.meta.session_id, turn_id, "session_send");
+    }
     this.installBatch(s, commit, cue);
     if (cue) this.recordCueCommit(s, cue, commit.batch_id);
     return commit;
@@ -2938,7 +2967,7 @@ export class SessionSupervisor {
     const active = s.meta.active_turn_id;
     const { continuing, forced } = await this.settleSteer(s, active);
     try {
-      const commit = await this.commitSteer(s, queue, { active: continuing ? active : undefined, instructionId, input });
+      const commit = await this.commitSteer(s, queue, { active: continuing ? active : undefined, instructionId, input, masterDispatch: options.master });
       options.accepted?.();
       const receiptId = commit.event ? instructionId : commit.turn_id;
       rec({ turn_id: receiptId, ...mediaResult(input.attachments) });
@@ -2983,12 +3012,12 @@ export class SessionSupervisor {
   }
 
   private async commitSteer(s: ManagedSession, queue: any[], options: { active?: string; instructionId?: string;
-    input?: BatchInput; cue?: (turnId: string) => CueCommit }) {
+    input?: BatchInput; cue?: (turnId: string) => CueCommit; masterDispatch?: boolean }) {
     if (s.meta.station && !this.nativeSelection(s)) {
       const existingBatch = s.meta.active_batch;
       s.meta.active_batch = null;
       s.meta.status = "idle";
-      try { await this.alignContext(s); }
+      try { await this.withDispatchActivity(s, options.masterDispatch, () => this.alignContext(s)); }
       finally { s.meta.active_batch = existingBatch; }
     }
     await this.stopProcess(s);
@@ -3397,7 +3426,7 @@ export class SessionSupervisor {
         { type: "message", message: { role: "user", content, timestamp: Date.now() } }]);
       s.set({ status: "running", leaf_id: leaf, delivery: { turn_id: turn, stage: "persisted" },
         source: { ...s.meta.source, confirmed: true } });
-      if (activityStart && s.meta.station) this.onActivityStart?.(s.meta.station, s.meta.agent, s.meta.session_id, turn, activityStart);
+      if (activityStart) this.committedDispatchActivity(s, turn, activityStart);
       rec({ turn_id: turn });
       accepted?.();
       started?.();
@@ -3781,7 +3810,7 @@ export class SessionSupervisor {
         try {
           const fd = fs.openSync(s.file("session.jsonl"), "r+");
           try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-          this.onActivityStart(s.meta.station, s.meta.agent, s.meta.session_id, d.turn_id, state.activity_start);
+          this.committedDispatchActivity(s, d.turn_id, state.activity_start);
         } catch (error) { console.error("Recording committed activity start", s.meta.session_id, d.turn_id, error); }
       }
     }

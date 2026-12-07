@@ -280,6 +280,21 @@ export const CHAT_JS = String.raw`
     updateControls(rec);
   }
 
+  function applyTopic(node, text) {
+    if (!node) return;
+    var topic = typeof text === "string" && text.trim() ? text : "";
+    if (node.textContent === topic) return;
+    node.textContent = topic;
+    node.hidden = !topic;
+    if (topic) {
+      node.title = topic;
+      node.setAttribute("aria-label", topic);
+    } else {
+      node.removeAttribute("title");
+      node.removeAttribute("aria-label");
+    }
+  }
+
   function refresh(rec, initial) {
     if (!rec.id || !rec.open || rec.minimized || rec.el.hidden) return;
     if (rec.loading) { rec.refreshAfterLoad = true; return; }
@@ -297,6 +312,7 @@ export const CHAT_JS = String.raw`
         if (!rec.open) return;
         if (rec.readFailed) rec.error.hidden = true;
         rec.readFailed = false;
+        applyTopic(rec.topic, data.topic);
         applyRead(rec, data.read || {}, data.conversation || "", initial);
       })
       .catch(function (error) {
@@ -320,6 +336,16 @@ export const CHAT_JS = String.raw`
     refresh(rec, false);
   }
 
+  function historyAnchor(rec, viewport) {
+    var partial = null;
+    for (var message of rec.history.querySelectorAll("article[data-entry-id]")) {
+      var bounds = message.getBoundingClientRect();
+      if (bounds.top >= viewport.top && bounds.bottom <= viewport.bottom) return message;
+      if (!partial && bounds.bottom > viewport.top && bounds.top < viewport.bottom) partial = message;
+    }
+    return partial || rec.history.firstElementChild;
+  }
+
   function loadOlder(rec) {
     if (!rec.before || rec.loadingOlder) return;
     rec.loadingOlder = true;
@@ -330,17 +356,18 @@ export const CHAT_JS = String.raw`
       .then(function (page) {
         if (!rec.open) return;
         if (page.reset) { rec.before = null; refresh(rec, true); return; }
-        var anchor = rec.history.firstElementChild;
-        var top = anchor ? anchor.getBoundingClientRect().top : 0;
+        var viewport = rec.scroll.getBoundingClientRect();
+        var anchor = historyAnchor(rec, viewport);
+        var top = anchor ? anchor.getBoundingClientRect().top - viewport.top : 0;
         var olderPage = frag(page.conversation);
         decorateMarkdown(olderPage);
         rec.thinking?.decorate(olderPage);
-        rec.history.insertBefore(olderPage, anchor);
+        rec.history.prepend(olderPage);
         rec.before = page.before || null;
         rec.older.hidden = !rec.before;
-        if (anchor) rec.scroll.scrollTop += anchor.getBoundingClientRect().top - top;
         rec.thinking?.paint();
         rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
+        if (anchor) rec.scroll.scrollTop += anchor.getBoundingClientRect().top - rec.scroll.getBoundingClientRect().top - top;
       })
       .catch(function () { if (rec.open) showError(rec, "CONSOLE_NOT_AVAILABLE"); })
       .then(function () { rec.loadingOlder = false; rec.older.disabled = false; });
@@ -415,7 +442,7 @@ export const CHAT_JS = String.raw`
   function enableDrag(rec, head) {
     var drag;
     head.addEventListener("pointerdown", function (event) {
-      if (drag || event.button !== 0 || isMobile() || event.target.closest("button,a")) return;
+      if (drag || event.button !== 0 || isMobile() || event.target.closest("button,a,.jaxon-chat-id")) return;
       var rect = rec.el.getBoundingClientRect();
       try { head.setPointerCapture(event.pointerId); } catch (e) { return; }
       drag = { id: event.pointerId, dx: event.clientX - rect.left, dy: event.clientY - rect.top };
@@ -446,6 +473,7 @@ export const CHAT_JS = String.raw`
   function mountConversation(el, options) {
     var agentName = options.agent;
     var head = h("header", { class: "jaxon-chat-head" });
+    var topic = options.member ? h("div", { class: "jaxon-chat-topic", attrs: { role: "group", hidden: "" } }) : null;
     var badge = h("span", { class: "jaxon-chat-status", attrs: { role: "status" } });
     var identity = h("div", { class: "jaxon-chat-identity" }, [
       h("strong", { text: agentName, attrs: { title: agentName } }),
@@ -453,9 +481,10 @@ export const CHAT_JS = String.raw`
     ]);
     var emblem = h("span", { class: "jaxon-chat-emblem" }, frag(${JSON.stringify(consoleIcon("chat"))}));
     head.append(emblem, identity, h("div", { class: "jaxon-chat-tools" }, options.tools));
+    if (options.member) head.append(h("code", { class: "jaxon-chat-id", text: options.id }));
     var history = h("div", { class: "jaxon-chat-history" });
     var liveThinking = h("div", { class: "jaxon-chat-live-thinking" });
-    var older = h("button", { class: "secondary jaxon-chat-older", text: "Load earlier messages", attrs: { type: "button" } });
+    var older = h("button", { class: "secondary jaxon-chat-older", text: options.member ? "Show more" : "Load earlier messages", attrs: { type: "button" } });
     older.hidden = true;
     var empty = h("p", { class: "jaxon-chat-empty", text: "Loading conversation…" });
     var question = h("div", { class: "jaxon-chat-question", attrs: { hidden: "" } });
@@ -471,8 +500,8 @@ export const CHAT_JS = String.raw`
     var composer = h("div", { class: "jaxon-chat-composer" }, [input, stop, sendBtn]);
     var note = h("p", { class: "jaxon-chat-note", text: NOTE });
     var footer = h("footer", { class: "jaxon-chat-footer" }, [queueEl, projection, failure, error, composer, note]);
-    el.replaceChildren(head, scroll, footer);
-    var rec = { el: el, head: head, id: options.id, agent: agentName, transport: options.transport,
+    el.replaceChildren(...(topic ? [head, topic, scroll, footer] : [head, scroll, footer]));
+    var rec = { el: el, head: head, topic: topic, id: options.id, agent: agentName, transport: options.transport,
       save: options.save, onSession: options.onSession, retry: options.retry,
       history: history, liveThinking: liveThinking, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
       queueEl: queueEl, error: error, projection: projection, failure: failure, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
@@ -543,7 +572,7 @@ export const CHAT_JS = String.raw`
       attrs: { role: "dialog", "aria-label": "Chat with " + agentName, "data-session-id": id } });
     el.style.width = geom.w + "px";
     el.style.height = geom.h + "px";
-    var rec = mountConversation(el, { id: id, agent: agentName, tools: [openLink, duplicateLink, minimize, close],
+    var rec = mountConversation(el, { member: true, id: id, agent: agentName, tools: [openLink, duplicateLink, minimize, close],
       transport: memberTransport, draft: state.draft, retry: state.retry, save: function (patch) { saveState(id, patch); } });
     rec.minimize = minimize;
     minimize.addEventListener("click", function () { setMinimized(rec, !rec.minimized); });

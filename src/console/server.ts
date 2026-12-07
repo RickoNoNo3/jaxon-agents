@@ -413,7 +413,8 @@ export class WebConsole {
         ]);
         if (view === "live") {
           const { history, ...state } = read;
-          sendJson(response, 200, { read: state, screen, conversation: sessionHistoryContent(id, history, language) });
+          sendJson(response, 200, { read: state, screen, topic: this.ops.activityGraph.boardTopic(id) ?? null,
+            conversation: sessionHistoryContent(id, history, language) });
         } else {
           const meta = this.ops.supervisor.sessions.get(id)?.meta;
           const duplicate = meta?.agent === "JaXon" ? undefined : { open: url.searchParams.get("duplicate") === "1",

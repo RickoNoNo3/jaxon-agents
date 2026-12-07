@@ -138,6 +138,9 @@ export class OperationsCore {
     this.activity.onChange = (id) => this.stationChanged(id);
     this.cues.onChange = (id) => this.stationChanged(id);
     this.supervisor.onActivityStateChanged = ref => this.activityGraph.notify(ref.station_id);
+    this.supervisor.onActivityDispatch = (ref, agent, session_id, turn_id, delivery) => {
+      this.activityGraph.recordDispatch(ref, { op: "session_send", agent, session_id, turn_id, delivery, source: "master" });
+    };
     this.supervisor.onActivityStart = (...event) => this.activityGraph.recordDispatchStart(...event);
     this.supervisor.onCueWoken = (ref, session_id, commit) => {
       const session = this.supervisor.sessions.get(session_id)?.meta;
@@ -702,7 +705,7 @@ export class OperationsCore {
         if (ref && meta && result.delivery !== "not_delivered" &&
             (name === "session_duplicate" || name === "session_reply" || name === "session_interrupt" ||
              (front === "human" && name === "session_start") ||
-             (name === "session_send" && (front === "human" || result.delivery === "queued" || result.delivery === "steered")))) {
+             (name === "session_send" && front === "human"))) {
           this.activityGraph.recordDispatch(ref, { op: name, agent: meta.agent, session_id: sessionId,
             turn_id: result.turn_id ?? (name === "session_interrupt" && params.turn_ids ? undefined : meta.active_turn_id ?? undefined),
             delivery: result.delivery ?? (name === "session_duplicate" && result.turn_id ? "started" : undefined),

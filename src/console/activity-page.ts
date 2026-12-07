@@ -21,6 +21,6 @@ export function activityPanel(stationId = '', overview = false) {
       <div class="activity-nodes" data-activity-nodes><div class="activity-hub"></div><div class="activity-agent-lanes"><div class="activity-lane"></div><div class="activity-lane"></div></div></div>
     </div>
   </div>
-  <p class="activity-map-note">Shows activity between the master and role sessions. Click a session row to chat; click the button on its right to open its details in a new tab.</p>
+  <p class="activity-map-note">Click an active session to open its chat window.</p>
 </section>`;
 }
