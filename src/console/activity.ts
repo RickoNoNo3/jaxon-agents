@@ -6,7 +6,7 @@ import type { OperationsCore } from '../ops/core.ts';
 import { DATA_ROOT, STATE } from '../root.ts';
 import { fail } from '../ops/errors.ts';
 import { InteractionStore, type Interaction } from '../stations/interactions.ts';
-import { ObservationStore, type ObservationOp } from '../stations/observations.ts';
+import { ObservationStore, type Observation, type ObservationOp } from '../stations/observations.ts';
 import type { CueLog } from '../stations/cues.ts';
 import { exhaustedCueTargets } from './cue-state.ts';
 import type { StationRef } from '../stations/station-store.ts';
@@ -159,10 +159,17 @@ export class StationActivityGraph {
       event_id: `cue:${session_id}:${turn_id}:${from}`, from, to, session_id, turn_id });
   }
 
-  recordObservation(ref: StationRef, requestId: string, op: ObservationOp, members: { agent: string; session_id: string }[], at: number) {
-    try {
-      if (this.observations.append(ref, requestId, op, members, at)) this.notify(ref.station_id);
-    } catch (error) { console.error('Writing activity observation', ref.station_id, error); }
+  recordObservations(stationId: string, requestId: string, op: ObservationOp, members: { agent: string; session_id: string }[]) {
+    let changed = false;
+    for (const member of members) {
+      try {
+        if (this.observations.append(stationId, requestId, op, member)) changed = true;
+      } catch (error) {
+        console.error(JSON.stringify({ op: 'observation_write', station_id: stationId, request_id: requestId,
+          session_id: member.session_id, error_code: (error as NodeJS.ErrnoException)?.code ?? 'OBSERVATION_WRITE_FAILED' }));
+      }
+    }
+    if (changed) this.notify(stationId);
   }
 
   private cursor(id: string, window: string, fp: string, issuedAt: number) {
@@ -235,17 +242,13 @@ export class StationActivityGraph {
   }
 
   private sessionActivity(meta: any) {
-    const id = meta.session_id;
-    return this.ops.supervisor.userSegments(id).reduce(
-      (latest, segment) => Math.max(latest, time(segment.at)), Math.max(turnActivity(meta), time(this.topics.generatedAt(id))));
+    return Math.max(time(meta.updated_at), turnActivity(meta));
   }
 
   private build(ref: StationRef, window: string, now: number, trigger?: 'on_demand' | 'background', issuedAt = now): Built {
     const windowMs = WINDOWS[window]!;
     const interactions = this.interactions.list(ref);
     const cues = this.ops.cues.list(ref, 20_000);
-    const observations = [];
-    const recentObservations = this.observations.since(ref, now - WINDOWS['1d']!, now);
     const exhausted = exhaustedCueTargets(cues);
     const latestSignals = new Map<string, number>();
     const note = (id: string, at: number) => latestSignals.set(id, Math.max(latestSignals.get(id) ?? 0, at));
@@ -256,11 +259,6 @@ export class StationActivityGraph {
       note(row.from.session_id, at);
       if (row.to.session_id) note(row.to.session_id, at);
     }
-    for (const row of recentObservations) {
-      for (const member of row.members) note(member.session_id, row.at);
-      if (now - row.at < windowMs) observations.push(row);
-    }
-
     const language = activityLanguage();
     const roster = new Set(this.ops.activity.roster(ref));
     const rows: any[] = [];
@@ -271,8 +269,9 @@ export class StationActivityGraph {
       const closedAt = meta.status === 'closed' ? time(meta.closed_at) : 0;
       const startedAt = turnStart(meta);
       const lastAt = Math.max(this.sessionActivity(meta), latestSignals.get(meta.session_id) ?? 0);
-      if (!active && (!lastAt || now - lastAt >= windowMs)) continue;
-      if (!active) expiry = Math.min(expiry, lastAt + windowMs);
+      const windowAt = Math.max(lastAt, closedAt);
+      if (!active && (!windowAt || now - windowAt >= windowMs)) continue;
+      if (!active) expiry = Math.min(expiry, windowAt + windowMs);
       const entries = recentSessionEntries(meta.session_id);
       const tense: TopicTense = active ? 'progressive' : 'past';
       const board = this.ops.boards.sessionEntry(ref, meta.agent, meta.session_id);
@@ -284,24 +283,6 @@ export class StationActivityGraph {
     const candidates: TopicCandidate[] = rows.map((row) => ({ session_id: row.meta.session_id, input: row.input, fp: row.fp,
       fallback: row.fallback, active: row.active, status: row.meta.status, language: row.language, tense: row.tense, last_activity_at: row.lastAt, empty: row.empty }));
     const topics = this.topics.present(ref, candidates, trigger);
-
-    const agents = new Set([...roster, ...rows.map((row) => row.meta.agent), ...observations.flatMap(row => row.members.map(member => member.agent))]);
-    const nodes: any[] = [{ id: 'master', kind: 'master', url: `/stations/${encodeURIComponent(ref.station_id)}` }];
-    for (const agent of [...agents].sort()) {
-      const sessions = rows.filter((row) => row.meta.agent === agent);
-      nodes.push({ id: agent, kind: 'agent', in_roster: roster.has(agent), url: `/agents/${encodeURIComponent(agent)}`,
-        active_sessions: sessions.filter((row) => row.active).length, window_sessions: sessions.length, last_activity_at: iso(Math.max(0, ...sessions.map(row => row.lastAt))),
-        sessions: sessions.slice(0, 12).map((row) => {
-          const meta = row.meta;
-          return { session_id: meta.session_id, status: meta.status, waiting_input: meta.waiting_input,
-            turn_id: isRunning(meta) && !meta.last_turn_outcome && meta.delivery?.stage === 'persisted' ? meta.active_turn_id : null,
-            failed: meta.status === 'closed' && ['failed', 'not_delivered'].includes(meta.last_turn_outcome) && !!(meta.error_code || meta.last_error), queued_turns: meta.queue?.length ?? 0,
-            turn_started_at: iso(row.startedAt), last_activity_at: iso(row.lastAt), closed_at: iso(row.closedAt),
-            ...(exhausted.has(meta.session_id) && !row.closedAt ? { cue_context_exhausted: true } : {}),
-            ...(row.active && isRunning(meta) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),
-            topic: topics[meta.session_id], url: `/sessions/${encodeURIComponent(meta.session_id)}` };
-        }) });
-    }
 
     const sessionAgents = new Map(sessionsForStation.map(meta => [meta.session_id, meta.agent]));
     const edgeMap = new Map<string, any>();
@@ -320,7 +301,11 @@ export class StationActivityGraph {
           if (at >= pulse.last_at) { pulse.last_at = at; pulse.last = last; }
         }
       }
-      if (at >= edge.last_at) { edge.last_at = at; edge.last = last; }
+      if (at > edge.last_at || (at === edge.last_at &&
+          (kind !== 'observe_return' || last.event_id > edge.last?.event_id))) {
+        edge.last_at = at;
+        edge.last = last;
+      }
       edgeMap.set(key, edge);
     };
     for (const row of interactions) {
@@ -335,29 +320,52 @@ export class StationActivityGraph {
         to_session: row.to.session_id, delivery: row.delivery, steered_turn_id: row.steered_turn_id ?? null,
         woken_turn_id: row.woken_turn_id ?? null, message: row.message ?? null, board: row.board }, row.cue_id ? `${row.cue_id}:${row.from.agent}:${to}:cue` : undefined, row.delivery === 'woken');
     }
-    for (const row of observations) {
-      const byRole = new Map<string, string[]>();
-      for (const member of row.members) {
-        const ids = byRole.get(member.agent) ?? [];
-        ids.push(member.session_id);
-        byRole.set(member.agent, ids);
-      }
-      for (const [agent, observed_session_ids] of byRole) {
-        const last = { op: row.op, request_id: row.request_id, observed_session_ids };
-        for (const id of observed_session_ids) addEdge(agent, 'master', 'observe_return', row.at, last, `${row.request_id}:${id}`);
-      }
+    const observationGroups = new Map<string, Observation[]>();
+    for (const row of this.observations.since(ref.station_id, now - windowMs, now)) {
+      const key = `${row.request_id}\0${row.agent}`;
+      const group = observationGroups.get(key) ?? [];
+      group.push(row);
+      observationGroups.set(key, group);
     }
+    for (const group of observationGroups.values()) {
+      const observed_session_ids = group.map(row => row.session_id).sort();
+      for (const row of group) addEdge(row.agent, 'master', row.kind, time(row.committed_at),
+        { ...row, observed_session_ids }, row.event_id);
+    }
+    const agents = new Set<string>(rows.map(row => row.meta.agent));
+    for (const { from, to } of edgeMap.values()) {
+      if (from !== 'master') agents.add(from);
+      if (to !== 'master') agents.add(to);
+    }
+    const nodes: any[] = [{ id: 'master', kind: 'master', url: `/stations/${encodeURIComponent(ref.station_id)}` }];
+    for (const agent of [...agents].sort()) {
+      const sessions = rows.filter((row) => row.meta.agent === agent);
+      nodes.push({ id: agent, kind: 'agent', in_roster: roster.has(agent), url: `/agents/${encodeURIComponent(agent)}`,
+        active_sessions: sessions.filter((row) => row.active).length, window_sessions: sessions.length, last_activity_at: iso(Math.max(0, ...sessions.map(row => row.lastAt))),
+        sessions: sessions.slice(0, 12).map((row) => {
+          const meta = row.meta;
+          return { session_id: meta.session_id, status: meta.status, waiting_input: meta.waiting_input,
+            turn_id: isRunning(meta) && !meta.last_turn_outcome && meta.delivery?.stage === 'persisted' ? meta.active_turn_id : null,
+            failed: meta.status === 'closed' && ['failed', 'not_delivered'].includes(meta.last_turn_outcome) && !!(meta.error_code || meta.last_error), queued_turns: meta.queue?.length ?? 0,
+            turn_started_at: iso(row.startedAt), last_activity_at: iso(row.lastAt), closed_at: iso(row.closedAt),
+            ...(exhausted.has(meta.session_id) && !row.closedAt ? { cue_context_exhausted: true } : {}),
+            ...(row.active && isRunning(meta) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),
+            topic: topics[meta.session_id], url: `/sessions/${encodeURIComponent(meta.session_id)}` };
+        }) });
+    }
+
     const starters = this.starts.get(ref.station_id);
     const animations = nodes.flatMap(node => (node.sessions ?? []).flatMap((session: any) => {
       const start = starters?.get(session.session_id);
       return start && start.turnId === session.turn_id ? [...start.events.values()].filter(event =>
         now - time(event.committed_at) < windowMs && edgeMap.has(`${event.from}\0${event.to}\0${event.kind}`)) : [];
     }));
-    const edges = [...edgeMap.values()].sort((a, b) => b.last_at - a.last_at).map(({ _ids, pulse, ...edge }) => ({ ...edge, last_at: iso(edge.last_at),
+    const edges = [...edgeMap.values()].sort((a, b) => b.last_at - a.last_at || a.from.localeCompare(b.from) ||
+      a.to.localeCompare(b.to) || a.kind.localeCompare(b.kind)).map(({ _ids, pulse, ...edge }) => ({ ...edge, last_at: iso(edge.last_at),
       ...(pulse ? { pulse: { ...pulse, last_at: iso(pulse.last_at) } } : {}) }));
     const topicsBatch = this.topics.batchStatus(ref);
     const stationPending = this.ops.activity.pending(ref);
-    const fp = createHash('sha256').update(JSON.stringify({ name: ref.name, nodes, edges, stationPending, topics: { state: topicsBatch.state, pending: topicsBatch.pending }, language })).digest('hex');
+    const fp = createHash('sha256').update(JSON.stringify({ name: ref.name, roster: [...roster].sort(), nodes, edges, stationPending, topics: { state: topicsBatch.state, pending: topicsBatch.pending }, language })).digest('hex');
     return { station_id: ref.station_id, name: ref.name, now: new Date(now).toISOString(), window, window_ms: windowMs,
       min_interval_ms: intervalFor(window), not_before: new Date(issuedAt + intervalFor(window)).toISOString(), topic_language: language,
       cursor: this.cursor(ref.station_id, window, fp, issuedAt), station_pending: stationPending, topics_batch: topicsBatch, nodes, edges, _fp: fp, _expiry: expiry, _animations: animations };

@@ -1,73 +1,109 @@
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { platform } from '../platform/index.ts';
-import type { StationRef } from './station-store.ts';
+import { atomic } from './station-store.ts';
+import { OBSERVATION_DAY_MS as DAY, observationRequestDay } from '../ops/observation-request.ts';
 
-const DAY = 86_400_000;
 export type ObservationOp = 'session_read' | 'session_list';
 type Member = { agent: string; session_id: string };
-export type Observation = { at: number; op: ObservationOp; request_id: string; members: Member[] };
+export type Observation = Member & {
+  event_id: string;
+  kind: 'observe_return';
+  station_id: string;
+  request_id: string;
+  committed_at: string;
+  op: ObservationOp;
+};
 
-export const newObservationRequest = () => `${Math.floor(Date.now() / DAY)}-${randomUUID()}`;
-
-function mergeObservation(rows: Map<string, Observation>, row: Observation) {
-  const prior = rows.get(row.request_id);
-  if (!prior) { rows.set(row.request_id, row); return; }
-  const seen = new Set(prior.members.map(member => member.session_id));
-  const added = row.members.filter(member => !seen.has(member.session_id));
-  if (added.length) rows.set(row.request_id, { ...prior, members: [...prior.members, ...added] });
+type LegacyObservation = { at: number; op: ObservationOp; request_id: string; members: Member[] };
+const hash = (key: unknown[]) => createHash('sha256').update(JSON.stringify(key)).digest('hex');
+function event(station_id: string, request_id: string, op: ObservationOp, member: Member, at: number): Observation {
+  return { ...member, event_id: `observe_return:${hash([station_id, request_id, member.session_id])}`,
+    kind: 'observe_return', station_id, request_id, op, committed_at: new Date(at).toISOString() };
 }
 
-// A replay addresses the same durable shard even after its event has aged out of the graph.
+function readOptional(file: string) {
+  try { return fs.readFileSync(file, 'utf8'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+}
+
 export class ObservationStore {
   private cached = new Map<string, Map<string, Observation>>();
   private readonly root: string;
   constructor(root: string) { this.root = root; }
 
-  private file(ref: StationRef, day: number) {
-    return path.join(this.root, ref.station_id, 'observations', `${day}.jsonl`);
+  private directory(stationId: string, day: number) {
+    return path.join(this.root, stationId, 'observations', String(day));
   }
 
-  private load(ref: StationRef, day: number) {
-    const file = this.file(ref, day);
-    let rows = this.cached.get(file);
-    if (rows) return rows;
-    rows = new Map();
-    let body = '';
-    try { body = fs.readFileSync(file, 'utf8'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    for (const line of body.split('\n')) {
+  private load(stationId: string, day: number) {
+    const dir = this.directory(stationId, day);
+    const cached = this.cached.get(dir);
+    if (cached) return cached;
+    const rows = new Map<string, Observation>();
+    const legacy = readOptional(`${dir}.jsonl`);
+    for (const line of legacy?.split('\n') ?? []) {
+      if (!line) continue;
       try {
-        const row = JSON.parse(line) as Observation;
-        if (row?.request_id && Array.isArray(row.members)) mergeObservation(rows, row);
-      } catch { /* Ignore incomplete journal records. */ }
+        const { request_id, op, members, at } = JSON.parse(line) as LegacyObservation;
+        if (!request_id || !Array.isArray(members) || !Number.isFinite(at)) continue;
+        for (const member of members) {
+          if (!member?.session_id || !member.agent || member.agent === 'master') continue;
+          const row = event(stationId, request_id, op, member, at);
+          if (!rows.has(row.event_id)) rows.set(row.event_id, row);
+        }
+      } catch { /* A partial legacy line is not a committed record. */ }
+    }
+    let entries: fs.Dirent[] = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    for (const entry of entries) {
+      const { name } = entry;
+      if (!entry.isFile() || !/^[\da-f]{64}\.json$/.test(name)) continue;
+      try {
+        const row: Observation = JSON.parse(readOptional(path.join(dir, name)) ?? 'null');
+        if (row?.kind === 'observe_return' && row.station_id === stationId && row.agent && row.agent !== 'master' &&
+            row.session_id && row.request_id && row.event_id === `observe_return:${name.slice(0, -5)}` &&
+            Number.isFinite(Date.parse(row.committed_at))) rows.set(row.event_id, row);
+      } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
     }
     if (this.cached.size >= 16) this.cached.delete(this.cached.keys().next().value!);
-    this.cached.set(file, rows);
+    this.cached.set(dir, rows);
     return rows;
   }
 
-  append(ref: StationRef, request_id: string, op: ObservationOp, members: Member[], at: number) {
-    const day = Number(/^([0-9]+)-[\da-f-]{36}$/.exec(request_id)?.[1]);
-    if (!members.length || !Number.isSafeInteger(day)) return false;
-    const rows = this.load(ref, day);
-    const prior = rows.get(request_id);
-    const seen = new Set(prior?.members.map(member => member.session_id));
-    const added = [...new Map(members.filter(member => !seen.has(member.session_id)).map(member => [member.session_id, member])).values()];
-    if (!added.length || prior && prior.op !== op) return false;
-    const row = { at, op, request_id, members: added };
-    const file = this.file(ref, day);
-    platform.createPrivateDirectory(path.dirname(file));
-    fs.appendFileSync(file, `\n${JSON.stringify(row)}\n`, { mode: platform.privateFileMode, flush: true });
-    mergeObservation(rows, row);
+  append(stationId: string, requestId: string, op: ObservationOp, member: Member) {
+    const issuedDay = observationRequestDay(requestId);
+    const now = Date.now();
+    const day = Math.floor(now / DAY);
+    if (!Number.isSafeInteger(issuedDay) || issuedDay < 0 || issuedDay > day)
+      throw Object.assign(new Error(), { code: 'INVALID_OBSERVATION_REQUEST' });
+    const row = event(stationId, requestId, op, member, now);
+    const dir = this.directory(stationId, day);
+    const rows = this.load(stationId, day);
+    if (rows.has(row.event_id)) return false;
+    for (let prior = day - 1; prior >= issuedDay; prior--) {
+      if (this.load(stationId, prior).has(row.event_id)) return false;
+    }
+    platform.createPrivateDirectory(dir);
+    atomic(path.join(dir, `${row.event_id.slice('observe_return:'.length)}.json`), `${JSON.stringify(row)}\n`);
+    rows.set(row.event_id, row);
     return true;
   }
 
-  *since(ref: StationRef, cutoff: number, now: number) {
-    // Reads can outlive the UTC day on which they began.
+  *since(stationId: string, cutoff: number, now: number) {
+    // Legacy records were sharded by issue day, so include an extra day for reads crossing midnight.
     for (let day = Math.floor(cutoff / DAY) - 1; day <= Math.floor(now / DAY); day++) {
-      for (const row of this.load(ref, day).values()) if (row.at > cutoff) yield row;
+      try {
+        for (const row of this.load(stationId, day).values()) {
+          const at = Date.parse(row.committed_at);
+          if (at > cutoff && at <= now) yield row;
+        }
+      } catch (error) {
+        console.error(JSON.stringify({ op: 'observation_read', station_id: stationId,
+          error_code: (error as NodeJS.ErrnoException)?.code ?? 'OBSERVATION_READ_FAILED' }));
+      }
     }
   }
 }
