@@ -556,11 +556,15 @@ export default function mcpBridge(pi: ExtensionAPI) {
         ...(envelope.dispatchProjection !== undefined ? { dispatchProjection: envelope.dispatchProjection } : {}),
         ...(envelope.origin === 'cue' && envelope.cue_commit ? { cueCommit: envelope.cue_commit } : {}) };
       try {
-        const sending = pi.sendUserMessage(envelope.content, { expandPromptTemplates: false });
-        emit("dispatched", {}, ctx);
-        if (activeMediaToken) {
-          const token = activeMediaToken;
-          void Promise.resolve(sending).then(() => {
+        const token = activeMediaToken;
+        if (!token) {
+          pi.sendUserMessage(envelope.content, { expandPromptTemplates: false });
+        } else {
+          // The extension API returns void; only the session API can report a
+          // submission that never reached the attachment hydration hook.
+          const host = sessionsByFile.get(ctx.sessionManager.getSessionFile() ?? "")?.deref();
+          if (!host) throw new Error("ATTACHMENT_DELIVERY_FAILED");
+          void host.sendUserMessage(envelope.content, { expandPromptTemplates: false }).then(() => {
             if (activeMediaToken !== token || acceptedMedia || mediaFailed) return;
             failMedia(ctx);
             emit("settled", { aborted: true }, ctx);
@@ -570,6 +574,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
             emit("settled", { aborted: true }, ctx);
           });
         }
+        emit("dispatched", {}, ctx);
       } catch (e) {
         if (activeMediaToken) {
           failMedia(ctx);
