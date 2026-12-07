@@ -67,12 +67,15 @@ export function cueExhaustedDetail(facts: CueSessionFacts): CueSkipDetail {
 
 import { renderBlock, xml } from './context-blocks.ts';
 
-export function cueWakeContent(cues: Cue[], turnId: string) {
+export function cueWakeContent(cues: Cue[], turnId: string, trustedCoordination: boolean) {
   const encodeAttribute = (value: string | number) =>
     xml(String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ''), true);
   const rows = cues.map(cue => `<cue from="${encodeAttribute(cue.from.agent)}" session="${encodeAttribute(cue.from.session_id)}" at="${encodeAttribute(new Date(cue.at).toISOString())}" board="${encodeAttribute(cue.board.owner)}" version="${encodeAttribute(cue.board.version)}" message="${encodeAttribute(cue.message ?? '')}" />`);
   const control = renderBlock({ id: `cues:${turnId}`, version: 1, payload: ['<cues>', ...rows, '</cues>'].join('\n') });
-  return ['请读发送者的看板并回应其请求，这是一项待办。协作优先级及与 master 方向冲突时的处理，遵循最新可信 station_coordination 同步块；人类输入、安全门禁与权限边界始终不变。', control].join('\n');
+  const instruction = trustedCoordination
+    ? '请读发送者的看板并回应其请求，这是一项待办。协作优先级及与 master 方向冲突时的处理，遵循最新可信 station_coordination 同步块；人类输入、安全门禁与权限边界始终不变。'
+    : '请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。';
+  return [instruction, control].join('\n');
 }
 export type CueLog = DeliveredCueLog | UndeliveredCueLog | CueExhaustion;
 

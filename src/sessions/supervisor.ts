@@ -1728,7 +1728,7 @@ export class SessionSupervisor {
         throw e;
       }
     })();
-    if (membership) this.bindEmbeddedPrompt(dir, agent, id);
+    if (membership && isPiSessionSource(source)) this.bindEmbeddedPrompt(dir, agent, id);
     const s = new ManagedSession(dir, {
       session_id: id, agent, workspace, task_id: taskId, preset_id: presetId, preset_revision: rev,
       source: { ...source, confirmed: true },
@@ -1965,7 +1965,7 @@ export class SessionSupervisor {
   }
 
   private captureContext(s: ManagedSession, force = true) {
-    if (!s.meta.station || !this.readContext) return;
+    if (!s.meta.station || !this.readContext || !isPiSessionSource(s.meta.source)) return;
     const id = s.meta.session_id;
     const snapshot = this.readContext(s.meta.station, s.meta.agent, id);
     if (s.meta.context_deferred) {
@@ -2063,7 +2063,7 @@ export class SessionSupervisor {
   }
 
   private async alignContext(s: ManagedSession) {
-    if (!s.meta.station) return;
+    if (!s.meta.station || !isPiSessionSource(s.meta.source)) return;
     await this.drainContext(s);
     if (!s.meta.context_compaction_due || !s.host || s.meta.status !== 'idle' || !this.readContext) return;
     s.set({ context_compaction_due: false });
@@ -2094,7 +2094,7 @@ export class SessionSupervisor {
   }
 
   private async drainContext(s: ManagedSession) {
-    if (!s.meta.station) return;
+    if (!s.meta.station || !isPiSessionSource(s.meta.source)) return;
     await this.upgradePromptAtBoundary(s);
     const receiptFile = s.file('context-pending.json');
     const pending: string | undefined = readJson(receiptFile)?.turn_id;
@@ -2198,7 +2198,7 @@ export class SessionSupervisor {
     const turn_id = options.active ?? `turn_${++s.meta.turn_seq}`;
     const cue = options.cue?.(turn_id);
     const inputs = [...absorbed_turn_ids.map(id => this.batchInput(s, id)), ...(options.input ? [options.input] : [])];
-    if (cue) inputs.push({ content: cueWakeContent(cue.cues, turn_id), control: true });
+    if (cue) inputs.push({ content: cueWakeContent(cue.cues, turn_id, isPiSessionSource(s.meta.source)), control: true });
     const { content, projection, outbound, attachments } = mergeInputs(inputs);
     const at = Date.now();
     const event: SteerEvent | undefined = options.active ? { event_id: randomUUID(), turn_id, type: "steer", at,
@@ -2385,7 +2385,7 @@ export class SessionSupervisor {
       } }, { type: "message", message: { role: "user", content, timestamp: Date.now() } });
     };
     let commit!: CueCommit;
-    add("cue", id => cueWakeContent(cues, id), id => {
+    add("cue", id => cueWakeContent(cues, id, isPiSessionSource(s.meta.source)), id => {
       commit = { origin: "cue", turn_id: id, delivery: "woken", ...(s.meta.cue_new_pending ? { new_session: true } : {}),
         cue_hop: Math.max(0, ...cues.map(item => item.hop ?? 0)), cues };
       return { cue_commit: commit };
