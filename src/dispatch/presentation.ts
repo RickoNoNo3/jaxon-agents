@@ -1,4 +1,5 @@
 export const MANDATE_HEADER = "User mandates (explicitly specified by the human user):";
+export const MANDATE_QA_HEADER = "Q/A dispatch context:";
 const GOAL_PREFIX = /^\[dispatch from master\]\nGoal: ([^\n]*)(?:\n|$)/;
 
 export function dispatchGoal(text: string): string | undefined {
@@ -20,8 +21,9 @@ export function topicDispatchText(text: string, meta?: unknown): string {
 function privateSectionStart(text: string): number {
   const goal = GOAL_PREFIX.exec(text)?.[0];
   if (!goal) return -1;
-  const position = text.indexOf(`\n${MANDATE_HEADER}\n`, goal.length - 1);
-  return position;
+  const positions = [MANDATE_HEADER, MANDATE_QA_HEADER].map(header => text.indexOf(`\n${header}\n`, goal.length - 1))
+    .filter(index => index !== -1);
+  return positions.length ? Math.min(...positions) : -1;
 }
 
 export function dispatchHasPrivateSection(text: unknown): boolean {

@@ -11,7 +11,7 @@ import { platform } from "../platform/index.ts";
 import type { BoardStore } from "../stations/boards.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { dispatchDirectory, dispatchGate } from "./settings.ts";
-import { dispatchEnvelopeSize, renderDispatch, type DispatchInput } from "./envelope.ts";
+import { dispatchEnvelopeSize, dispatchText, renderDispatch, type DispatchInput } from "./envelope.ts";
 import { DISPATCH_RULESET_VERSION, inspectStructure, inspectCopies, normalizeDispatchText, type DispatchFinding, type ClerkClass } from "./rules.ts";
 import { checkReferences, DispatchOutputIndex, type SessionSources } from "./references.ts";
 
@@ -206,13 +206,16 @@ export class DispatchGateService {
     const summary = () => ({ ...base, check_ms: performance.now() - started });
     const prior = this.prior(target, now);
     const priorTexts = prior.map(row => row.text);
-    const mandates = input.user_mandates ?? [];
+    const items = input.user_mandates ?? [];
+    const mandates = items.map(item => typeof item === "string" ? item : item.answer);
+    const questions = items.flatMap(item => typeof item === "string" ? [] : [item.question]);
+    const text = dispatchText(input);
     const findings: DispatchFinding[] = [];
     let clerkRejected = false, clerkCached = false, clerkFingerprint: string | undefined;
     let clerkRetries: number | null = null;
     let clerkFailure: ReturnType<typeof clerkFailureReason> | undefined;
     target.preflight?.();
-    const structure = { text: input.prompt, mandates, envelopeSize: mode === "off" ? 0 : dispatchEnvelopeSize(input), priorTexts, corpus: () => target.station ? [
+    const structure = { text, mandates, questions, envelopeSize: mode === "off" ? 0 : dispatchEnvelopeSize(input), priorTexts, corpus: () => target.station ? [
       ...this.boards.dispatchBoardTexts(target.station, target.sessionId, now - DAY),
       ...this.outputs.otherRoleTexts(target.station, target.agent, this.sessions),
     ] : [] };
@@ -235,8 +238,8 @@ export class DispatchGateService {
       if (mode === "warn" || !findings.length) {
         try {
           const binding = resolveClerk();
-          const payload = { target_role: { agent: target.agent, description: target.description }, dispatch_text: input.prompt };
-          clerkFingerprint = sha(JSON.stringify([binding.id, payload.target_role, normalizeDispatchText(input.prompt).flat]));
+          const payload = { target_role: { agent: target.agent, description: target.description }, dispatch_text: text };
+          clerkFingerprint = sha(JSON.stringify([binding.id, payload.target_role, normalizeDispatchText(text).flat]));
           const decision = this.decide(binding, clerkFingerprint, payload, target, signal);
           clerkCached = decision.cached;
           const judged = await decision.result;
@@ -275,7 +278,7 @@ export class DispatchGateService {
     const sessionId = result.session_id ?? target.sessionId;
     try {
       append(files.passed, { ...checked, target: { ...base.target, session_id: sessionId }, turn_id: result.turn_id,
-        text_chars: Array.from(input.prompt).length, ref_count: input.refs?.length ?? 0,
+        text_chars: Array.from(text).length, ref_count: input.refs?.length ?? 0,
         limit_count: Object.keys(input.limits ?? {}).length,
         user_mandates_count: mandates.length, clerk_degraded: Boolean(clerkFailure),
         ...(mode === "warn" ? { findings: auditedFindings } : {}) });
@@ -284,7 +287,7 @@ export class DispatchGateService {
         this.saveWindow([...this.window().map((item): WindowItem =>
           item.sessionId === sessionId && result.steered_turn_id === item.turnId && result.steered_turn_outcome === "aborted"
             ? { ...item, turnId: result.turn_id, retry: true, at: item.retry ? item.at : at } : item)
-          .filter(item => this.keepWindowItem(item, at)), { sessionId, turnId: result.turn_id, at, text: input.prompt }]);
+          .filter(item => this.keepWindowItem(item, at)), { sessionId, turnId: result.turn_id, at, text }]);
       }
       this.sweep(Date.now());
     } catch (error) { console.error("Unable to persist dispatch acceptance:", error); }

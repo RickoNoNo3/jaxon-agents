@@ -59,7 +59,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const client = server.server.getClientVersion();
       const options = {
         dispatchClient: client ? { name: client.name, version: client.version } : undefined,
-        callerId, attachmentPrincipal, blockedWarningObserver,
+        callerId, attachmentPrincipal, blockedWarningObserver, trustedMaster: true,
         observationRequestId: name === "session_read" || name === "session_list"
           ? (bridge && bridgedObservationRequest(callerId, request._meta?.[OBSERVATION_TRANSPORT_KEY])) ?? observationRequest(extra.requestId)
           : undefined,

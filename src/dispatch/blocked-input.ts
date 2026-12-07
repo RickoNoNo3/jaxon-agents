@@ -4,6 +4,7 @@ import { platform } from "../platform/index.ts";
 import { fail } from "../ops/errors.ts";
 import { blockedTermPolicy, matchBlockedTerms } from "./blocked-terms.ts";
 import { dispatchDirectory } from "./settings.ts";
+import type { UserMandate } from "./envelope.ts";
 
 export const checkedTextAttachments = Symbol("checkedTextAttachments");
 
@@ -15,6 +16,9 @@ export function blockedInputFields(tool: string, p: Record<string, unknown>): Fi
     case "session_start": case "session_send": case "session_duplicate":
       add("prompt", p.prompt);
       add("text", p.text);
+      for (const [index, item] of ((p.user_mandates as UserMandate[] | undefined) ?? []).entries()) {
+        if (typeof item !== "string") add(`user_mandates[${index}].question`, item.question);
+      }
       break;
     case "session_reply":
       add("answer.text", (p.answer as { text?: unknown } | undefined)?.text);

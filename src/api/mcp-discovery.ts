@@ -6,7 +6,7 @@ export const MCP_SERVER_NAME = "jaxon-agents";
 export const MCP_CAPABILITIES = { tools: { listChanged: true }, resources: { listChanged: true, subscribe: true } };
 
 export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start, follow up with session_send, answer blocking prompts with session_reply, and close sessions you no longer need.
-State the desired outcome in the dispatch goal, not the method. The member decides how. Put details explicitly prescribed by the human user in user_mandates verbatim, and never add your own instructions there. When the dispatch gate is enabled, prohibited prescriptions are rejected (DISPATCH_PRESCRIPTIVE).
+State the desired outcome; let the member choose how. In user_mandates, copy human instructions verbatim. In a Q/A item, only the verbatim answer is a mandate. The dispatch gate rejects prohibited prescriptions (DISPATCH_PRESCRIPTIVE).
 
 Cold start (JaXon)
 - When JaXon is uninitialized (\`ask_jaxon\` returns \`AGENT_NOT_READY\` with \`hint: "init_jaxon"\`), call \`connection_list\` first: for API/OAuth providers, ask the user to add credentials at \`/connections\` (via \`jaxon://console\`) if none are usable; for credential-free local loopback models (\`127.0.0.1\`, \`localhost\`, \`[::1]\`), pass \`base_url\` directly. Call \`init_jaxon\` once with \`model\` (never pass secrets), then use \`ask_jaxon\` for all agent/station management.

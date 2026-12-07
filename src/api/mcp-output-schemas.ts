@@ -113,6 +113,7 @@ const wakeDetail = object({ trigger: str, summary: str, tool_name: str.optional(
   peer_session_id: str.optional(), peer_agent: str.optional() });
 const history = z.array(object({ id: str, type: str, timestamp: str.optional(), role: str.optional(),
   content: data.optional(), summary: nullableText.optional(), kind: z.literal("source_change").optional(),
+  source_ref: object({ type: z.literal("message"), id: str }).optional(),
   provider: nullableText.optional(), model: nullableText.optional(), at: nullableText.optional(),
   origin: z.enum(['cue', 'context_update']).optional(), thinking_omitted: count.optional(), tool_name: nullableText.optional(),
   tool_call_id: nullableText.optional(), is_error: bool.optional(), stop_reason: nullableText.optional(),
@@ -145,7 +146,8 @@ const sessionRead = object({
   queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.enum(['cue', 'context_update']).optional(),
     abort_reason: str.optional(), stop_reason: str.optional(), cancel_reason: str.optional(), absorbed_turn_ids: names.optional(), error_code: str.optional(), turn_failure: turnFailure.optional() })),
   unknown_turn: turnId.extend({ prompt_preview: str, state: str }).nullable(), leaf_id: nullableText, view_leaf_id: nullableText,
-  pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional() }).nullable(),
+  pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional(),
+    source_ref: object({ type: z.literal("system_event"), id: str }).optional() }).nullable(),
   duplicated_from: sessionOrigin.optional(), preset_revision: str, history, history_reset: bool,
   return_reason: z.enum(["idle", "failed", "closed", "not_busy", "waiting_input", "turn_end", "checkpoint", "drift_signal",
     "external_intervention", "station_event", "change", "timeout"]),

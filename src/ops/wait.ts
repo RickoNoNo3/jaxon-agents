@@ -25,6 +25,7 @@ export type CheckpointEvent = { seq: number; sessionId?: string; agent?: string 
 export interface WaitOptions {
   /** Identifies the MCP connection for per-caller activity watermarks and dispatch provenance. */
   callerId?: string;
+  trustedMaster?: boolean;
   attachmentPrincipal?: string;
   observationRequestId?: string;
   blockedWarningObserver?: BlockedWarningObserver;

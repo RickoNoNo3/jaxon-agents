@@ -165,7 +165,8 @@ function comparisonFor(text: string): Comparison {
   return comparison;
 }
 
-type StructureInput = { text: string; mandates: string[]; envelopeSize: number; priorTexts: string[]; corpus: () => readonly string[] };
+type StructureInput = { text: string; mandates: string[]; questions?: string[]; envelopeSize: number;
+  priorTexts: string[]; corpus: () => readonly string[] };
 
 export function inspectStructure(input: StructureInput, all = false): DispatchFinding[] {
   const { text, mandates, envelopeSize, priorTexts } = input;
@@ -182,10 +183,10 @@ export function inspectStructure(input: StructureInput, all = false): DispatchFi
   return excess;
 }
 
-export function inspectCopies({ text, mandates, priorTexts, corpus }: StructureInput): DispatchFinding[] {
+export function inspectCopies({ text, mandates, questions = [], priorTexts, corpus }: StructureInput): DispatchFinding[] {
   const current = normalizeDispatchText(text).flat;
   const prior = priorTexts.map(row => normalizeDispatchText(row).flat);
-  const fields = [text, ...mandates, ...(prior.length ? [prior.join("") + current, [...prior, current].join(" ")] : [])];
+  const fields = [text, ...questions, ...mandates, ...(prior.length ? [prior.join("") + current, [...prior, current].join(" ")] : [])];
   const eligible = fields.filter(field => normalizeDispatchText(field).points.length >= COPY_MIN_CODE_POINTS);
   if (eligible.length) {
     const texts = corpus();

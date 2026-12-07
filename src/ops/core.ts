@@ -31,7 +31,7 @@ import { dispatchGate, getBlockedTerms } from "../dispatch/settings.ts";
 import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
 import { blockedTermPolicy, normalizeBlockedTerms, uniqueBlockedWarnings, warnBlockedOutput } from "../dispatch/blocked-terms.ts";
 import { ClerkRuntime } from "../clerk/runtime.ts";
-import { renderDispatch } from "../dispatch/envelope.ts";
+import { renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type UserMandate } from "../dispatch/envelope.ts";
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
 import { parseRetiredDispatch } from "./retired-dispatch.ts";
@@ -350,6 +350,16 @@ export class OperationsCore {
     return this.stations.version(ref, revision).blocked_terms;
   }
 
+  private checkMandateQuestions(mandates: UserMandate[], trustedMaster: boolean) {
+    const invalid = () => fail("INVALID_ARGUMENT", "The question source could not be established",
+      { reason: "mandate_question_source_invalid" });
+    return mandates.map((item): QuestionAuthor | null => {
+      if (typeof item === "string") return null;
+      if (item.source_ref.type === "caller_asserted") return trustedMaster ? null : invalid();
+      return this.supervisor.resolveMandateQuestion(item.source_ref, item.question) ?? invalid();
+    });
+  }
+
   private checkBlockedInput(name: string, params: any, fields: ReturnType<typeof blockedInputFields>, ref?: StationRef) {
     const meta = this.supervisor.sessions.get(params.session_id ?? (name === "session_duplicate" ? params.source : undefined))?.meta;
     if (meta?.agent === store.JAXON) return;
@@ -651,6 +661,12 @@ export class OperationsCore {
     try {
       const requestId = !nonIdempotent.has(name) ? params?.client_request_id : undefined;
       const ref = this.stationFor(name, params);
+      const mandates = dispatchOperation(name) ? params.user_mandates as UserMandate[] | undefined : undefined;
+      const validateQuestions = mandates?.some(item => typeof item !== "string") ? () => {
+        params[verifiedMandateQuestions] = this.checkMandateQuestions(mandates, options.trustedMaster === true);
+      } : undefined;
+      // Recorded question provenance must also hold when the delivery key has already succeeded.
+      validateQuestions?.();
       const hasTextAttachments = dispatchOperation(name) &&
         params.attachments?.some((a: any) => a.type === "text_file");
       const preflight = front === "master" && (fields.length || hasTextAttachments)
@@ -660,7 +676,10 @@ export class OperationsCore {
       let cold: ReturnType<StationActivity["cold"]>;
       const execute = async (rec: Rec) => {
         if (canDeliverCold) cold = this.activity.cold(ref);
-        const send = (rendered?: string) => this.dispatch(name, params, rec, front, claim, rendered);
+        const send = (rendered?: string) => {
+          if (validateQuestions && rendered !== undefined) validateQuestions();
+          return this.dispatch(name, params, rec, front, claim, rendered);
+        };
         let target: DispatchTarget | undefined;
         const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
         if (front === "master" && dispatchOperation(name) && params.prompt !== undefined && !promoting) {

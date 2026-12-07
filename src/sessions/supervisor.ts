@@ -18,7 +18,7 @@ import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
 import { ackBlock, displayText, needsBlock, renderBlock, snapshotBlocks, verifiedTurn, xml,
   type ContextAck, type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
-import { renderDispatch } from '../dispatch/envelope.ts';
+import { renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type RecordedQuestion, type UserMandate } from '../dispatch/envelope.ts';
 import type { SelfWrite } from '../stations/boards.ts';
 import * as store from "../agents/directory-store.ts";
 import { JAXON, STATE } from "../agents/directory-store.ts";
@@ -190,6 +190,11 @@ const emptySystemMessage = (message: any) => {
 const historyEntries = (entries: any[]) => entries.filter((e) =>
   (["message", "compaction", "branch_summary"].includes(e.type) || (e.type === "model_change" && e.parentId !== null))
   && !emptySystemMessage(e.message));
+function questionText(content: unknown) {
+  const text = typeof content === "string" ? content : Array.isArray(content)
+    ? content.filter(part => part?.type === "text" && typeof part.text === "string").map(part => part.text).join("") : "";
+  return text.trim() ? text : undefined;
+}
 const milliseconds = (time: unknown) => typeof time === "number" ? time : typeof time === "string" ? Date.parse(time) : NaN;
 const tokenHash = (token: string) => createHash("sha256").update(token).digest();
 export const allocateSessionId = () => `ses_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -801,6 +806,54 @@ export class SessionSupervisor {
 
   private ownEntries(s: ManagedSession, entries = s.entries()) {
     return entries.slice(s.meta.ledger_start_index ?? 0);
+  }
+
+  private questionMessage(s: ManagedSession, entry: any, parent: any): { author: QuestionAuthor; text: string } | undefined {
+    if (entry.type !== "message") return;
+    const text = questionText(entry.message?.content);
+    if (!text) return;
+    if (entry.message.role === "assistant")
+      return { author: s.meta.agent === JAXON ? "system" : "member", text };
+    if (entry.message.role !== "user" || parent?.customType !== "mcp_turn_intent" || parent.data?.origin) return;
+    const segment = s.userSegments().find(item => item.turn_id === parent.data?.turn_id);
+    if (segment?.source === "human" && segment.text === text) return { author: "human", text };
+    if (segment?.source === "master" && segment.text === parent.data?.dispatch_meta?.goal)
+      return { author: "master", text: segment.text };
+  }
+
+  resolveMandateQuestion(ref: RecordedQuestion, question: string): QuestionAuthor | undefined {
+    const match = /^(ses_[A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(ref.id);
+    if (!match) return;
+    const [, sessionId, id] = match;
+    const s = this.sessions.get(sessionId);
+    if (!s || s.meta.cue_new_pending) return;
+    try {
+      if (ref.type === "system_event") {
+        const { events } = readFromByteOffset(s.file("events.jsonl"), 0);
+        const rows = events.filter(event => event.type === "ui_prompt_start" && typeof event.instance_id === "string" &&
+          Number.isSafeInteger(event.seq) && `req_${event.instance_id}_${event.seq}` === id);
+        return rows.length === 1 && rows[0].title === question ? "system" : undefined;
+      }
+      const entries = this.ownEntries(s);
+      const rows = entries.filter(entry => entry.id === id);
+      if (rows.length !== 1) return;
+      const parents = entries.filter(entry => entry.id === rows[0].parentId);
+      if (parents.length > 1) return;
+      const record = this.questionMessage(s, rows[0], parents[0]);
+      if (record?.text === question) return record.author;
+    } catch {
+      // Missing or unreadable history cannot authenticate a source.
+      return undefined;
+    }
+  }
+
+  private questionMessageRefs(s: ManagedSession, entries: any[]) {
+    const own = this.ownEntries(s, entries);
+    const byId = new Map(own.map(entry => [entry.id, entry]));
+    return (entry: any) => {
+      if (!byId.has(entry.id) || !this.questionMessage(s, entry, byId.get(entry.parentId))) return undefined;
+      return { source_ref: { type: "message" as const, id: `${s.meta.session_id}:${entry.id}` } };
+    };
   }
 
   usageFor(sessionId: string) {
@@ -1679,8 +1732,10 @@ export class SessionSupervisor {
     if (end < 0) return { history: [], history_before: null, history_reset: true };
     const start = Math.max(0, end - CONSOLE_HISTORY_SIZE);
     const intents = this.consoleTurnIntents(entries);
+    const questionRef = this.questionMessageRefs(s, entries);
     const page = history.slice(start, end).map((e) => ({
       ...decorate(this.toHistory(s, e, false, [], "include"), e), ...(e.message?.role === "user" ? intents.get(e.parentId) : undefined),
+      ...questionRef(e),
     }));
     limitThinking(page);
     return {
@@ -1807,8 +1862,9 @@ export class SessionSupervisor {
       const mediaByParent = new Map(v.entries.filter(e => e.customType === "mcp_turn_intent" && e.data?.attachments?.length)
         .map(e => [e.id, (e.data.attachments as AttachmentRecord[]).map(attachmentProjection)]));
       const decorate = consoleHistory ? this.consoleThinkingHistory(s, v.br) : undefined;
+      const questionRef = this.questionMessageRefs(s, v.entries);
       const history = window.filter(e => e.customType !== BATCH_TRIGGER).map(e => {
-        let entry = this.toHistory(s, e, p.include_inline_images === true, images, thinking);
+        let entry = { ...this.toHistory(s, e, p.include_inline_images === true, images, thinking), ...questionRef(e) };
         if (decorate) entry = decorate(entry, e);
         if (e.message?.role !== "user") return entry;
         const projection = batchPublicByParent.get(e.parentId) as Content | undefined;
@@ -2245,7 +2301,12 @@ export class SessionSupervisor {
     const attachments = commitMedia(params?.[preparedMedia] ?? []).map(record => bindMedia(record, record.owner_binding.workspace, s.meta.session_id, turnId));
     const content_fingerprint = attachments.length ? createHash("sha256").update(JSON.stringify(
       [contentSha256(content), attachments.map(({ source, media_type, sha256 }) => [source, media_type, sha256])])).digest("hex") : undefined;
+    const questions = params?.[verifiedMandateQuestions] as Array<QuestionAuthor | null> | undefined;
+    const mandates = questions && (params.user_mandates as UserMandate[]).map((item, index) =>
+      typeof item === "string" ? { type: "verbatim", text: item } :
+        { type: "question_answer", ...item, ...(questions[index] ? { question_source: questions[index] } : {}) });
     const envelope = { turn_id: turnId, content, dispatchProjection, dispatch_meta,
+      ...(mandates ? { user_mandates: mandates } : {}),
       ...(attachments.length ? { attachments, content_fingerprint, client_request_id: params.client_request_id } : {}) };
     writeJson(s.file(`inbox/${turnId}.json`), envelope, Boolean(attachments.length));
     return dispatch_meta;
@@ -3875,6 +3936,8 @@ export class SessionSupervisor {
       } else if (ev.type === "ui_prompt_start") {
         m.status = "waiting_input";
         m.pending_request = { request_id: `req_${m.instance_id}_${ev.seq}`, kind: ev.kind, title: ev.title, expires_at: ev.ts + INPUT_TIMEOUT_MS };
+        if (typeof ev.title === "string" && ev.title.trim() && Number.isSafeInteger(ev.seq))
+          m.pending_request.source_ref = { type: "system_event", id: `${m.session_id}:${m.pending_request.request_id}` };
         s.save(); // Observe waiting_input even if the prompt opens and closes in the same disk batch.
       } else if (ev.type === "ui_prompt_end" && m.status === "waiting_input") {
         m.status = "running";

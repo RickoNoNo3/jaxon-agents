@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { MANDATE_HEADER } from "./presentation.ts";
+import { MANDATE_HEADER, MANDATE_QA_HEADER } from "./presentation.ts";
 
 const printable = (max: number) => z.string().min(1).max(max).regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u);
 export const dispatchReferenceSchema = (board: RegExp) => z.union([
@@ -24,11 +24,26 @@ export const dispatchLimitsSchema = (sourceRef: ReturnType<typeof dispatchRefere
 
 export const goal = z.string().describe("State the desired outcome and any essential observable condition it must meet, not the method. Add a brief reason only if it helps.");
 export const followupGoal = z.string().describe("State the desired outcome and any essential observable condition it must meet, not the method. Add a brief reason only if it helps. To follow up, you may accept, return the work with a reference to the reason, or change the goal.");
-export const dispatchFields = {
-  user_mandates: z.array(z.string().min(1).superRefine((value, context) => {
+const recordedQuestion = z.strictObject({ type: z.enum(["message", "system_event"]), id: printable(200) });
+const originalText = z.string().min(1).refine(value => Boolean(folded(value)) && Buffer.from(value).toString() === value,
+  "Expected nonempty losslessly encoded text");
+const mandate = z.union([
+  z.string().min(1).superRefine((value, context) => {
     if (value && !folded(value)) context.addIssue({ code: "too_small", origin: "string", minimum: 1, inclusive: true });
-  })).min(1).max(6).optional()
-    .describe("Copy only the human user's exact words specifying a method, wording, location, or command (1-6 non-empty items; no character length limit). Never add your own instructions."),
+  }),
+  z.strictObject({
+    question: originalText,
+    answer: originalText,
+    source_ref: z.union([recordedQuestion, z.strictObject({ type: z.literal("caller_asserted") })]),
+  }),
+]);
+export type UserMandate = z.infer<typeof mandate>;
+export type RecordedQuestion = z.infer<typeof recordedQuestion>;
+export type QuestionAuthor = "master" | "member" | "system" | "human";
+export const verifiedMandateQuestions = Symbol("verifiedMandateQuestions");
+export const dispatchFields = {
+  user_mandates: z.array(mandate).min(1).max(6).optional().describe(
+    "Copy only the human user's exact instructions. A Q/A item pairs the original question with the exact human answer and a source_ref from session_read or caller_asserted. Question context is checked as ordinary dispatch text. Never add your own instructions."),
   refs: z.array(ref).max(12).optional().describe("Structured pointers to boards, files, sessions, or URLs. Reference the source; do not paste its contents."),
   limits: dispatchLimitsSchema(ref).optional().describe("Time, budget and size limits. A size limit needs a source: a file or a non-master board that states it."),
 };
@@ -48,6 +63,11 @@ export function folded(value: string) {
   return value.normalize("NFKC").replace(/[\p{Cf}\s]+/gu, " ").trim();
 }
 
+export function dispatchText(input: DispatchInput) {
+  return [input.prompt, ...(input.user_mandates ?? []).flatMap(item =>
+    typeof item === "string" ? [] : [`Question context:\n${item.question}`])].join("\n");
+}
+
 export function renderDispatch(input: DispatchInput, project: (text: string) => string = text => text) {
   const lines = ["[dispatch from master]", `Goal: ${project(input.prompt)}`];
   for (const ref of input.refs ?? []) {
@@ -58,7 +78,22 @@ export function renderDispatch(input: DispatchInput, project: (text: string) => 
       : `url: ${quote(ref.url)}`;
     lines.push(`- ${project(location)}`);
   }
-  if (input.user_mandates?.length) lines.push(MANDATE_HEADER, ...input.user_mandates.map(item => `- ${item}`));
+  const mandates = input.user_mandates ?? [];
+  if (mandates.length) {
+    if (mandates.some(item => typeof item !== "string")) lines.push(MANDATE_QA_HEADER);
+    let strings = false;
+    for (const item of mandates) {
+      if (typeof item === "string") {
+        if (!strings) lines.push(MANDATE_HEADER);
+        lines.push(`- ${item}`);
+        strings = true;
+      } else {
+        lines.push(`Question context: ${[...item.question].length}`, item.question,
+          `Human answer: ${[...item.answer].length}`, item.answer);
+        strings = false;
+      }
+    }
+  }
   const values: string[] = [];
   const { time_ms, budget, size } = input.limits ?? {};
   if (time_ms !== undefined) values.push(`time: ${time_ms} ms`);
@@ -69,7 +104,7 @@ export function renderDispatch(input: DispatchInput, project: (text: string) => 
 }
 
 export function dispatchEnvelopeSize(input: DispatchInput) {
-  const fields: (string | number)[] = [input.prompt];
+  const fields: (string | number)[] = [dispatchText(input)];
   const referenceValues = (ref: DispatchReference) => Object.values(ref);
   for (const ref of input.refs ?? []) fields.push(...referenceValues(ref));
   const { time_ms, budget, size } = input.limits ?? {};
