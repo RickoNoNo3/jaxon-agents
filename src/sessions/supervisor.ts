@@ -415,7 +415,7 @@ class ManagedSession {
   drainScheduled = false;
   sourceSwitchScheduled = false;
   cueWaking = false;
-  steering?: { turnId: string; transitionId: string; boundary: boolean; segmentLeaf?: string };
+  steering?: { turnId: string; transitionId: string; boundary: boolean };
   drainRetry?: ReturnType<typeof setTimeout>;
   batchScheduled = false;
   lastAutoAdvance: string[] = [];
@@ -509,7 +509,8 @@ class ManagedSession {
       this.meta.last_error ||= this.meta.error_code;
       this.meta.pending_request = null;
     }
-    const durable = Boolean(this.meta.abort_items?.length || this.meta.member_abort_stop || this.meta.recovery_attempt || this.meta.explicitly_closed);
+    const durable = Boolean(this.meta.abort_items?.length || this.meta.member_abort_stop || this.meta.recovery_attempt ||
+      this.meta.segment_transition || this.meta.explicitly_closed);
     if (this.archive) {
       platform.createPrivateDirectory(ARCHIVE_META);
       writeJson(archiveMetaFile(this.meta.session_id), { archive: this.archive.identity, meta: diskMeta(this.meta) }, durable);
@@ -1435,7 +1436,10 @@ export class SessionSupervisor {
           if (Object.hasOwn(s.meta.turn_outcomes ?? {}, turnId) || state?.state === "finished") return { turn_id: turnId, result: "finished" };
           return { turn_id: turnId, result: "not_found" };
         });
-        if (cancelled.size) s.set({ queue: queue.filter(item => !cancelled.has(item.turn_id)) });
+        if (cancelled.size) {
+          const remaining = queue.filter(item => !cancelled.has(item.turn_id));
+          s.set({ queue: remaining, ...(!remaining.length ? { segment_transition: null } : {}) });
+        }
         accepted?.();
         return { interrupted: false, results,
           queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })) };
@@ -1490,7 +1494,7 @@ export class SessionSupervisor {
     const s = this.get(sessionId);
     s.cueSteer?.abort();
     return s.run(async () => {
-      if (!s.meta.explicitly_closed) s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null });
+      if (!s.meta.explicitly_closed) s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null, segment_transition: null });
       if (s.meta.status !== "closed" || s.meta.queue?.length) {
         if (s.archive) await s.restore();
         if (s.meta.member_abort_stop) this.finishMemberStop(s);
@@ -2252,7 +2256,7 @@ export class SessionSupervisor {
     const queue = s.meta.queue ?? [];
     if (!queue.length) return 0;
     for (const item of queue) this.recordOutcome(s, item.turn_id, "cancelled", null, abortReason);
-    s.set({ queue: [], ...(!BUSY.includes(s.meta.status) ? { last_turn_outcome: "cancelled" } : {}) });
+    s.set({ queue: [], segment_transition: null, ...(!BUSY.includes(s.meta.status) ? { last_turn_outcome: "cancelled" } : {}) });
     return queue.length;
   }
 
@@ -2616,7 +2620,8 @@ export class SessionSupervisor {
     if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
     if (s.meta.station && !this.nativeSelection(s)) await this.alignContext(s);
     await this.stopProcess(s);
-    if (!paused(s.meta) && !s.meta.explicitly_closed) s.lastAutoAdvance = this.commitBatch(s, queue).absorbed_turn_ids;
+    if (!paused(s.meta) && !s.meta.explicitly_closed)
+      s.lastAutoAdvance = this.commitBatch(s, queue, { active: s.meta.segment_transition?.turn_id }).absorbed_turn_ids;
   }
 
   private async resumeQueueHead(s: ManagedSession) {
@@ -2691,11 +2696,12 @@ export class SessionSupervisor {
     const { projection, outbound, attachments } = merged;
     const content = options.resume ? inputs[0]!.content : merged.content;
     const at = Date.now();
+    const transition = options.active ? s.meta.segment_transition : undefined;
     const event: SteerEvent | undefined = options.active ? { event_id: randomUUID(), turn_id, type: "steer", at,
       ...(options.instructionId ? { instruction_turn_id: options.instructionId } : {}),
-      ...(s.steering?.segmentLeaf ? { segment_leaf_id: s.steering.segmentLeaf } : {}), absorbed_turn_ids } : undefined;
+      ...(transition?.segment_leaf_id ? { segment_leaf_id: transition.segment_leaf_id } : {}), absorbed_turn_ids } : undefined;
     const commit: BatchCommit = { batch_id: randomUUID(), turn_id, allocated_seq: s.meta.turn_seq, absorbed_turn_ids,
-      ...(event ? { event, transition_id: s.steering?.transitionId } : {}), retry_attempt_id: randomUUID(),
+      ...(event ? { event, transition_id: transition?.transition_id } : {}), retry_attempt_id: randomUUID(),
       ...(options.resume ? { resumed_queue: true as const } : {}),
       authorization: { turn_ids: [...absorbed_turn_ids, ...(options.instructionId && options.input ? [options.instructionId] : [])], committed_at: at } };
     const media_token = attachments.length ? randomUUID() : undefined;
@@ -3031,7 +3037,6 @@ export class SessionSupervisor {
   private steerBoundary(s: ManagedSession, segmentLeaf?: string) {
     if (!s.steering) return;
     s.steering.boundary = true;
-    s.steering.segmentLeaf = segmentLeaf;
     s.set({ segment_transition: { turn_id: s.steering.turnId, transition_id: s.steering.transitionId, segment_leaf_id: segmentLeaf, at: Date.now() },
       status: "running", pending_request: null, stop_deadline: null });
   }
@@ -3086,6 +3091,7 @@ export class SessionSupervisor {
     if (s.meta.active_batch && !s.meta.segment_transition) { this.scheduleBatch(s); return; }
     if (!boundary || s.meta.status === "failed") { this.scheduleDrain(s); return; }
     s.set({ status: "idle", active_batch: null, active_turn_id: s.meta.segment_transition?.turn_id ?? s.meta.active_turn_id,
+      ...(!s.meta.queue?.length ? { segment_transition: null } : {}),
       last_turn_outcome: null, pending_request: null, abort_reason: null });
   }
 
@@ -4086,6 +4092,7 @@ export class SessionSupervisor {
     if (m.member_abort_stop) { this.finishMemberStop(s); return; }
     if (m.segment_transition && reason === "HOST_RESTARTED") {
       s.set({ status: "idle", active_batch: null, instance_id: null, pids: [], active_turn_id: m.segment_transition.turn_id,
+        ...(!m.queue?.length ? { segment_transition: null } : {}),
         last_turn_outcome: null, pending_request: null, abort_reason: null });
       return;
     }
