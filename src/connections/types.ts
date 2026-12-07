@@ -10,6 +10,7 @@ export interface ConnectionMeta {
   protocol?: "openai" | "anthropic" | "google";
   base_url?: string;
   model_id?: string;
+  model_candidates?: string[];
   status: ConnectionStatus;
   generation: number;
   created_at: number;
@@ -34,6 +35,7 @@ export interface LoginFlowView {
   protocol?: "openai" | "anthropic" | "google";
   base_url?: string;
   model_id?: string;
+  model_candidates?: string[];
   label: string;
   status: "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
   events: Array<{ at: number; type: string; [key: string]: unknown }>;
