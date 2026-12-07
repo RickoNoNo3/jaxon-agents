@@ -1088,8 +1088,10 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
     }
     const selected = form.querySelector("[data-provider-picker]:enabled")?.value;
     for (const group of form.querySelectorAll("fieldset[data-for]")) {
-      const active = (isNative(kind) || Boolean(selected)) && group.dataset.for.split(" ").includes(kind);
+      const active = (isNative(kind) || Boolean(selected)) && group.dataset.for.split(" ").includes(kind) &&
+        (!group.dataset.providerFields || group.dataset.providerFields === selected);
       group.disabled = group.hidden = !active;
+      if (group.dataset.providerFields) for (const input of group.querySelectorAll("input")) input.disabled = !active;
     }
     form.querySelector('fieldset[data-for="oauth api custom"].conn-submit button').textContent =
       kind === "oauth" ? "Continue to sign in" : "Verify and save";

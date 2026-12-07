@@ -11,6 +11,7 @@ import { isPiSessionSource, sessionSourceKind } from "../sessions/source-kind.ts
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
 import { LOOPBACK_SDK_PLACEHOLDER } from "../environment/local-model-endpoint.ts";
+import { BAILIAN } from "../connections/bailian.ts";
 
 export { STATE };
 export const AGENTS = path.join(DATA_ROOT, "agents");
@@ -126,7 +127,7 @@ const CUSTOM_APIS = { openai: "openai-completions", anthropic: "anthropic-messag
 export function endpointModels(provider: string, protocol: string, baseUrl: string, model: string, loopback = false) {
   return JSON.stringify({ providers: { [provider]: {
     baseUrl, api: protocol, ...(loopback ? { apiKey: LOOPBACK_SDK_PLACEHOLDER } : {}),
-    models: [{ id: model, name: model, input: ["text", "image"], contextWindow: 131072, maxTokens: 8192 }],
+    models: [{ id: model, name: model, input: provider === BAILIAN ? ["text"] : ["text", "image"], contextWindow: 131072, maxTokens: 8192 }],
   } } }, null, 2) + "\n";
 }
 export function connectionModels(meta: ConnectionMeta, model: string) {

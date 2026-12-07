@@ -3,6 +3,7 @@ import { isNativeKind } from "../connections/native.ts";
 import { nativeCapabilities } from "../native-cli/capabilities.ts";
 import { adminScope } from "../agents/admin-scope.ts";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { BAILIAN, BAILIAN_BASE_URL, BAILIAN_MODELS } from "../connections/bailian.ts";
 import { clerkSettingsCard } from "./clerk-settings.ts";
 import { JAXON_LOGO_URL } from "./assets.ts";
 import { consoleIcon } from "./icons.ts";
@@ -136,7 +137,7 @@ let apiOptions: string | undefined;
 
 function createConnectionForm() {
   apiOptions ??= builtinProviders()
-    .filter((provider) => provider.auth.apiKey)
+    .filter((provider) => provider.auth.apiKey && provider.id !== BAILIAN)
     .map(({ id, name }) => ({ id, label: name || id }))
     .sort((a, b) => a.label.localeCompare(b.label))
     .map(({ id, label }) => option(`api:${id}`, `${label} API`)).join("");
@@ -154,6 +155,7 @@ function createConnectionForm() {
     <label>Provider<select data-provider-picker required>
       <option value="" disabled selected>Choose a provider…</option>
       ${apiOptions}
+      ${option(`api:${BAILIAN}`, "Alibaba Cloud Bailian API")}
     </select></label>
   </fieldset>
   <fieldset data-connection-kind="oauth" disabled hidden>
@@ -178,6 +180,10 @@ function createConnectionForm() {
   </fieldset>
   <fieldset data-for="api custom" disabled hidden>
     <label>API key<input name="customKey" type="password" autocomplete="new-password" required></label>
+  </fieldset>
+  <fieldset data-for="api" data-provider-fields="api:${BAILIAN}" disabled hidden>
+    <label>API base URL <small>(optional)</small><input name="baseUrl" type="url" spellcheck="false" placeholder="${esc(BAILIAN_BASE_URL)}" disabled></label>
+    <label>Chat model ID <small>(optional)</small><input name="modelId" spellcheck="false" placeholder="${esc(BAILIAN_MODELS[0])}" disabled></label>
   </fieldset>
   <fieldset data-for="oauth api custom" disabled hidden>
     <label>Connection name <small>(optional)</small><input name="label" placeholder="Use provider ID"></label>
@@ -274,6 +280,7 @@ let builtins: { id: string; label: string; models: string[] }[] | undefined;
 function modelFields(connections: any[], bound: string | null, settings: any, modelFile?: unknown) {
   builtins ??= builtinProviders().map((p) => ({ id: p.id, label: p.name, models: p.getModels().map((m) => m.id) }));
   const catalogue = new Map(builtins.map((p) => [p.id, p]));
+  catalogue.set(BAILIAN, { id: BAILIAN, label: "Alibaba Cloud Bailian", models: [...BAILIAN_MODELS] });
   let local: any = modelFile;
   if (typeof local === "string") { try { local = JSON.parse(local); } catch { local = {}; } }
   for (const [id, entry] of Object.entries<any>(local?.providers ?? {})) {
@@ -285,7 +292,7 @@ function modelFields(connections: any[], bound: string | null, settings: any, mo
     if (isNativeKind(kind)) { catalogue.set(kind, { id: kind, label: nativeText[kind].name, models: [...nativeCapabilities(kind, undefined, new Set()).models] }); continue; }
     const base = catalogue.get(c.provider);
     catalogue.set(c.provider, { id: c.provider, label: base?.label ?? c.provider,
-      models: [...new Set([...(base?.models ?? []), ...(c.model_id ? [String(c.model_id)] : [])])] });
+      models: [...new Set<string>([...(base?.models ?? []), ...(c.model_candidates ?? []), ...(c.model_id ? [String(c.model_id)] : [])])] });
   }
   const provider = settings.defaultProvider || "";
   if (provider && !catalogue.has(provider)) catalogue.set(provider, { id: provider, label: provider, models: [] });

@@ -21,6 +21,7 @@ import {
 } from "../agents/directory-store.ts";
 import type { ConnectionManager, PublicConnection } from "../connections/manager.ts";
 import { runPi } from "../connections/health.ts";
+import { BAILIAN, probeBailian } from "../connections/bailian.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { HARNESS_EXTENSION } from "../environment/pi-launch-spec.ts";
 import { piExec } from "../environment/runtime-binaries.ts";
@@ -453,6 +454,17 @@ export class ReadinessService {
   private async probeSnapshot(snapshot: string, runDir: string, onSpawn?: (pid: number | null) => void) {
     const settings = settingsOf(snapshot);
     if (!hasDefaultModel(settings)) throw new Error("NO_MODEL");
+    if (settings.defaultProvider === BAILIAN) {
+      const model = settings.defaultModel;
+      let baseUrl = "";
+      try {
+        const value = JSON.parse(fs.readFileSync(path.join(snapshot, "models.json"), "utf8"))?.providers?.[BAILIAN]?.baseUrl;
+        if (typeof value === "string") baseUrl = value;
+      } catch { /* An absent or malformed provider declaration fails as an invalid endpoint. */ }
+      const result = await probeBailian(path.join(snapshot, "auth.json"), baseUrl, model, PROBE_BUDGET_MS);
+      return { passed: result.ok, run: { code: result.ok ? 0 : 1, signal: null, stdout: "",
+        stderr: result.ok ? "" : `Bailian: ${result.reason}`, timed_out: !result.ok && result.reason === "network" } };
+    }
     const args = [...piExec(), "--print", "--mode", "json", "--no-session", "--no-tools", "--no-approve", "--no-context-files",
       "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-themes", "-e", HARNESS_EXTENSION, "--", "Reply with OK."];
     let stop: unknown;

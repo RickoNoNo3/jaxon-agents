@@ -21,6 +21,7 @@ import { RELEASE } from "../root.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { clerkConfig, inheritedBinding } from "../clerk/runtime.ts";
 import { healthCheckProvider, type HealthCheckResult } from "./health.ts";
+import { BAILIAN, bailianEndpoint, bailianModels, probeBailian } from "./bailian.ts";
 import type {
   ConnectionMeta,
   ConnectionStatus,
@@ -121,6 +122,15 @@ export interface ConnectionCheck {
 type Credential = { type: "api_key"; key?: string; env?: Record<string, string> }
   | ({ type: "oauth" } & Record<string, unknown>);
 
+async function checkProvider(meta: Pick<ConnectionMeta, "provider" | "base_url" | "model_id">, authFile: string,
+  home?: string, timeout?: number) {
+  if (meta.provider !== BAILIAN) return healthCheckProvider(meta.provider, authFile, home, timeout);
+  const endpoint = bailianEndpoint({}, meta);
+  const chat = await probeBailian(authFile, endpoint.base_url, endpoint.model_id, timeout ?? 15_000);
+  if (chat.ok) return { result: "ready" as const };
+  return { result: chat.reason === "authentication_scope" ? "not_ready" as const : "inconclusive" as const, detail: chat.reason };
+}
+
 export class ConnectionManager {
   consoleUrl = "http://127.0.0.1:7391";
   readonly callbackLanding = new CallbackLanding(() => this.consoleUrl);
@@ -177,6 +187,7 @@ export class ConnectionManager {
       ...(meta.protocol ? { protocol: meta.protocol } : {}),
       ...(meta.base_url ? { base_url: meta.base_url } : {}),
       ...(meta.model_id ? { model_id: meta.model_id } : {}),
+      ...(meta.model_candidates ? { model_candidates: [...meta.model_candidates] } : {}),
       status: meta.status,
       generation: meta.generation,
       created_at: meta.created_at,
@@ -335,14 +346,14 @@ export class ConnectionManager {
     if (isNativeKind(provider) || (input.method === "oauth" && ["openai", "openai-chatgpt"].includes(provider))) fail("INVALID_PROVIDER");
     if (input.method !== "oauth" && input.method !== "api_key") fail("INVALID_LOGIN_METHOD", String(input.method));
     const hasEndpointInput = input.protocol !== undefined || input.baseUrl !== undefined || input.modelId !== undefined;
-    if (!input.custom && hasEndpointInput)
+    if (provider !== BAILIAN && !input.custom && hasEndpointInput)
       fail("INVALID_CUSTOM_ENDPOINT", "Endpoint fields require custom=true");
-    const direct = input.custom === true || input.customKey !== undefined || input.customEnv !== undefined;
+    const direct = provider === BAILIAN || input.custom === true || input.customKey !== undefined || input.customEnv !== undefined;
     if (direct && input.method !== "api_key") fail("INVALID_LOGIN_METHOD", "API key input requires api_key");
     if (direct && (typeof input.customKey !== "string" || !input.customKey.trim()))
       fail("INVALID_CUSTOM_CREDENTIAL", "customKey is required");
     validateCustomEnv(input.customEnv);
-    const endpoint = input.custom === true ? endpointMetadata(input) : undefined;
+    const endpoint = provider === BAILIAN ? bailianEndpoint(input) : input.custom === true ? endpointMetadata(input) : undefined;
 
     const flow = this.newFlow("create", provider, input.method, input.label?.trim() || provider,
       undefined, endpoint);
@@ -363,7 +374,7 @@ export class ConnectionManager {
       && f.connection_id === connectionId))
       fail("LOGIN_FLOW_RUNNING", connectionId, { connection_id: connectionId });
     const hadCustomEndpoint = Boolean(connection.protocol || connection.base_url || connection.model_id);
-    const custom = options.custom ?? hadCustomEndpoint;
+    const custom = connection.provider === BAILIAN || (options.custom ?? hadCustomEndpoint);
     const hasEndpointInput = options.protocol !== undefined || options.baseUrl !== undefined || options.modelId !== undefined;
     if (!custom && hasEndpointInput)
       fail("INVALID_CUSTOM_ENDPOINT", "Endpoint fields require custom=true");
@@ -373,7 +384,8 @@ export class ConnectionManager {
     if (direct && (typeof options.customKey !== "string" || !options.customKey.trim()))
       fail("INVALID_CUSTOM_CREDENTIAL", "A non-empty replacement API key is required");
     validateCustomEnv(options.customEnv);
-    const endpoint = custom ? endpointMetadata(options, connection) : undefined;
+    const endpoint = connection.provider === BAILIAN ? bailianEndpoint(options, connection) :
+      custom ? endpointMetadata(options, connection) : undefined;
     const flow = this.newFlow("relogin", connection.provider, connection.method, connection.label,
       connectionId, endpoint);
     const replacement: Credential | undefined = direct ? {
@@ -592,6 +604,7 @@ export class ConnectionManager {
         ...(flow.protocol ? { protocol: flow.protocol } : {}),
         ...(flow.base_url ? { base_url: flow.base_url } : {}),
         ...(flow.model_id ? { model_id: flow.model_id } : {}),
+        ...(flow.model_candidates ? { model_candidates: flow.model_candidates } : {}),
         status: "active",
         generation: isNew ? 1 : previous!.generation + 1,
         created_at: previous?.created_at ?? now,
@@ -624,10 +637,14 @@ export class ConnectionManager {
       const authFile = path.join(agentDir, "auth.json");
       fs.writeFileSync(authFile, JSON.stringify({ [flow.provider]: credential }, null, 2) + "\n", { mode: platform.privateFileMode });
       platform.makePrivateFile(authFile);
-      const health = await healthCheckProvider(flow.provider, authFile, flow.home);
+      const health = await checkProvider(flow, authFile, flow.home);
       this.assertRunning(flow);
       if (health.result !== "ready")
         throw new Error(`Credential verification failed: ${health.result}${health.detail ? ` (${health.detail})` : ""}`);
+      if (flow.provider === BAILIAN && flow.base_url && flow.model_id) {
+        flow.model_candidates = await bailianModels(authFile, flow.base_url, flow.model_id);
+        this.assertRunning(flow);
+      }
       const verifiedAuth = JSON.parse(fs.readFileSync(authFile, "utf8"));
       const verifiedCredential = (verifiedAuth[flow.provider] ?? credential) as Credential;
       const connectionId = await this.commitCredential(flow, verifiedCredential);
@@ -693,7 +710,7 @@ export class ConnectionManager {
   private async performCheck(connectionId: string, timeout: number): Promise<ConnectionCheck> {
     this.requireConnection(connectionId);
     const initial = this.requireConnection(connectionId);
-    const health = await healthCheckProvider(initial.provider, connectionAuthFile(connectionId), undefined, timeout);
+    const health = await checkProvider(initial, connectionAuthFile(connectionId), undefined, timeout);
     const meta = this.requireConnection(connectionId);
     // A relogin may have replaced the credential while this process was running.
     // Its result belongs to the old generation and must not undo the successful login.
