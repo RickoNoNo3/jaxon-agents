@@ -64,6 +64,10 @@ import { SessionSourceRouter } from "./source-router.ts";
 import { BATCH_TRIGGER, mergeInputs, type BatchCommit, type BatchInput, type BatchState, type SteerEvent } from "./merged-batch.ts";
 import { abortItems, abortProjection, makeAbort, paused, recoveryGateFailure, type AbortItem, type RecoveryAttempt } from "./abort-state.ts";
 import { QUEUE_NOTICE } from "./queue-notice.ts";
+import {
+  archivePath, archiveTemporary, cleanInterruptedArchiveReads, SessionArchive, withArchiveReads, writeArchive,
+} from "./archive.ts";
+import { syncDirectory } from "./objects.ts";
 
 const preparedMedia = Symbol("preparedMedia");
 const recordsFor = (p: any): AttachmentRecord[] => (p?.[preparedMedia] ?? []).map((item: PreparedMedia) => item.record);
@@ -103,6 +107,8 @@ function hasPrivateDispatch(content: unknown): boolean {
 }
 
 const SESSIONS = path.join(STATE, "sessions");
+const ARCHIVE_META = path.join(STATE, "session-archive-meta");
+const archiveMetaFile = (id: string) => path.join(ARCHIVE_META, `${id}.json`);
 const idleOverride = Number(process.env.JAXON_IDLE_TO_CLOSED_MS);
 const IDLE_MS = Number.isFinite(idleOverride) && idleOverride > 0 ? idleOverride : 600_000;
 const INPUT_TIMEOUT_MS = 72 * 60 * 60_000;
@@ -392,6 +398,8 @@ type ActivityStartOp = "session_start" | "session_send";
 
 class ManagedSession {
   dir: string;
+  archive?: SessionArchive;
+  archiveRetryAt = 0;
   meta: any;
   host?: PiTerminalHost;
   nativeRun?: { route: NativeCliSourceAdapter; execution: string; turn: string };
@@ -442,12 +450,38 @@ class ManagedSession {
   notify() { for (const listener of this.listeners) listener(); }
   /** Serializes every state-changing step of one session. */
   run<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.queue.then(fn);
+    const p = this.queue.then(() => withArchiveReads(fn));
     this.queue = p.catch(() => {});
     return p;
   }
-  file = (name: string) => path.join(this.dir, name);
-  turnState = (turnId: string) => path.join(this.dir, "inbox", `${turnId}.state.json`);
+  file = (name: string) => this.archive ? archivePath(this.archive, name) : path.join(this.dir, name);
+  turnState = (turnId: string) => this.file(`inbox/${turnId}.state.json`);
+  hasFile(name: string) { return this.archive ? this.archive.has(name) : fs.existsSync(this.file(name)); }
+  async restore(signal?: AbortSignal) {
+    const archive = this.archive;
+    if (!archive) return;
+    const temporary = archiveTemporary(this.dir, "restore");
+    try {
+      platform.createPrivateDirectory(temporary);
+      await archive.restore(temporary, signal);
+      writeJson(path.join(temporary, "meta.json"), diskMeta(this.meta), true);
+      syncDirectory(temporary);
+      fs.renameSync(temporary, this.dir);
+      // The complete installed directory wins even if cleanup is interrupted.
+      this.archive = undefined;
+      syncDirectory(SESSIONS);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (this.archive) fail("SESSION_ARCHIVE_UNAVAILABLE", this.meta.session_id,
+        { retryable: ["ENOSPC", "EIO", "EBUSY", "EMFILE"].includes((error as NodeJS.ErrnoException).code ?? "") });
+      throw error;
+    } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
+    try {
+      fs.rmSync(archive.filename, { force: true });
+      fs.rmSync(archiveMetaFile(this.meta.session_id), { force: true });
+      syncDirectory(SESSIONS);
+    } catch (error) { console.error("Cleaning restored session archive", this.meta.session_id, error); }
+  }
   entries = () => readEntries(this.file("session.jsonl"), this.meta.session_id);
   private assistantUsageLog = new AssistantUsageLog();
   private activitySegments?: UserSegment[];
@@ -466,7 +500,12 @@ class ManagedSession {
       this.meta.last_error ||= this.meta.error_code;
       this.meta.pending_request = null;
     }
-    writeJson(this.file("meta.json"), diskMeta(this.meta), Boolean(this.meta.abort_items?.length || this.meta.recovery_attempt || this.meta.explicitly_closed));
+    const durable = Boolean(this.meta.abort_items?.length || this.meta.recovery_attempt || this.meta.explicitly_closed);
+    if (this.archive) {
+      platform.createPrivateDirectory(ARCHIVE_META);
+      writeJson(archiveMetaFile(this.meta.session_id), { archive: this.archive.identity, meta: diskMeta(this.meta) }, durable);
+      if (durable) syncDirectory(ARCHIVE_META);
+    } else writeJson(this.file("meta.json"), diskMeta(this.meta), durable);
     this.savedStatus = this.meta.status;
     this.onSave(this, before);
     this.notify();
@@ -499,6 +538,8 @@ export class SessionSupervisor {
   private readonly executions: ExecutionDiagnostics;
   private readonly activeLeases = new Map<string, () => void>();
   private readonly endpointProbes = new Map<string, { at: number; reachable: boolean }>();
+  private packing = false;
+  private readonly interruptedArchives = new Map<string, string[]>();
   private onSave = (s: ManagedSession, before: string) => {
     const after = s.meta.status;
     if (before !== after) {
@@ -546,9 +587,31 @@ export class SessionSupervisor {
         .catch((error) => console.error("Settling readiness switches", error));
     };
     fs.mkdirSync(SESSIONS, { recursive: true });
-    for (const id of fs.readdirSync(SESSIONS)) {
-      const meta = readJson(path.join(SESSIONS, id, "meta.json"));
-      if (!meta) continue;
+    try { cleanInterruptedArchiveReads(); }
+    catch (error) { console.error("Cleaning interrupted archive reads", error); }
+    const entries = fs.readdirSync(SESSIONS);
+    const ids = new Set(entries.map(name => name.replace(/\.zst$/, "")).filter(name => /^ses_[a-f0-9]+$/.test(name)));
+    for (const id of ids) {
+      const dir = path.join(SESSIONS, id);
+      let archive: SessionArchive | undefined;
+      let meta: any;
+      try {
+        const directory = fs.lstatSync(dir, { throwIfNoEntry: false });
+        if (directory?.isDirectory()) meta = readJson(path.join(dir, "meta.json"));
+        else if (!directory) {
+          const file = `${dir}.zst`;
+          if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+          archive = new SessionArchive(file, id);
+          meta = { ...archive.meta };
+          try {
+            const overlay = readJson(archiveMetaFile(id));
+            if (overlay?.archive === archive.identity && overlay.meta?.session_id === id &&
+                (overlay.meta.status === "closed" || ["closed", "failed"].includes(overlay.meta.abort_internal_status)))
+              meta = overlay.meta;
+          } catch { /* Archive metadata is sufficient without the read overlay. */ }
+        }
+      } catch { continue; } // Unknown or unreadable old data is left on disk.
+      if (meta?.session_id !== id || typeof meta.agent !== "string" || typeof meta.workspace !== "string") continue;
       const internal = meta.abort_internal_status;
       delete meta.abort_internal_status;
       if (internal) meta.status = internal;
@@ -591,12 +654,38 @@ export class SessionSupervisor {
         meta.source.switch = { ...meta.source.switch, state: "pending" };
         migrated = true;
       }
-      if (migrated) writeJson(path.join(SESSIONS, id, "meta.json"), diskMeta(meta));
-      const s = new ManagedSession(path.join(SESSIONS, id), meta, this.onSave);
+      if (migrated && !archive) writeJson(path.join(dir, "meta.json"), diskMeta(meta));
+      const s = new ManagedSession(dir, meta, this.onSave);
+      s.archive = archive;
       this.sessions.set(id, s);
       this.syncSessionLease(s);
     }
+    void this.cleanInterruptedArchives(entries);
     setInterval(() => this.tick(), TICK_MS).unref();
+  }
+
+  private async cleanInterruptedArchives(names: string[]) {
+    for (const name of names) {
+      const id = /^(ses_[a-f0-9]+)\.(?:zst\.tmp|retired|restore)-[a-f0-9-]{36}$/.exec(name)?.[1];
+      if (!id) continue;
+      const pending = this.interruptedArchives.get(id) ?? [];
+      pending.push(name);
+      this.interruptedArchives.set(id, pending);
+    }
+    for (const id of this.interruptedArchives.keys()) {
+      const session = this.sessions.get(id);
+      if (!session?.archive) continue;
+      try {
+        await session.archive.verify();
+        this.collectInterruptedArchives(id);
+      } catch (error) { console.error("Retaining interrupted session storage", id, error); }
+    }
+  }
+
+  private collectInterruptedArchives(id: string) {
+    for (const name of this.interruptedArchives.get(id) ?? [])
+      fs.rmSync(path.join(SESSIONS, name), { recursive: true, force: true });
+    this.interruptedArchives.delete(id);
   }
 
   private syncSessionLease(s: ManagedSession) {
@@ -611,6 +700,12 @@ export class SessionSupervisor {
     const children = registeredChildren(STATE);
     for (const child of children) forgetExitedChild(STATE, child);
     for (const s of [...this.sessions.values()]) {
+      if (s.archive) {
+        // Packing runs after the terminal outcome is saved. Only the directory
+        // can contain a turn outcome waiting for journal replay.
+        this.scheduleDrain(s);
+        continue;
+      }
       this.replayTerminalAbort(s);
       const own = this.ownEntries(s);
       const paired = new Map(own.filter(entry => entry.type === "message" && entry.message?.role === "user").map(entry => [entry.parentId, entry]));
@@ -715,7 +810,13 @@ export class SessionSupervisor {
       const { session_id, agent, task_id, status, station } = s.meta;
       const session: UsageSession = { session_id, agent, task_id, status,
         station: station ? { station_id: station.station_id, name: station.name } : undefined };
-      for (const entry of s.assistantUsage(s.meta.ledger_start_index ?? 0)) {
+      let usage;
+      try { usage = s.assistantUsage(s.meta.ledger_start_index ?? 0); }
+      catch (error) {
+        if (error instanceof OpError && error.code === "SESSION_ARCHIVE_UNAVAILABLE") continue;
+        throw error;
+      }
+      for (const entry of usage) {
         if (bounds && (entry.ts === null || entry.ts < bounds.start || entry.ts >= bounds.end)) continue;
         records.push({ ...entry, session });
       }
@@ -1101,13 +1202,14 @@ export class SessionSupervisor {
       if (p.delivery === "steer") s.cueSteer?.abort();
       const reopening = ["closed", "failed"].includes(s.meta.status);
       const blocked = paused(s.meta) || resumingQueue(s.meta);
-      if (reopening && !fs.existsSync(s.file("session.jsonl"))) fail("SESSION_NOT_FOUND", s.meta.session_id);
+      if (reopening && !s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
       let release: (() => void) | undefined;
       const attempt = reopening && !blocked && !s.meta.explicitly_closed ? this.beginRecovery(s, "host") : undefined;
       try {
-        release = reopening && s.meta.station
+        release = reopening && !blocked && s.meta.station
           ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
         if (reopening) this.gatePreset(s.meta.agent, "session_send", p);
+        if (s.archive) await s.restore();
         const mode = p.delivery ?? "queued";
         if (blocked || publicStatus(s.meta) === "running") {
           if (mode === "steer") return this.steer(s, p, content, rec, options);
@@ -1239,6 +1341,7 @@ export class SessionSupervisor {
     return s.run(async () => {
       await this.refresh(s);
       if (p.turn_ids !== undefined) {
+        if (s.archive && s.meta.queue?.length) await s.restore();
         const queue = (s.meta.queue ?? []) as any[];
         const cancelled = new Set<string>();
         const results = (p.turn_ids as string[]).map(turnId => {
@@ -1280,17 +1383,27 @@ export class SessionSupervisor {
     });
   }
 
-  recordUserSegment(sessionId: string, segment: UserSegment) {
+  async recordUserSegment(sessionId: string, segment: UserSegment) {
     const s = this.sessions.get(sessionId);
-    if (!s || s.userSegments().some(item => item.turn_id === segment.turn_id)) return;
-    s.userSegments().push(segment);
-    try { fs.appendFileSync(s.file("activity.jsonl"), JSON.stringify(segment) + "\n", { mode: platform.privateFileMode }); }
+    if (!s) return;
+    try {
+      await s.run(async () => {
+        if (s.userSegments().some(item => item.turn_id === segment.turn_id)) return;
+        if (s.archive) await s.restore();
+        fs.appendFileSync(s.file("activity.jsonl"), JSON.stringify(segment) + "\n", { mode: platform.privateFileMode });
+        s.userSegments().push(segment);
+        if (s.meta.station) this.onActivityStateChanged?.(s.meta.station);
+      });
+    }
     catch (error) { console.error("Writing session activity", sessionId, error); }
-    if (s.meta.station) this.onActivityStateChanged?.(s.meta.station);
   }
 
   userSegments(sessionId: string): readonly UserSegment[] {
-    return this.sessions.get(sessionId)?.userSegments() ?? [];
+    try { return this.sessions.get(sessionId)?.userSegments() ?? []; }
+    catch (error) {
+      if (error instanceof OpError && error.code === "SESSION_ARCHIVE_UNAVAILABLE") return [];
+      throw error;
+    }
   }
 
   closeSession(sessionId: string, onClosed?: () => void) {
@@ -1299,6 +1412,7 @@ export class SessionSupervisor {
     return s.run(async () => {
       if (!s.meta.explicitly_closed) s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null });
       if (s.meta.status !== "closed" || s.meta.queue?.length) {
+        if (s.archive) await s.restore();
         if (s.meta.member_abort_stop) this.finishMemberStop(s);
         this.cancelQueued(s);
         if (["pending", "applying"].includes(s.meta.source?.switch?.state))
@@ -1575,7 +1689,11 @@ export class SessionSupervisor {
     });
   }
 
-  async readSession(p: any, options: WaitOptions = {}, consoleHistory = false) {
+  readSession(p: any, options: WaitOptions = {}, consoleHistory = false) {
+    return withArchiveReads(() => this.readWithHistory(p, options, consoleHistory));
+  }
+
+  private async readWithHistory(p: any, options: WaitOptions, consoleHistory: boolean) {
     const counted = options.counted ?? noCount;
     const start = performance.now();
     const s = this.get(p.session_id);
@@ -1692,7 +1810,14 @@ export class SessionSupervisor {
       if (thinking === "include") limitThinking(history);
       const owned = this.ownEntries(s, v.entries);
       const intent = v.entries.findIndex((e) => e.customType === "mcp_turn_intent" && e.data?.turn_id === s.meta.active_turn_id);
-      const task = s.meta.task_id ? [...this.sessions.values()].filter((o) => o.meta.task_id === s.meta.task_id).flatMap((o) => this.ownEntries(o)) : owned;
+      const task = s.meta.task_id ? [...this.sessions.values()].filter(o => o.meta.task_id === s.meta.task_id).flatMap(o => {
+        if (o === s) return owned;
+        try { return this.ownEntries(o); }
+        catch (error) {
+          if (error instanceof OpError && error.code === "SESSION_ARCHIVE_UNAVAILABLE") return [];
+          throw error;
+        }
+      }) : owned;
       const cueUsage = cueOriginEntries(owned);
       const turn_progress = this.turnProgress(s, v.entries, !consoleHistory);
       const turn_failure = this.currentTurnFailure(s);
@@ -1741,6 +1866,17 @@ export class SessionSupervisor {
   /** Background: consume events without waiting for callers, then put long-idle sessions to sleep. */
   private tick() {
     const now = Date.now();
+    if (!this.packing) {
+      const candidate = [...this.sessions.values()].find(s => this.canArchive(s) && s.archiveRetryAt <= now);
+      if (candidate) {
+        this.packing = true;
+        void candidate.run(() => this.archiveClosed(candidate))
+          .catch(error => {
+            candidate.archiveRetryAt = Date.now() + 60_000;
+            console.error("Archiving closed session", candidate.meta.session_id, error);
+          }).finally(() => { this.packing = false; });
+      }
+    }
     for (const s of this.sessions.values()) {
       if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
     }
@@ -1760,10 +1896,55 @@ export class SessionSupervisor {
     }
   }
 
+  private canArchive(s: ManagedSession) {
+    return !s.archive && publicStatus(s.meta) === "closed" && !s.host && !s.nativeRun &&
+      !s.meta.pids?.length && !s.meta.cue_new_pending && !s.cueWaking;
+  }
+
+  private async archiveClosed(s: ManagedSession) {
+    if (!this.canArchive(s)) return;
+    const id = s.meta.session_id;
+    const archive = `${s.dir}.zst`;
+    const temporary = archiveTemporary(archive, "tmp");
+    const retired = archiveTemporary(s.dir, "retired");
+    const meta = s.file("meta.json");
+    const baseline = fs.readFileSync(meta);
+    try {
+      // If a previous shutdown left an archive beside an authoritative directory,
+      // replace it only if it belongs to this session and is readable.
+      if (fs.existsSync(archive)) new SessionArchive(archive, id);
+      await writeArchive(s.dir, temporary, id, continuityStats(s.file("session.jsonl")));
+      await new SessionArchive(temporary, id).verify();
+      if (!this.canArchive(s) || !fs.readFileSync(meta).equals(baseline)) return;
+      fs.renameSync(temporary, archive);
+      syncDirectory(SESSIONS);
+      const packed = new SessionArchive(archive, id);
+      // Rename the whole directory before collecting it. A crash cannot leave a
+      // partly removed directory at the authoritative session path.
+      fs.renameSync(s.dir, retired);
+      s.archive = packed;
+      syncDirectory(SESSIONS);
+      fs.rmSync(retired, { recursive: true, force: true });
+      this.collectInterruptedArchives(id);
+    } finally { fs.rmSync(temporary, { force: true }); }
+  }
+
   // ---------- internals ----------
   statusOf(id: string) { const session = this.sessions.get(id); return session ? publicStatus(session.meta) : "closed"; }
 
-  hasHistory(id: string) { return fs.existsSync(this.get(id, true).file("session.jsonl")); }
+  hasHistory(id: string) { return this.get(id, true).hasFile("session.jsonl"); }
+
+  storedFile(id: string, name: string) { return this.get(id).file(name); }
+
+  archivedImage(id: string, name: string) {
+    const s = this.get(id);
+    if (!s.archive) return undefined;
+    const match = /^([A-Za-z0-9-]+)_(\d+)(\.[a-z]+)$/.exec(name);
+    if (!match) return undefined;
+    const image = s.entries().find(entry => entry.id === match[1])?.message?.content?.[Number(match[2])];
+    if (typeof image?.data !== "string" || image.type !== "image" || EXT[image.mimeType] !== match[3]) return undefined;
+    return Buffer.from(image.data, "base64");
+  }
 
   topicInputInFlight(id: string) {
     const s = this.get(id);
@@ -2285,6 +2466,7 @@ export class SessionSupervisor {
     try {
       if (s.meta.station) release = await this.admitCueWake?.(s.meta.station, s.meta.agent, session_id, true);
       this.gatePreset(s.meta.agent, "session_send", params);
+      if (s.archive) await s.restore();
       await this.applyNativeBoundarySwitch(s);
       if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
       validate();
@@ -2879,6 +3061,7 @@ export class SessionSupervisor {
           reopening = s.meta.status === "closed";
           release = await this.admitCueWake?.(ref, s.meta.agent, params.session_id, reopening, options.skipPendingBarrier);
           if (reopening) this.gatePreset(s.meta.agent, "session_send", params);
+          if (reopening) await s.restore(controller.signal);
           if (!busy && s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
           this.gateSnapshot(s, "session_send", params);
           if (interrupted) {
@@ -2953,6 +3136,7 @@ export class SessionSupervisor {
   private async deliver(s: ManagedSession, content: Content, resolve: { turn_id: string; action: "retry" | "abandon" } | undefined,
     rec: Rec, operation: string, originalParams: unknown, started?: () => void, validateMembership?: () => void, queuedId?: string,
     dispatch?: { master?: boolean; follows?: boolean }, accepted?: () => void) {
+    if (s.archive) await s.restore();
     await this.refresh(s);
     if (paused(s.meta)) fail("SESSION_BUSY");
     if (validateMembership) {
@@ -3359,6 +3543,7 @@ export class SessionSupervisor {
   }
 
   private async launch(s: ManagedSession, started?: () => void) {
+    if (s.archive) await s.restore();
     const route = this.requirePiSession(s);
     const instanceId = `inst_${randomUUID().slice(0, 8)}`;
     const member = s.meta.station ? { session_id: s.meta.session_id, token: randomBytes(32).toString("base64url") } : undefined;
@@ -3456,6 +3641,7 @@ export class SessionSupervisor {
 
   /** Applies new events and disk state, then checks liveness. A failed screen read alone is not a death. */
   private async refresh(s: ManagedSession, sync = true): Promise<string | undefined> {
+    if (s.archive) return;
     this.pollNative(s);
     this.pump(s);
     if (sync) this.syncDisk(s);
@@ -3794,7 +3980,7 @@ export class SessionSupervisor {
   factsOf(s: ManagedSession): ContinuityFacts {
     const meta = s.meta;
     const continuity = this.continuityMeta(s);
-    const stats = continuityStats(s.file("session.jsonl"));
+    const stats = (s.archive?.summary as ContinuityStats | undefined) ?? continuityStats(s.file("session.jsonl"));
     const window = typeof continuity.window === "number" && continuity.window > 0 ? continuity.window : undefined;
     const tokens = stats.lastTokens ?? stats.estimatedTokens;
     const now = Date.now();
@@ -4173,7 +4359,33 @@ export class SessionSupervisor {
   }
 
 
-  private recordSourceSwitch(s: ManagedSession, target: SessionSource, from: SessionSource): SwitchOutcome {
+  private async recordSourceSwitch(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
+    if (!s.archive) return this.writeRecordedSource(s, target, from);
+    const old = s.archive;
+    const temporary = archiveTemporary(s.dir, "restore");
+    const pending = archiveTemporary(old.filename, "tmp");
+    try {
+      platform.createPrivateDirectory(temporary);
+      await old.restore(temporary);
+      const staged = new ManagedSession(temporary, structuredClone(s.meta), () => {});
+      const outcome = this.writeRecordedSource(staged, target, from);
+      if (outcome.state !== "recorded") return outcome;
+      await writeArchive(temporary, pending, s.meta.session_id, old.summary);
+      await new SessionArchive(pending, s.meta.session_id).verify();
+      fs.renameSync(pending, old.filename);
+      s.archive = new SessionArchive(old.filename, s.meta.session_id);
+      s.meta = staged.meta;
+      syncDirectory(SESSIONS);
+      this.onSave(s, s.meta.status);
+      s.notify();
+      return outcome;
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true });
+      fs.rmSync(pending, { force: true });
+    }
+  }
+
+  private writeRecordedSource(s: ManagedSession, target: SessionSource, from: SessionSource): SwitchOutcome {
     try { syncSnapshotSource(s.dir, s.meta.agent, target); }
     catch (error) {
       console.error("Writing source layer", s.meta.session_id, error);
@@ -4505,7 +4717,7 @@ export class SessionSupervisor {
       if (c.type !== "image") return [c];
       const buf = Buffer.from(c.data, "base64");
       const file = path.join(s.dir, "artifacts", `${e.id}_${i}${EXT[c.mimeType] ?? ".bin"}`);
-      if (!fs.existsSync(file)) fs.writeFileSync(file, buf);
+      if (!s.archive && !fs.existsSync(file)) fs.writeFileSync(file, buf);
       if (inline && buf.length <= 2 * MB) images.push({ type: "image", data: c.data, mimeType: c.mimeType });
       return [{ type: "image_ref", artifact_path: file, mime_type: c.mimeType, byte_size: buf.length }];
     });

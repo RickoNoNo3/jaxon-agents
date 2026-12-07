@@ -2,6 +2,7 @@ import { getPresetRedacted, JAXON, listMcpServers, listPresets } from "../agents
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as http from "node:http";
+import { pipeline } from "node:stream/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { OperationsCore } from "../ops/core.ts";
 import { errorData } from "../ops/errors.ts";
@@ -24,6 +25,7 @@ import { dispatchSettingsPage, setActivitySettings } from "./dispatch-settings.t
 import { clerkSettingsCard } from "./clerk-settings.ts";
 import { setClerkConfig } from "../clerk/runtime.ts";
 import { continuityGate, continuityLedger, setContinuityGate } from "../sessions/continuity.ts";
+import { withArchiveReads } from "../sessions/archive.ts";
 
 const JSON_LIMIT = 2 * 1024 * 1024;
 const MCP_JSON_LIMIT = 4 * 1024 * 1024;
@@ -271,7 +273,7 @@ export class WebConsole {
       return;
     }
     if (pathname === "/artifacts") {
-      await this.artifact(response, url.searchParams.get("session"), url.searchParams.get("path"));
+      await withArchiveReads(() => this.artifact(response, url.searchParams.get("session"), url.searchParams.get("path")));
       return;
     }
 
@@ -668,15 +670,23 @@ export class WebConsole {
       return;
     }
     try {
-      const root = fs.realpathSync(path.join(STATE, "sessions", sessionId, "artifacts"));
-      const real = fs.realpathSync(path.isAbsolute(requestedPath) ? requestedPath : path.resolve(root, requestedPath));
-      if (real !== root && !real.startsWith(root + path.sep)) {
+      const original = path.join(STATE, "sessions", sessionId, "artifacts");
+      const relative = path.relative(original, path.resolve(original, requestedPath));
+      if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)) {
         send(response, 403, "Artifact path is outside this session", { "Content-Type": "text/plain; charset=utf-8" });
         return;
       }
-      const stat = fs.statSync(real);
-      const mime = MIME[path.extname(real).toLowerCase()];
-      if (!stat.isFile() || !mime) {
+      const file = this.ops.supervisor.storedFile(sessionId, `artifacts/${relative.split(path.sep).join("/")}`);
+      const existing = fs.lstatSync(file, { throwIfNoEntry: false });
+      const real = existing?.isFile() ? fs.realpathSync(file) : undefined;
+      const root = real ? fs.realpathSync(path.resolve(file, ...relative.split(path.sep).map(() => ".."))) : undefined;
+      if (real && root && !real.startsWith(root + path.sep)) {
+        send(response, 403, "Artifact path is outside this session", { "Content-Type": "text/plain; charset=utf-8" });
+        return;
+      }
+      const data = real ? undefined : this.ops.supervisor.archivedImage(sessionId, relative);
+      const mime = MIME[path.extname(relative).toLowerCase()];
+      if ((!real && !data) || !mime) {
         send(response, 404, "Image artifact not found", { "Content-Type": "text/plain; charset=utf-8" });
         return;
       }
@@ -684,15 +694,15 @@ export class WebConsole {
         ...SECURITY_HEADERS,
         "Content-Security-Policy": "default-src 'none'; sandbox",
         "Content-Type": mime,
-        "Content-Length": String(stat.size),
+        "Content-Length": String(data?.length ?? existing?.size),
         "Content-Disposition": "inline",
         "Cache-Control": "private, max-age=60",
       });
-      const stream = fs.createReadStream(real);
-      stream.on("error", () => response.destroy());
-      stream.pipe(response);
+      if (real) await pipeline(fs.createReadStream(real), response);
+      else response.end(data);
     } catch {
-      send(response, 404, "Image artifact not found", { "Content-Type": "text/plain; charset=utf-8" });
+      if (response.headersSent) response.destroy();
+      else send(response, 404, "Image artifact not found", { "Content-Type": "text/plain; charset=utf-8" });
     }
   }
 }

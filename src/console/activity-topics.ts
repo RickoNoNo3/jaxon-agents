@@ -321,7 +321,10 @@ export class ActivityTopicGenerator {
   }
 
   private cache(sessionId: string): CachedTopic | null {
-    try { return JSON.parse(fs.readFileSync(path.join(STATE, 'sessions', sessionId, 'topic.json'), 'utf8')); } catch { return null; }
+    try {
+      const file = path.join(STATE, 'session-topics', `${sessionId}.json`);
+      return JSON.parse(fs.readFileSync(fs.existsSync(file) ? file : this.ops.supervisor.storedFile(sessionId, 'topic.json'), 'utf8'));
+    } catch { return null; }
   }
   private attemptsFile(ref: StationRef) { return path.join(STATE, 'stations', ref.station_id, 'topic-attempts.json'); }
 
@@ -569,7 +572,9 @@ export class ActivityTopicGenerator {
           taken.add(topicKey(text));
           const cache: CachedTopic = { text, source_fp: candidate.fp, status_at_gen: candidate.status, generated_at: new Date().toISOString(),
             model: result.model, batch_id: batchId, usage_share: 1 / chunk.length };
-          atomic(path.join(STATE, 'sessions', id, 'topic.json'), json(cache));
+          const dir = path.join(STATE, 'session-topics');
+          platform.createPrivateDirectory(dir);
+          atomic(path.join(dir, `${id}.json`), json(cache));
           this.failures.delete(id);
           if (state.inFlight.get(id) === candidate.fp) state.inFlight.delete(id);
           if (state.pending.get(id)?.fp === candidate.fp) state.pending.delete(id);
