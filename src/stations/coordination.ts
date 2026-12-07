@@ -27,6 +27,6 @@ export type CoordinationSettings = z.infer<z.ZodObject<typeof coordinationFields
 export type CoordinationReservation = { version: number; settings: Coordination };
 export const modeDefaults: Record<StationMode, Readonly<Coordination>> = {
   command: { cue_hop_limit: 2, cue_permission: 'active_only', coordination_priority: 'master_first', dispatch_boundary: 'off', agent_activity: 'responsive' },
-  supervision: { cue_hop_limit: 5, cue_permission: 'wake_existing', coordination_priority: 'master_first', dispatch_boundary: 'enforce', agent_activity: 'proactive' },
+  supervision: { cue_hop_limit: 5, cue_permission: 'wake_or_create', coordination_priority: 'master_first', dispatch_boundary: 'enforce', agent_activity: 'proactive' },
   advice: { cue_hop_limit: 8, cue_permission: 'wake_or_create', coordination_priority: 'equal', dispatch_boundary: 'warn', agent_activity: 'proactive' },
 };
