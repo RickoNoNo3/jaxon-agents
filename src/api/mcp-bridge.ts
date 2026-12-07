@@ -12,8 +12,9 @@ import { readCurrent } from "../launcher.ts";
 import { probeMcpDaemon } from "../daemon/client.ts";
 import { pending } from "../release/store.ts";
 import { MCP_CAPABILITIES, MCP_SERVER_NAME, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
-import { BackendWire, snapshot, type Discovery, type RpcId, type WireNotification, type WireResponse } from "./mcp-bridge-wire.ts";
+import { BackendRpcError, BackendWire, snapshot, type Discovery, type RpcId, type WireNotification, type WireResponse } from "./mcp-bridge-wire.ts";
 import { lostRequest, unavailable, type Outage } from "./mcp-bridge-errors.ts";
+import { mcpBackendUrl } from "./mcp-backend-url.ts";
 import { SupervisionGuard, type SupervisionAdmission } from "./supervision-guard.ts";
 import { OBSERVATION_TRANSPORT_KEY, observationTransportRequests } from "../ops/observation-request.ts";
 
@@ -29,6 +30,23 @@ const safeCode = (value: unknown, fallback: string) =>
   typeof value === "string" && /^[A-Z][A-Z_0-9]{1,79}$/.test(value) ? value : fallback;
 const retryDelay = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 500;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+const configuredBackend = process.env.JAXON_BACKEND;
+const httpBackend = configuredBackend === undefined ? undefined : mcpBackendUrl(configuredBackend);
+const invalidBackend = configuredBackend !== undefined && !httpBackend;
+const httpBlocked = (reason: string): Outage => ({ phase: "blocked", reason, backend: "http" });
+function explicitHttpFailure(error: unknown, transportError: unknown): Outage | undefined {
+  const status = (transportError as { code?: number } | undefined)?.code;
+  if (status === 401 || status === 403) return httpBlocked("BACKEND_HTTP_AUTH_REQUIRED");
+  if (error instanceof BackendRpcError) {
+    const code = (error.response.data as { code?: string } | undefined)?.code;
+    if (code === "HUMAN_ONLY" || code === "BACKEND_IDENTITY_REJECTED" || code === "NEEDS_HUMAN_AUTH")
+      return httpBlocked("BACKEND_HTTP_AUTH_REQUIRED");
+    if (code === "BACKEND_PROTOCOL_INCOMPATIBLE" || code === "RELAY_PROTOCOL_INCOMPATIBLE")
+      return httpBlocked("BACKEND_PROTOCOL_INCOMPATIBLE");
+    if (code === "BACKEND_GENERATION_INCOMPATIBLE") return httpBlocked(code);
+  }
+}
 
 type InitParams = ReturnType<typeof InitializeRequestSchema.parse>["params"];
 type Generation = {
@@ -92,7 +110,8 @@ class Bridge {
   private probeInFlight = false;
   private lastFailed = -Infinity;
   private downAt = performance.now();
-  private outage: Outage = { phase: "connecting", reason: "STARTUP" };
+  private outage: Outage = invalidBackend ? { phase: "blocked", reason: "INVALID_BACKEND_ADDRESS" }
+    : { phase: "connecting", reason: "STARTUP" };
   private probeTimer?: NodeJS.Timeout;
   private consoleUrl?: string;
 
@@ -160,7 +179,7 @@ class Bridge {
   }
 
   private scheduleProbe() {
-    if (this.stopped.signal.aborted || this.generation || this.probeInFlight) return;
+    if (invalidBackend || this.stopped.signal.aborted || this.generation || this.probeInFlight) return;
     clearTimeout(this.probeTimer);
     this.probeTimer = setTimeout(() => { void this.probe(); }, Math.max(0, Math.ceil(this.nextProbeAt() - performance.now())));
   }
@@ -189,10 +208,10 @@ class Bridge {
     let failed = "BACKEND_NOT_READY";
     this.attempt++;
     try {
-      const endpoint = await probeMcpDaemon(signal, {
+      const endpoint = httpBackend ? undefined : await probeMcpDaemon(signal, {
         bridgeInstance: this.instance, attachmentKey: this.attachmentKey, first: !this.bound,
       });
-      if (endpoint.phase) {
+      if (endpoint?.phase) {
         const phase = endpoint.phase;
         candidateStatus = { phase, reason: safeCode(endpoint.reason, "BACKEND_NOT_READY"),
           handoff_id: endpoint.handoff_id, release: endpoint.release, retry_after_ms: endpoint.retry_after_ms };
@@ -202,9 +221,12 @@ class Bridge {
           candidateStatus = { ...candidateStatus, phase: "maintenance", retry_after_ms: this.outage.retry_after_ms ?? 500 };
         }
       }
-      if (!endpoint.socket) { failed = safeCode(endpoint.reason, failed); return; }
-      if (signal.aborted) { endpoint.socket.destroy(); signal.throwIfAborted(); }
-      wire = this.probing = new BackendWire(endpoint.socket);
+      if (httpBackend) wire = this.probing = await BackendWire.viaHttp(httpBackend);
+      else {
+        if (!endpoint?.socket) { failed = safeCode(endpoint?.reason, failed); return; }
+        if (signal.aborted) { endpoint.socket.destroy(); signal.throwIfAborted(); }
+        wire = this.probing = new BackendWire(endpoint.socket);
+      }
       let accepting = true;
       wire.onSpecial = frame => {
         failed = safeCode(frame.code, frame.type === "handoff_pending" ? "HANDOFF_PENDING" : "RELAY_ERROR");
@@ -220,23 +242,27 @@ class Bridge {
           wire?.destroy();
         }
       };
-      const params = await this.initParams(signal);
+      const client = await this.initParams(signal);
+      const params = httpBackend ? { ...client, capabilities: {} } : client;
       const init = InitializeResultSchema.parse(await wire.rpc("initialize", params, signal));
       if (init.protocolVersion !== params.protocolVersion || init.serverInfo.name !== MCP_SERVER_NAME) {
         failed = "BACKEND_PROTOCOL_INCOMPATIBLE";
+        if (httpBackend) candidateStatus = httpBlocked(failed);
         return;
       }
-      wire.notify("notifications/initialized");
+      wire.setProtocolVersion(init.protocolVersion);
+      if (httpBackend) await wire.notify("notifications/initialized");
+      else wire.notify("notifications/initialized");
       const discovery = await wire.discover(signal);
       const address = await consoleAddress(wire, signal).catch(() => undefined);
       const subscribe = init.capabilities.resources?.subscribe === true;
       if (subscribe) await Promise.allSettled([...this.subscriptions].map(uri => wire!.rpc("resources/subscribe", { uri }, signal)));
-      const selected = RELEASE ? readCurrent(DATA_ROOT) : null;
+      const selected = RELEASE && !httpBackend ? readCurrent(DATA_ROOT) : null;
       const committed = selected?.marker;
-      const transaction = RELEASE ? pending(DATA_ROOT) : null;
+      const transaction = RELEASE && !httpBackend ? pending(DATA_ROOT) : null;
       const experimental = init.capabilities.experimental?.["jaxon/bridge"];
-      const release = (experimental && "release" in experimental ? experimental.release : undefined) ?? endpoint.release;
-      if (RELEASE && (!committed || committed.version !== init.serverInfo.version || committed.id !== release ||
+      const release = (experimental && "release" in experimental ? experimental.release : undefined) ?? endpoint?.release;
+      if (RELEASE && !httpBackend && (!committed || committed.version !== init.serverInfo.version || committed.id !== release ||
           transaction && transaction.handoff_id !== selected?.current.handoff_id)) {
         failed = "BACKEND_NOT_COMMITTED";
         return;
@@ -244,7 +270,8 @@ class Bridge {
       if (!accepting || !wire.alive || signal.aborted) return;
       const previous = this.consoleUrl;
       const generation: Generation = {
-        number: ++this.sequence, wire, release: committed?.id ?? init.serverInfo.version, version: init.serverInfo.version,
+        number: ++this.sequence, wire, release: committed?.id ?? (httpBackend && typeof release === "string" ? release : init.serverInfo.version),
+        version: init.serverInfo.version,
         address, resourcesChanged: !same(discovery.resources, this.discovery.resources) ||
           !same(discovery.resourceTemplates, this.discovery.resourceTemplates) || !!(address && previous && address !== previous),
         notified: false, refreshing: false, dirty: new Set(),
@@ -264,6 +291,7 @@ class Bridge {
       this.waiting.clear();
       for (const { request } of waiting) this.route(request);
     } catch (error) {
+      if (httpBackend) candidateStatus ??= explicitHttpFailure(error, wire?.transportError);
       failed = safeCode((error as NodeJS.ErrnoException | null)?.code, signal.aborted ? "PROBE_TIMEOUT" : failed);
     } finally {
       cycle.clear();
