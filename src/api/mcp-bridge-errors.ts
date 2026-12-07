@@ -6,6 +6,7 @@ export type Outage = {
   handoff_id?: string;
   retry_after_ms?: number;
   release?: string;
+  backend_trust?: boolean;
 };
 
 type BridgeError = {
@@ -16,6 +17,7 @@ type BridgeError = {
   outcome: "not_executed" | "unknown";
   retry_after_ms?: number;
   handoff_id?: string;
+  reason?: string;
 };
 
 const blockedMessages = new Map<string, string>([
@@ -43,14 +45,17 @@ export function lostRequest(method: string, name?: string, args?: Record<string,
   };
 }
 
-export function unavailable({ phase, reason, retry_after_ms, handoff_id }: Outage): BridgeError {
+export function unavailable({ phase, reason, retry_after_ms, handoff_id, backend_trust }: Outage): BridgeError {
   const retryable = phase !== "blocked";
   return {
-    code: phase === "blocked" ? reason : phase === "maintenance" ? "MAINTENANCE_IN_PROGRESS" : "DAEMON_UNAVAILABLE",
-    message: phase === "blocked" ? blockedMessage(reason) : phase === "maintenance"
+    code: phase === "blocked" && !backend_trust ? reason : phase === "maintenance" ? "MAINTENANCE_IN_PROGRESS" : "DAEMON_UNAVAILABLE",
+    message: reason === "INVALID_BACKEND_ADDRESS" ? "JAXON_BACKEND must be a host and port, such as localhost:7392 or [::1]:7392. The request was not executed."
+      : backend_trust ? `Backend TLS or admission is blocked (${reason}). This request was not executed.`
+      : phase === "blocked" ? blockedMessage(reason) : phase === "maintenance"
       ? "JaXon is in maintenance. This request was not executed; retry after maintenance ends."
       : "The JaXon daemon is temporarily unavailable. This request was not executed; retry after it is available.",
     phase, retryable, outcome: "not_executed",
+    ...(backend_trust ? { reason } : {}),
     ...(retryable && retry_after_ms !== undefined ? { retry_after_ms } : {}),
     ...(handoff_id === undefined ? {} : { handoff_id }),
   };
