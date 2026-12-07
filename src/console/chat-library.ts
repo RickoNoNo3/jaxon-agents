@@ -19,6 +19,8 @@ export const CHAT_JS = String.raw`
     waiting_input: "Waiting for input", idle: "Idle", closed: "Closed", failed: "Failed", open: "Open" };
   var MINIMIZE = ${JSON.stringify(consoleIcon("minimize"))};
   var RESTORE = ${JSON.stringify(consoleIcon("restore"))};
+  var STEER_ICON = ${JSON.stringify(consoleIcon("cue"))};
+  var STOP_ICON = ${JSON.stringify(consoleIcon("close"))};
   var HUMAN_LINK = { NEEDS_HUMAN_AUTH: "/connections", AGENT_NOT_READY: "/agents", PRESET_NOT_FOUND: "/agents", CONNECTION_NOT_FOUND: "/connections" };
   var MESSAGES = {
     NEEDS_HUMAN_AUTH: "A human needs to configure credentials for this preset.",
@@ -171,6 +173,40 @@ export const CHAT_JS = String.raw`
     paintTurnFailure(target, read.turn_failure);
   }
 
+  function renderTurnProjection(target, read) {
+    if (!target) return;
+    var events = Array.isArray(read.turn_events) ? read.turn_events : [];
+    var event = events.filter(function (item) {
+      return item && item.type === "steer" && (!item.turn_id || item.turn_id === read.turn_id);
+    }).at(-1);
+    var at = event && (typeof event.at === "number" ? event.at : Date.parse(event.at));
+    var outputAge = read.turn_progress && read.turn_progress.last_output_age_ms;
+    var outputAt = Number.isFinite(outputAge) ? Date.now() - outputAge : 0;
+    var showSteer = event && read.status === "running" && !read.last_turn_outcome &&
+      (!Number.isFinite(outputAt) || !Number.isFinite(at) || outputAt <= at) && target._steerDismissed !== event.event_id;
+    if (showSteer) {
+      if (target._projectionKey !== event.event_id) {
+        target._projectionKey = event.event_id;
+        var dismiss = h("button", { class: "secondary", text: "×", attrs: { type: "button", "aria-label": "Dismiss" } });
+        dismiss.addEventListener("click", function () { target._steerDismissed = event.event_id; target.hidden = true; });
+        target.dataset.kind = "steer";
+        target.replaceChildren(frag(STEER_ICON), h("span", { text: "Steer received — continuing." }), dismiss);
+      }
+      target.hidden = false;
+      return;
+    }
+    var stopped = read.status !== "running" && read.last_turn_outcome === "stopped";
+    var key = stopped ? JSON.stringify([read.turn_id, read.last_turn_outcome, read.stop_reason]) : null;
+    if (stopped && target._projectionKey !== key) {
+      target._projectionKey = key;
+      target.dataset.kind = "stopped";
+      target.replaceChildren(frag(STOP_ICON), h("span", { text: "Stopped" }));
+    }
+    target._projectionKey = stopped ? key : null;
+    target.dataset.kind = stopped ? "stopped" : "";
+    target.hidden = !stopped;
+  }
+
   function retryLabel(retry) {
     return retry ? "Retrying (" + retry.attempt + "/" + retry.max_attempts + ")…" : null;
   }
@@ -239,6 +275,7 @@ export const CHAT_JS = String.raw`
         rec.scroll.scrollTop = rec.scroll.scrollHeight;
       }
     }
+    renderTurnProjection(rec.projection, read);
     renderTurnFailure(rec.failure, read);
     updateControls(rec);
   }
@@ -426,18 +463,19 @@ export const CHAT_JS = String.raw`
     var scroll = h("div", { class: "jaxon-chat-scroll", attrs: { role: "region", tabindex: "0", "aria-label": "Conversation" } }, [older, empty, history, liveThinking, question]);
     var queueEl = h("div", { class: "jaxon-chat-queue" }); queueEl.hidden = true;
     var error = h("div", { class: "jaxon-chat-error", attrs: { hidden: "" } });
+    var projection = h("div", { class: "jaxon-chat-notice", attrs: { hidden: "", role: "status", "aria-live": "polite" } });
     var failure = h("div", { class: "jaxon-chat-error jaxon-turn-failure", attrs: { hidden: "" } });
     var input = h("textarea", { class: "jaxon-chat-input", attrs: { rows: "1", placeholder: "Send a message (will steer if running)...", "aria-label": "Message " + agentName } });
     var stop = h("button", { class: "secondary jaxon-chat-stop", text: "Interrupt", attrs: { type: "button" } });
     var sendBtn = h("button", { class: "jaxon-chat-send", text: "Send", attrs: { type: "button" } });
     var composer = h("div", { class: "jaxon-chat-composer" }, [input, stop, sendBtn]);
     var note = h("p", { class: "jaxon-chat-note", text: NOTE });
-    var footer = h("footer", { class: "jaxon-chat-footer" }, [queueEl, failure, error, composer, note]);
+    var footer = h("footer", { class: "jaxon-chat-footer" }, [queueEl, projection, failure, error, composer, note]);
     el.replaceChildren(head, scroll, footer);
     var rec = { el: el, head: head, id: options.id, agent: agentName, transport: options.transport,
       save: options.save, onSession: options.onSession, retry: options.retry,
       history: history, liveThinking: liveThinking, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
-      queueEl: queueEl, error: error, failure: failure, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
+      queueEl: queueEl, error: error, projection: projection, failure: failure, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
       cursor: null, before: null, status: options.id ? "unknown" : "idle",
       turnId: null, busy: false, closed: false, queued: 0, queue: [], minimized: false, open: true, loading: false,
       loadingOlder: false, sending: false, lastPoll: 0 };
@@ -728,23 +766,27 @@ export const CHAT_JS = String.raw`
     if (!items.length) { target._queuePage = 0; target.replaceChildren(); return; }
     var expanded = new Set(Array.from(target.querySelectorAll("details[open][data-queue-turn]"), function (node) { return node.dataset.queueTurn; }));
     var pageSize = 3, page = Math.min(target._queuePage || 0, Math.ceil(items.length / pageSize) - 1);
+    function act(operation, fields) {
+      if (target._queueBusy) return;
+      target._queueBusy = true;
+      target.querySelectorAll("[data-queue-action]").forEach(function (button) { button.disabled = true; });
+      request(operation, Object.assign({ session_id: id, client_request_id: requestId() }, fields))
+        .then(function (body) {
+          if (body?.ok !== true) throw new Error(body?.error?.code || "CONSOLE_NOT_AVAILABLE");
+          notify(operation, id, body.result);
+        })
+        .catch(function (error) { if (onError) onError(error.message); else toast(errorLine(error.message), true); })
+        .finally(function () {
+          target._queueBusy = false;
+          target.querySelectorAll("[data-queue-action]").forEach(function (button) { button.disabled = false; });
+        });
+    }
     function paint() {
       target._queuePage = page;
       var rows = h("ul", { class: "session-queue-rows" });
       items.slice(page * pageSize, (page + 1) * pageSize).forEach(function (item) {
-        var steer = h("button", { class: "secondary", text: "Steer now", attrs: { type: "button" } });
-        var cancel = h("button", { class: "secondary", text: "Cancel", attrs: { type: "button" } });
-        function act(operation, fields) {
-          steer.disabled = cancel.disabled = true;
-          request(operation, Object.assign({ session_id: id, client_request_id: requestId() }, fields))
-            .then(function (body) {
-              if (body?.ok !== true) throw new Error(body?.error?.code || "CONSOLE_NOT_AVAILABLE");
-              notify(operation, id, body.result);
-            })
-            .catch(function (error) { if (onError) onError(error.message); else toast(errorLine(error.message), true); })
-            .finally(function () { steer.disabled = cancel.disabled = false; });
-        }
-        steer.onclick = function () { act("session_send", { delivery: "steer", promote_turn_id: item.turn_id }); };
+        var cancel = h("button", { class: "secondary", text: "Cancel", attrs: { type: "button", "data-queue-action": "cancel" } });
+        cancel.disabled = !!target._queueBusy;
         cancel.onclick = function () { act("session_interrupt", { turn_ids: [item.turn_id] }); };
         var preview = h("div", { class: "session-queue-preview", text: (item.preview || "") + (item.truncated ? "…" : "") });
         var full = item.truncated ? h("details", { dataset: { queueTurn: item.turn_id } }, [
@@ -755,10 +797,13 @@ export const CHAT_JS = String.raw`
           full.ontoggle = function () { if (full.open) expanded.add(item.turn_id); else expanded.delete(item.turn_id); };
         }
         rows.append(h("li", {}, [h("div", { class: "session-queue-row" }, [
-          h("strong", { text: item.position }), h("code", { class: "muted", text: item.turn_id }), steer, cancel
+          h("strong", { text: item.position }), h("code", { class: "muted", text: item.turn_id }), cancel
         ]), preview, full]));
       });
-      var heading = h("strong", { text: "Queued · " + items.length });
+      var steer = h("button", { class: "secondary", text: "Steer", attrs: { type: "button", "data-queue-action": "steer" } });
+      steer.disabled = !!target._queueBusy;
+      steer.onclick = function () { act("session_send", { delivery: "steer", promote_turn_id: items[0].turn_id }); };
+      var heading = h("div", { class: "actions" }, [h("strong", { text: "Queued · " + items.length }), steer]);
       target.replaceChildren(heading, rows);
       if (items.length > pageSize) {
         var prev = h("button", { class: "secondary", text: "Previous", attrs: { type: "button" } });
@@ -778,10 +823,12 @@ export const CHAT_JS = String.raw`
     delete initialQueue.dataset.items;
     renderQueue(initialQueue, initialQueue.closest("[data-session-id]").dataset.sessionId, items);
   }
+  var detailProjection = document.getElementById("session-turn-projection");
+  if (detailProjection) renderTurnProjection(detailProjection, JSON.parse(detailProjection.dataset.projectionState));
   var detailFailure = document.getElementById("session-failure");
   if (detailFailure) renderTurnFailure(detailFailure, JSON.parse(detailFailure.dataset.failureState));
   window.JaxonChat = { open: open, closeAll: closeAll, close: closeWindow, renderQueue: renderQueue, notify: notify,
-    renderTurnFailure: renderTurnFailure, paintError: paintError };
+    renderTurnProjection: renderTurnProjection, renderTurnFailure: renderTurnFailure, paintError: paintError };
 
   function restoreWindows() {
     try {

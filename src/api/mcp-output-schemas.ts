@@ -137,8 +137,10 @@ const sessionRead = object({
   status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice: advice.optional(), signals: signals.optional(),
   source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
   turn_failure: turnFailure.optional(),
+  stop_reason: str.optional(), turn_events: z.array(object({ event_id: str, turn_id: str, type: z.literal("steer"),
+    at: num, instruction_turn_id: str.optional(), absorbed_turn_ids: names })),
   queue, queued_turns: count, turn_outcomes: z.array(turnId.extend({ outcome: str, origin: z.enum(['cue', 'context_update']).optional(),
-    abort_reason: str.optional(), error_code: str.optional(), turn_failure: turnFailure.optional() })),
+    abort_reason: str.optional(), stop_reason: str.optional(), cancel_reason: str.optional(), absorbed_turn_ids: names.optional(), error_code: str.optional(), turn_failure: turnFailure.optional() })),
   unknown_turn: turnId.extend({ prompt_preview: str, state: str }).nullable(), leaf_id: nullableText, view_leaf_id: nullableText,
   pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional() }).nullable(),
   duplicated_from: sessionOrigin.optional(), preset_revision: str, history, history_reset: bool,
@@ -158,7 +160,7 @@ const sessionStart = turnResult.extend({ turn_id: str.nullable(), session_id: st
   station_hint: object({ stations: z.array(object({ station_id: str, name: str })), advice: str }).optional(),
   ...stationFields,
 });
-const steerFields = { steered_turn_id: nullableText, steered_turn_outcome: nullableText.optional(), steer_forced: bool.optional() };
+const steerFields = { active_turn_id: str, steer_event_id: str, absorbed_turn_ids: names, steer_forced: bool.optional() };
 const sendFields = { session_id: str.optional(), continuity: continuity.optional(), ...stationFields };
 const turnSend = turnResult.extend(sendFields);
 const sessionSend = z.union([
@@ -212,7 +214,7 @@ const successSchemas = {
   session_interrupt: z.union([
     object({ interrupted: z.literal(false), results: z.array(turnId.extend({ result: z.enum(["cancelled", "running", "finished", "not_found"]) })), queue, ...stationFields }),
     object({ interrupted: z.literal(false), status: sessionStatus, ...stationFields }),
-    turnId.extend({ interrupted: z.literal(true), outcome: nullableText, status: sessionStatus, abort_reason: nullableText, ...stationFields }),
+    turnId.extend({ interrupted: z.literal(true), outcome: nullableText, status: sessionStatus, abort_reason: nullableText, stop_reason: str.optional(), ...stationFields }),
   ]),
   session_close: object({ closed: z.literal(true).optional(), status: z.literal("closed"), leaf_id: nullableText, total_usage: usage, handoff: handoff.optional(), ...stationFields }),
   session_list: object({ sessions: z.array(sessionListItem), snapshot_at: num, blocked_term_warnings: blockedWarnings, ...stationFields }),
@@ -220,7 +222,7 @@ const successSchemas = {
     provider: str, model: str, thinking: str, readiness: object({ state: z.literal("ready"), tested_at: str }),
     clerk: object({ same_as_jaxon: bool, connection: nullableText, model: nullableText }) }),
   ask_jaxon: turnResult.extend({ session_id: str, delivery: z.literal("steered").optional(),
-    steered_turn_id: nullableText.optional(), steered_turn_outcome: steerFields.steered_turn_outcome, steer_forced: steerFields.steer_forced }),
+    active_turn_id: str.optional(), steer_event_id: str.optional(), absorbed_turn_ids: names.optional(), steer_forced: steerFields.steer_forced }),
   agent_list: object({ agents: z.array(revision.extend({ name: str, description: str, connection: nullableText,
     readiness: z.union([readiness, z.literal("missing")]), session_switch: sessionSwitch, duplicated_from: presetOrigin.optional() })) }),
   agent_get: preset.omit({ readiness: true }).extend({ description: str, connection: nullableText, duplicated_from: presetOrigin.optional(),

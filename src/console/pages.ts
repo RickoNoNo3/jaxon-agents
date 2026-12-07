@@ -687,6 +687,10 @@ export function sessionDetailPage(sessionId: string, read: any, screen: any, isJ
   const body = `<a class="back" href="/sessions">← Sessions</a>
 ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href="/sessions/${encodeURIComponent(sessionId)}">Return to live session</a></p>` : ""}
 <header class="page-heading"><div><h1>Session</h1><p><code>${esc(sessionId)}</code></p>${duplicatedFromTag(read.duplicated_from, `/sessions/${encodeURIComponent(read.duplicated_from?.session_id ?? "")}`)}</div><span id="session-status">${badge(read.status)}</span><small id="session-retry">${read.turn_progress?.retry ? esc(`Retrying (${read.turn_progress.retry.attempt}/${read.turn_progress.retry.max_attempts})…`) : ""}</small></header>
+<div id="session-turn-projection" class="jaxon-chat-notice" data-projection-state="${attrJson({
+  status: read.status, turn_id: read.turn_id, last_turn_outcome: read.last_turn_outcome,
+  stop_reason: read.stop_reason, turn_events: read.turn_events, turn_progress: read.turn_progress,
+})}" role="status" aria-live="polite" hidden></div>
 <div id="session-failure" class="jaxon-chat-error jaxon-turn-failure" data-failure-state="${attrJson({
   status: read.status, turn_id: read.turn_id, last_turn_outcome: read.last_turn_outcome,
   error_code: read.error_code, turn_failure: read.turn_failure,

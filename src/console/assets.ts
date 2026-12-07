@@ -612,9 +612,14 @@ button.jaxon-chat-close:hover { background:#482e36; color:#ffd4cc; }
 button.jaxon-chat-older { flex:none; align-self:center; margin:0 0 .65rem; min-height:1.9rem; padding:.22rem .6rem;
   border-radius:999px; border-color:var(--chat-line); background:var(--chat-shell); font-size:.73rem; color:var(--chat-muted); }
 .jaxon-chat-footer { flex:none; margin:0; padding:.65rem .75rem .7rem; background:var(--chat-shell); border:0; border-top:1px solid var(--chat-line); }
-.jaxon-chat-queue,.jaxon-chat-error { margin:0 0 .5rem; padding:.3rem .5rem; border-radius:6px; font-size:.74rem; overflow-wrap:anywhere; }
+.jaxon-chat-queue,.jaxon-chat-error,.jaxon-chat-notice { margin:0 0 .5rem; padding:.3rem .5rem; border-radius:6px; font-size:.74rem; overflow-wrap:anywhere; }
 .jaxon-chat-queue { color:#ebce97; background:#393125; }
 .jaxon-chat-error { color:#ffc2b8; background:#402b33; }
+.jaxon-chat-notice:not([hidden]) { display:flex; align-items:center; gap:.45rem; }
+.jaxon-chat-notice > button { margin-inline-start:auto; padding:0 .45rem; }
+.jaxon-chat-notice .ui-icon { flex:none; }
+.jaxon-chat-notice[data-kind="steer"] { color:#b5dbd2; background:#203a38; }
+.jaxon-chat-notice[data-kind="stopped"] { color:#ebce97; background:#393125; }
 .jaxon-chat-error:not([hidden]) { display:flex; justify-content:space-between; align-items:center; gap:.5rem; }
 .jaxon-chat-error > button { padding:0 .45rem; }
 .jaxon-chat-composer { display:flex; align-items:stretch; gap:.3rem; padding:.28rem; border:1px solid #354953; border-radius:10px; background:#0e171f; }
@@ -1819,6 +1824,7 @@ if (document.body.dataset.page === "session") {
       const text = (elementId, value) => { const node = document.getElementById(elementId); if (node) node.textContent = value ?? "—"; };
       text("session-turn", read.turn_id); text("session-outcome", read.last_turn_outcome); text("session-leaf", read.leaf_id);
       text("session-error", read.error_code || (read.turn_failure && read.turn_failure.reason) || "—");
+      window.JaxonChat?.renderTurnProjection(document.getElementById("session-turn-projection"), read);
       window.JaxonChat?.renderTurnFailure(document.getElementById("session-failure"), read);
       const queue = document.querySelector("[data-session-queue]");
       if (queue) window.JaxonChat?.renderQueue(queue, id, read.queue ?? []);

@@ -17,7 +17,7 @@ export type Wake = { reason: 'idle' | 'waiting_input' | 'failed' | 'closed' | 't
 
 type Action = { tool: string; target?: string; status: 'running' | 'ok' | 'error' };
 type Call = Action & { id: string; fingerprint?: string; phaseEntry: boolean; repeated?: boolean };
-type Observation = { seq: number; wake?: Wake; completed?: boolean; text?: boolean };
+type Observation = { seq: number; wake?: Wake; turnEnd?: boolean; completed?: boolean; text?: boolean };
 
 function detail(trigger: Trigger, action?: Pick<Action, 'tool' | 'target'>, peer?: { sessionId?: string; agent?: string }): WakeDetail {
   const tool = action?.tool;
@@ -70,7 +70,7 @@ export class SessionCheckpoints {
     if (this.exited.has(turnId)) return false;
     if (this.exited.size >= 2048) this.exited.delete(this.exited.values().next().value!);
     this.exited.add(turnId);
-    this.add({ wake: { reason: failed ? 'failed' : 'turn_end' } });
+    this.add({ wake: { reason: failed ? 'failed' : 'turn_end' }, turnEnd: true });
     return true;
   }
 
@@ -136,6 +136,7 @@ export class SessionCheckpoints {
     let steps = 0;
     for (const event of this.events) {
       if (event.seq <= seq) continue;
+      if (event.turnEnd && mode === 'turn_end') return { reason: 'turn_end', localSeq: event.seq };
       if (event.wake && (mode !== 'turn_end' || event.wake.reason !== 'checkpoint')) return { ...event.wake, localSeq: event.seq };
       if (mode === 'checkpoint' && (event.completed && ++steps >= CHECKPOINT_TOOL_STEPS || event.text && steps > 0))
         return { reason: 'checkpoint', detail: detail('step_budget'), localSeq: event.seq };
