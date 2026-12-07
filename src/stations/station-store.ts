@@ -164,6 +164,8 @@ export class StationStore {
   create(p: StationCreate, record?: (value: StationRef) => void, source?: CoordinationSettings) {
     if (!namePattern.test(p.name) || idPattern.test(p.name)) invalid('Invalid Station name');
     if (fs.existsSync(this.dir(p.name))) fail('STATION_EXISTS', p.name);
+    if (p.mode === 'command' && p.coordination?.cue_permission !== undefined && p.coordination.cue_permission !== 'active_only')
+      fail('INVALID_ARGUMENT', 'Change cue_permission after creating the command Station.', { reason: 'command_create_cue_permission_locked' });
     const mode = p.mode ?? 'supervision';
     const inherited = p.mode === undefined ? source : undefined;
     const customized = Object.keys(p.coordination ?? {}).length !== 0;
