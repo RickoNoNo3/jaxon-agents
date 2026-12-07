@@ -1,6 +1,6 @@
 import { NativeConnections, readNativeConnection, isNativeKind, type NativeCreate, type NativeDraft, type NativePatch, type PublicNativeConnection } from "./native.ts";
 import { inspectNativeConnection } from "../native-cli/registry.ts";
-import { CallbackLanding } from "./callback-landing.ts";
+import { OpenAIBrowserCallback } from "./callback-landing.ts";
 import { platform } from "../platform/index.ts";
 import { scratchDirectory } from "../platform/temporary.ts";
 import { randomUUID } from "node:crypto";
@@ -17,7 +17,6 @@ import {
   writeJson,
 } from "../agents/directory-store.ts";
 import { fail, OpError } from "../ops/errors.ts";
-import { RELEASE } from "../root.ts";
 import type { ActivityRegistry } from "../daemon/activity.ts";
 import { clerkConfig, inheritedBinding } from "../clerk/runtime.ts";
 import { healthCheckProvider, type HealthCheckResult } from "./health.ts";
@@ -133,7 +132,6 @@ async function checkProvider(meta: Pick<ConnectionMeta, "provider" | "base_url" 
 
 export class ConnectionManager {
   consoleUrl = "http://127.0.0.1:7391";
-  readonly callbackLanding = new CallbackLanding(() => this.consoleUrl);
   onConnectionChanged: (id: string) => void = () => {};
 
   readonly native = new NativeConnections(inspectNativeConnection,
@@ -487,9 +485,6 @@ export class ConnectionManager {
       signal: flow.controller.signal,
       notify: (event: any) => {
         if (flow.status !== "running" || !event || typeof event.type !== "string") return;
-        if (flow.method === "oauth" && ["openai", "openai-codex"].includes(flow.provider) && event.type === "auth_url" && typeof event.url === "string") {
-          this.callbackLanding.remember(event.url, flow.flow_id);
-        }
         const safe: Record<string, unknown> = { at: Date.now(), type: event.type };
         for (const key of [
           "message", "links", "url", "instructions", "userCode", "verificationUri",
@@ -562,10 +557,41 @@ export class ConnectionManager {
     }
     const login = provider.auth.oauth?.login;
     if (!login) throw new Error(`Provider ${flow.provider} does not support OAuth login`);
-    const authenticate = () => login(interaction, { getDeviceId: () => this.deviceId() });
-    return ["openai", "openai-codex"].includes(flow.provider)
-      ? await this.callbackLanding.duringLogin(authenticate, Boolean(RELEASE))
-      : await authenticate();
+    const options = { getDeviceId: () => this.deviceId() };
+    if (flow.provider !== "openai-codex") return await login(interaction, options);
+
+    let callback: OpenAIBrowserCallback | undefined;
+    try {
+      return await login({
+        ...interaction,
+        prompt: async (input) => {
+          const answer = await interaction.prompt(input);
+          if (input.type === "select" && answer === "browser") {
+            const resultUrl = `${this.consoleUrl}/flows/${encodeURIComponent(flow.flow_id)}`;
+            callback = new OpenAIBrowserCallback(resultUrl, (redirectUrl) => {
+              if (flow.status !== "running") return false;
+              const pending = [...flow.pending.values()].find(({ prompt }) => prompt.type === "manual_code");
+              if (!pending) return false;
+              this.settlePrompt(flow, pending);
+              this.resetFlowTimer(flow);
+              if (redirectUrl === null) pending.reject(new Error("OpenAI did not authorize this sign-in."));
+              else pending.resolve(redirectUrl);
+              return true;
+            });
+            // JaXon owns the real socket. Pi uses its existing manual-code
+            // path when that socket is occupied and still exchanges the code.
+            await callback.listen(interaction.signal);
+          }
+          return answer;
+        },
+        notify: (event) => {
+          if (event.type === "auth_url") callback?.setAuthorizationUrl(event.url);
+          interaction.notify(event);
+        },
+      }, options);
+    } finally {
+      callback?.close();
+    }
   }
 
   private assertRunning(flow: LoginFlow) {

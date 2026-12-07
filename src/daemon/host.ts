@@ -375,7 +375,6 @@ export async function main() {
     });
     web.ops = ops!;
     if (RELEASE && !handoff) await platform.listenIpc(socketServer, socketPath);
-    ops!.connections.callbackLanding.listen();
 
     writeDaemonInfo({
       mode,
