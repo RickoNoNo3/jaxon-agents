@@ -284,6 +284,23 @@ export class SessionArchive {
 
   has(name: string) { return this.entries.has(name); }
 
+  objectsReadable(checked = new Map<string, boolean>()) {
+    for (const entry of this.entries.values()) {
+      if (entry.type !== "object") continue;
+      // The manifest already binds the logical name and kind. Identical references in
+      // a collective snapshot can share the payload check; each new read rechecks disk.
+      const key = `${entry.ref.object_id}:${entry.ref.bytes}`;
+      let readable = checked.get(key);
+      if (readable === undefined) {
+        try { readSnapshotObject(entry.ref); readable = true; }
+        catch { readable = false; }
+        checked.set(key, readable);
+      }
+      if (!readable) return false;
+    }
+    return true;
+  }
+
   private *unpack(root: string, name?: string) {
     const fd = fs.openSync(this.filename, "r");
     const directories: { to: string; mode: number }[] = [];

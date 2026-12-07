@@ -801,7 +801,9 @@ export class SessionSupervisor {
   }
 
   allMetadata() {
-    return [...this.sessions.values()].filter(s => !s.meta.cue_new_pending).map((s) => diskMeta(s.meta));
+    const checked = new Map<string, boolean>();
+    return [...this.sessions.values()].filter(s => !s.meta.cue_new_pending && s.archive?.objectsReadable(checked) !== false)
+      .map(s => diskMeta(s.meta));
   }
 
   private ownEntries(s: ManagedSession, entries = s.entries()) {
@@ -1364,7 +1366,7 @@ export class SessionSupervisor {
       const s = [...this.sessions.values()].find(session => abortItems(session.meta).some(item => item.abort_id === abort_id));
       if (!s) return missing;
       return s.run(async () => {
-        if (s.meta.cue_new_pending || !authorize(s.meta.session_id)) return missing;
+        if (s.meta.cue_new_pending || !authorize(s.meta.session_id) || s.archive?.objectsReadable() === false) return missing;
         const item = abortItems(s.meta).find(item => item.abort_id === abort_id);
         if (!item) return missing;
         if (item.resolution) return { abort_id, status: "already_resolved" as const };
@@ -1530,8 +1532,10 @@ export class SessionSupervisor {
       (status === "failed" && paused(meta)));
     if (task_id) filters.push(({ meta }) => meta.task_id === task_id);
     if (station !== undefined) filters.push(({ meta }) => meta.station?.station_id === station);
+    const checked = new Map<string, boolean>();
     return {
-      members: [...this.sessions.values()].filter(session => !session.meta.cue_new_pending && filters.every(match => match(session))),
+      members: [...this.sessions.values()].filter(session => !session.meta.cue_new_pending &&
+        filters.every(match => match(session)) && session.archive?.objectsReadable(checked) !== false),
       filtered: filters.length > 0,
     };
   }
@@ -2013,7 +2017,10 @@ export class SessionSupervisor {
   // ---------- internals ----------
   statusOf(id: string) { const session = this.sessions.get(id); return session ? publicStatus(session.meta) : "closed"; }
 
-  hasHistory(id: string) { return this.get(id, true).hasFile("session.jsonl"); }
+  hasHistory(id: string) {
+    const s = this.sessions.get(id);
+    return Boolean(s?.hasFile("session.jsonl") && s.archive?.objectsReadable() !== false);
+  }
 
   storedFile(id: string, name: string) { return this.get(id).file(name); }
 
@@ -2048,6 +2055,7 @@ export class SessionSupervisor {
   private get(id: string, includeCueNewPending = false) {
     const session = this.sessions.get(id) ?? fail("SESSION_NOT_FOUND", id);
     if (session.meta.cue_new_pending && !includeCueNewPending) fail("SESSION_NOT_FOUND", id);
+    if (session.archive?.objectsReadable() === false) fail("SESSION_ARCHIVE_UNAVAILABLE", id);
     return session;
   }
 
