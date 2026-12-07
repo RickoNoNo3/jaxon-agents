@@ -167,7 +167,7 @@ function createConnectionForm() {
     <label><input type="radio" name="connection_kind" value="api" checked> API</label>
     <label><input type="radio" name="connection_kind" value="oauth"> OAuth</label>
     <label><input type="radio" name="connection_kind" value="custom"> Custom</label>
-    ${Object.entries(nativeText).map(([kind, info]) => `<label><input type="radio" name="connection_kind" value="${esc(kind)}"> ${esc(info.name)}</label>`).join("")}
+    <label><input type="radio" name="connection_kind" value="native"> Native</label>
   </fieldset>
   <fieldset data-connection-kind="api">
     <label>Provider<select data-provider-picker required>

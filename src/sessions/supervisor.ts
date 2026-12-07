@@ -23,6 +23,7 @@ import type { SelfWrite } from '../stations/boards.ts';
 import * as store from "../agents/directory-store.ts";
 import { JAXON, STATE } from "../agents/directory-store.ts";
 import { ConnectionManager } from "../connections/manager.ts";
+import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { monotonicMs, type ExecutionDiagnostics } from "../latency/execution.ts";
@@ -3394,9 +3395,11 @@ export class SessionSupervisor {
             },
           },
         });
+        const model = view.model_id === undefined ? source.model :
+          view.model_id && nativeModelCatalog.selectable(kind, view.model_id) ? view.model_id : undefined;
         const request: SendRequest = {
           jaxon_session_id: s.meta.session_id, turn_id: batchAttempt ?? turn, client_request_id: `${s.meta.session_id}:${batchAttempt ?? turn}`,
-          input: text, working_directory: s.meta.workspace, ...(source.model ? { model: source.model } : {}),
+          input: text, working_directory: s.meta.workspace, ...(model ? { model } : {}),
           ...(source.thinking ? { thinking: source.thinking } : {}),
         };
         const handle = bound?.backend_session_id ? await route.resume({ ...request, backend_session_id: bound.backend_session_id }) : await route.send(request);

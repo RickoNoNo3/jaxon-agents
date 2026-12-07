@@ -26,6 +26,7 @@ import { clerkSettingsCard } from "./clerk-settings.ts";
 import { setClerkConfig } from "../clerk/runtime.ts";
 import { continuityGate, continuityLedger, setContinuityGate } from "../sessions/continuity.ts";
 import { withArchiveReads } from "../sessions/archive.ts";
+import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 
 const JSON_LIMIT = 2 * 1024 * 1024;
 const MCP_JSON_LIMIT = 4 * 1024 * 1024;
@@ -41,7 +42,7 @@ const ALLOWED_OPERATIONS = new Set([
   "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list", "session_abort_resolve",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
   "connection_list", "service_status", "dispatch_settings", "blocked_terms_settings", "clerk_settings", "activity_settings", "continuity_settings", "connection_create", "connection_relogin", "connection_test", "connection_delete",
-  "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
+  "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms", "native_model_catalog_refresh", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
   "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
 ]);
@@ -168,6 +169,10 @@ export class WebConsole {
     // It is deliberately absent from OperationsCore and every agent tool registry.
     if (name === "clerk_settings") return sanitize({ clerk: setClerkConfig(params) });
     if (name === "activity_settings") return setActivitySettings(params);
+    if (name === "native_model_catalog_refresh") {
+      await nativeModelCatalog.refresh();
+      return { harnesses: nativeModelCatalog.models(), status: nativeModelCatalog.status() };
+    }
     if (name === "dispatch_settings") return sanitize({ dispatch_gate: setDispatchGate(params?.gate) });
     if (name === "blocked_terms_settings") return { blocked_terms: setBlockedTerms(params?.blocked_terms) };
     if (name === "continuity_settings") return sanitize({ continuity_gate: setContinuityGate(params?.gate, "human_console") });
@@ -252,6 +257,11 @@ export class WebConsole {
       await this.handleOperation(request, response);
       return;
     }
+    if (method === "GET" && pathname === "/api/native-model-catalog") {
+      await nativeModelCatalog.pageCheck();
+      sendJson(response, 200, { harnesses: nativeModelCatalog.models(), status: nativeModelCatalog.status() });
+      return;
+    }
     if (method !== "GET") {
       send(response, 405, "Method not allowed", { "Content-Type": "text/plain; charset=utf-8", "Allow": "GET, POST" });
       return;
@@ -297,6 +307,7 @@ export class WebConsole {
         return;
       }
       if (pathname === "/connections") {
+        void nativeModelCatalog.pageCheck();
         const result = await this.execute("connection_list", {});
         const resultId = url.searchParams.get("result");
         let flow;

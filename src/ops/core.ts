@@ -5,6 +5,7 @@ import { ExecutionDiagnostics } from "../latency/execution.ts";
 import { isDeepStrictEqual } from "node:util";
 import { sessionSwitchKey } from "../agents/session-switch.ts";
 import { ConnectionManager } from "../connections/manager.ts";
+import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
 import { withArchiveReads } from "../sessions/archive.ts";
@@ -1588,7 +1589,8 @@ export class OperationsCore {
       }
       case "connection_list": return { connections: this.connections.list() };
       case "service_status": return { ...(this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() }),
-        dispatch_gate: dispatchGate(), dispatch_gate_clerk: this.clerk.status(), continuity_gate: continuityGate(), blocked_terms: getBlockedTerms() };
+        dispatch_gate: dispatchGate(), dispatch_gate_clerk: this.clerk.status(), continuity_gate: continuityGate(), blocked_terms: getBlockedTerms(),
+        native_model_catalog: nativeModelCatalog.status() };
       case "connection_create": return p && Object.hasOwn(p, "kind") ? this.connections.createNative(p) : this.connections.startCreate(p);
       case "connection_detect": return this.connections.detectNative(p);
       case "connection_update": {

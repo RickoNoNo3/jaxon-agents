@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "revision": "2026-12-07.1",
+  "generated_at": "2026-12-07T00:00:00Z",
+  "harnesses": {
+    "claude_code": [
+      { "id": "sonnet", "name": "Claude Sonnet", "selectability": "catalog_only" },
+      { "id": "opus", "name": "Claude Opus", "selectability": "catalog_only" },
+      { "id": "haiku", "name": "Claude Haiku", "selectability": "catalog_only" }
+    ],
+    "antigravity": [
+      { "id": "gemini-4-neon", "name": "Gemini 4 Neon", "selectability": "catalog_only" }
+    ]
+  }
+}

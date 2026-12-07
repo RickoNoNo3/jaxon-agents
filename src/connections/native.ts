@@ -5,6 +5,7 @@ import { STATE, writeJson } from "../agents/directory-store.ts";
 import { platform } from "../platform/index.ts";
 import { nativeConfigFingerprint } from "../native-cli/environment.ts";
 import { NATIVE_CLI_KINDS, type NativeCliKind } from "../native-cli/contract.ts";
+import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { fail } from "../ops/errors.ts";
 
 export type NativeCheckState = "never_checked" | "checking" | "ready" | "sign_in_required" | "auth_unknown"
@@ -21,6 +22,7 @@ export interface NativeConnection {
   connection_id: string;
   label: string;
   executable_path?: string | null;
+  model_id?: string | null;
   enabled: boolean;
   generation: number;
   created_at: number;
@@ -28,14 +30,15 @@ export interface NativeConnection {
 }
 interface NativeRecord extends NativeConnection { accepted_terms_revision?: string; enabled_revision?: number; config_fingerprint?: string }
 export interface PublicNativeConnection extends NativeConnection {
+  harness: NativeCliKind;
   native_cli: NativeCheck & { ready_to_enable: boolean };
   terms_confirmed: boolean;
   terms_revision: string;
   used_by?: string[];
 }
 export interface NativeDraft { kind: NativeCliKind; executable_path?: string | null }
-export interface NativeCreate extends NativeDraft { label: string }
-export type NativePatch = Partial<Pick<NativeConnection, "label" | "executable_path" | "enabled">>;
+export interface NativeCreate extends NativeDraft { label?: string; model_id?: string | null }
+export type NativePatch = Partial<Pick<NativeConnection, "label" | "executable_path" | "model_id" | "enabled">>;
 const directory = () => path.join(STATE, "connections");
 const file = (id: string) => path.join(directory(), id, "meta.json");
 const terms = (kind: NativeCliKind) => `${kind}_2026_12_v1`;
@@ -60,9 +63,16 @@ function executable(value: unknown) {
   if (typeof value !== "string" || !path.isAbsolute(value) || value.includes("\0")) return fail("INVALID_ARGUMENT", "", { field: "executable_path" });
   return value;
 }
-function label(value: unknown) {
-  if (typeof value !== "string" || !value.trim()) return fail("INVALID_LABEL");
-  return value.trim();
+const displayNames: Record<NativeCliKind, string> = { claude_code: "Claude Code", antigravity: "Antigravity" };
+function label(value: unknown, kind: NativeCliKind) {
+  if (value !== undefined && typeof value !== "string") return fail("INVALID_LABEL");
+  return value?.trim() || displayNames[kind];
+}
+function modelSelection(value: unknown, kind: NativeCliKind) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string" || !nativeModelCatalog.selectable(kind, value))
+    return fail("INVALID_ARGUMENT", "Model is not selectable by this harness path", { field: "model_id" });
+  return value;
 }
 
 export class NativeConnections {
@@ -89,7 +99,7 @@ export class NativeConnections {
     const { accepted_terms_revision: _, enabled_revision: _revision, config_fingerprint: _fingerprint, ...publicRecord } = record;
     const observed = this.checks.get(record.connection_id);
     const result: NativeCheck = observed?.generation === record.generation && record.config_fingerprint === nativeConfigFingerprint(record.kind, record.executable_path) ? observed.result : { check_state: "never_checked" };
-    return { ...publicRecord, native_cli: { ...result, ready_to_enable: !record.enabled && ready(result) },
+    return { ...publicRecord, harness: record.kind, native_cli: { ...result, ready_to_enable: !record.enabled && ready(result) },
       terms_revision: terms(record.kind), terms_confirmed: confirmed(record) };
   }
 
@@ -107,12 +117,13 @@ export class NativeConnections {
   }
 
   async create(input: NativeCreate) {
-    validate(input, ["kind", "label", "executable_path"]);
+    validate(input, ["kind", "label", "executable_path", "model_id"]);
     if (!isNativeKind(input.kind)) fail("INVALID_ARGUMENT", "", { field: "kind" });
     const now = Date.now();
     const record: NativeRecord = {
       connection_id: `conn_${randomUUID().replace(/-/g, "").slice(0, 16)}`, kind: input.kind,
-      label: label(input.label), executable_path: executable(input.executable_path), enabled: false,
+      label: label(input.label, input.kind), executable_path: executable(input.executable_path),
+      model_id: modelSelection(input.model_id, input.kind), enabled: false,
       generation: 1, created_at: now, updated_at: now,
     };
     record.config_fingerprint = nativeConfigFingerprint(record.kind, record.executable_path);
@@ -151,14 +162,16 @@ export class NativeConnections {
   check(id: string) { return this.serialized(id, () => this.runCheck(this.require(id))); }
 
   update(id: string, patch: NativePatch) {
-    validate(patch, ["label", "executable_path", "enabled"]);
+    validate(patch, ["label", "executable_path", "model_id", "enabled"]);
     const record = this.require(id);
     const next = { ...record, updated_at: Date.now() };
-    if (has(patch, "label")) next.label = label(patch.label);
+    if (has(patch, "label")) next.label = label(patch.label, record.kind);
     if (has(patch, "executable_path")) next.executable_path = executable(patch.executable_path);
+    if (has(patch, "model_id")) next.model_id = modelSelection(patch.model_id, record.kind);
     const pathChanged = (next.executable_path ?? null) !== (record.executable_path ?? null);
     next.config_fingerprint = nativeConfigFingerprint(next.kind, next.executable_path);
-    const changed = pathChanged || next.config_fingerprint !== record.config_fingerprint;
+    const changed = pathChanged || (next.model_id ?? null) !== (record.model_id ?? null) ||
+      next.config_fingerprint !== record.config_fingerprint;
     if (changed) next.generation++;
     if (has(patch, "enabled")) {
       if (typeof patch.enabled !== "boolean") return fail("INVALID_ARGUMENT", "", { field: "enabled" });

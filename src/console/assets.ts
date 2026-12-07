@@ -876,6 +876,7 @@ function paramsFor(form) {
   const checkboxGroups = new Set([...checkboxCounts].filter(([, count]) => count > 1).map(([name]) => name));
   for (const el of form.elements) {
     if (!el.name || el.matches(":disabled") || el.type === "submit" || el.type === "button") continue;
+    if (el.hasAttribute("data-native-models") && el.selectedOptions[0]?.disabled) continue;
     if (["resolve_unknown", "unknown_turn_id"].includes(el.name)) continue;
     if ((el.type === "checkbox" || el.type === "radio") && !el.checked) continue;
     let value = el.value;
@@ -982,7 +983,10 @@ function paramsFor(form) {
   if (form.dataset.op === "connection_create") {
     const type = params.connection_kind;
     delete params.connection_kind;
-    if (type === "claude_code" || type === "antigravity") return { ...params, kind: type };
+    if (type === "native") {
+      const { harness, ...native } = params;
+      return { ...native, kind: harness };
+    }
     const [kind, id] = form.querySelector("[data-provider-picker]:enabled").value.split(":");
     params.method = kind === "oauth" ? "oauth" : "api_key";
     if (kind === "custom") {
@@ -1086,8 +1090,37 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
   const output = form.querySelector("[data-native-status]");
   const states = JSON.parse(output.dataset.states);
   const path = form.elements.executable_path;
+  const harness = form.querySelector("[data-native-harness]");
+  const model = form.querySelector("[data-native-models]");
+  const refresh = form.querySelector("[data-native-refresh]");
+  const catalogStatus = form.querySelector("[data-native-catalog-status]");
+  let models = JSON.parse(form.querySelector("[data-native-catalog]").dataset.nativeCatalog);
   let detectAttempt = 0;
-  const isNative = kind => kind === "claude_code" || kind === "antigravity";
+  const refreshError = "Model list refresh failed. Using the last available list.";
+  function setModels(select, reset = false) {
+    const kind = select === model ? harness.value : select.dataset.nativeModels;
+    const rows = models?.[kind];
+    if (!rows) return;
+    const selected = reset ? "" : select.value;
+    select.replaceChildren(new Option("Use harness default", ""));
+    for (const row of rows) {
+      const candidate = row.selectability !== "executable";
+      const option = new Option(row.name + (candidate ? " — Not selectable by this harness path" : ""), row.id);
+      option.disabled = candidate;
+      select.add(option);
+    }
+    if (selected && !rows.some(row => row.id === selected)) {
+      const unavailable = new Option(selected + " — Unavailable in current list", selected);
+      unavailable.disabled = true;
+      select.add(unavailable);
+    }
+    select.value = selected;
+  }
+  function adoptCatalog(result) {
+    models = result.harnesses;
+    for (const select of document.querySelectorAll("[data-native-models]")) setModels(select);
+    catalogStatus.textContent = result.status.last_error ? refreshError : "";
+  }
   function showProviderFields() {
     const kind = form.elements.connection_kind.value;
     for (const group of form.querySelectorAll("[data-connection-kind]")) {
@@ -1095,7 +1128,7 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
     }
     const selected = form.querySelector("[data-provider-picker]:enabled")?.value;
     for (const group of form.querySelectorAll("fieldset[data-for]")) {
-      const active = (isNative(kind) || Boolean(selected)) && group.dataset.for.split(" ").includes(kind) &&
+      const active = (kind === "native" || Boolean(selected)) && group.dataset.for.split(" ").includes(kind) &&
         (!group.dataset.providerFields || group.dataset.providerFields === selected);
       group.disabled = group.hidden = !active;
       if (group.dataset.providerFields) for (const input of group.querySelectorAll("input")) input.disabled = !active;
@@ -1104,8 +1137,8 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
       kind === "oauth" ? "Continue to sign in" : "Verify and save";
   }
   async function detect() {
-    const kind = form.elements.connection_kind.value;
-    if (!isNative(kind)) return;
+    if (form.elements.connection_kind.value !== "native") return;
+    const kind = harness.value;
     const attempt = ++detectAttempt;
     output.textContent = states.checking;
     try {
@@ -1117,6 +1150,19 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
   }
   path.addEventListener("input", () => { detectAttempt++; output.textContent = states.never_checked; });
   form.querySelector("[data-native-detect]").addEventListener("click", detect);
+  refresh.addEventListener("click", async () => {
+    refresh.disabled = true;
+    try { adoptCatalog(await api("native_model_catalog_refresh", {})); }
+    catch { catalogStatus.textContent = refreshError; }
+    finally { refresh.disabled = false; }
+  });
+  harness.addEventListener("change", () => {
+    path.value = "";
+    detectAttempt++;
+    output.textContent = states.never_checked;
+    setModels(model, true);
+    void detect();
+  });
   form.addEventListener("change", event => {
     if (!event.target.matches('[name="connection_kind"], [data-provider-picker]')) return;
     for (const input of form.querySelectorAll("[data-for] input, [data-for] textarea")) input.value = "";
@@ -1126,6 +1172,10 @@ for (const form of document.querySelectorAll('form[data-op="connection_create"]'
     if (!path.value && event.target.matches('[name="connection_kind"]')) void detect();
   });
   showProviderFields();
+  fetch("/api/native-model-catalog").then(response => {
+    if (!response.ok) throw new Error("Unable to read model catalog");
+    return response.json();
+  }).then(adoptCatalog).catch(() => {});
   window.addEventListener("pageshow", showProviderFields);
 }
 for (const button of document.querySelectorAll("[data-terms-open], [data-terms-close]")) {

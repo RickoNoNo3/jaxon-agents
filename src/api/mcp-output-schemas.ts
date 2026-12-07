@@ -196,7 +196,8 @@ const update = object({ state: str, target: nullableText, latest: nullableText, 
   details: data.optional(), plan: data.optional() });
 const stationTerms = z.array(str);
 const serviceFields = { console_url: str, sessions: counts, dispatch_gate: gate, dispatch_gate_clerk: z.enum(["ready", "degraded"]),
-  continuity_gate: z.enum(["on", "off"]), blocked_terms: stationTerms };
+  continuity_gate: z.enum(["on", "off"]), blocked_terms: stationTerms,
+  native_model_catalog: object({ source: z.enum(["remote_cache", "bundled"]), revision: str, fetched_at: num.nullable(), last_error: nullableText }) };
 const daemonFields = { version: str, fingerprint: str, port: count, bind: str, daemon_instance: str };
 const serviceStatus = z.union([
   z.strictObject({ ...serviceFields, ...daemonFields, mode: z.literal("source") }),
@@ -241,9 +242,10 @@ const successSchemas = {
   agent_test: readinessStatus,
   connection_list: object({ connections: z.array(z.union([object({ connection_id: str, label: str, provider: str,
     method: z.enum(["oauth", "api_key"]), protocol: z.enum(["openai", "anthropic", "google"]).optional(), base_url: str.optional(),
-    model_id: str.optional(), status: z.enum(["active", "expired"]), generation: count, created_at: num, updated_at: num,
+     model_id: str.optional(), model_candidates: names.optional(), status: z.enum(["active", "expired"]), generation: count, created_at: num, updated_at: num,
     last_check: object({ result: z.enum(["ready", "not_ready", "invalid"]), at: num, detail: str.optional() }).optional(), used_by: names }), object({
       connection_id: str, label: str, kind: z.enum(["claude_code", "antigravity"]), enabled: bool,
+      harness: z.enum(["claude_code", "antigravity"]), model_id: str.nullable().optional(),
       executable_path: str.nullable().optional(), generation: count, created_at: num, updated_at: num,
       terms_revision: str, terms_confirmed: bool, used_by: names,
       native_cli: object({ check_state: str, resolved_executable_path: str.optional(), cli_version: str.optional(),

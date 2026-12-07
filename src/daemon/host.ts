@@ -12,6 +12,7 @@ import {
   migrateLegacyCredentials,
 } from "../agents/directory-store.ts";
 import { OperationsCore } from "../ops/core.ts";
+import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { errorData, fail } from "../ops/errors.ts";
 import { createMcpServer } from "../api/mcp-tools.ts";
 import { WebConsole } from "../console/server.ts";
@@ -398,6 +399,7 @@ export async function main() {
       updater?.start();
     }
     startupComplete = true;
+    nativeModelCatalog.start();
     ops!.activityGraph.startBackground();
     if (!RELEASE) {
       ops!.admission.onChange = scheduleRestartCheck;

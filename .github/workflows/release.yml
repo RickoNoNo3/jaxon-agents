@@ -175,8 +175,19 @@ jobs:
           out=$(mktemp -d /tmp/jaxon-catalog.XXXXXXXX)
           echo "CATALOG_SITE=$out" >> "$GITHUB_ENV"
       - run: node scripts/release.mjs catalog --from-registry --out "$CATALOG_SITE/upgrade/v1/catalog.json"
+      - run: |
+          mkdir -p "$CATALOG_SITE/.well-known/jaxon"
+          cp src/native-cli/native-models-v1.json "$CATALOG_SITE/.well-known/jaxon/native-models-v1.json"
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: ${{ env.CATALOG_SITE }}
+          include-hidden-files: true
       - id: deploy
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+      - env:
+          PAGE_URL: ${{ steps.deploy.outputs.page_url }}
+        run: |
+          model_url="${PAGE_URL%/}/.well-known/jaxon/native-models-v1.json"
+          grep -Fq "\"$model_url\"" src/native-cli/model-catalog.ts
+          curl --fail --silent --show-error --proto '=https' --max-time 10 "$model_url" \
+            | cmp - src/native-cli/native-models-v1.json

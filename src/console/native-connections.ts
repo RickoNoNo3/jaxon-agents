@@ -1,5 +1,6 @@
 import type { PublicNativeConnection } from "../connections/native.ts";
 import type { NativeCliKind } from "../native-cli/contract.ts";
+import { nativeModelCatalog, type NativeModel } from "../native-cli/model-catalog.ts";
 import { esc, formatTime } from "./util.ts";
 
 const hidden = (name: string, value: unknown) => `<input type="hidden" name="${esc(name)}" value="${esc(value)}">`;
@@ -36,11 +37,36 @@ export const nativeStates = {
   unsupported: "Unsupported version", unavailable: "Unavailable",
 };
 
+function harnessSelect(current?: NativeCliKind) {
+  return `<label>Harness<select name="harness"${current ? " disabled" : " data-native-harness required"}>
+    ${Object.entries(nativeText).map(([kind, info]) =>
+      `<option value="${esc(kind)}"${current === kind ? " selected" : ""}>${esc(info.name)}</option>`).join("")}
+  </select></label>`;
+}
+
+function modelLabel(row: NativeModel) {
+  return row.selectability === "catalog_only" ? `${row.name} — Not selectable by this harness path` : row.name;
+}
+
+function nativeModels(kind: NativeCliKind, saved?: string | null) {
+  const rows = nativeModelCatalog.models()[kind];
+  const missing = saved && !rows.some(row => row.id === saved);
+  return `<label>Model<select name="model_id" data-null-empty data-native-models="${esc(kind)}">
+    <option value="">Use harness default</option>
+    ${rows.map(row => `<option value="${esc(row.id)}"${row.id === saved ? " selected" : ""}${row.selectability === "catalog_only" ? " disabled" : ""}>${esc(modelLabel(row))}</option>`).join("")}
+    ${missing ? `<option value="${esc(saved)}" selected disabled>${esc(saved)} — Unavailable in current list</option>` : ""}
+  </select></label>`;
+}
+
 export function nativeConnectionForm() {
-  return `<fieldset data-for="claude_code antigravity" disabled hidden>
-    <label>Name<input name="label" required></label>
+  return `<fieldset data-for="native" data-native-catalog="${esc(JSON.stringify(nativeModelCatalog.models()))}" disabled hidden>
+    ${harnessSelect()}
+    <label>Name <small>(optional)</small><input name="label"></label>
     <label>Executable path (optional)<input name="executable_path" spellcheck="false" data-null-empty>
     <small>Leave blank to find the installed CLI automatically on the JaXon host.</small></label>
+    ${nativeModels("claude_code")}
+    <button type="button" class="secondary" data-native-refresh>Refresh model list</button>
+    <output data-native-catalog-status aria-live="polite"></output>
     <output data-native-status data-states="${esc(JSON.stringify(nativeStates))}" aria-live="polite"></output>
     <div class="conn-submit"><button type="button" class="secondary" data-native-detect>Detect</button> <button type="submit">Save</button></div>
   </fieldset>`;
@@ -59,7 +85,9 @@ export function nativeConnectionCard(c: PublicNativeConnection, focus = false) {
   const check = (label = "Check connection", main = false) => form("connection_test", "", label, main);
   const toggle = (enabled: boolean, main = false) => form("connection_update", `<input type="hidden" name="enabled" value="${enabled}" data-json>`, enabled ? "Enable connection" : "Disable connection", main);
   const reasonPanel = (title: string, body: string) => `<details><summary data-connection-primary>${esc(title)}</summary>${body}${check()}</details>`;
-  const pathEdit = `<form method="post" action="/api/op" data-op="connection_update">${id}
+  const pathEdit = `<form method="post" action="/api/op" data-op="connection_update">${id}${harnessSelect(c.kind)}
+    <label>Name <small>(optional)</small><input name="label" data-keep-empty value="${esc(c.label)}"></label>
+    ${nativeModels(c.kind, c.model_id)}
     <label>Executable path (optional)<input name="executable_path" spellcheck="false" data-null-empty value="${esc(c.executable_path ?? "")}"></label>${submit("Save", "secondary")}</form>`;
   const edit = (label: string) => `<details><summary data-connection-primary>${esc(label)}</summary>${pathEdit}</details>`;
   let primary = "", message = "";
