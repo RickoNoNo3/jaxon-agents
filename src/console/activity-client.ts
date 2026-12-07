@@ -562,7 +562,7 @@ function mountStationActivity() {
       const node = view.node;
       const edgeHeat = businessHeat.get(node.id) ?? 0;
       const value = node.kind === 'master' ? edgeHeat : view.card.classList.contains('active') ? 1
-        : node.window_sessions ? Math.max(edgeHeat, brightness(dates(node.last_activity_at ?? node.sessions[0]?.last_activity_at), now))
+        : node.window_sessions ? Math.max(edgeHeat, brightness(dates(Object.hasOwn(node, 'heat_activity_at') ? node.heat_activity_at : node.last_activity_at ?? node.sessions[0]?.last_activity_at), now))
         : edgeHeat || .15;
       setHeat(view.card, value);
     }

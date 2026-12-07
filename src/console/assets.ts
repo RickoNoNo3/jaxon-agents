@@ -569,6 +569,12 @@ body:has(#jaxon-launch:not([hidden])) .toast { bottom:calc(max(54px,env(safe-are
 .jaxon-chat-head { display:flex; flex:none; align-items:center; gap:.6rem; padding:.65rem .75rem;
   background:linear-gradient(110deg,#1b2d37,var(--chat-shell) 65%); border-bottom:1px solid var(--chat-line); }
 .jaxon-chat-head, .jaxon-chat-head * { -webkit-user-select:none; user-select:none; }
+.jaxon-chat-window .jaxon-chat-head { flex-wrap:wrap; row-gap:.18rem; }
+.jaxon-chat-window .jaxon-chat-head .jaxon-chat-id { flex:0 0 100%; min-width:0; overflow-wrap:anywhere;
+  -webkit-user-select:text; user-select:text; cursor:text; font-size:.72rem; color:var(--chat-muted); }
+.jaxon-chat-topic { flex:none; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3;
+  overflow:hidden; overflow-wrap:anywhere; margin:0 .75rem; font-size:.83rem; line-height:1.35; color:var(--chat-muted); }
+
 .jaxon-chat-window .jaxon-chat-head { cursor:grab; }
 .jaxon-chat-window .jaxon-chat-head:active { cursor:grabbing; }
 .jaxon-chat-emblem { display:grid; place-items:center; flex:none; width:2rem; height:2rem; border-radius:9px;
@@ -636,7 +642,7 @@ button.jaxon-chat-stop:disabled { color:var(--chat-muted); border-color:transpar
 .jaxon-conversation.closed .jaxon-chat-note { color:#ccd5de; }
 .jaxon-chat-window.minimized { height:auto !important; min-height:0; resize:none; }
 .jaxon-chat-window.minimized .jaxon-chat-head { border-bottom:0; }
-.jaxon-chat-window.minimized :is(.jaxon-chat-scroll,.jaxon-chat-footer) { display:none; }
+.jaxon-chat-window.minimized :is(.jaxon-chat-topic,.jaxon-chat-scroll,.jaxon-chat-footer) { display:none; }
 .jaxon-chat-window.drawer { left:0 !important; right:0 !important; bottom:0 !important; top:auto !important; width:100% !important;
   max-width:100%; height:min(78dvh,40rem) !important; border-radius:15px 15px 0 0; resize:none; }
 .jaxon-chat-window.drawer.minimized { height:auto !important; }

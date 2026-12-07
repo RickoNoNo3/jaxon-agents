@@ -265,6 +265,7 @@ export class StationActivityGraph {
     const sessionsForStation = this.ops.supervisor.allMetadata().filter(meta => meta.station?.station_id === ref.station_id);
     let expiry = now + windowMs;
     for (const meta of sessionsForStation) {
+      const dispatchPending = isRunning(meta) && this.ops.supervisor.activityAwaitingDispatch(meta.session_id);
       const active = isRunning(meta) || (meta.queue?.length ?? 0) > 0;
       const closedAt = meta.status === 'closed' ? time(meta.closed_at) : 0;
       const startedAt = turnStart(meta);
@@ -276,7 +277,7 @@ export class StationActivityGraph {
       const tense: TopicTense = active ? 'progressive' : 'past';
       const board = this.ops.boards.sessionEntry(ref, meta.agent, meta.session_id);
       const input = topicInput(meta, entries, language, tense, board);
-      rows.push({ meta, active, closedAt, startedAt, lastAt, language, tense, ...input });
+      rows.push({ meta, active, dispatchPending, closedAt, startedAt, lastAt, language, tense, ...input });
     }
     rows.sort((a, b) => Number(isRunning(b.meta)) - Number(isRunning(a.meta)) ||
       b.lastAt - a.lastAt || a.meta.session_id.localeCompare(b.meta.session_id));
@@ -340,16 +341,18 @@ export class StationActivityGraph {
     const nodes: any[] = [{ id: 'master', kind: 'master', url: `/stations/${encodeURIComponent(ref.station_id)}` }];
     for (const agent of [...agents].sort()) {
       const sessions = rows.filter((row) => row.meta.agent === agent);
+      const dispatchPending = sessions.some(row => row.dispatchPending);
       nodes.push({ id: agent, kind: 'agent', in_roster: roster.has(agent), url: `/agents/${encodeURIComponent(agent)}`,
-        active_sessions: sessions.filter((row) => row.active).length, window_sessions: sessions.length, last_activity_at: iso(Math.max(0, ...sessions.map(row => row.lastAt))),
+        active_sessions: sessions.filter((row) => row.active && (!row.dispatchPending || row.meta.queue?.length)).length, window_sessions: sessions.length, last_activity_at: iso(Math.max(0, ...sessions.map(row => row.lastAt))),
+        ...(dispatchPending ? { heat_activity_at: iso(Math.max(0, ...sessions.filter(row => !row.dispatchPending).map(row => row.lastAt))) } : {}),
         sessions: sessions.slice(0, 12).map((row) => {
           const meta = row.meta;
-          return { session_id: meta.session_id, status: meta.status, waiting_input: meta.waiting_input,
-            turn_id: isRunning(meta) && !meta.last_turn_outcome && meta.delivery?.stage === 'persisted' ? meta.active_turn_id : null,
+          return { session_id: meta.session_id, status: row.dispatchPending ? 'starting' : meta.status, waiting_input: !row.dispatchPending && meta.waiting_input,
+            turn_id: !row.dispatchPending && isRunning(meta) && !meta.last_turn_outcome && meta.delivery?.stage === 'persisted' ? meta.active_turn_id : null,
             failed: meta.status === 'closed' && ['failed', 'not_delivered'].includes(meta.last_turn_outcome) && !!(meta.error_code || meta.last_error), queued_turns: meta.queue?.length ?? 0,
             turn_started_at: iso(row.startedAt), last_activity_at: iso(row.lastAt), closed_at: iso(row.closedAt),
             ...(exhausted.has(meta.session_id) && !row.closedAt ? { cue_context_exhausted: true } : {}),
-            ...(row.active && isRunning(meta) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),
+            ...(row.active && !row.dispatchPending && isRunning(meta) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),
             topic: topics[meta.session_id], url: `/sessions/${encodeURIComponent(meta.session_id)}` };
         }) });
     }
