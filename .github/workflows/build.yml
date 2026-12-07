@@ -44,8 +44,8 @@ jobs:
 
   platform-fixtures:
     # Darwin is supported: keep its two architectures as a blocking mainline gate.
-    # This feature branch runs the same gate before merging; Windows remains report-only below.
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/ux-and-darwin' || github.ref == 'refs/heads/feature/xplat-x1'
+    # These branches run the same gate before merging; Windows remains report-only below.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/ux-and-darwin' || github.ref == 'refs/heads/feature/xplat-x1' || github.ref == 'refs/heads/fix/platform-probe-fixture-source'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -84,7 +84,6 @@ jobs:
     timeout-minutes: 35
     permissions:
       contents: read
-      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -113,12 +112,9 @@ jobs:
           out=$(mktemp -d "$parent/jaxon-verify.XXXXXXXX")
           if [[ "$RUNNER_OS" == Windows ]]; then out="$(cygpath -m "$out")"; fi
           echo "XP_DIR=$out" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: npm-candidate
-          path: ${{ env.XP_DIR }}/xp-candidate
-          run-id: 46142650047
-          github-token: ${{ github.token }}
+      - name: Acquire fixed platform fixture
+        shell: bash
+        run: node .github/platform-probes/acquire-fixture.mjs "$XP_DIR/xp-candidate" "$XP_DIR/xp-report/fixture-acquire.json"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: runner.os != 'Windows'
         with:
@@ -134,7 +130,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          mkdir "$XP_REPORT"
+          mkdir -p "$XP_REPORT"
           probe=(node .github/platform-probes/probe.mjs --tgz="$CANDIDATE" --sha256="$CANDIDATE_SHA256")
           if [[ "$RUNNER_OS" == Windows ]]; then
             "${probe[@]}" > "$XP_REPORT/report-only.json"
@@ -173,3 +169,25 @@ jobs:
           path: ${{ env.XP_DIR }}/xp-report
           retention-days: 7
           if-no-files-found: warn
+
+  platform-matrix-record:
+    needs: [platform-fixtures, platform-verify]
+    if: ${{ !cancelled() && needs.platform-fixtures.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          pattern: xp-report-*
+          path: ${{ runner.temp }}/xp-records
+      - run: node .github/platform-probes/summarize-fixtures.mjs "$RUNNER_TEMP/xp-records"
