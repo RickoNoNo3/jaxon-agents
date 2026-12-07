@@ -10,8 +10,6 @@ import {
 import { APP_VERSION, CODE_ROOT, DATA_ROOT, RELEASE } from "../root.ts";
 import { readCurrent } from "../launcher.ts";
 import { probeMcpDaemon } from "../daemon/client.ts";
-import { backendAddress } from "../daemon/tcp-address.ts";
-import { BackendTrustError, probeTcpBackend } from "../daemon/tcp-backend.ts";
 import { pending } from "../release/store.ts";
 import { MCP_CAPABILITIES, MCP_SERVER_NAME, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
 import { BackendWire, snapshot, type Discovery, type RpcId, type WireNotification, type WireResponse } from "./mcp-bridge-wire.ts";
@@ -31,10 +29,6 @@ const safeCode = (value: unknown, fallback: string) =>
   typeof value === "string" && /^[A-Z][A-Z_0-9]{1,79}$/.test(value) ? value : fallback;
 const retryDelay = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 500;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-
-const requestedBackend = process.env.JAXON_BACKEND;
-const explicit = requestedBackend !== undefined;
-const tcpAddress = explicit ? backendAddress(requestedBackend) : undefined;
 
 type InitParams = ReturnType<typeof InitializeRequestSchema.parse>["params"];
 type Generation = {
@@ -94,12 +88,11 @@ class Bridge {
   private bound = false;
   private attempt = 0;
   private failures = 0;
-  private backgroundDue = explicit ? Infinity : performance.now();
+  private backgroundDue = performance.now();
   private probeInFlight = false;
   private lastFailed = -Infinity;
   private downAt = performance.now();
-  private outage: Outage = explicit && !tcpAddress ? { phase: "blocked", reason: "INVALID_BACKEND_ADDRESS" }
-    : { phase: "connecting", reason: "STARTUP" };
+  private outage: Outage = { phase: "connecting", reason: "STARTUP" };
   private probeTimer?: NodeJS.Timeout;
   private consoleUrl?: string;
 
@@ -143,8 +136,6 @@ class Bridge {
     process.stderr.write(JSON.stringify({
       event, timestamp: new Date().toISOString(), bridge_instance: this.instance, bridge_version: APP_VERSION,
       state: generation ? "ready" : outage.phase, reason: generation ? "BACKEND_READY" : outage.reason,
-      ...(explicit ? { backend_address_valid: Boolean(tcpAddress), backend_port: tcpAddress?.port,
-        backend_host_type: tcpAddress ? (tcpAddress.family ? `ipv${tcpAddress.family}` : "hostname") : undefined } : {}),
       attempt: this.attempt, outage_ms: Math.floor(performance.now() - this.downAt),
       handoff_id: outage.handoff_id, backend_generation: generation?.number, release: generation?.release ?? outage.release,
       backend_version: generation?.version, ...fields,
@@ -169,10 +160,9 @@ class Bridge {
   }
 
   private scheduleProbe() {
-    if (this.stopped.signal.aborted || this.generation || this.probeInFlight || explicit && !tcpAddress) return;
+    if (this.stopped.signal.aborted || this.generation || this.probeInFlight) return;
     clearTimeout(this.probeTimer);
-    const due = this.nextProbeAt();
-    if (Number.isFinite(due)) this.probeTimer = setTimeout(() => { void this.probe(); }, Math.max(0, Math.ceil(due - performance.now())));
+    this.probeTimer = setTimeout(() => { void this.probe(); }, Math.max(0, Math.ceil(this.nextProbeAt() - performance.now())));
   }
 
   private async initParams(signal: AbortSignal) {
@@ -199,10 +189,7 @@ class Bridge {
     let failed = "BACKEND_NOT_READY";
     this.attempt++;
     try {
-      const endpoint = tcpAddress ? { ...await probeTcpBackend(tcpAddress, {
-        bridge_instance: this.instance, attachment_key: this.attachmentKey,
-      }, signal), phase: undefined, reason: undefined, handoff_id: undefined, retry_after_ms: undefined } :
-        await probeMcpDaemon(signal, {
+      const endpoint = await probeMcpDaemon(signal, {
         bridgeInstance: this.instance, attachmentKey: this.attachmentKey, first: !this.bound,
       });
       if (endpoint.phase) {
@@ -234,36 +221,22 @@ class Bridge {
         }
       };
       const params = await this.initParams(signal);
-      let init: ReturnType<typeof InitializeResultSchema.parse>;
-      try { init = InitializeResultSchema.parse(await wire.rpc("initialize", params, signal)); }
-      catch (error) {
-        if (explicit && wire.alive && !signal.aborted) throw new BackendTrustError("BACKEND_PROTOCOL_INCOMPATIBLE");
-        throw error;
-      }
+      const init = InitializeResultSchema.parse(await wire.rpc("initialize", params, signal));
       if (init.protocolVersion !== params.protocolVersion || init.serverInfo.name !== MCP_SERVER_NAME) {
-        if (explicit) throw new BackendTrustError("BACKEND_PROTOCOL_INCOMPATIBLE");
         failed = "BACKEND_PROTOCOL_INCOMPATIBLE";
         return;
       }
       wire.notify("notifications/initialized");
-      if ("daemon" in endpoint) {
-        const status = await wire.rpc("tools/call", { name: "service_status", arguments: {} }, signal);
-        const reported = status.structuredContent as { daemon_instance?: string } | undefined;
-        if (reported?.daemon_instance !== endpoint.daemon) throw new BackendTrustError("BACKEND_GENERATION_INCOMPATIBLE");
-      }
       const discovery = await wire.discover(signal);
       const address = await consoleAddress(wire, signal).catch(() => undefined);
       const subscribe = init.capabilities.resources?.subscribe === true;
       if (subscribe) await Promise.allSettled([...this.subscriptions].map(uri => wire!.rpc("resources/subscribe", { uri }, signal)));
-      const selected = RELEASE && !explicit ? readCurrent(DATA_ROOT) : null;
+      const selected = RELEASE ? readCurrent(DATA_ROOT) : null;
       const committed = selected?.marker;
-      const transaction = RELEASE && !explicit ? pending(DATA_ROOT) : null;
+      const transaction = RELEASE ? pending(DATA_ROOT) : null;
       const experimental = init.capabilities.experimental?.["jaxon/bridge"];
       const release = (experimental && "release" in experimental ? experimental.release : undefined) ?? endpoint.release;
-      if (explicit && (release === undefined || release !== endpoint.release ||
-          (!experimental && init.serverInfo.version !== endpoint.release)))
-        throw new BackendTrustError("BACKEND_GENERATION_INCOMPATIBLE");
-      if (RELEASE && !explicit && (!committed || committed.version !== init.serverInfo.version || committed.id !== release ||
+      if (RELEASE && (!committed || committed.version !== init.serverInfo.version || committed.id !== release ||
           transaction && transaction.handoff_id !== selected?.current.handoff_id)) {
         failed = "BACKEND_NOT_COMMITTED";
         return;
@@ -271,7 +244,7 @@ class Bridge {
       if (!accepting || !wire.alive || signal.aborted) return;
       const previous = this.consoleUrl;
       const generation: Generation = {
-        number: ++this.sequence, wire, release: explicit ? endpoint.release! : committed?.id ?? init.serverInfo.version, version: init.serverInfo.version,
+        number: ++this.sequence, wire, release: committed?.id ?? init.serverInfo.version, version: init.serverInfo.version,
         address, resourcesChanged: !same(discovery.resources, this.discovery.resources) ||
           !same(discovery.resourceTemplates, this.discovery.resourceTemplates) || !!(address && previous && address !== previous),
         notified: false, refreshing: false, dirty: new Set(),
@@ -291,7 +264,6 @@ class Bridge {
       this.waiting.clear();
       for (const { request } of waiting) this.route(request);
     } catch (error) {
-      if (error instanceof BackendTrustError) candidateStatus = { phase: "blocked", reason: error.code, backend_trust: true };
       failed = safeCode((error as NodeJS.ErrnoException | null)?.code, signal.aborted ? "PROBE_TIMEOUT" : failed);
     } finally {
       cycle.clear();
@@ -301,8 +273,7 @@ class Bridge {
       if (!published && !this.stopped.signal.aborted) {
         this.observe(candidateStatus ?? (this.outage.phase === "maintenance" ? this.outage : this.ordinary(failed)));
         const now = performance.now();
-        if (explicit && this.outage.backend_trust) this.backgroundDue = Infinity;
-        else if (background || !this.ordinaryOutage()) this.backgroundDue = now + this.nextBackgroundDelay();
+        if (background || !this.ordinaryOutage()) this.backgroundDue = now + this.nextBackgroundDelay();
         if (this.ordinaryOutage()) {
           for (const pending of ready) {
             const { request } = pending;
@@ -515,7 +486,7 @@ class Bridge {
     if (generation && backendId !== undefined) this.forwarded.set(id, { generation, backendId });
     else {
       if (generation) this.drop(generation);
-      if (this.ordinaryOutage() || this.outage.backend_trust) {
+      if (this.ordinaryOutage()) {
         this.waiting.set(id, { request, failures: 0, due: performance.now() });
         this.scheduleProbe();
       } else this.reject(request, unavailable(this.outage));

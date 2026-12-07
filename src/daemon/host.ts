@@ -18,7 +18,6 @@ import { createMcpServer } from "../api/mcp-tools.ts";
 import { WebConsole } from "../console/server.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
-import { listenTcpBackend } from "./tcp-backend.ts";
 import type { MemberCredentials } from "../stations/activity.ts";
 import { APP_VERSION, checkStateSchema, DATA_ROOT, ensureStateSchema, PACKAGE, RELEASE, STATE } from "../root.ts";
 import { readCurrent } from "../launcher.ts";
@@ -118,7 +117,6 @@ export async function main() {
   let candidateTimer: NodeJS.Timeout | undefined;
   const connections = new Set<net.Socket>();
   let socketServer: net.Server | null = null;
-  let tcpServer: net.Server | undefined;
   let consoleServer: WebConsole | null = null;
 
   try {
@@ -209,7 +207,6 @@ export async function main() {
         catch (error) { console.warn("Native daemon exec failed; spawning a replacement:", error); }
         if (restartTimer) clearInterval(restartTimer);
         socketServer?.close();
-        tcpServer?.close();
         for (const server of activeMcp) void server.close().catch(() => {});
         for (const socket of connections) socket.destroy();
         spawnReplacement();
@@ -271,15 +268,15 @@ export async function main() {
       socket.resume();
     };
 
-    const handleMcp = async (socket: net.Socket, header: ConnectionHeader, tcpIdentity?: string) => {
+    const handleMcp = async (socket: net.Socket, header: ConnectionHeader) => {
       // An older relay or Pi extension may still report the previous fingerprint.
       // Only a complete on-disk release can confirm an upgrade.
-      if (!tcpIdentity && !RELEASE && checkDiskFingerprint(header.fingerprint === fingerprint)) scheduleRestartCheck();
+      if (!RELEASE && checkDiskFingerprint(header.fingerprint === fingerprint)) scheduleRestartCheck();
 
       const connection = new AbortController();
       const caller = typeof header.bridge_instance === "string" && /^[0-9a-f-]{36}$/.test(header.bridge_instance) ? header.bridge_instance : undefined;
       const attachmentPrincipal = typeof header.attachment_key === "string" && /^[a-f0-9]{64}$/.test(header.attachment_key)
-        ? createHash("sha256").update(tcpIdentity ? `${tcpIdentity}\0${header.attachment_key}` : header.attachment_key).digest("hex") : undefined;
+        ? createHash("sha256").update(header.attachment_key).digest("hex") : undefined;
       const sendGate = (phase: typeof ops.admission.phase) => {
         if (!socket.destroyed && socket.writable) socket.write(JSON.stringify({ jsonrpc: "2.0",
           method: "notifications/jaxon/daemon_admission", params: { phase, ...(phase === "maintenance" ? { retry_after_ms: 500 } : {}) },
@@ -358,7 +355,6 @@ export async function main() {
       updater = new UpdateService(DATA_ROOT, RELEASE, PACKAGE.name, ops!, () => {
         updater?.stopTimers();
         socketServer?.close();
-        tcpServer?.close();
         web.close();
         for (const socket of connections) socket.destroy();
         process.exit(0);
@@ -404,18 +400,6 @@ export async function main() {
     }
     startupComplete = true;
     nativeModelCatalog.start();
-    tcpServer = await listenTcpBackend({
-      version: RELEASE?.id ?? version, daemonInstance,
-      // External MCP has the existing trusted master front. Internal control, member
-      // credentials and human console operations do not admit TCP identities.
-      canAdmit: identity => identity === "master",
-      accept: async (socket, identity, header) => {
-        connections.add(socket);
-        socket.once("close", () => connections.delete(socket));
-        await handleMcp(socket, header, identity);
-      },
-      diagnostic: code => console.error(JSON.stringify({ event: "mcp_backend_tcp", code })),
-    });
     ops!.activityGraph.startBackground();
     if (!RELEASE) {
       ops!.admission.onChange = scheduleRestartCheck;
@@ -426,7 +410,6 @@ export async function main() {
   } catch (error) {
     clearTimeout(candidateTimer);
     socketServer?.close();
-    tcpServer?.close();
     for (const socket of connections) socket.destroy();
     consoleServer?.close();
     releaseHost();
