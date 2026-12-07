@@ -36,7 +36,7 @@ const MIME: Record<string, string> = {
 };
 
 const ALLOWED_OPERATIONS = new Set([
-  "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list",
+  "session_start", "session_duplicate", "session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_list", "session_abort_resolve",
   "ask_jaxon", "agent_list", "agent_get", "agent_create", "agent_duplicate", "agent_update", "agent_delete", "agent_test",
   "connection_list", "service_status", "dispatch_settings", "blocked_terms_settings", "clerk_settings", "activity_settings", "continuity_settings", "connection_create", "connection_relogin", "connection_test", "connection_delete",
   "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
@@ -416,7 +416,7 @@ export class WebConsole {
           const meta = this.ops.supervisor.sessions.get(id)?.meta;
           const duplicate = meta?.agent === "JaXon" ? undefined : { open: url.searchParams.get("duplicate") === "1",
             history: this.ops.supervisor.duplicationEstimate(id) };
-          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", language, atLeaf ? turn! : undefined, duplicate));
+          sendHtml(response, 200, sessionDetailPage(id, read, screen, meta?.agent === "JaXon", language, atLeaf ? turn! : undefined, duplicate, pages));
         }
         return;
       }

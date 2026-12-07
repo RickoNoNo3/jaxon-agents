@@ -1662,6 +1662,18 @@ if (document.body.dataset.page === "session") {
   const id = root.dataset.sessionId;
   const url = "/sessions/" + encodeURIComponent(id);
   const conversation = document.getElementById("conversation");
+  const abortsPanel = document.getElementById("session-aborts");
+  async function syncAborts(items) {
+    if (!abortsPanel || abortsPanel.dataset.aborts === JSON.stringify(items)) return;
+    const response = await fetch(url + window.location.search);
+    if (!response.ok) throw new Error("Could not load aborts (" + response.status + ")");
+    const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+    const next = doc.getElementById("session-aborts");
+    if (!next) return;
+    replaceLiveRegion(abortsPanel, next.innerHTML);
+    abortsPanel.hidden = next.hidden;
+    abortsPanel.dataset.aborts = next.dataset.aborts;
+  }
   const scroll = document.getElementById("session-scroll");
   const history = document.getElementById("session-history");
   const emptyHistory = document.getElementById("session-history-empty");
@@ -1824,6 +1836,7 @@ if (document.body.dataset.page === "session") {
       const text = (elementId, value) => { const node = document.getElementById(elementId); if (node) node.textContent = value ?? "—"; };
       text("session-turn", read.turn_id); text("session-outcome", read.last_turn_outcome); text("session-leaf", read.leaf_id);
       text("session-error", read.error_code || (read.turn_failure && read.turn_failure.reason) || "—");
+      await syncAborts(read.aborts ?? []);
       window.JaxonChat?.renderTurnProjection(document.getElementById("session-turn-projection"), read);
       window.JaxonChat?.renderTurnFailure(document.getElementById("session-failure"), read);
       const queue = document.querySelector("[data-session-queue]");

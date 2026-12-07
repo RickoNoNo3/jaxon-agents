@@ -22,7 +22,7 @@ import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
-import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation } from "./catalog.ts";
+import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation, memberAbortSchema } from "./catalog.ts";
 import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
 import { dispatchGate, getBlockedTerms } from "../dispatch/settings.ts";
 import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
@@ -66,7 +66,7 @@ type PendingCueNew = {
 };
 type Front = "master" | "human" | "jaxon";
 const jaxonOps = new Set([...operationDefs.filter(({ name }) => name.startsWith("agent_") || name.startsWith("station_")).map(({ name }) => name), "connection_list"]);
-const memberOps = new Set(["board_read", "board_write", "cue"]);
+const memberOps = new Set(["board_read", "board_write", "cue", "abort"]);
 const stationParamOps = new Set(["session_start", "station_get", "station_update", "board_read", "board_write", "board_clear", "session_list"]);
 const stationSessionOps = new Set(["session_read", "session_send", "session_reply", "session_interrupt", "session_close", "session_duplicate"]);
 const stationColdOps = new Set(["session_start", "session_duplicate", "session_send", "station_update", "board_read", "board_write", "board_clear"]);
@@ -593,6 +593,7 @@ export class OperationsCore {
     if (name === "session_send" && params && Object.hasOwn(params, "retry"))
       fail("TURN_RESUBMIT_UNAVAILABLE", "", { reason: "not_eligible" });
     params = this.parse(name, params);
+    if (name === "session_abort_resolve") params = { ...params, abort_ids: [...new Set<string>(params.abort_ids)] };
     const fields = front === "master" ? blockedInputFields(name, params) : [];
     // Keep supplied aliases in the request identity; dispatch uses only the canonical value.
     const mediaRequest = dispatchOperation(name) && params.attachments?.some((a: any) => a.type !== "text_file");
@@ -721,6 +722,13 @@ export class OperationsCore {
         ((params?.session_id !== undefined && params.session_id !== member.session_id) || (params?.owner !== undefined && params.owner !== member.agent))))
         fail("BOARD_FORBIDDEN", "The board is outside the member's scope", { owner: params?.owner });
       if (name === "cue") return this.sendCue(member, params);
+      if (name === "abort") {
+        const parsed = memberAbortSchema.safeParse(params);
+        if (!parsed.success) fail("INVALID_PARAMS", parsed.error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; "), { issues: parsed.error.issues });
+        const result = await this.supervisor.abortMember(member.session_id, parsed.data!.reason);
+        this.stationChanged(ref.station_id);
+        return result;
+      }
       const { tool_call_id, ...publicParams } = params;
       const parsed: any = this.parse(name, { ...publicParams, station: ref.station_id });
       if (name === "board_read") {
@@ -1313,6 +1321,18 @@ export class OperationsCore {
         this.checkpointFeeds.delete(`session:${p.session_id}`);
         const handoff = this.handoffFor(session);
         return { ...result, ...(handoff ? { handoff } : {}) };
+      }
+      case "session_abort_resolve": {
+        const stations = new Set<string>();
+        const authorize = (sessionId: string) => {
+          if (front !== "master") return false;
+          const stationId = this.supervisor.sessions.get(sessionId)?.meta.station?.station_id;
+          if (stationId) stations.add(stationId);
+          return true;
+        };
+        const result = await this.supervisor.resolveAborts(p.abort_ids, front === "human" ? "human_console" : "master", authorize);
+        for (const stationId of stations) this.stationChanged(stationId);
+        return result;
       }
       case "station_search": {
         const query = (p.query ?? "").trim().toLowerCase();

@@ -84,4 +84,8 @@ export default function stationMember(pi: ExtensionAPI) {
     parameters: Type.Object({ to: Type.Array(Type.String(), { minItems: 1, maxItems: 8, uniqueItems: true }), message: Type.Optional(Type.String()) }, { additionalProperties: false }),
     async execute(_id, params, signal) { return toolResult(await operation('cue', params, signal)); },
   });
+  pi.registerTool({ name: 'abort', label: 'Stop and wait for resolution', description: 'Create a persistent abort for this session when current work cannot continue. Requires a nonempty reason.',
+    parameters: Type.Object({ reason: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+    async execute(_id, params, signal) { return toolResult(await operation('abort', params, signal)); },
+  });
 }

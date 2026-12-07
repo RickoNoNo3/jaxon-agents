@@ -461,6 +461,20 @@ export default function mcpBridge(pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const [id, attempt] = args.trim().split(/\s+/);
       if (!id || !attempt || !/^[0-9a-f-]{36}$/.test(id) || !/^[0-9a-f-]{36}$/.test(attempt) || usedBatchAttempts.has(attempt)) return;
+      const host = sessionsByFile.get(ctx.sessionManager.getSessionFile() ?? "")?.deref();
+      if (!host) return;
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+        if (meta.instance_id !== instanceId || meta.active_batch?.batch_id !== id) return;
+        if (meta.active_batch.resumed_queue && !ctx.sessionManager.getBranch().some(entry => entry.type === 'custom' &&
+            entry.customType === 'mcp_turn_intent' && (entry.data as any)?.merged_batch?.batch_id === id)) {
+          await ctx.waitForIdle();
+          const file = host.sessionFile;
+          if (!file) return;
+          host.sessionManager.setSessionFile(file);
+          host.refreshContext();
+        }
+      } catch { return; }
       const entries = ctx.sessionManager.getBranch();
       const intent = entries.find(entry => entry.type === 'custom' && entry.customType === 'mcp_turn_intent' &&
         (entry.data as any)?.merged_batch?.batch_id === id);
@@ -491,8 +505,6 @@ export default function mcpBridge(pi: ExtensionAPI) {
         syncToolBlocked = false;
         emit('batch_started', {}, ctx);
         const run = batchRun;
-        const host = sessionsByFile.get(ctx.sessionManager.getSessionFile() ?? "")?.deref();
-        if (!host) throw new Error("BATCH_HOST_MISSING");
         void host.sendCustomMessage({ customType: BATCH_TRIGGER, content: [], display: false, details: { batch_id: id, attempt_id: attempt } }, { triggerTurn: true })
           .catch(() => { if (batchRun === run && !run.seenSettled) emit('batch_error', {}, ctx); });
       } catch { emit('batch_error', { batch_id: id, attempt_id: attempt, turn_id: data.turn_id }, ctx); }

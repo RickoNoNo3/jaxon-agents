@@ -30,6 +30,8 @@ const readinessStatus = object({ readiness, reason: str.optional(),
   retry: readinessRetry.optional() });
 const sessionStatus = z.enum(['running', 'idle', 'closed']);
 const stationMember = sessionId.extend({ agent: str, status: sessionStatus });
+const abort = object({ abort_id: str, reason: str, source: z.enum(["member", "failure"]), created_at: str, turn_id: str.optional() });
+const aborts = z.array(abort);
 const boardWriter = z.union([
   sessionId.extend({ kind: z.enum(["member", "human"]) }),
   object({ kind: z.enum(["master", "human", "duplicate"]) }),
@@ -122,7 +124,7 @@ const usage = object({ usage_status: z.enum(["complete", "partial_or_unreported"
 const sessionListItem = stationMember.extend({
   workspace: str, task_id: nullableText, duplicated_from: sessionOrigin.optional(), preset_revision: str, leaf_id: nullableText,
   waiting_input: bool.optional(), closed_at: num.nullable().optional(), has_pending_request: bool, updated_at: num, last_activity_at: num.nullable(), source: sourceView.optional(),
-  queue, queued_turns: count, last_turn_outcome: nullableText, abort_reason: nullableText,
+  queue, queued_turns: count, last_turn_outcome: nullableText, abort_reason: nullableText, aborts,
   station: stationRef.extend({ session_switch: sessionSwitch }).optional(), in_roster: bool.optional(),
   turn_progress: turnProgress, activity_summary: activitySummary, advice: advice.optional(), signals: signals.optional(), turn_failure: turnFailure.optional(),
   window_pct: num.optional(), lingering: bool.optional(), error_code: nullableText.optional(), last_error: nullableText.optional(),
@@ -135,7 +137,7 @@ const blockedWarnings = z.array(object({
 const sessionRead = object({
   blocked_term_warnings: blockedWarnings,
   status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice: advice.optional(), signals: signals.optional(),
-  source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, last_error: nullableText, error_code: nullableText,
+  source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, aborts, last_error: nullableText, error_code: nullableText,
   turn_failure: turnFailure.optional(),
   stop_reason: str.optional(), turn_events: z.array(object({ event_id: str, turn_id: str, type: z.literal("steer"),
     at: num, instruction_turn_id: str.optional(), absorbed_turn_ids: names })),
@@ -218,6 +220,7 @@ const successSchemas = {
   ]),
   session_close: object({ closed: z.literal(true).optional(), status: z.literal("closed"), leaf_id: nullableText, total_usage: usage, handoff: handoff.optional(), ...stationFields }),
   session_list: object({ sessions: z.array(sessionListItem), snapshot_at: num, blocked_term_warnings: blockedWarnings, ...stationFields }),
+  session_abort_resolve: object({ results: z.array(abort.pick({ abort_id: true }).extend({ status: z.enum(["resolved", "already_resolved", "not_found"]) })) }),
   init_jaxon: object({ initialized: z.literal(true), agent: z.literal("JaXon"), revision: str, connection: nullableText,
     provider: str, model: str, thinking: str, readiness: object({ state: z.literal("ready"), tested_at: str }),
     clerk: object({ same_as_jaxon: bool, connection: nullableText, model: nullableText }) }),

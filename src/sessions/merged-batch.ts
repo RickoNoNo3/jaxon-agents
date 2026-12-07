@@ -23,6 +23,7 @@ export type BatchCommit = {
   event?: SteerEvent;
   transition_id?: string;
   retry_attempt_id: string;
+  resumed_queue?: true;
   independent?: { group: string; origin: "context_update" | "cue"; index: number };
   authorization: { turn_ids: string[]; committed_at: number };
 };
@@ -31,7 +32,7 @@ export type BatchState = {
   first_dispatch_state: "not_sent" | "sent_or_unknown";
   batch_retry_state: "eligible" | "running" | "consumed";
   retry_dispatch_state: "not_sent" | "sent_or_unknown" | "settled";
-  terminal?: { outcome: "completed" | "failed" | "stopped"; error_code?: string; failure?: import("./turn-failure.ts").TurnFailure };
+  terminal?: { outcome: "completed" | "failed" | "stopped"; error_code?: string; stop_reason?: "interrupt" | "member_abort"; failure?: import("./turn-failure.ts").TurnFailure };
 };
 
 export type BatchInput = { content: Content; attachments?: AttachmentRecord[]; dispatchProjection?: string; control?: boolean };

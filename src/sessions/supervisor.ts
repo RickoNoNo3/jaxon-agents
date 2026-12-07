@@ -62,6 +62,7 @@ import { failureForReason, failureForRecordedOutcome, legacyFailure, modelFailur
 import { isPiSessionSource, sessionSourceKind } from "./source-kind.ts";
 import { SessionSourceRouter } from "./source-router.ts";
 import { BATCH_TRIGGER, mergeInputs, type BatchCommit, type BatchInput, type BatchState, type SteerEvent } from "./merged-batch.ts";
+import { abortItems, abortProjection, makeAbort, paused, recoveryGateFailure, type AbortItem, type RecoveryAttempt } from "./abort-state.ts";
 import { QUEUE_NOTICE } from "./queue-notice.ts";
 
 const preparedMedia = Symbol("preparedMedia");
@@ -149,16 +150,21 @@ type CueBatchEntry = {
 type CueRefusal = Omit<CueSkip, "target" | "session_id">;
 const BUSY = ["starting", "running", "stopping", "waiting_input"];
 const LIVE = [...BUSY, "idle"];
+const MEMBER_ABORT = "member_abort";
+const stopReason = (reason: unknown): "interrupt" | "member_abort" => reason === MEMBER_ABORT ? MEMBER_ABORT : "interrupt";
+const stopping = (reason: unknown) => reason === "interrupt" || reason === MEMBER_ABORT;
+const resumingQueue = (meta: any) => Boolean(meta.abort_resume_queue && !meta.explicitly_closed && meta.queue?.length);
 const publicStatus = (meta: any): "running" | "idle" | "closed" =>
-  BUSY.includes(meta.status) || (meta.status === "idle" && meta.queue?.length) ? "running"
+  BUSY.includes(meta.status) || (meta.queue?.length && (meta.status === "idle" || paused(meta) || resumingQueue(meta))) ? "running"
     : meta.status === "idle" ? "idle" : "closed";
 function normalizedOutcome(outcome: string | null, reason?: string | null): string | null {
-  if (outcome === "aborted") return reason === "interrupt" ? "stopped" : reason === "steer" ? null : "failed";
+  if (outcome === "aborted") return stopping(reason) ? "stopped" : reason === "steer" ? null : "failed";
   return outcome === "model_error" || outcome === "max_tokens" ? "failed" : outcome;
 }
 const statusFields = (meta: any) => ({ status: publicStatus(meta), waiting_input: meta.status === "waiting_input" });
 function diskMeta(meta: any) {
-  return { ...meta, ...statusFields(meta) };
+  return { ...meta, ...statusFields(meta), ...(meta.status !== publicStatus(meta) &&
+    (paused(meta) || resumingQueue(meta) || meta.explicitly_closed || meta.member_abort_stop) ? { abort_internal_status: meta.status } : {}) };
 }
 const pollBusy = (status: string) => status === "starting" || status === "running" || status === "stopping";
 const noCount = <T>(fn: () => T) => fn();
@@ -460,7 +466,7 @@ class ManagedSession {
       this.meta.last_error ||= this.meta.error_code;
       this.meta.pending_request = null;
     }
-    writeJson(this.file("meta.json"), diskMeta(this.meta));
+    writeJson(this.file("meta.json"), diskMeta(this.meta), Boolean(this.meta.abort_items?.length || this.meta.recovery_attempt || this.meta.explicitly_closed));
     this.savedStatus = this.meta.status;
     this.onSave(this, before);
     this.notify();
@@ -543,11 +549,14 @@ export class SessionSupervisor {
     for (const id of fs.readdirSync(SESSIONS)) {
       const meta = readJson(path.join(SESSIONS, id, "meta.json"));
       if (!meta) continue;
+      const internal = meta.abort_internal_status;
+      delete meta.abort_internal_status;
+      if (internal) meta.status = internal;
       let migrated = meta.status !== publicStatus(meta);
       if (meta.status === "dormant") meta.status = meta.queue?.length ? "idle" : "closed";
-      if (meta.status === "running" && meta.queue?.length && (!meta.instance_id || ["completed", "aborted", "max_tokens"].includes(meta.last_turn_outcome))) meta.status = "idle";
+      if (!meta.member_abort_stop && meta.status === "running" && meta.queue?.length && (!meta.instance_id || ["completed", "aborted", "max_tokens"].includes(meta.last_turn_outcome))) meta.status = "idle";
       if (meta.status === "running" && meta.waiting_input) meta.status = "waiting_input";
-      if (meta.status === "closed" && ["failed", "not_delivered"].includes(meta.last_turn_outcome) && meta.error_code) meta.status = "failed";
+      if (!meta.explicitly_closed && meta.status === "closed" && ["failed", "not_delivered"].includes(meta.last_turn_outcome) && meta.error_code) meta.status = "failed";
       if (meta.status === "failed") {
         if (meta.last_turn_outcome !== "not_delivered") meta.last_turn_outcome = "failed";
         meta.error_code ||= "SESSION_FAILED";
@@ -602,6 +611,7 @@ export class SessionSupervisor {
     const children = registeredChildren(STATE);
     for (const child of children) forgetExitedChild(STATE, child);
     for (const s of [...this.sessions.values()]) {
+      this.replayTerminalAbort(s);
       const own = this.ownEntries(s);
       const paired = new Map(own.filter(entry => entry.type === "message" && entry.message?.role === "user").map(entry => [entry.parentId, entry]));
       const committed = own.filter(entry => entry.type === "custom" && entry.customType === "mcp_turn_intent" &&
@@ -621,12 +631,26 @@ export class SessionSupervisor {
         if (data.cue_commit && data.merged_batch) this.recordCueCommit(s, data.cue_commit, data.merged_batch.batch_id);
         else this.recordCueWake(s, data.turn_id, readJson(s.turnState(data.turn_id)));
       }
+      if (s.meta.explicitly_closed) {
+        if (s.meta.queue?.length || s.meta.pids?.length || s.meta.status !== "closed" || s.meta.active_batch) {
+          killOwned(s.meta.instance_id, children, s.meta.pids);
+          this.cancelQueued(s);
+          s.set({ status: "closed", instance_id: null, pids: [], active_batch: null, pending_request: null });
+        }
+        continue;
+      }
       const batches = committed.filter(entry => entry.data?.merged_batch);
       if (s.meta.active_batch || batches.length) {
         killOwned(s.meta.instance_id, children, s.meta.pids);
         if (this.restoreBatches(s, batches) || this.restoreCueGroup(s, batches)) continue;
       }
+      if (s.meta.recovery_attempt?.kind === "queue" && resumingQueue(s.meta) && !s.meta.active_batch) {
+        killOwned(s.meta.instance_id, children, s.meta.pids);
+        s.set({ status: "closed", instance_id: null, pids: [] });
+        continue;
+      }
       if (!LIVE.includes(s.meta.status)) {
+        this.scheduleDrain(s);
         if (s.meta.cue_starting) s.set({ cue_starting: false });
         continue;
       }
@@ -637,10 +661,10 @@ export class SessionSupervisor {
       }
       const done = this.admission.enter(`session_recovery:${s.meta.session_id}`);
       s.run(async () => {
-        if (s.meta.segment_transition) return this.recover(s, "HOST_RESTARTED");
+        if (s.meta.member_abort_stop || s.meta.segment_transition) return this.recover(s, "HOST_RESTARTED");
         this.pump(s);
         if (s.meta.status === "idle") {
-          s.set({ instance_id: null, pids: [], ...(this.idleExpired(s) ? { status: "closed" } : {}) });
+          s.set({ instance_id: null, pids: [], ...(paused(s.meta) || this.idleExpired(s) ? { status: "closed" } : {}) });
           return;
         }
         return this.recover(s, "HOST_RESTARTED");
@@ -1062,6 +1086,7 @@ export class SessionSupervisor {
     let content = this.prepareContent(p, s.meta.workspace, options.renderedPrompt);
     return s.run(async () => {
       await this.refresh(s);
+      if ((paused(s.meta) || resumingQueue(s.meta)) && p.delivery === "steer") fail("SESSION_BUSY");
       const pending = (s.meta.pending_media ?? []) as AttachmentRecord[];
       const carriesPending = pending.length || s.meta.pending_text;
       if (carriesPending) {
@@ -1074,14 +1099,17 @@ export class SessionSupervisor {
       await this.checkSessionMedia(s, records);
       p = { ...p, [preparedMedia]: [...pending.map(record => ({ record })), ...media] };
       if (p.delivery === "steer") s.cueSteer?.abort();
-      const reopening = publicStatus(s.meta) === "closed";
+      const reopening = ["closed", "failed"].includes(s.meta.status);
+      const blocked = paused(s.meta) || resumingQueue(s.meta);
       if (reopening && !fs.existsSync(s.file("session.jsonl"))) fail("SESSION_NOT_FOUND", s.meta.session_id);
-      const release = reopening && s.meta.station
-        ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
+      let release: (() => void) | undefined;
+      const attempt = reopening && !blocked && !s.meta.explicitly_closed ? this.beginRecovery(s, "host") : undefined;
       try {
+        release = reopening && s.meta.station
+          ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
         if (reopening) this.gatePreset(s.meta.agent, "session_send", p);
         const mode = p.delivery ?? "queued";
-        if (publicStatus(s.meta) === "running") {
+        if (blocked || publicStatus(s.meta) === "running") {
           if (mode === "steer") return this.steer(s, p, content, rec, options);
           this.gateSnapshot(s, "session_send", p);
           const queued = this.enqueueTurn(s, p, content, options);
@@ -1094,6 +1122,7 @@ export class SessionSupervisor {
         // A failed session recovers on the same session.jsonl before the new turn (§16.9).
         const recovered = s.meta.status === "failed";
         if (recovered) await this.stopProcess(s);
+        if (s.meta.explicitly_closed) s.set({ explicitly_closed: false });
         try {
           const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "session_send", p, started, undefined, undefined,
             { master: options.master, follows: Boolean(p.follows) }, options.accepted);
@@ -1102,18 +1131,85 @@ export class SessionSupervisor {
             if (recovered) this.noteRecoverFailure(s.meta.session_id);
             return { turn_id: null, status: "closed", leaf_id: s.meta.leaf_id, delivery: "not_delivered", recovered: false, error_code: code };
           }
+          if (attempt) s.set({ recovery_attempt: null });
           if (recovered) this.noteRecoverSuccess(s.meta.session_id);
           return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
             delivery: "started", ...mediaResult(readJson(s.file(`inbox/${turnId}.json`))?.attachments), ...(recovered ? { recovered: true } : {}) };
         } catch (error) {
+          if (attempt) this.recordRecoveryGate(s, attempt, error);
           if (!recovered) throw error;
           const code = (error as { code?: string })?.code ?? "START_FAILED";
           this.noteRecoverFailure(s.meta.session_id);
           s.set({ status: "failed", error_code: code, last_turn_outcome: "not_delivered" });
           return { turn_id: null, status: "closed", leaf_id: s.meta.leaf_id, delivery: "not_delivered", recovered: false, error_code: code };
         }
+      } catch (error) {
+        if (attempt) this.recordRecoveryGate(s, attempt, error);
+        throw error;
       } finally { release?.(); }
     });
+  }
+
+  abortMember(sessionId: string, reason: string, validate?: () => void) {
+    if (typeof reason !== "string" || !reason.trim()) fail("INVALID_ARGUMENT");
+    const s = this.get(sessionId);
+    return s.run(async () => {
+      this.pollNative(s);
+      this.pump(s);
+      validate?.();
+      if (!s.meta.station || s.meta.agent === JAXON) fail("MEMBER_NOT_ACTIVE");
+      const turn = s.meta.active_turn_id;
+      const live = turn && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome && !s.meta.turn_outcomes?.[turn] &&
+        !this.verifying.has(`${sessionId}:${turn}`) && !s.meta.explicitly_closed;
+      const item = makeAbort(sessionId, "member", [randomUUID()], reason, turn ?? undefined);
+      s.set({ abort_items: [...abortItems(s.meta), item], ...(live ? { abort_reason: MEMBER_ABORT, member_abort_stop: turn } : {}) });
+      if (live) this.finishExecution(s, turn, "cancelled");
+      if (live) queueMicrotask(() => void s.run(async () => {
+        if (s.meta.member_abort_stop !== turn || s.meta.active_turn_id !== turn || !BUSY.includes(s.meta.status)) return;
+        try { await this.requestInterrupt(s, turn, MEMBER_ABORT); }
+        catch {
+          await this.stopProcess(s, "close_pty").catch(() => {});
+          this.pump(s);
+          this.finishMemberStop(s);
+        }
+      }).catch(console.error));
+      return { abort_id: item.abort_id };
+    });
+  }
+
+  async resolveAborts(ids: string[], actor: string, authorize: (sessionId: string) => boolean) {
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id.trim())) fail("INVALID_ARGUMENT");
+    const results = await Promise.all([...new Set(ids)].map(async abort_id => {
+      const missing = { abort_id, status: "not_found" as const };
+      const s = [...this.sessions.values()].find(session => abortItems(session.meta).some(item => item.abort_id === abort_id));
+      if (!s) return missing;
+      return s.run(async () => {
+        if (s.meta.cue_new_pending || !authorize(s.meta.session_id)) return missing;
+        const item = abortItems(s.meta).find(item => item.abort_id === abort_id);
+        if (!item) return missing;
+        if (item.resolution) return { abort_id, status: "already_resolved" as const };
+        const items = abortItems(s.meta).map(existing => existing.abort_id !== abort_id ? existing :
+          { ...existing, resolution: { actor, at: new Date().toISOString() } });
+        s.set({ abort_items: items, ...(!paused({ abort_items: items }) && !s.meta.explicitly_closed ?
+          { abort_resume_queue: Boolean(s.meta.queue?.length), recovery_attempt: null } : {}) });
+        return { abort_id, status: "resolved" as const };
+      });
+    }));
+    return { results };
+  }
+
+  private finishMemberStop(s: ManagedSession) {
+    const turn = s.meta.member_abort_stop;
+    if (!turn) return;
+    if (turn === s.meta.active_turn_id && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome) {
+      if (s.meta.active_batch) this.settleBatch(s, "stopped", undefined, undefined, false, MEMBER_ABORT);
+      else {
+        this.recordOutcome(s, turn, "stopped", null, MEMBER_ABORT);
+        s.set({ status: s.host || s.nativeRun ? "idle" : "closed", last_turn_outcome: "stopped", pending_request: null,
+          error_code: null, last_error: null, abort_reason: MEMBER_ABORT, turn_failure: null });
+      }
+    }
+    s.set({ member_abort_stop: null });
   }
 
   replyToSession(p: any, onAccepted?: () => void) {
@@ -1162,20 +1258,24 @@ export class SessionSupervisor {
           queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })) };
       }
       const turnId = s.meta.active_turn_id;
-      if (!turnId || !BUSY.includes(s.meta.status)) return { interrupted: false, ...statusFields(s.meta) };
+      if (!turnId || !BUSY.includes(s.meta.status)) {
+        if (paused(s.meta) && s.meta.queue?.length) { accepted?.(); this.cancelQueued(s, "interrupt"); }
+        return { interrupted: false, ...statusFields(s.meta) };
+      }
       accepted?.();
       this.cancelQueued(s, "interrupt");
-      await this.requestInterrupt(s, turnId, "interrupt");
+      await this.requestInterrupt(s, turnId, s.meta.member_abort_stop === turnId ? MEMBER_ABORT : "interrupt");
       if (!await this.waitFor(s, () => !BUSY.includes(s.meta.status) || s.meta.active_turn_id !== turnId, STOP_TIMEOUT_MS)) {
         await this.stopProcess(s, "close_pty");
-        if (s.meta.active_batch) this.settleBatch(s, "stopped");
+        if (s.meta.member_abort_stop === turnId) this.finishMemberStop(s);
+        else if (s.meta.active_batch) this.settleBatch(s, "stopped");
         else {
           this.recordOutcome(s, turnId, "stopped", null, "interrupt");
           s.set({ status: "idle", last_turn_outcome: "stopped", abort_reason: "interrupt", error_code: null, last_error: null });
         }
       }
       return { interrupted: true, turn_id: turnId, outcome: s.meta.turn_outcomes?.[turnId]?.outcome ?? null,
-        ...(s.meta.turn_outcomes?.[turnId]?.outcome === "stopped" ? { stop_reason: "interrupt" } : {}),
+        ...(s.meta.turn_outcomes?.[turnId]?.outcome === "stopped" ? { stop_reason: stopReason(s.meta.abort_reason) } : {}),
         ...statusFields(s.meta), abort_reason: s.meta.abort_reason ?? null };
     });
   }
@@ -1197,7 +1297,9 @@ export class SessionSupervisor {
     const s = this.get(sessionId);
     s.cueSteer?.abort();
     return s.run(async () => {
+      if (!s.meta.explicitly_closed) s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null });
       if (s.meta.status !== "closed" || s.meta.queue?.length) {
+        if (s.meta.member_abort_stop) this.finishMemberStop(s);
         this.cancelQueued(s);
         if (["pending", "applying"].includes(s.meta.source?.switch?.state))
           s.meta.source.switch = { ...s.meta.source.switch, state: "rejected", reason: "session_closed", error_code: "SESSION_CLOSED", since: Date.now() };
@@ -1232,7 +1334,8 @@ export class SessionSupervisor {
     const filters: Array<(session: ManagedSession) => boolean> = [];
     if (agent) filters.push(({ meta }) => meta.agent === agent);
     if (status) filters.push(({ meta }) => this.effectiveStatus(meta) === status ||
-      ((status === "waiting_input" || status === "failed") && meta.status === status));
+      ((status === "waiting_input" || status === "failed") && meta.status === status) ||
+      (status === "failed" && paused(meta)));
     if (task_id) filters.push(({ meta }) => meta.task_id === task_id);
     if (station !== undefined) filters.push(({ meta }) => meta.station?.station_id === station);
     return {
@@ -1256,7 +1359,7 @@ export class SessionSupervisor {
     const source = this.sourceViewOf(m);
     const turn_progress = this.turnProgress(s);
     const turn_failure = this.currentTurnFailure(s);
-    return { session_id: m.session_id, agent: m.agent, workspace: m.workspace, task_id: m.task_id, ...statusFields(m), closed_at: m.closed_at ?? null,
+    return { session_id: m.session_id, agent: m.agent, workspace: m.workspace, task_id: m.task_id, ...statusFields(m), aborts: abortProjection(m), closed_at: m.closed_at ?? null,
       ...(m.duplicated_from ? { duplicated_from: m.duplicated_from } : {}), preset_revision: m.preset_revision,
       leaf_id: m.leaf_id, has_pending_request: Boolean(m.pending_request), updated_at: m.updated_at,
       last_activity_at: this.lastActivityAt(m, turn_progress?.started_at),
@@ -1264,7 +1367,7 @@ export class SessionSupervisor {
       queue: (m.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })),
       queued_turns: m.queue?.length ?? 0,
       last_turn_outcome: normalizedOutcome(m.last_turn_outcome ?? null, m.abort_reason),
-      ...(normalizedOutcome(m.last_turn_outcome, m.abort_reason) === "stopped" ? { stop_reason: "interrupt" } : {}), abort_reason: m.abort_reason ?? null,
+      ...(normalizedOutcome(m.last_turn_outcome, m.abort_reason) === "stopped" ? { stop_reason: stopReason(m.abort_reason) } : {}), abort_reason: m.abort_reason ?? null,
       error_code: m.error_code ?? null, last_error: turn_failure?.message ?? m.last_error ?? null,
       ...(turn_failure ? { turn_failure } : {}),
       ...(m.station ? { station: { ...stationRef(m.station), ...store.sessionSwitchFields(m.agent) } } : {}),
@@ -1521,6 +1624,7 @@ export class SessionSupervisor {
       if (inspectJournal && watch && options.hasPendingStationEvents?.())
         return { reason: "station_event", detail: { trigger: "station_event", summary: "station_event" } };
       const status = this.effectiveStatus(s.meta);
+      if (paused(s.meta)) return { reason: "failed" };
       if (s.meta.status === "waiting_input") return { reason: "waiting_input" };
       const unread = (s.meta.event_seq ?? 0) > initialEvent ||
         (p.at_leaf === undefined && s.meta.leaf_id !== initialLeaf && view().br.at(-1)?.id !== initialLeaf);
@@ -1593,11 +1697,11 @@ export class SessionSupervisor {
       const turn_progress = this.turnProgress(s, v.entries, !consoleHistory);
       const turn_failure = this.currentTurnFailure(s);
       const result = {
-        ...statusFields(s.meta), closed_at: s.meta.closed_at ?? null, turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
+        ...statusFields(s.meta), aborts: abortProjection(s.meta), closed_at: s.meta.closed_at ?? null, turn_id: s.meta.active_turn_id, turn_delivery: s.meta.delivery?.stage ?? null,
         ...this.continuityRead(s),
         ...(this.sourceViewOf(s.meta) ? { source: this.sourceViewOf(s.meta) } : {}),
         last_turn_outcome: normalizedOutcome(s.meta.last_turn_outcome ?? null, s.meta.abort_reason), abort_reason: s.meta.abort_reason ?? null,
-        ...(normalizedOutcome(s.meta.last_turn_outcome, s.meta.abort_reason) === "stopped" ? { stop_reason: "interrupt" } : {}),
+        ...(normalizedOutcome(s.meta.last_turn_outcome, s.meta.abort_reason) === "stopped" ? { stop_reason: stopReason(s.meta.abort_reason) } : {}),
         turn_events: this.visibleTurnEvents(s, !consoleHistory),
         last_error: turn_failure?.message ?? s.meta.last_error ?? null, error_code: s.meta.error_code ?? null,
         ...(turn_failure ? { turn_failure } : {}),
@@ -1758,7 +1862,7 @@ export class SessionSupervisor {
   }
 
   private recordOutcome(s: ManagedSession, turnId: string | null, outcome: string, errorCode?: string | null,
-    abortReason?: string | null, failure?: TurnFailure) {
+    abortReason?: string | null, failure?: TurnFailure, exhausted = false) {
     if (!turnId) return;
     const enteredAs = outcome;
     const reason = abortReason === undefined ? s.meta.abort_reason : abortReason;
@@ -1773,10 +1877,18 @@ export class SessionSupervisor {
     const state = readJson(s.turnState(turnId));
     const queued = Boolean(state?.queued || state?.state === "queued" || previous?.queued);
     const origin = s.meta.active_batch?.turn_id === turnId ? s.meta.turn_origin : state?.origin ?? previous?.origin;
-    const absorbed = s.meta.active_batch?.turn_id === turnId && !s.meta.active_batch.event && !s.meta.active_batch.independent ? s.meta.active_batch.absorbed_turn_ids : undefined;
+    const absorbed = !s.meta.active_batch?.resumed_queue && s.meta.active_batch?.turn_id === turnId && !s.meta.active_batch.event && !s.meta.active_batch.independent ? s.meta.active_batch.absorbed_turn_ids : undefined;
     const now = Date.now();
     const code = errorCode === undefined ? previous?.error_code ?? null : errorCode;
     const turnFailure = failure ?? previous?.turn_failure ?? failureForRecordedOutcome(enteredAs, code, this.currentRetries(s));
+    const committed = state?.state === "finished" ? state.abort_commit_id : undefined;
+    const failed = outcome === "failed" && origin !== "context_update" &&
+      (s.meta.delivery?.stage === "persisted" && s.meta.delivery.turn_id === turnId || state?.state === "persisted" ||
+        Boolean(s.meta.active_batch?.turn_id === turnId)) &&
+      (exhausted || s.meta.turn_retry?.exhausted === true || (!turnFailure?.retryable && !s.meta.turn_retry?.retry));
+    const abort_commit_id = committed ?? (failed ? randomUUID() : undefined);
+    const item = failed ? (state?.terminal_abort as AbortItem | undefined) ??
+      makeAbort(s.meta.session_id, "terminal", [turnId, abort_commit_id], code ?? turnFailure?.reason ?? "SESSION_FAILED", turnId) : undefined;
     const outcomes = { ...(s.meta.turn_outcomes ?? {}), [turnId]: {
       outcome, error_code: code, ...(absorbed ? { absorbed_turn_ids: absorbed } : {}),
       abort_reason: abortReason === undefined ? previous?.abort_reason ?? s.meta.abort_reason ?? null : abortReason,
@@ -1788,9 +1900,48 @@ export class SessionSupervisor {
     for (const [id, value] of ordered) if ((value as any).queued && !(value as any).read) keep.add(id);
     writeJson(s.turnState(turnId), { ...state, state: "finished", outcome,
       error_code: code, abort_reason: reason ?? null, ...(absorbed ? { absorbed_turn_ids: absorbed } : {}),
-      ...(turnFailure ? { turn_failure: turnFailure } : {}), updated_at: Date.now() });
+      ...(turnFailure ? { turn_failure: turnFailure } : {}), updated_at: Date.now(),
+      ...(item ? { abort_commit_id, terminal_abort: item, terminal_result: outcomes[turnId] } : {}) }, Boolean(item));
+    if (item) this.installAbort(s, item);
+    if (outcome === "stopped" && reason === MEMBER_ABORT) s.meta.member_abort_stop = null;
     s.meta.turn_outcomes = Object.fromEntries(ordered.filter(([id]) => keep.has(id)));
     if (["completed", "stopped", "failed", "not_delivered"].includes(outcome)) s.checkpointOutcomes.push({ turnId, outcome });
+  }
+
+  private installAbort(s: ManagedSession, item: AbortItem) {
+    const items = abortItems(s.meta);
+    if (items.some(existing => existing.fingerprint === item.fingerprint)) return false;
+    s.meta.abort_items = [...items, item];
+    return true;
+  }
+
+  private beginRecovery(s: ManagedSession, kind: RecoveryAttempt["kind"]): RecoveryAttempt {
+    if (s.meta.recovery_attempt?.kind === kind) return s.meta.recovery_attempt;
+    const attempt = { id: randomUUID(), kind };
+    s.set({ recovery_attempt: attempt });
+    return attempt;
+  }
+
+  private recordRecoveryGate(s: ManagedSession, attempt: RecoveryAttempt, error: unknown) {
+    const code = recoveryGateFailure(error);
+    if (!code || s.meta.recovery_attempt?.id !== attempt.id || s.meta.explicitly_closed) return false;
+    if (code === "AGENT_NOT_READY" && this.readiness.status(s.meta.agent).retry) return false;
+    const gate = [s.meta.station?.revision ?? null, s.meta.preset_revision ?? null, s.meta.source?.since ?? null,
+      error instanceof OpError ? error.details.gate_revision ?? null : null];
+    const item = makeAbort(s.meta.session_id, attempt.kind, [attempt.id, code, JSON.stringify(gate)], code);
+    if (this.installAbort(s, item)) s.set({ error_code: code, last_error: code });
+    return true;
+  }
+
+  private replayTerminalAbort(s: ManagedSession) {
+    const turn = s.meta.active_turn_id;
+    if (!/^turn_\d+$/.test(turn ?? "")) return;
+    const saved = readJson(s.turnState(turn));
+    if (!saved?.terminal_abort || !saved.terminal_result || !this.installAbort(s, saved.terminal_abort)) return;
+    const result = saved.terminal_result;
+    s.set({ turn_outcomes: { ...s.meta.turn_outcomes, [turn]: result },
+      ...(!s.meta.active_batch ? { status: "closed", last_turn_outcome: result.outcome, pending_request: null,
+        error_code: result.error_code, last_error: result.turn_failure?.message ?? result.error_code } : {}) });
   }
 
   private visibleTurnOutcomes(s: ManagedSession) {
@@ -1804,7 +1955,7 @@ export class SessionSupervisor {
       if (!outcome) return null;
       const turnFailure = value.outcome === "aborted" && outcome === "failed"
         ? failureForReason("legacy_aborted", null) : legacyFailure(value);
-      return { turn_id, outcome, ...(outcome === "stopped" ? { stop_reason: "interrupt" } : {}),
+      return { turn_id, outcome, ...(outcome === "stopped" ? { stop_reason: stopReason(value.abort_reason) } : {}),
         ...(outcome === "cancelled" && value.abort_reason === "interrupt" ? { cancel_reason: "interrupt" } : {}),
         ...(value.absorbed_turn_ids ? { absorbed_turn_ids: value.absorbed_turn_ids as string[] } : {}), ...(value.origin === 'cue' || value.origin === 'context_update' ? { origin: value.origin as 'cue' | 'context_update' } : {}),
         ...(value.abort_reason ? { abort_reason: value.abort_reason } : {}), ...(value.error_code ? { error_code: value.error_code } : {}),
@@ -1981,7 +2132,7 @@ export class SessionSupervisor {
   }
 
   private scheduleContext(s: ManagedSession) {
-    if (s.steering || s.meta.active_batch || s.cueWaking || !isPiSessionSource(s.meta.source)) return;
+    if (paused(s.meta) || resumingQueue(s.meta) || s.meta.explicitly_closed || s.steering || s.meta.active_batch || s.cueWaking || !isPiSessionSource(s.meta.source)) return;
     const compact = s.meta.status === 'idle' && Boolean(s.meta.context_compaction_due);
     if ((!s.contextQueue.length && !compact) || s.contextScheduled || !['idle', 'running'].includes(s.meta.status)) return;
     const done = this.admission.tryEnter(`context_update:${s.meta.session_id}`);
@@ -1989,6 +2140,7 @@ export class SessionSupervisor {
     s.contextScheduled = true;
     queueMicrotask(() => void s.run(async () => {
       await this.refresh(s);
+      if (paused(s.meta) || resumingQueue(s.meta) || s.meta.explicitly_closed) return;
       if ((!s.contextQueue.length && !s.meta.context_compaction_due) || !['idle', 'running'].includes(s.meta.status)) return;
       if (s.meta.status === 'running' && s.meta.turn_origin !== 'context_update') {
         if (!await this.stopAtCueBoundary(s, s.meta.active_turn_id, new AbortController().signal, true)) return;
@@ -2078,7 +2230,8 @@ export class SessionSupervisor {
   }
 
   private scheduleDrain(s: ManagedSession) {
-    if (s.steering || s.meta.active_batch || s.drainRetry || s.drainScheduled || s.contextScheduled || !(s.meta.queue ?? []).length || s.meta.status !== "idle") return;
+    if (paused(s.meta) || s.meta.explicitly_closed || s.steering || s.meta.active_batch || s.drainRetry || s.drainScheduled || s.contextScheduled ||
+        !s.meta.queue?.length || (s.meta.status !== "idle" && !(resumingQueue(s.meta) && !BUSY.includes(s.meta.status)))) return;
     // Reserve the lease before scheduling: a handoff must not find the host
     // quiet between an idle transition and delivery of its next queued turn.
     const done = this.admission.tryEnter(`session_queue:${s.meta.session_id}`);
@@ -2086,6 +2239,7 @@ export class SessionSupervisor {
     s.drainScheduled = true;
     queueMicrotask(() => {
       void s.run(() => this.drainNext(s))
+        .then(commit => commit && s.run(commit))
         .catch(error => {
           console.error("Draining session queue", s.meta.session_id, error);
           s.drainRetry = setTimeout(() => { s.drainRetry = undefined; this.scheduleDrain(s); }, 1000);
@@ -2100,12 +2254,67 @@ export class SessionSupervisor {
   }
 
   private async drainNext(s: ManagedSession) {
-    if (s.meta.status !== "idle" || s.meta.active_batch || !s.meta.queue?.length) return;
+    if (paused(s.meta) || s.meta.explicitly_closed || s.meta.active_batch || !s.meta.queue?.length) return;
+    if (resumingQueue(s.meta) && !BUSY.includes(s.meta.status)) return this.resumeQueueHead(s);
+    if (s.meta.status !== "idle") return;
     const queue = [...s.meta.queue];
     await this.applyNativeBoundarySwitch(s);
     if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
     await this.stopProcess(s);
-    this.commitBatch(s, queue);
+    if (!paused(s.meta) && !s.meta.explicitly_closed) this.commitBatch(s, queue);
+  }
+
+  private async resumeQueueHead(s: ManagedSession) {
+    const head = s.meta.queue[0];
+    const session_id = s.meta.session_id;
+    const params = { session_id };
+    const attempt = this.beginRecovery(s, "queue");
+    let release: (() => void) | undefined;
+    const previous = { status: s.meta.status, last_turn_outcome: s.meta.last_turn_outcome,
+      error_code: s.meta.error_code, last_error: s.meta.last_error };
+    const hadHost = Boolean(s.host);
+    const validate = () => {
+      this.gatePreset(s.meta.agent, "session_send", params);
+      this.gateSnapshot(s, "session_send", params);
+    };
+    const failed = async (error: unknown) => {
+      if (!hadHost && s.host) await this.stopProcess(s).catch(() => {});
+      s.set({ ...previous, ...(s.host ? {} : { instance_id: null, pids: [] }) });
+      if (!this.recordRecoveryGate(s, attempt, error)) throw error;
+    };
+    try {
+      if (s.meta.station) release = await this.admitCueWake?.(s.meta.station, s.meta.agent, session_id, true);
+      this.gatePreset(s.meta.agent, "session_send", params);
+      await this.applyNativeBoundarySwitch(s);
+      if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
+      validate();
+      if (s.meta.error_code === "DELIVERY_UNKNOWN") fail("DELIVERY_UNKNOWN", "", { retryable: false });
+      const input = this.batchInput(s, head.turn_id);
+      await this.checkSessionMedia(s, input.attachments ?? []);
+      const native = this.nativeSelection(s);
+      if (native) await this.connections.native.dispatch(native.connection, native.kind, async (_view, current) => {
+        if (!current()) fail("BACKEND_UNAVAILABLE", "", { retryable: true });
+      });
+      else {
+        if (!s.host) await this.launch(s);
+        await this.confirmSourceBeforeTurn(s, "session_send", params);
+        s.set({ status: "idle" });
+      }
+      const host = s.host;
+      return async () => {
+        try {
+          if (paused(s.meta) || s.meta.explicitly_closed || s.meta.recovery_attempt?.id !== attempt.id ||
+              s.meta.queue?.[0]?.turn_id !== head.turn_id || s.meta.active_batch || BUSY.includes(s.meta.status)) return;
+          if (host !== s.host || (host && (host.closed || !s.ready))) fail("START_FAILED", "", { retryable: true });
+          validate();
+          this.commitBatch(s, [head], { resume: true });
+        } catch (error) { await failed(error); }
+        finally { release?.(); }
+      };
+    } catch (error) {
+      try { await failed(error); }
+      finally { release?.(); }
+    }
   }
 
   private batchInput(s: ManagedSession, id: string): BatchInput {
@@ -2115,19 +2324,22 @@ export class SessionSupervisor {
   }
 
   private commitBatch(s: ManagedSession, queue: Array<{ turn_id: string }>, options: { active?: string; instructionId?: string;
-    input?: BatchInput; cue?: (turnId: string) => CueCommit } = {}) {
+    input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true } = {}) {
     const absorbed_turn_ids = queue.map(item => item.turn_id);
-    const turn_id = options.active ?? `turn_${++s.meta.turn_seq}`;
+    const turn_id = options.resume ? queue[0]!.turn_id : options.active ?? `turn_${++s.meta.turn_seq}`;
     const cue = options.cue?.(turn_id);
     const inputs = [...absorbed_turn_ids.map(id => this.batchInput(s, id)), ...(options.input ? [options.input] : [])];
     if (cue) inputs.push({ content: cueWakeContent(cue.cues, turn_id), control: true });
-    const { content, projection, outbound, attachments } = mergeInputs(inputs);
+    const merged = mergeInputs(inputs);
+    const { projection, outbound, attachments } = merged;
+    const content = options.resume ? inputs[0]!.content : merged.content;
     const at = Date.now();
     const event: SteerEvent | undefined = options.active ? { event_id: randomUUID(), turn_id, type: "steer", at,
       ...(options.instructionId ? { instruction_turn_id: options.instructionId } : {}),
       ...(s.steering?.segmentLeaf ? { segment_leaf_id: s.steering.segmentLeaf } : {}), absorbed_turn_ids } : undefined;
     const commit: BatchCommit = { batch_id: randomUUID(), turn_id, allocated_seq: s.meta.turn_seq, absorbed_turn_ids,
       ...(event ? { event, transition_id: s.steering?.transitionId } : {}), retry_attempt_id: randomUUID(),
+      ...(options.resume ? { resumed_queue: true as const } : {}),
       authorization: { turn_ids: [...absorbed_turn_ids, ...(options.instructionId && options.input ? [options.instructionId] : [])], committed_at: at } };
     const media_token = attachments.length ? randomUUID() : undefined;
     this.commitHistory(s, [{ type: "custom", customType: "mcp_turn_intent", data: {
@@ -2166,6 +2378,7 @@ export class SessionSupervisor {
     const retained = events.filter(event => byTurn.has(event.turn_id) || !(s.meta.read_steer_events ?? []).includes(event.event_id));
     if (commit.event && !retained.some(event => event.event_id === commit.event!.event_id)) retained.push(commit.event);
     Object.assign(s.meta, { segment_transition: null, turn_seq: Math.max(s.meta.turn_seq, commit.allocated_seq), queue: (s.meta.queue ?? []).filter((item: any) => !absorbed.has(item.turn_id)), turn_events: retained });
+    if (commit.resumed_queue) Object.assign(s.meta, { recovery_attempt: null, abort_resume_queue: Boolean(s.meta.queue.length) });
     s.set({ active_batch: commit, ...(!commit.independent ? { cue_group: null } : {}), batch_ack: null, active_turn_id: commit.turn_id, turn_origin: commit.independent?.origin ?? (cue ? "cue" : null), cue_hop: cue?.cue_hop ?? s.meta.cue_group?.hop ?? null,
       turn_started_at: null, turn_event_at: null, status: "running", abort_reason: null, last_turn_outcome: null,
       pending_request: null, error_code: null, last_error: null, turn_retry: { retries: null }, turn_failure: null,
@@ -2183,7 +2396,7 @@ export class SessionSupervisor {
   }
 
   private scheduleBatch(s: ManagedSession) {
-    if (!s.meta.active_batch || s.meta.segment_transition || s.steering || s.cueWaking || s.batchScheduled) return;
+    if (!s.meta.active_batch || s.meta.segment_transition || s.steering || s.cueWaking || s.batchScheduled || s.meta.member_abort_stop) return;
     const batch: BatchCommit = s.meta.active_batch;
     const state = this.batchState(s, batch);
     if (state.terminal || !(state.batch_retry_state === "eligible" && state.first_dispatch_state === "not_sent" ||
@@ -2192,7 +2405,7 @@ export class SessionSupervisor {
     if (!done) return;
     s.batchScheduled = true;
     queueMicrotask(() => void s.run(async () => {
-      if (s.meta.active_batch?.batch_id !== batch.batch_id || s.meta.segment_transition) return;
+      if (s.meta.active_batch?.batch_id !== batch.batch_id || s.meta.segment_transition || s.meta.member_abort_stop) return;
       await this.runBatch(s, batch);
     }).catch(console.error).finally(() => {
       s.batchScheduled = false;
@@ -2258,20 +2471,21 @@ export class SessionSupervisor {
     }
   }
 
-  private settleBatch(s: ManagedSession, outcome: "completed" | "failed" | "stopped", error_code?: string, failure?: TurnFailure, retry = true) {
+  private settleBatch(s: ManagedSession, outcome: "completed" | "failed" | "stopped", error_code?: string, failure?: TurnFailure,
+    retry = true, stop = stopReason(s.meta.abort_reason)) {
     const batch: BatchCommit = s.meta.active_batch;
     const state = this.batchState(s, batch);
-    if (retry && !batch.independent && !state.terminal && outcome === "failed" && state.batch_retry_state === "eligible") {
+    if (retry && !batch.independent && !batch.resumed_queue && !state.terminal && outcome === "failed" && state.batch_retry_state === "eligible") {
       this.finishExecution(s, batch.turn_id, "failed");
       this.saveBatchState(s, batch, { ...state, batch_retry_state: "running", retry_dispatch_state: "not_sent" });
       s.set({ status: "running", pending_request: null, abort_reason: null, last_turn_outcome: null, error_code: null, last_error: null });
       return;
     }
-    const terminal = state.terminal ?? { outcome, error_code, failure };
+    const terminal = state.terminal ?? { outcome, error_code, failure, ...(outcome === "stopped" ? { stop_reason: stop } : {}) };
     this.saveBatchState(s, batch, { ...state, batch_retry_state: "consumed", retry_dispatch_state: "settled", terminal });
-    this.recordOutcome(s, batch.turn_id, terminal.outcome, terminal.error_code, terminal.outcome === "stopped" ? "interrupt" : null, terminal.failure);
+    this.recordOutcome(s, batch.turn_id, terminal.outcome, terminal.error_code, terminal.outcome === "stopped" ? terminal.stop_reason ?? stop : null, terminal.failure, !batch.independent);
     const group: { id: string; pending: BatchCommit[]; hop: number } | null = s.meta.cue_group ?? null;
-    if (batch.independent && group?.pending.length && terminal.outcome === "completed") {
+    if (!paused(s.meta) && batch.independent && group?.pending.length && terminal.outcome === "completed") {
       const [next, ...pending] = group.pending;
       s.meta.cue_group = { ...group, pending };
       this.installBatch(s, next!);
@@ -2289,7 +2503,8 @@ export class SessionSupervisor {
     }
     s.set({ active_batch: null, cue_group: null, status: "idle", pending_request: null, last_activity: Date.now(), last_turn_outcome: terminal.outcome,
       error_code: terminal.error_code ?? null, last_error: terminal.failure?.message ?? null, turn_failure: terminal.failure ?? null,
-      abort_reason: terminal.outcome === "stopped" ? "interrupt" : null });
+      abort_reason: terminal.outcome === "stopped" ? terminal.stop_reason ?? stop : null,
+      ...(s.meta.member_abort_stop === batch.turn_id ? { member_abort_stop: null } : {}) });
   }
 
   private commitCueWake(s: ManagedSession, cues: PersistedCue[], native: boolean) {
@@ -2376,13 +2591,14 @@ export class SessionSupervisor {
       if (boundary.transition_id ? batch.transition_id !== boundary.transition_id :
         !batch.event || batch.event.at < boundary.at || batch.event.segment_leaf_id !== boundary.segment_leaf_id) return false;
     } else if (!installed && (batch.allocated_seq < s.meta.turn_seq || settled)) return false;
-    const stopped = installed && s.meta.abort_reason === "interrupt";
+    const stopped = installed && stopping(s.meta.abort_reason);
+    const stop = stopReason(s.meta.abort_reason);
     s.meta.instance_id = null;
     s.meta.pids = [];
     s.meta.leaf_id = s.entries().at(-1)?.id ?? s.meta.leaf_id;
     this.installBatch(s, batch, entry.data.cue_commit);
     if (state.terminal) this.settleBatch(s, state.terminal.outcome, state.terminal.error_code, state.terminal.failure);
-    else if (stopped) this.settleBatch(s, "stopped");
+    else if (stopped) this.settleBatch(s, "stopped", undefined, undefined, false, stop);
     else if (state.batch_retry_state === "consumed" || state.retry_dispatch_state === "settled") {
       this.settleBatch(s, "failed", "HOST_RESTARTED", failureForReason("runtime_exit", null), false);
     } else if (state.batch_retry_state === "running" && state.retry_dispatch_state !== "not_sent" ||
@@ -2392,11 +2608,12 @@ export class SessionSupervisor {
     return true;
   }
 
-  private async requestInterrupt(s: ManagedSession, turnId: string, reason: "interrupt" | "steer") {
+  private async requestInterrupt(s: ManagedSession, turnId: string, reason: "interrupt" | "steer" | "member_abort") {
     if (s.meta.active_turn_id !== turnId || !BUSY.includes(s.meta.status)) return;
     if (this.expireTurnBudget(s)) return;
-    if (s.meta.active_batch && reason === "interrupt" && !s.execution && !s.nativeRun) {
-      this.settleBatch(s, "stopped");
+    if (s.meta.active_batch && stopping(reason) && !s.execution && !s.nativeRun &&
+        (reason === "interrupt" || !s.host || !s.meta.batch_ack)) {
+      this.settleBatch(s, "stopped", undefined, undefined, false, stopReason(reason));
       return;
     }
     this.finishExecution(s, turnId, "cancelled");
@@ -2408,10 +2625,17 @@ export class SessionSupervisor {
       return;
     }
     if (s.meta.status === "stopping") return;
+    if (reason === MEMBER_ABORT && !s.host) { this.finishMemberStop(s); return; }
     if (s.meta.status === "waiting_input") {
       await s.host!.keys(["escape"]);
       await this.waitFor(s, () => s.meta.status !== "waiting_input", REPLY_TIMEOUT_MS);
-      if (s.meta.active_turn_id !== turnId || s.meta.status !== "running") return;
+      if (s.meta.active_turn_id !== turnId || s.meta.status !== "running") {
+        if (reason === MEMBER_ABORT && s.meta.pending_request) {
+          await this.stopProcess(s, "close_pty");
+          this.finishMemberStop(s);
+        }
+        return;
+      }
     }
     await s.host!.keys(["escape"]);
     this.pump(s);
@@ -2468,6 +2692,7 @@ export class SessionSupervisor {
   }
 
   private async promoteTurn(s: ManagedSession, turnId: string, rec: Rec, options: { accepted?: () => void }) {
+    if (paused(s.meta) || resumingQueue(s.meta)) fail("SESSION_BUSY");
     if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) {
       rec({ turn_id: turnId });
       return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
@@ -2511,6 +2736,7 @@ export class SessionSupervisor {
       finally { s.meta.active_batch = existingBatch; }
     }
     await this.stopProcess(s);
+    if (paused(s.meta)) fail("SESSION_BUSY");
     return this.commitBatch(s, queue, options);
   }
 
@@ -2538,7 +2764,7 @@ export class SessionSupervisor {
 
   private cueBlocked(s: ManagedSession): CueRefusal | undefined {
     const m = s.meta;
-    if (this.admission.closed || this.cueWakePaused?.() || ["waiting_input", "stopping"].includes(m.status) ||
+    if (paused(m) || resumingQueue(m) || this.admission.closed || this.cueWakePaused?.() || ["waiting_input", "stopping"].includes(m.status) ||
         (m.status === "starting" && !s.cueWaking) || (m.status === "idle" && m.queue?.length))
       return { reason: "blocked" };
   }
@@ -2548,6 +2774,7 @@ export class SessionSupervisor {
     options: { newSession?: boolean; skipPendingBarrier?: boolean; onStage?: () => void } = {}): { waits: boolean; result: Promise<CueResult> } {
     const s = this.get(sessionId, true);
     const immediate = (result: CueResult) => ({ waits: false, result: Promise.resolve(result) });
+    if (paused(s.meta) || resumingQueue(s.meta)) return immediate({ reason: "blocked" });
     if ((cue.hop ?? 0) >= CUE_HOP_LIMIT) return immediate({ reason: "hop_limit" });
     if (s.meta.status === "closed" && !s.meta.cue_new_pending && !this.hasHistory(sessionId)) return immediate({ reason: "not_found" });
     const exhausted = this.cueExhaustion(s);
@@ -2637,6 +2864,7 @@ export class SessionSupervisor {
           ? { delivery: "steered", turn_id, steered_turn_id: steeredTurnId } : { delivery: "woken", turn_id };
         try {
           await this.refresh(s);
+          if (paused(s.meta) || resumingQueue(s.meta)) return blocked();
           await this.applyNativeBoundarySwitch(s);
           const native = this.nativeSelection(s);
           if (!native) this.requirePiSession(s);
@@ -2688,8 +2916,9 @@ export class SessionSupervisor {
           await this.stopProcess(s);
           const batch: PersistedCue[] = [...cues.values()].map(entry => ({ ...entry.cue, to: entry.target,
             ...(entry.newSession !== undefined ? { new_session: entry.newSession } : {}) }));
+          if (paused(s.meta)) return blocked();
           const receipt = this.commitCueWake(s, batch, Boolean(native));
-          s.set({ cue_starting: false });
+          s.set({ cue_starting: false, explicitly_closed: false });
           return delivery(receipt.turn_id);
         } catch (error) {
           const code = (error as { code?: string })?.code ?? "START_FAILED";
@@ -2725,6 +2954,7 @@ export class SessionSupervisor {
     rec: Rec, operation: string, originalParams: unknown, started?: () => void, validateMembership?: () => void, queuedId?: string,
     dispatch?: { master?: boolean; follows?: boolean }, accepted?: () => void) {
     await this.refresh(s);
+    if (paused(s.meta)) fail("SESSION_BUSY");
     if (validateMembership) {
       try { validateMembership(); }
       catch (e) { s.set({ status: "closed" }); throw e; }
@@ -2914,6 +3144,11 @@ export class SessionSupervisor {
     if (observation.state === "running" || this.expireTurnBudget(s)) return;
     s.nativeRun = undefined;
     const backend = { ...s.meta.native_backend, backend_session_id: observation.backend_session_id ?? s.meta.native_backend?.backend_session_id };
+    if (s.meta.member_abort_stop === active.turn) {
+      s.meta.native_backend = backend;
+      this.finishMemberStop(s);
+      return;
+    }
     if (observation.state === "unknown") {
       if (s.steering?.turnId === active.turn && s.meta.abort_reason === "steer") { this.steerBoundary(s); return; }
       s.set({ native_backend: backend });
@@ -3238,6 +3473,7 @@ export class SessionSupervisor {
     } else if (s.meta.status === "stopping" && Date.now() > s.meta.stop_deadline) {
       await this.stopProcess(s);
       if (s.steering && s.meta.abort_reason === "steer") this.steerBoundary(s);
+      else if (s.meta.member_abort_stop) this.finishMemberStop(s);
       else if (s.meta.active_batch) this.settleBatch(s, "stopped");
       else {
         this.recordOutcome(s, s.meta.active_turn_id, "stopped", null, "interrupt");
@@ -3337,7 +3573,7 @@ export class SessionSupervisor {
         m.turn_retry = { retries: (this.currentRetries(s) ?? 0) + 1 };
         this.clearResumedTurnError(s);
       } else if (ev.type === "auto_retry_end") {
-        if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s) };
+        if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s), exhausted: ev.success === false };
       } else if (ev.type === "assistant_message_end") {
         if (ev.has_text) m.turn_event_at = Math.max(m.turn_event_at ?? 0, ev.ts ?? 0);
         s.lastStop = ev.stop_reason;
@@ -3348,7 +3584,7 @@ export class SessionSupervisor {
       } else if ((ev.type === "settled" || ev.type === "batch_error") && BUSY.includes(m.status) && m.active_batch) {
         if (s.steering?.turnId === m.active_turn_id && m.abort_reason === "steer" && ev.aborted) {
           this.steerBoundary(s, ev.leaf_id);
-        } else if (m.abort_reason === "interrupt") this.settleBatch(s, "stopped");
+        } else if (stopping(m.abort_reason)) this.settleBatch(s, "stopped");
         else if (s.lastStop === "length") this.settleBatch(s, "failed", "TURN_OUTPUT_LIMIT", failureForReason("output_limit", this.currentRetries(s)));
         else if (m.error_code === "ATTACHMENT_DELIVERY_FAILED") this.settleBatch(s, "failed", m.error_code, failureForReason("attachment_delivery_failed", this.currentRetries(s)));
         else if (ev.type === "batch_error" || ev.aborted || s.lastStop === "error") {
@@ -3364,9 +3600,9 @@ export class SessionSupervisor {
           else Object.assign(m, { status: "idle", pending_request: null, abort_reason: null, last_activity: Date.now() });
           continue;
         }
-        const outcome = m.abort_reason === "interrupt" && ev.aborted ? "stopped" : ev.aborted ? "model_error" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
+        const outcome = m.abort_reason === MEMBER_ABORT || (m.abort_reason === "interrupt" && ev.aborted) ? "stopped" : ev.aborted ? "model_error" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
         if (outcome !== "model_error") m.last_turn_outcome = outcome === "max_tokens" ? "failed" : outcome;
-        if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s) };
+        if (m.turn_retry) m.turn_retry = { retries: this.currentRetries(s), exhausted: m.turn_retry.exhausted };
         if (ev.compaction_due) m.context_compaction_due = true;
         if (outcome !== "stopped") m.abort_reason = null;
         if (outcome === "model_error") {
@@ -3448,6 +3684,7 @@ export class SessionSupervisor {
   private async recover(s: ManagedSession, reason: string) {
     this.syncDisk(s);
     const m = s.meta;
+    if (m.member_abort_stop) { this.finishMemberStop(s); return; }
     if (m.segment_transition && reason === "HOST_RESTARTED") {
       s.set({ status: "idle", active_batch: null, instance_id: null, pids: [], active_turn_id: m.segment_transition.turn_id,
         last_turn_outcome: null, pending_request: null, abort_reason: null });
@@ -3485,6 +3722,11 @@ export class SessionSupervisor {
       return;
     }
     if (state?.state === "staged") {
+      if (paused(m)) {
+        this.recordOutcome(s, turnId, "not_delivered", reason, null);
+        s.set({ status: "closed", instance_id: null, pids: [], pending_request: null, last_turn_outcome: "not_delivered" });
+        return;
+      }
       if (m.delivery?.turn_id === turnId) {
         this.recordOutcome(s, turnId, "not_delivered", reason, null);
         return s.set({ status: s.meta.queue?.length ? "idle" : "failed", instance_id: null, pids: [],

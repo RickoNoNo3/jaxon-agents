@@ -34,6 +34,7 @@ export interface OperationDef {
 }
 
 const nonBlank = z.string().regex(/\S/);
+export const memberAbortSchema = z.strictObject({ reason: nonBlank });
 export const initJaxonSchema = {
   connection: nonBlank.optional(), connection_id: nonBlank.optional(),
   model: nonBlank.optional(), model_id: nonBlank.optional(),
@@ -85,6 +86,9 @@ const defs = [
   { name: "session_list", description: "Read-only collective snapshot with interval activity_summary; returns immediately and never waits. Omit all arguments for the full snapshot required by the supervision guard. To wait and supervise a session, use session_read.", write: false, schema: {
     agent: z.string().optional(), status: z.string().optional(), task_id: z.string().optional(),
     station: station.optional(),
+  } },
+  { name: "session_abort_resolve", description: "Resolve one or more member or failure aborts by ID. Each result is resolved, already_resolved, or not_found; inaccessible IDs return not_found.", write: true, schema: {
+    abort_ids: z.array(z.string().min(1)).min(1),
   } },
   { name: "init_jaxon", description: "Initialize built-in JaXon once on cold start by binding a registered connection (by ID, label, or sole usable connection) or a credential-free loopback base_url (127.0.0.1/localhost/[::1]) with a required model, then verify readiness synchronously. Never pass credentials. Permanently locked once ready; use ask_jaxon thereafter.", write: true, schema: initJaxonSchema },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
