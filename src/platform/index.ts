@@ -94,6 +94,10 @@ export function assertSupportedPlatform() {
   if (platform !== linux && platform !== darwin && platform !== windows) throw unsupportedError(platform.tag);
 }
 
+export function restoreSessionMode(file: string, mode: number) {
+  if (platform.tag !== "win32") chmodSync(file, mode & 0o777);
+}
+
 export function writePrivateReadOnlyFile(file: string, bytes: Buffer) {
   writeFileSync(file, bytes, { flag: "wx", mode: platform.tag === "win32" ? platform.privateFileMode : 0o400, flush: true });
   if (platform.tag === "win32") chmodSync(file, 0o400);

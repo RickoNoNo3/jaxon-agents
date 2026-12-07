@@ -6,6 +6,7 @@ import { sessionSwitchKey } from "../agents/session-switch.ts";
 import { ConnectionManager } from "../connections/manager.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
+import { withArchiveReads } from "../sessions/archive.ts";
 import { sameSourceFields, sourceOfRevision, type SessionSource } from "../sessions/source.ts";
 import {
   allowedProceedCodes, continuityGate, continuityLedger, evaluateContinuity, loosened,
@@ -555,8 +556,13 @@ export class OperationsCore {
     return this.poll("session_read", this.parse("session_read", p), "master", options);
   }
 
-  async execute(actor: Actor, name: string, params: any = {}, front: Front = actor === "human" ? "human" : "master",
+  execute(actor: Actor, name: string, params: any = {}, front: Front = actor === "human" ? "human" : "master",
     options: WaitOptions & { dispatchClient?: DispatchClient } = {}): Promise<any> {
+    return withArchiveReads(() => this.executeOperation(actor, name, params, front, options));
+  }
+
+  private async executeOperation(actor: Actor, name: string, params: any, front: Front,
+    options: WaitOptions & { dispatchClient?: DispatchClient }): Promise<any> {
     if (front === "human" && actor !== "human") fail("HUMAN_ONLY", name);
     if (front === "jaxon" && name.startsWith("board_")) fail("BOARD_FORBIDDEN", "JaXon cannot access boards", { owner: params?.owner });
     if (front === "jaxon" && !jaxonOps.has(name)) fail("JAXON_OP_FORBIDDEN", name);
@@ -671,7 +677,7 @@ export class OperationsCore {
           : !promoting && dispatchOperation(name) ? params.prompt : undefined;
         if (typeof sessionId === "string" && typeof submittedText === "string" &&
             typeof result.turn_id === "string" && result.delivery !== "not_delivered") {
-          this.supervisor.recordUserSegment(sessionId, {
+          await this.supervisor.recordUserSegment(sessionId, {
             at: new Date().toISOString(), turn_id: result.turn_id, source: front === "human" ? "human" : "master",
             caller_id: options.callerId ?? front, text: submittedText,
           });
@@ -711,7 +717,11 @@ export class OperationsCore {
     }
   }
 
-  async executeMember(credentials: MemberCredentials, name: string, params: any = {}) {
+  executeMember(credentials: MemberCredentials, name: string, params: any = {}) {
+    return withArchiveReads(() => this.executeMemberOperation(credentials, name, params));
+  }
+
+  private async executeMemberOperation(credentials: MemberCredentials, name: string, params: any) {
     const done = this.begin(name);
     try {
       const member = this.supervisor.memberIdentity(credentials);
