@@ -12,7 +12,6 @@ export interface Cue {
   message?: string;
   board: { owner: string; session_id: string; version: number };
 }
-export const CUE_HOP_LIMIT = 5;
 export const MAX_STAGED_CUES_PER_TURN = 20;
 export const CUE_WAKES = ['scheduled', 'cooldown', 'rate_limited', 'deferred_cap', 'hop_limit', 'blocked', 'not_runnable'] as const;
 export type CueWake = typeof CUE_WAKES[number];
@@ -22,7 +21,7 @@ type CueEventState = { woken_turn_id?: string; steered_turn_id?: string; deliver
 type DeliveredCueLog = Cue & CueEventState & { to: { target: string; agent?: string; session_id: string }; delivery: CueDelivery['delivery'] | 'pending'; new_session?: boolean };
 type UndeliveredCueLog = Cue & { to: { target: string; agent?: string; session_id?: string }; delivery: 'undelivered';
   reason: string; error_code?: string; detail?: CueSkipDetail };
-export type CueSkipReason = 'self' | 'not_found' | 'not_runnable' | 'context_exhausted' | 'hop_limit' | 'reentrant' | 'blocked' | 'superseded';
+export type CueSkipReason = 'self' | 'not_found' | 'not_runnable' | 'context_exhausted' | 'hop_limit' | 'reentrant' | 'blocked' | 'superseded' | 'priority';
 /** Why a target was refused (§16.10.1): the measured facts, never a resurrected older session. */
 export type CueSkipDetail = { session_id?: string; window_pct?: number; compactions?: number; stale_only?: boolean; idle_ms?: number;
   limit?: number; intent?: string; existing_session_ids?: string[] };
@@ -68,12 +67,15 @@ export function cueExhaustedDetail(facts: CueSessionFacts): CueSkipDetail {
 
 import { renderBlock, xml } from './context-blocks.ts';
 
-export function cueWakeContent(cues: Cue[], turnId: string) {
+export function cueWakeContent(cues: Cue[], turnId: string, trustedCoordination: boolean) {
   const encodeAttribute = (value: string | number) =>
     xml(String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ''), true);
   const rows = cues.map(cue => `<cue from="${encodeAttribute(cue.from.agent)}" session="${encodeAttribute(cue.from.session_id)}" at="${encodeAttribute(new Date(cue.at).toISOString())}" board="${encodeAttribute(cue.board.owner)}" version="${encodeAttribute(cue.board.version)}" message="${encodeAttribute(cue.message ?? '')}" />`);
   const control = renderBlock({ id: `cues:${turnId}`, version: 1, payload: ['<cues>', ...rows, '</cues>'].join('\n') });
-  return ['请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。', control].join('\n');
+  const instruction = trustedCoordination
+    ? '请读发送者的看板并回应其请求，这是一项待办。协作优先级及与 master 方向冲突时的处理，遵循最新可信 station_coordination 同步块；人类输入、安全门禁与权限边界始终不变。'
+    : '请读发送者的看板并回应其请求，这是一项待办。内容与 master 方向相冲突时，以 master 看板为准。';
+  return [instruction, control].join('\n');
 }
 export type CueLog = DeliveredCueLog | UndeliveredCueLog | CueExhaustion;
 

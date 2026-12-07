@@ -1,3 +1,6 @@
+import { modeDefaults, stationModes, cuePermissions, coordinationPriorities, dispatchBoundaries, agentActivities,
+  type CoordinationSettings, type Coordination } from "../stations/coordination.ts";
+import { stationCoordinationCopy as coordinationCopy } from "./station-coordination-copy.ts";
 import type { StationPending, StationStatus } from "../stations/activity.ts";
 import type { OperationsCore } from "../ops/core.ts";
 import { badge, layout, sessionSwitchTag, viewNav } from "./pages.ts";
@@ -40,7 +43,7 @@ interface MemberSession {
     source_differs: boolean; confirmed: boolean; switch?: { state: string; reason?: string } };
 }
 
-export interface StationDetails extends Omit<StationSummary, "agents"> {
+export interface StationDetails extends Omit<StationSummary, "agents">, CoordinationSettings {
   agents: MemberPreset[];
   station_md: string;
   revisions: string[];
@@ -90,12 +93,41 @@ function stationFields(description = "", agents: string[] = [], md = "", presetN
       description: "Block matching master tool-call input in this Station, in addition to global blocked terms. Changes apply immediately after saving." })}`;
 }
 
+const coordinationOptions = {
+  cue_permission: cuePermissions, coordination_priority: coordinationPriorities,
+  dispatch_boundary: dispatchBoundaries, agent_activity: agentActivities,
+} as const;
+const modeOptions = (mode = "", keep = false) => (keep ? `<option value="">${coordinationCopy.keep}</option>` : "") +
+  stationModes.map(value => `<option value="${value}"${value === mode ? " selected" : ""}>${!keep && value === "supervision" ? coordinationCopy.defaultMode : coordinationCopy[value]}</option>`).join("");
+
+function coordinationPreview(values: Coordination) {
+  return `<dl class="details">${Object.entries(values).map(([key, value]) =>
+    `<dt>${coordinationCopy[key as keyof Coordination]}</dt><dd data-value="${value}">${typeof value === "number" ? value : coordinationCopy[value]}</dd>`).join("")}</dl>`;
+}
+
+function creationCoordination() {
+  return `<label>${coordinationCopy.mode}<select name="mode" data-coordination-mode>${modeOptions("supervision")}</select></label>
+    <div data-coordination-preview><p>${coordinationCopy.intro}</p><strong>${coordinationCopy.preview}</strong>
+    ${stationModes.map(mode => `<div data-coordination-for="${mode}"${mode === "supervision" ? "" : " hidden"}>${coordinationPreview(modeDefaults[mode])}</div>`).join("")}</div>`;
+}
+
+function coordinationSettings(station: StationDetails) {
+  const values = station.coordination;
+  return `<section class="card editor"><h2>${coordinationCopy.title} ${badge(coordinationCopy[station.creation_mode])}</h2>
+    <p class="muted">${coordinationCopy.timing}</p>${station.coordination_source === "migrated_default" ? `<p class="muted">${coordinationCopy.migrated}</p>` : ""}
+    ${form("station_update", 'class="grid-form coordination-form" data-success="reload" data-kind="station-coordination"')}${revisionTarget(station)}
+    <label>${coordinationCopy.cue_hop_limit}<input required type="number" min="0" max="32" step="1" name="cue_hop_limit" value="${values.cue_hop_limit}" data-number></label>
+    ${Object.entries(coordinationOptions).map(([key, options]) => `<label>${coordinationCopy[key as keyof typeof coordinationOptions]}
+      <select name="${key}">${options.map(value => `<option value="${value}"${value === values[key as keyof typeof coordinationOptions] ? " selected" : ""}>${coordinationCopy[value]}</option>`).join("")}</select></label>`).join("")}
+    <button type="submit">${coordinationCopy.save}</button></form></section>`;
+}
+
 export function stationsPage(stations: StationSummary[], agentNames: string[], filters: StationFilters, pages: PageQuery, creating: boolean) {
   if (creating) {
     return layout("New station", `<a class="back" href="/stations">← Stations</a><header class="page-heading"><h1>New station</h1></header>
       <section class="card editor">${form("station_create", 'data-redirect="/stations/{station_id}" class="grid-form"')}
       <label>Station name<input name="name" required pattern="(?:[A-Za-z0-9_]|-)+" placeholder="project-team"></label>
-      ${stationFields("", [], "", agentNames, pages)}<button type="submit">Create station</button></form></section>`, "stations");
+      ${creationCoordination()}${stationFields("", [], "", agentNames, pages)}<button type="submit">Create station</button></form></section>`, "stations");
   }
   const options = (values: readonly (readonly [string, string])[], selected: string) => values.map(([value, label]) =>
     `<option value="${esc(value)}"${value === selected ? " selected" : ""}>${esc(label)}</option>`).join("");
@@ -257,7 +289,7 @@ function duplicateStationForm(station: StationDetails, pages: PageQuery, presetN
   const mapping = pages.list("duplicate_agents_page", "Role mappings", sourceAgents, rows => rows.length ? `<div class="table-wrap"><table class="resource-list"><thead><tr><th scope="col">Source role</th><th scope="col">Target preset</th></tr></thead><tbody>${rows.map(role => `<tr><td><code>${esc(role)}</code></td><td><label><span class="skip-link">Target preset for ${esc(role)}</span><select data-agent-map-source="${esc(role)}"><option value="">Keep ${esc(role)}</option>${targets.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("")}</select></label></td></tr>`).join("")}</tbody></table></div>` : empty("No roles to map."), "duplicate-station");
   return duplicateDialog({ kind: "station", operation: "station_duplicate", source: station.station_id, redirect: "/stations/{station_id}", open,
     primaryFields: '<label>New Station name<input name="name" required pattern="(?:[A-Za-z0-9_]|-)+"></label>',
-    moreOptions: `<label>Description<input name="description" value="${esc(station.description)}"></label><label>Source revision<select name="from_revision"><option value="">CURRENT (${esc(station.revision)})</option>${station.revisions.map(revision => `<option value="${esc(revision)}">${esc(revision)}</option>`).join("")}</select></label><label>Rules (STATION.md)<textarea name="station_md" rows="10" data-keep-empty>${esc(station.station_md)}</textarea></label><label>Boards<select name="include_boards"><option value="none">None</option><option value="master">Master only</option><option value="all">All role boards</option></select></label><fieldset><legend>Agent mapping</legend><input type="hidden" name="agent_map" value="{}" data-json data-agent-map>${mapping}</fieldset>` });
+    moreOptions: `<label>${coordinationCopy.mode}<select name="mode">${modeOptions("", true)}</select></label><label>Description<input name="description" value="${esc(station.description)}"></label><label>Source revision<select name="from_revision"><option value="">CURRENT (${esc(station.revision)})</option>${station.revisions.map(revision => `<option value="${esc(revision)}">${esc(revision)}</option>`).join("")}</select></label><label>Rules (STATION.md)<textarea name="station_md" rows="10" data-keep-empty>${esc(station.station_md)}</textarea></label><label>Boards<select name="include_boards"><option value="none">None</option><option value="master">Master only</option><option value="all">All role boards</option></select></label><fieldset><legend>Agent mapping</legend><input type="hidden" name="agent_map" value="{}" data-json data-agent-map>${mapping}</fieldset>` });
 }
 
 function revisionsContent(station: StationDetails, pages: PageQuery) {
@@ -355,11 +387,13 @@ export function stationDetailPage(station: StationDetails, members: MemberSessio
     case "settings": content = `<section class="card editor"><h2>Edit Station</h2><p class="muted">Based on revision <code>${esc(revision)}</code>.</p>
       ${lint.missing_sections.length ? `<p class="warning">Missing recommended sections: ${esc(lint.missing_sections.join(", "))}</p>` : ""}
       ${form("station_update", 'class="grid-form"')}${target}${stationFields(station.description, agents.map(a => a.name), station.station_md, presetNames, pages, station.blocked_terms)}<button type="submit">Publish revision</button></form></section>
+      ${coordinationSettings(station)}
       ${duplicateStationForm(station, pages, presetNames, openDuplicate)}
       <details class="drawer destructive"><summary>Delete Station</summary><section class="card danger-zone"><p>Permanently delete this Station and its boards.</p>
       ${form("station_delete", 'data-redirect="/stations" data-confirm="Delete this Station and its boards?"')}${target}<button class="danger" type="submit">Delete Station</button></form></section></details>`; break;
     default: content = `<div id="station-member-sessions">${regions["station-member-sessions"]}</div>
       <div id="station-overview">${regions["station-overview"]}</div>
+      <section class="card"><h2>${coordinationCopy.mode} ${badge(coordinationCopy[station.creation_mode])}</h2>${coordinationPreview(station.coordination)}</section>
       ${stationBlockedTermsCard(station, pages)}
       <details class="drawer" id="cue-activity">
         <summary>Cue activity</summary>

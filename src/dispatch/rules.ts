@@ -1,7 +1,7 @@
 export type ClerkClass = "D1" | "D2" | "D3" | "D4";
 export type DispatchFinding = {
   class?: ClerkClass | "D5" | "D6";
-  rule: "S1" | "S2" | "S3" | "S4" | `CLERK_${ClerkClass}`;
+  rule: "gate_unavailable" | "S1" | "S2" | "S3" | "S4" | `CLERK_${ClerkClass}`;
   span: string;
   reason?: string;
 };
@@ -165,30 +165,35 @@ function comparisonFor(text: string): Comparison {
   return comparison;
 }
 
-export function inspectStructure(input: { text: string; mandates: string[]; envelopeSize: number;
-  priorTexts: string[]; corpus: () => readonly string[] }): DispatchFinding[] {
+type StructureInput = { text: string; mandates: string[]; envelopeSize: number; priorTexts: string[]; corpus: () => readonly string[] };
+
+export function inspectStructure(input: StructureInput, all = false): DispatchFinding[] {
   const { text, mandates, envelopeSize, priorTexts } = input;
   const lengths: Array<[string, number, number]> = [["text", size(text), 500], ["envelope", envelopeSize, 2000],
     ["active_turn_prior_texts", size(text) + priorTexts.reduce((sum, row) => sum + size(row), 0), 1500],
     ["user_mandates", mandates.length, 6]];
   const excess = lengths.filter(([, n, max]) => n > max).map(([key, n, max]): DispatchFinding => ({ class: "D6", rule: "S1", span: `${key} ${n}/${max}` }));
-  if (excess.length) return excess;
+  if (excess.length && !all) return excess;
   for (const field of [text]) {
     const lines = normalizeDispatchText(field).lines;
     const block = /\x60{3,}|(?:^|\n) *>[^\n]*\n *>/u.exec(lines);
-    if (block) return [{ class: "D2", rule: "S3", span: block[0] }];
+    if (block) excess.push({ class: "D2", rule: "S3", span: block[0] });
   }
+  return excess;
+}
+
+export function inspectCopies({ text, mandates, priorTexts, corpus }: StructureInput): DispatchFinding[] {
   const current = normalizeDispatchText(text).flat;
   const prior = priorTexts.map(row => normalizeDispatchText(row).flat);
   const fields = [text, ...mandates, ...(prior.length ? [prior.join("") + current, [...prior, current].join(" ")] : [])];
   const eligible = fields.filter(field => normalizeDispatchText(field).points.length >= COPY_MIN_CODE_POINTS);
   if (eligible.length) {
-    const corpus = input.corpus();
-    if (!corpus.length) return [];
-    const exact = sharedFragment(eligible, corpus);
+    const texts = corpus();
+    if (!texts.length) return [];
+    const exact = sharedFragment(eligible, texts);
     if (exact) return [{ class: "D5", rule: "S2", span: exact }];
     const dispatches = eligible.map(comparisonFor).filter(row => row.kept.length >= COPY_HASH_WINDOW);
-    if (dispatches.length) for (const row of corpus) {
+    if (dispatches.length) for (const row of texts) {
       const candidate = comparisonFor(row);
       for (const dispatch of dispatches) {
         const fragment = copiedFragment(dispatch, candidate);

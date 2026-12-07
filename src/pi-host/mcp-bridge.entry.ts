@@ -171,7 +171,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const needsCompaction = (ctx: ExtensionContext) => Boolean(memberId && Number.isFinite(compactRatio) && compactRatio > 0 &&
     (ctx.getContextUsage()?.percent ?? 0) >= compactRatio * 100);
   if (memberId) {
-    const systemPrompt = fs.readFileSync(path.join(sessionDir, 'embedded-system.txt'), 'utf8');
+    const binding = path.join(sessionDir, 'embedded-system.json');
+    const current = fs.existsSync(binding) ? JSON.parse(fs.readFileSync(binding, 'utf8')) : null;
+    const systemPrompt = current?.embedded_prompt_version === 2 ? current.system_prompt : fs.readFileSync(path.join(sessionDir, 'embedded-system.txt'), 'utf8');
     pi.on('before_agent_start', () => ({ systemPrompt }));
     let manual = false;
     pi.on('session_before_compact', () => manual ? undefined : { cancel: true });
@@ -242,9 +244,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
         const batch = record?.data.merged_batch;
         const current = batch && batch.batch_id === batchRun?.id;
         let output: UserMessage;
-        if (record?.visible && (record.data.origin === 'context_update' ||
+        if (record?.visible && current && record.data.batchOutboundParts) output = { ...message, content: record.data.batchOutboundParts };
+        else if (record?.visible && (record.data.origin === 'context_update' ||
             (record.data.origin === 'cue' && (current || !batch && record.data.turn_id === turnId)))) output = message;
-        else if (record?.visible && current && record.data.batchOutboundParts) output = { ...message, content: record.data.batchOutboundParts };
         else if (record?.data.batchOutboundParts) output = { ...message, content: mapText(record.data.batchOutboundParts, displayText) };
         else output = { ...message, content: mapText(message.content, record?.data.dispatchProjection !== undefined
           ? () => record.data.dispatchProjection : displayText) };
@@ -508,6 +510,35 @@ export default function mcpBridge(pi: ExtensionAPI) {
         void host.sendCustomMessage({ customType: BATCH_TRIGGER, content: [], display: false, details: { batch_id: id, attempt_id: attempt } }, { triggerTurn: true })
           .catch(() => { if (batchRun === run && !run.seenSettled) emit('batch_error', {}, ctx); });
       } catch { emit('batch_error', { batch_id: id, attempt_id: attempt, turn_id: data.turn_id }, ctx); }
+    },
+  });
+
+  const resumedContext = new Set<string>();
+  pi.registerCommand('jaxon-resume-context', {
+    description: 'Internal',
+    async handler(args, ctx) {
+      const id = args.trim();
+      if (!memberId || !/^turn_\d+$/.test(id) || resumedContext.has(id)) return;
+      const entries = ctx.sessionManager.getBranch();
+      const i = entries.findIndex((entry, index) => verifiedTurn(entry, entries[index - 1], memberId) &&
+        (entries[index - 1] as { data?: any })?.data?.origin === 'context_update' &&
+        (entries[index - 1] as { data?: any })?.data?.turn_id === id);
+      if (i < 1) return;
+      try {
+        const m = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+        const record = JSON.parse(fs.readFileSync(path.join(sessionDir, 'context-pending.json'), 'utf8'));
+        if (record.turn_id !== id || m.instance_id !== instanceId || m.active_turn_id !== id || m.turn_origin !== 'context_update') return;
+        const host = sessionsByFile.get(ctx.sessionManager.getSessionFile() ?? '')?.deref();
+        if (!host) return;
+        await ctx.waitForIdle();
+        await serialized(() => syncSource(ctx));
+        resumedContext.add(id);
+        turnId = id;
+        syncTurn = true;
+        syncToolBlocked = false;
+        void host.sendCustomMessage({ customType: BATCH_TRIGGER, content: [], display: false, details: {} }, { triggerTurn: true })
+          .catch(error => emit('submit_error', { error: String(error) }, ctx));
+      } catch (error) { emit('submit_error', { error: String(error) }, ctx); }
     },
   });
 

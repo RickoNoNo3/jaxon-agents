@@ -1,3 +1,4 @@
+import type { Coordination } from "../stations/coordination.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -11,7 +12,7 @@ import type { BoardStore } from "../stations/boards.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { dispatchDirectory, dispatchGate } from "./settings.ts";
 import { dispatchEnvelopeSize, renderDispatch, type DispatchInput } from "./envelope.ts";
-import { DISPATCH_RULESET_VERSION, inspectStructure, normalizeDispatchText, type DispatchFinding, type ClerkClass } from "./rules.ts";
+import { DISPATCH_RULESET_VERSION, inspectStructure, inspectCopies, normalizeDispatchText, type DispatchFinding, type ClerkClass } from "./rules.ts";
 import { checkReferences, DispatchOutputIndex, type SessionSources } from "./references.ts";
 
 const DAY = 86_400_000;
@@ -28,7 +29,7 @@ const files = {
 };
 
 export type DispatchClient = { name: string; version: string };
-export type DispatchTarget = { agent: string; description: string; workspace: string; station?: StationRef; sessionId?: string };
+export type DispatchTarget = { agent: string; description: string; workspace: string; station?: StationRef; sessionId?: string; boundary?: () => Coordination["dispatch_boundary"]; preflight?: () => void };
 type Verdict = { rejected: boolean; findings: DispatchFinding[] };
 type ClerkDecision = { cached: boolean; result: Promise<Verdict> };
 type WindowItem = { sessionId: string; turnId: string; at: number; text: string; retry?: true };
@@ -194,7 +195,8 @@ export class DispatchGateService {
     op: string, client: DispatchClient | undefined, call: (rendered?: string) => Promise<any>, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const started = performance.now(), now = Date.now();
-    const mode = dispatchGate();
+    const global = dispatchGate();
+    const mode = global === "off" ? global : target.boundary?.() ?? global;
     const rendered = renderDispatch(input);
     const original = { text: input.prompt, refs: input.refs, limits: input.limits };
     const base = { at: now, decision_id: randomUUID(), source: "master", ...(client ? { client } : {}), op,
@@ -209,14 +211,28 @@ export class DispatchGateService {
     let clerkRejected = false, clerkCached = false, clerkFingerprint: string | undefined;
     let clerkRetries: number | null = null;
     let clerkFailure: ReturnType<typeof clerkFailureReason> | undefined;
+    target.preflight?.();
+    const structure = { text: input.prompt, mandates, envelopeSize: mode === "off" ? 0 : dispatchEnvelopeSize(input), priorTexts, corpus: () => target.station ? [
+      ...this.boards.dispatchBoardTexts(target.station, target.sessionId, now - DAY),
+      ...this.outputs.otherRoleTexts(target.station, target.agent, this.sessions),
+    ] : [] };
+    const hard = inspectCopies(structure);
+    if (hard.length === 0 && (input.refs?.length || input.limits?.size)) {
+      const references = await checkReferences(input, target.workspace, target.station, this.boards, this.sessions, mode !== "off");
+      for (const finding of references) {
+        if (finding.reason === "size_source_not_independent") {
+          if (mode !== "off") findings.push(finding);
+        } else hard.push(finding);
+      }
+    }
+    if (hard.length) {
+      const code = "DISPATCH_PRESCRIPTIVE";
+      append(files.rejected, { ...summary(), original, code, findings: hard.map(item => mandates.length && item.rule === "S2" ? { ...item, span: "" } : item) });
+      fail(code, MESSAGE, { findings: hard, allowed: ALLOWED, fix: FIX });
+    }
     if (mode !== "off") {
-      findings.push(...inspectStructure({ text: input.prompt, mandates, envelopeSize: dispatchEnvelopeSize(input), priorTexts, corpus: () => target.station ? [
-        ...this.boards.dispatchBoardTexts(target.station, target.sessionId, now - DAY),
-        ...this.outputs.otherRoleTexts(target.station, target.agent, this.sessions),
-      ] : [] }));
-      if (!findings.length && (input.refs?.length || input.limits?.size))
-        findings.push(...await checkReferences(input, target.workspace, target.station, this.boards, this.sessions));
-      if (!findings.length) {
+      findings.push(...inspectStructure(structure, mode === "warn"));
+      if (mode === "warn" || !findings.length) {
         try {
           const binding = resolveClerk();
           const payload = { target_role: { agent: target.agent, description: target.description }, dispatch_text: input.prompt };
@@ -235,11 +251,12 @@ export class DispatchGateService {
         }
       }
     }
+    if (clerkFailure && mode === "warn") findings.push({ rule: "gate_unavailable", span: "", reason: clerkFailure });
     const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" ||
       item.span.startsWith("user_mandates ")) ? { class: item.class, rule: item.rule, span: "" } : item);
     const checked = { ...summary(), clerk_cached: clerkCached, clerk_fingerprint: clerkFingerprint };
     const audit = { ...checked, original, active_turn_prior_texts: priorTexts, user_mandates_count: mandates.length };
-    if (clerkFailure) {
+    if (clerkFailure && mode === "enforce") {
       const code = "DISPATCH_GATE_UNAVAILABLE";
       const reason = clerkFailure;
       const needsHuman = reason === "auth_required" || reason === "not_ready";
@@ -247,7 +264,7 @@ export class DispatchGateService {
       fail(code, `semantic dispatch check failed because JaXon's clerk is unavailable (${reason}); the dispatch was not delivered.`,
         { reason, retries: clerkRetries, retryable: !needsHuman, ...(needsHuman ? { console_url: this.recoveryUrl(reason) } : {}) });
     }
-    if (clerkRejected || findings.length) {
+    if (mode === "enforce" && (clerkRejected || findings.length)) {
       const code = "DISPATCH_PRESCRIPTIVE";
       append(files.rejected, { ...audit, code, findings: auditedFindings });
       fail(code, MESSAGE, { findings, allowed: ALLOWED, fix: FIX });
@@ -260,7 +277,8 @@ export class DispatchGateService {
       append(files.passed, { ...checked, target: { ...base.target, session_id: sessionId }, turn_id: result.turn_id,
         text_chars: Array.from(input.prompt).length, ref_count: input.refs?.length ?? 0,
         limit_count: Object.keys(input.limits ?? {}).length,
-        user_mandates_count: mandates.length, clerk_degraded: false });
+        user_mandates_count: mandates.length, clerk_degraded: Boolean(clerkFailure),
+        ...(mode === "warn" ? { findings: auditedFindings } : {}) });
       if (sessionId && result.turn_id) {
         const at = Date.now();
         this.saveWindow([...this.window().map((item): WindowItem =>
@@ -270,7 +288,7 @@ export class DispatchGateService {
       }
       this.sweep(Date.now());
     } catch (error) { console.error("Unable to persist dispatch acceptance:", error); }
-    return result;
+    return mode === "warn" ? { ...result, findings: auditedFindings } : result;
   }
 
   usage() {

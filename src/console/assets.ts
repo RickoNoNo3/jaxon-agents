@@ -68,6 +68,7 @@ input, select, textarea { font-family: inherit; font-size: 1rem; padding: .6rem 
 }
 select { appearance: auto; cursor: pointer; padding-inline-end: 1.75rem; }
 select:disabled { cursor: default; }
+.coordination-form > label > :is(input,select) { height: 2.45rem; }
 :is(.grid-form, .model-fields) > label:has(> :is(input:not([type="checkbox"], [type="radio"], [type="file"]), select)) { align-self: end; min-width: 0; }
 .inline-form > button { min-block-size: var(--control-height); }
 textarea[data-json], textarea[data-json-required], .secret-input { font-family: ui-monospace, monospace; font-size: .9rem; }
@@ -1180,6 +1181,16 @@ function showSourceApplyResults(form, result) {
   toast("Source " + change.target.preset_revision + ": " + (counts || "no sessions selected") + (change.truncated ? " · additional results omitted" : ""), (change.summary?.rejected ?? 0) > 0);
 }
 
+for (const picker of document.querySelectorAll("[data-coordination-mode]")) {
+  const sync = () => {
+    for (const preview of picker.form.querySelectorAll("[data-coordination-for]"))
+      preview.hidden = preview.dataset.coordinationFor !== picker.value;
+  };
+  picker.addEventListener("change", sync);
+  window.addEventListener("pageshow", sync);
+  sync();
+}
+
 document.addEventListener("submit", async event => {
   const form = event.target.closest("form[data-op]");
   if (!form) return;
@@ -1189,6 +1200,10 @@ document.addEventListener("submit", async event => {
   const buttons = [...form.querySelectorAll('button[type="submit"]')];
   let params;
   try { params = paramsFor(form); } catch (e) { toast(e.message, true); return; }
+  if (form.dataset.kind === "station-coordination") {
+    const { station, expected_rev, ...coordination } = params;
+    params = { station, expected_rev, coordination };
+  }
   if (operation === "station_duplicate") {
     const mappings = [...form.querySelectorAll("[data-agent-map-source]")].map(select => [select.dataset.agentMapSource, select.value]).filter(([, value]) => value);
     if (mappings.length) params.agent_map = Object.fromEntries(mappings);
