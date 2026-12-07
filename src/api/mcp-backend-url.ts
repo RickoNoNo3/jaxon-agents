@@ -4,7 +4,7 @@ const hostname = /^(?=.{1,254}$)(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)*[a-z\d](
 
 /** The short form names an HTTP MCP service; a URL can select its exact endpoint. */
 export function mcpBackendUrl(value: string): URL | undefined {
-  if (!value || /[\s\\?#@]/u.test(value)) return;
+  if (!value || /[\s\\?#]/u.test(value)) return;
   const match = /^(?:(https?):\/\/)?(\[[^\]]+\]|[^/:]+)(?::([0-9]{1,5}))?(\/.*)?$/i.exec(value);
   if (!match) return;
   const [, scheme, address, port, path] = match;
@@ -16,6 +16,7 @@ export function mcpBackendUrl(value: string): URL | undefined {
   try {
     const url = new URL(`${scheme ?? "http"}://${address}${port ? `:${port}` : ""}${path ?? "/"}`);
     if (url.pathname === "/") url.pathname = "/mcp";
+    if (/^\/api\/op\/?$/.test(decodeURIComponent(url.pathname))) return;
     return url;
   } catch { return undefined; }
 }

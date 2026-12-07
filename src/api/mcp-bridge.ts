@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
+import { ZodError } from "zod";
 import {
   CallToolRequestSchema, CancelledNotificationSchema, ClientRequestSchema, InitializeRequestSchema, InitializeResultSchema,
   isInitializedNotification, JSONRPCNotificationSchema, JSONRPCRequestSchema, LATEST_PROTOCOL_VERSION,
@@ -38,6 +39,9 @@ const httpBlocked = (reason: string): Outage => ({ phase: "blocked", reason, bac
 function explicitHttpFailure(error: unknown, transportError: unknown): Outage | undefined {
   const status = (transportError as { code?: number } | undefined)?.code;
   if (status === 401 || status === 403) return httpBlocked("BACKEND_HTTP_AUTH_REQUIRED");
+  if (status === 404 || status === 405) return httpBlocked("BACKEND_HTTP_ENDPOINT_UNAVAILABLE");
+  if (status === -1 || error instanceof ZodError || transportError instanceof ZodError || transportError instanceof SyntaxError)
+    return httpBlocked("BACKEND_PROTOCOL_INCOMPATIBLE");
   if (error instanceof BackendRpcError) {
     const code = (error.response.data as { code?: string } | undefined)?.code;
     if (code === "HUMAN_ONLY" || code === "BACKEND_IDENTITY_REJECTED" || code === "NEEDS_HUMAN_AUTH")
@@ -45,6 +49,8 @@ function explicitHttpFailure(error: unknown, transportError: unknown): Outage | 
     if (code === "BACKEND_PROTOCOL_INCOMPATIBLE" || code === "RELAY_PROTOCOL_INCOMPATIBLE")
       return httpBlocked("BACKEND_PROTOCOL_INCOMPATIBLE");
     if (code === "BACKEND_GENERATION_INCOMPATIBLE") return httpBlocked(code);
+    if (error.response.code === -32601 || error.response.code === -32602)
+      return httpBlocked("BACKEND_PROTOCOL_INCOMPATIBLE");
   }
 }
 
@@ -254,6 +260,11 @@ class Bridge {
       if (httpBackend) await wire.notify("notifications/initialized");
       else wire.notify("notifications/initialized");
       const discovery = await wire.discover(signal);
+      if (httpBackend && (!init.capabilities.tools ||
+          !discovery.tools.some(tool => (tool as { name: string }).name === "service_status"))) {
+        candidateStatus = httpBlocked("BACKEND_REQUIRED_TOOL_MISSING");
+        return;
+      }
       const address = await consoleAddress(wire, signal).catch(() => undefined);
       const subscribe = init.capabilities.resources?.subscribe === true;
       if (subscribe) await Promise.allSettled([...this.subscriptions].map(uri => wire!.rpc("resources/subscribe", { uri }, signal)));
