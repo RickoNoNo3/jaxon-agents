@@ -1,8 +1,10 @@
+import type { CoordinationReservation } from './coordination.ts';
+import { coordinationInstructions } from './member-instructions.ts';
 import { contentSha256 } from '../pi-host/history-reader.ts';
 
 export type ContextBlock = { id: string; version: number; payload: string | null };
 export type ContextAck = { id: string; version: number; state: 'present' | 'deleted'; self_write?: true };
-export type ContextSnapshot = { revision: string; description: string; descriptionVersion: number;
+export type ContextSnapshot = { revision: string; description: string; descriptionVersion: number; coordination: CoordinationReservation;
   master: { version: number; content: string }; own: { version: number; content: string } };
 
 export function xml(value: string, attribute = false): string {
@@ -25,12 +27,13 @@ export function ackBlock(block: ContextBlock): ContextAck {
 }
 
 export function snapshotBlocks(snapshot: ContextSnapshot, sessionId: string, metaSeq: number): ContextBlock[] {
-  const { revision, description, descriptionVersion, master, own } = snapshot;
+  const { revision, description, descriptionVersion, master, own, coordination } = snapshot;
   return [
     { id: 'station_metadata', version: metaSeq, payload: `<station_metadata station_revision="${xml(revision, true)}" />` },
     { id: 'station_desc', version: descriptionVersion, payload: description ? `<station_desc>${xml(description)}</station_desc>` : null },
     { id: 'master_board', version: master.version, payload: master.content ? `<master_board>${xml(master.content)}</master_board>` : null },
     { id: `your_board:${sessionId}`, version: own.version, payload: own.content ? `<your_board session="${xml(sessionId, true)}">${xml(own.content)}</your_board>` : null },
+    { id: 'station_coordination', version: coordination.version, payload: `<station_coordination>${xml(JSON.stringify({ ...coordination.settings, instructions: coordinationInstructions(coordination.settings) }))}</station_coordination>` },
   ];
 }
 

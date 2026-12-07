@@ -1,3 +1,4 @@
+import { coordinationPatch, stationMode } from "../stations/coordination.ts";
 import { z } from "zod";
 import { sessionSwitchValues } from "../agents/session-switch.ts";
 import { dispatchFields, goal, followupGoal } from "../dispatch/envelope.ts";
@@ -117,17 +118,17 @@ const defs = [
   { name: "station_search", description: "Find Stations by name, ID, description or rules.", write: false, schema: { query: z.string().optional() } },
   { name: "station_get", description: "Read Station rules, roster, activation, revisions and any pending changes.", write: false, schema: { station, revision: z.string().optional() } },
   { name: "station_create", description: "Publish a Station with shared Markdown rules and a member roster, not a workflow graph. Optional blocked_terms apply to the master's tool calls and member output inside this Station.", write: true, schema: {
-    name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), blocked_terms: z.array(z.string()).optional(), client_request_id: requestId,
+    name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), blocked_terms: z.array(z.string()).optional(), mode: stationMode.optional(), coordination: coordinationPatch.optional(), client_request_id: requestId,
   } },
   { name: "station_duplicate", description: "Duplicate Station configuration from CURRENT or a selected revision, optionally mapping roles and copying boards. The new Station is inactive and has no sessions.", write: true, schema: {
     source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), station_md: z.string().optional(),
     blocked_terms: z.array(z.string()).optional(),
-    agent_map: z.record(z.string(), z.string()).optional(), include_boards: z.enum(["none", "master", "all"]).optional(), client_request_id: requestId,
+    agent_map: z.record(z.string(), z.string()).optional(), include_boards: z.enum(["none", "master", "all"]).optional(), mode: stationMode.optional(), coordination: coordinationPatch.optional(), client_request_id: requestId,
   } },
   { name: "station_update", description: "Publish a new Station revision or roll back from a previous revision. An active Station switches when all in-flight turns finish and leaving members' sessions are closed.", write: true, schema: {
     station, description: z.string().optional(), station_md: z.string().optional(), agents: z.array(z.string()).optional(),
     blocked_terms: z.array(z.string()).optional().describe("Replace this Station's blocked terms; the new list applies immediately without queueing a Station switch. Omit to keep CURRENT, or to inherit the from_revision list."),
-    from_revision: z.string().optional(), expected_rev, client_request_id: requestId,
+    from_revision: z.string().optional(), expected_rev, coordination: coordinationPatch.optional(), client_request_id: requestId,
   } },
   { name: "station_delete", description: "Delete a Station and its boards if it has no unclosed member sessions.", write: true, schema: { station, expected_rev, client_request_id: requestId } },
   { name: "board_read", description: "Read one Station board in full or list all board metadata.", write: false, schema: { station, owner, session_id: z.string().optional() } },

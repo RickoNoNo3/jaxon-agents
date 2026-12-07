@@ -1,3 +1,4 @@
+import { coordinationFields } from "../stations/coordination.ts";
 import { z } from "zod";
 import { sessionSwitchValues } from "../agents/session-switch.ts";
 import type { PublicOperationName } from "../ops/catalog.ts";
@@ -153,7 +154,8 @@ const sessionRead = object({
   screen: str.optional(), cursor: str, ...stationFields,
 });
 const turnResult = turnId.extend({ status: sessionStatus, waiting_input: bool.optional(), leaf_id: nullableText });
-const sessionStart = turnResult.extend({ turn_id: str.nullable(), session_id: str, workspace: str, preset_revision: str, task_id: nullableText,
+const dispatchFindings = { findings: z.array(object({ rule: str, span: str, class: str.optional(), reason: str.optional() })).optional() };
+const sessionStart = turnResult.extend({ ...dispatchFindings, turn_id: str.nullable(), session_id: str, workspace: str, preset_revision: str, task_id: nullableText,
   station: stationRef.optional(),
   same_role_sessions: z.array(sessionId.extend({ status: sessionStatus, last_activity_at: num.nullable(), advice: advice.optional() })).optional(),
   reuse_candidates: z.array(sessionId.extend({ shared_objects: names })).max(3).optional(),
@@ -161,7 +163,7 @@ const sessionStart = turnResult.extend({ turn_id: str.nullable(), session_id: st
   ...stationFields,
 });
 const steerFields = { active_turn_id: str, steer_event_id: str, absorbed_turn_ids: names, steer_forced: bool.optional() };
-const sendFields = { session_id: str.optional(), continuity: continuity.optional(), ...stationFields };
+const sendFields = { ...dispatchFindings, session_id: str.optional(), continuity: continuity.optional(), ...stationFields };
 const turnSend = turnResult.extend(sendFields);
 const sessionSend = z.union([
   turnSend.extend({ delivery: z.literal("started"), recovered: bool.optional(), promoted: bool.optional(),
@@ -172,7 +174,7 @@ const sessionSend = z.union([
   object({ turn_id: z.null(), status: z.literal("closed"), leaf_id: nullableText, delivery: z.literal("not_delivered"),
     recovered: z.literal(false), error_code: str, ...sendFields }),
 ]);
-const sessionFork = sessionId.extend({ duplicated_from: sessionOrigin, state: sessionStatus, preset_revision: str, task_id: nullableText,
+const sessionFork = sessionId.extend({ ...dispatchFindings, duplicated_from: sessionOrigin, state: sessionStatus, preset_revision: str, task_id: nullableText,
   workspace: str, station: stationRef.optional(), history: object({ entries: count, tokens_est: num.optional() }), turn_id: str.optional(),
   advice: advice.optional(), ...stationFields });
 
@@ -247,15 +249,15 @@ const successSchemas = {
   service_status: serviceStatus,
   station_search: object({ stations: z.array(stationRef.extend({ description: str, agents: names, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(),
     ...stationActivation, active_members: z.array(stationMember), has_pending: bool })), ...stationEvents }),
-  station_get: stationRef.extend({ description: str, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(), ...stationActivation, revisions: names,
+  station_get: stationRef.extend({ ...coordinationFields, description: str, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(), ...stationActivation, revisions: names,
     agents: z.array(object({ name: str, readiness: z.union([readiness, z.literal("missing")]), session_switch: sessionSwitch })),
     members: z.array(stationMember.extend({ in_roster: bool })), station_md: str, ...stationFields,
     station_context: stationFields.station_context.unwrap(), lint: stationLint }),
-  station_create: stationRef.extend({ blocked_terms: stationTerms, lint: stationLint, ...stationFields }),
-  station_duplicate: stationRef.extend({ blocked_terms: stationTerms, lint: stationLint, agents: names, copied_boards: names,
-    left_in_source: z.tuple([z.literal("sessions"), z.literal("cues"), z.literal("activity"), z.literal("topics"), z.literal("active_state"), z.literal("revision_history")]),
+  station_create: stationRef.extend({ ...coordinationFields, blocked_terms: stationTerms, lint: stationLint, ...stationFields }),
+  station_duplicate: stationRef.extend({ ...coordinationFields, blocked_terms: stationTerms, lint: stationLint, agents: names, copied_boards: names,
+    left_in_source: z.tuple([z.literal("sessions"), z.literal("session_boards"), z.literal("cues"), z.literal("activity"), z.literal("topics"), z.literal("active_state"), z.literal("revision_history")]),
     duplicated_from: stationOrigin, ...stationFields }),
-  station_update: stationOrigin.extend({ blocked_terms: stationTerms, takes_effect: z.enum(["now", "switched", "queued", "no_change"]), lint: stationLint, ...stationFields }),
+  station_update: stationOrigin.extend({ ...coordinationFields, blocked_terms: stationTerms, takes_effect: z.enum(["now", "switched", "queued", "no_change"]), lint: stationLint, ...stationFields }),
   station_delete: object({ deleted: z.literal(true), station_id: str }),
   board_read: z.union([
     object({ board: z.union([

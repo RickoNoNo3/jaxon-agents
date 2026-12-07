@@ -1,3 +1,4 @@
+import type { CoordinationReservation } from "../stations/coordination.ts";
 import { attachmentPrincipal, attachmentRequestIdentity } from "../sessions/attachments.ts";
 import * as store from "../agents/directory-store.ts";
 import { ExecutionDiagnostics } from "../latency/execution.ts";
@@ -15,7 +16,7 @@ import type { UsageBounds } from "../sessions/dashboard-usage.ts";
 import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
-import { CUE_HOP_LIMIT, StationCueStore, cueContextExhausted, cueExhaustedDetail,
+import { StationCueStore, cueContextExhausted, cueExhaustedDetail,
   type Cue, type CueDelivery, type CueExhaustion, type CueLog, type CueResult, type CueSkip } from "../stations/cues.ts";
 import { canonicalCueWorkspace, cueNewKey, parseCueTarget, usableCueWorkspace, type ParsedCueTarget } from "../stations/cue-targets.ts";
 import type { WaitOptions } from "./wait.ts";
@@ -41,7 +42,7 @@ import { newObservationRequest } from "./observation-request.ts";
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
-const isTermsOnlyUpdate = (p: Record<string, unknown>) => p.blocked_terms !== undefined && p.description === undefined &&
+const isLiveOnlyUpdate = (p: Record<string, unknown>) => (p.blocked_terms !== undefined || p.coordination !== undefined) && p.description === undefined &&
   p.station_md === undefined && p.agents === undefined && p.from_revision === undefined;
 function samePiSettings(next: any, previous: any) {
   if (!next || !previous || typeof next !== "object" || typeof previous !== "object" || Array.isArray(next) || Array.isArray(previous)) return false;
@@ -174,11 +175,11 @@ export class OperationsCore {
     };
     this.supervisor.beforeMemberLaunch = (ref) => this.activity.launching(ref);
     this.supervisor.onStationStatus = (ref, before, after) => this.activity.statusChanged(ref, before, after);
-    const descriptions = new Map<string, { revision: string; description: string; descriptionVersion: number }>();
+    const descriptions = new Map<string, { current: string; revision: string; description: string; descriptionVersion: number; coordination: CoordinationReservation }>();
     this.supervisor.readContext = (ref, agent, sessionId) => {
       const selected = this.stations.resolve(ref.station_id);
       let previous = descriptions.get(ref.station_id);
-      if (previous?.revision !== selected.revision) {
+      if (previous?.current !== selected.revision) {
         const version = this.stations.version(selected);
         const description = version.station_md;
         let descriptionVersion = Number(version.revision.slice(4));
@@ -187,7 +188,8 @@ export class OperationsCore {
           if (this.stations.version(ref, revision).station_md !== description) break;
           descriptionVersion = Number(revision.slice(4));
         }
-        previous = { revision: selected.revision, description, descriptionVersion };
+        previous = { current: selected.revision, revision: version.context_revision ?? selected.revision, description, descriptionVersion,
+          coordination: { version: version.coordination_version, settings: version.coordination } };
         descriptions.set(ref.station_id, previous);
       }
       return { ...previous, master: this.boards.own(ref, 'master'),
@@ -608,6 +610,7 @@ export class OperationsCore {
       params = { ...rest, answer: { ...rest.answer, text: rest.answer?.text ?? text ?? reply } };
     }
     if (dispatchOperation(name)) {
+      if (params.user_mandates !== undefined && front !== "master") fail("INVALID_ARGUMENT", "", { reason: "mandate_source_forbidden" });
       const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
       const goal = typeof params.prompt === "string" && /\S/.test(params.prompt);
       const hasAttachments = Boolean(params.attachments?.length);
@@ -641,7 +644,7 @@ export class OperationsCore {
         params.attachments?.some((a: any) => a.type === "text_file");
       const preflight = front === "master" && (fields.length || hasTextAttachments)
         ? () => this.checkBlockedInput(name, params, fields, ref) : undefined;
-      const preserveDelivery = name === "station_update" && isTermsOnlyUpdate(params);
+      const preserveDelivery = name === "station_update" && isLiveOnlyUpdate(params);
       const canDeliverCold = ref && front === "master" && stationColdOps.has(name) && !preserveDelivery;
       let cold: ReturnType<StationActivity["cold"]>;
       const execute = async (rec: Rec) => {
@@ -661,6 +664,18 @@ export class OperationsCore {
             }
           }
           if (target) {
+            const station = target.station;
+            if (station) target.boundary = () => this.stations.version(this.stations.resolve(station.station_id)).coordination.dispatch_boundary;
+            const checked = target;
+            target.preflight = () => {
+              const meta = this.supervisor.sessions.get(params.session_id ?? params.source)?.meta;
+              if (station) {
+                if (name !== "session_send" || meta?.status === "closed") {
+                  this.activity.checkStart(station, checked.agent, { reportPending: true, exclude: meta && name === "session_send" ? [meta.session_id] : [] });
+                } else this.activity.validateAdmittedStart(station, checked.agent);
+              }
+              this.supervisor.checkDispatchTarget(name, params);
+            };
             try { target.description = store.getPresetRedacted(target.agent, false).description; }
             catch (error) { if (!(error instanceof OpError) || error.code !== "PRESET_NOT_FOUND") throw error; }
           }
@@ -787,14 +802,14 @@ export class OperationsCore {
   }
 
   private async triggerPendingCueNew(pending: PendingCueNew, cue: Cue, cyclic: boolean,
-    target: { target: string; agent: string; session_id: string }, creator: boolean) {
+    target: { target: string; agent: string; session_id: string }, creator: boolean, reservation: CoordinationReservation) {
     const prepared = await pending.prepare;
     if (prepared) {
       this.finishPendingCueNew(pending, false);
       return { reason: "blocked", error_code: (prepared as any)?.code ?? "START_FAILED" } as CueResult;
     }
     const { result, waits } = this.supervisor.triggerCueWake(pending.session_id, cue, cyclic, target, {
-      newSession: creator, skipPendingBarrier: true, onStage: () => { pending.phase = "staged"; },
+      reservation, newSession: creator, skipPendingBarrier: true, onStage: () => { pending.phase = "staged"; },
     });
     const status = await result;
     if ("delivery" in status) this.finishPendingCueNew(pending, true);
@@ -819,9 +834,12 @@ export class OperationsCore {
     const roster = new Set(this.activity.roster(ref));
     const sender = this.supervisor.sessions.get(member.session_id)!.meta;
     const hop = this.supervisor.cueHop(member.session_id);
-    const hopLimited = hop >= CUE_HOP_LIMIT;
+    const current = this.stations.version(this.stations.resolve(ref.station_id));
+    const reservation = { version: current.coordination_version, settings: current.coordination };
+    const hopLimited = hop >= reservation.settings.cue_hop_limit;
+    const canCreate = reservation.settings.cue_permission === "wake_or_create";
     const parsed = targets.map(target => {
-      const item = parseCueTarget(target, roster, sender.workspace, !hopLimited);
+      const item = parseCueTarget(target, roster, sender.workspace, !hopLimited && canCreate);
       if ("reason" in item) {
         const message = item.reason === "master_not_cue_target"
           ? "Write conclusions on the board; the master reads every board"
@@ -849,6 +867,8 @@ export class OperationsCore {
           ? { target: item.target, agent: meta.agent, session_id: item.session_id }
           : { target: item.target, agent: "", session_id: item.session_id, blocked: false, detail: { not_found: true } };
       }
+      if (!canCreate && !hopLimited) return { target: item.target, agent: item.agent, blocked: true,
+        ...(item.agent === member.agent ? { session_id: member.session_id } : {}) };
       const key = cueNewKey(ref.station_id, item.agent);
       const workspace = !hopLimited || item.agent === member.agent
         ? canonicalCueWorkspace(item.workspace, sender.workspace) : item.workspace;
@@ -971,19 +991,22 @@ export class OperationsCore {
       }
     }
 
-    for (const { item, creator } of actionable) {
-      if (!item.session_id || item.create && !item.pending) continue;
+    const pendingResults = actionable.flatMap(({ item, creator }) => {
+      if (!item.session_id || item.create && !item.pending) return [];
       const target = { target: item.target, agent: item.agent, session_id: item.session_id };
       let result: Promise<CueResult>;
       if (item.pending) {
-        result = this.triggerPendingCueNew(item.pending, cue, this.cueWaitCycle(member.session_id, item.session_id), target, creator);
+        result = this.triggerPendingCueNew(item.pending, cue, this.cueWaitCycle(member.session_id, item.session_id), target, creator, reservation);
       } else {
         const triggered = this.supervisor.triggerCueWake(item.session_id, cue,
           this.cueWaitCycle(member.session_id, item.session_id), target,
-          { skipPendingBarrier: owned.has(cueNewKey(ref.station_id, item.agent)) });
+          { reservation, skipPendingBarrier: owned.has(cueNewKey(ref.station_id, item.agent)) });
         result = triggered.result;
       }
-      const status = await this.trackCueWait(member.session_id, item.session_id, result);
+      return [{ item: { ...item, session_id: item.session_id }, result: this.trackCueWait(member.session_id, item.session_id, result) }];
+    });
+    for (const { item, result } of pendingResults) {
+      const status = await result;
       if ("delivery" in status) {
         delivered_to.push({ target: item.target, sessions: [{ session_id: item.session_id,
           delivery: status.delivery, turn_id: status.turn_id,
@@ -1333,7 +1356,8 @@ export class OperationsCore {
         const snapshot = frozen && (p.revision === undefined || p.revision === frozen.revision) ? frozen : this.stations.snapshot(version);
         const roster = new Set(frozen?.agents ?? (p.revision === undefined ? version.agents : this.activity.roster(ref)));
         const members = this.activity.members(ref.station_id).map(({ session_id, agent, status }) => ({ session_id, agent, status, in_roster: roster.has(agent) }));
-        return { ...version, agents: version.agents.map((agent) => {
+        const { context_revision: _, ...publicVersion } = version;
+        return { ...publicVersion, agents: version.agents.map((agent) => {
           const policy = store.sessionSwitchFields(agent);
           try { return { name: agent, readiness: this.readiness.status(agent).readiness, ...policy }; }
           catch (e) { if (e instanceof OpError && e.code === "PRESET_NOT_FOUND") return { name: agent, readiness: "missing", ...policy }; throw e; }
@@ -1357,8 +1381,8 @@ export class OperationsCore {
         const copies = include === "none" ? [] : [{ owner: "master", content: this.boards.contentForDuplicate(sourceRef, "master") }];
         const created = this.stations.create({ name: p.name, description: p.description ?? source.description,
           station_md: p.station_md ?? source.station_md, agents,
-          blocked_terms: p.blocked_terms ?? source.blocked_terms,
-          duplicated_from: { station_id: source.station_id, revision: source.revision } });
+          blocked_terms: p.blocked_terms ?? source.blocked_terms, mode: p.mode, coordination: p.coordination,
+          duplicated_from: { station_id: source.station_id, revision: source.revision } }, undefined, source);
         try {
           this.boards.ensure(created);
           for (const copy of copies) this.boards.write(created, copy.owner, copy.content, { kind: "duplicate" });
@@ -1376,17 +1400,16 @@ export class OperationsCore {
         return result;
       }
       case "station_update": {
-        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.from_revision === undefined && p.blocked_terms === undefined)
-          fail("INVALID_PARAMS", "Specify a description, station_md, agents, blocked_terms, or from_revision");
+        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.from_revision === undefined && p.blocked_terms === undefined && p.coordination === undefined)
+          fail("INVALID_PARAMS", "", { fields: ["description", "station_md", "agents", "blocked_terms", "coordination", "from_revision"] });
         const ref = this.stations.resolve(p.station);
-        // A pure blocked_terms edit is live on the next call. It must not run the Station
-        // switch, which would consume a queued revision notice or close a pending change.
-        const termsOnly = isTermsOnlyUpdate(p);
+        // A live-only edit must not consume a queued revision notice or close a pending change.
+        const liveOnly = isLiveOnlyUpdate(p);
         this.activity.frozen(ref); // Materialize the old snapshot before publishing a new CURRENT.
         const previous = this.stations.version(ref).blocked_terms; // LIVE list before this update, not the from_revision base.
         const result = this.stations.update(ref, p, (allocated) => rec({ ...allocated }));
-        const switched = termsOnly ? "now" : this.activity.trySwitch(ref);
-        const takes_effect = switched === "no_change" && !sameBlockedTerms(previous, result.blocked_terms) ? "now" : switched;
+        const switched = liveOnly ? "now" : this.activity.trySwitch(ref);
+        const takes_effect = switched === "no_change" && (!sameBlockedTerms(previous, result.blocked_terms) || p.coordination !== undefined) ? "now" : switched;
         if (takes_effect === "switched") claimRevised?.(ref);
         this.stationChanged(ref.station_id);
         return { ...result, takes_effect };

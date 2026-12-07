@@ -1,3 +1,4 @@
+import { stationModes, cuePermissions, coordinationPriorities, dispatchBoundaries, agentActivities } from "../stations/coordination.ts";
 import { adminScope } from "./admin-scope.ts";
 import { platform } from "../platform/index.ts";
 import { randomUUID } from "node:crypto";
@@ -103,18 +104,27 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
   const optText = Type.Optional(Type.String());
   const station = Type.String();
   const agents = Type.Array(Type.String());
+  const literalUnion = (values: readonly string[]) => Type.Union(values.map(value => Type.Literal(value)));
+  const mode = Type.Optional(literalUnion(stationModes));
+  const coordination = Type.Optional(Type.Object({
+    cue_hop_limit: Type.Optional(Type.Integer({ minimum: 0, maximum: 32 })),
+    cue_permission: Type.Optional(literalUnion(cuePermissions)),
+    coordination_priority: Type.Optional(literalUnion(coordinationPriorities)),
+    dispatch_boundary: Type.Optional(literalUnion(dispatchBoundaries)),
+    agent_activity: Type.Optional(literalUnion(agentActivities)),
+  }, { additionalProperties: false }));
   tool("station_search", "Find Stations by name, ID, or keywords.", Type.Object({ query: optText }));
   tool("station_get", "Read shared Station rules, member presets, and revision history.", Type.Object({ station, revision: optText }));
   tool("station_create", "Create a Station with natural-language rules and a member roster.", Type.Object({
-    name: Type.String(), description: Type.String(), station_md: Type.String(), agents,
+    name: Type.String(), description: Type.String(), station_md: Type.String(), agents, mode, coordination,
   }));
   tool("station_duplicate", "Duplicate Station configuration without activating it or copying sessions. Optionally map roles and copy boards.", Type.Object({
     source: Type.String(), name: Type.String(), description: optText, from_revision: optText, station_md: optText,
     agent_map: Type.Optional(Type.Record(Type.String(), Type.String())),
-    include_boards: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("master"), Type.Literal("all")])),
+    include_boards: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("master"), Type.Literal("all")])), mode, coordination,
   }));
   tool("station_update", "Publish a new Station revision or restore a previous revision. Send only changed fields.", Type.Object({
-    station, station_md: optText, description: optText, agents: Type.Optional(agents), from_revision: optText, expected_rev: optText,
+    station, station_md: optText, description: optText, agents: Type.Optional(agents), from_revision: optText, expected_rev: optText, coordination,
   }));
   tool("station_delete", "Delete a Station only if no member sessions are open.", Type.Object({ station, expected_rev: optText }));
 }

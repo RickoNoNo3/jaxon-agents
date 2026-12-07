@@ -93,7 +93,7 @@ export class StationActivity {
     return members;
   }
 
-  admitStart(ref: StationRef, agent: string, session_id: string, options: { reportPending: boolean; exclude?: readonly string[] }) {
+  checkStart(ref: StationRef, agent: string, options: { reportPending: boolean; exclude?: readonly string[] }) {
     const pending = this.pending(ref);
     const agents = this.roster(ref).filter((a) => !pending?.leave.includes(a));
     if (!agents.includes(agent)) fail('AGENT_NOT_IN_STATION', agent, { station_id: ref.station_id, agent, agents,
@@ -113,6 +113,10 @@ export class StationActivity {
         limit, sessions, ...(close_candidates.length ? { close_candidates } : {}),
       });
     }
+  }
+
+  admitStart(ref: StationRef, agent: string, session_id: string, options: Parameters<StationActivity['checkStart']>[2]) {
+    this.checkStart(ref, agent, options);
     const admission: MemberSession = { session_id, agent, status: 'running', station: ref };
     this.admissions.add(admission);
     this.onChange?.(ref.station_id);

@@ -11,7 +11,7 @@ import { referenceLabel } from "./envelope.ts";
 import type { DispatchFinding } from "./rules.ts";
 
 export type SessionSources = ReadonlyMap<string, {
-  meta: { agent: string; station?: { station_id: string }; status?: string; active_turn_id?: string | null; queue?: { turn_id: string }[] };
+  meta: { agent: string; station?: { station_id: string }; status?: string; cue_new_pending?: boolean; active_turn_id?: string | null; queue?: { turn_id: string }[] };
   file(name: string): string;
 }>;
 
@@ -27,6 +27,7 @@ function localReference(workspace: string, requested: string, independent: boole
     const lexical = path.resolve(base, requested);
     const filename = fs.realpathSync(lexical);
     if (!fs.statSync(filename).isFile()) return;
+    fs.accessSync(filename, fs.constants.R_OK);
     if (!independent) return { filename, independent: false };
     let root = base;
     let repository = false;
@@ -83,26 +84,32 @@ async function hasLeaf(filename: string, wanted: string) {
 
 /** No URL fetches; only the object type and syntax are checked for URL references. */
 export async function checkReferences(input: DispatchInput, workspace: string, ref: StationRef | undefined,
-  boards: BoardStore, sessions: SessionSources): Promise<DispatchFinding[]> {
+  boards: BoardStore, sessions: SessionSources, checkForm = true): Promise<DispatchFinding[]> {
+  const digests = new Map<string, Promise<string | undefined>>();
+  const digest = (file: string) => {
+    const cached = digests.get(file) ?? fileDigest(file);
+    digests.set(file, cached);
+    return cached;
+  };
   async function reason(item: DispatchReference, independent: boolean) {
     if ("board" in item) {
       const [owner, version] = item.board.split("@");
-      if (independent && owner.toLowerCase() === "master") return "size_source_not_independent";
       const board = ref && boards.dispatchBoard(ref, owner, version === undefined ? undefined : Number(version));
       if (!board) return "reference_not_found";
+      if (independent && owner.toLowerCase() === "master") return "size_source_not_independent";
       if (independent && board.version === 0 && !board.content.trim()) return "size_source_not_independent";
       if (independent && board.updated_by?.kind === "master") return "size_source_not_independent";
     } else if ("file" in item) {
       const local = localReference(workspace, item.file, independent);
       if (!local) return "reference_not_found";
+      if (item.sha256 && await digest(local.filename) !== item.sha256.toLowerCase()) return "sha256_mismatch";
       if (independent && !local.independent) return "size_source_not_independent";
-      if (item.sha256 && await fileDigest(local.filename) !== item.sha256.toLowerCase()) return "sha256_mismatch";
     } else {
-      if (independent) return "size_source_not_independent";
       if ("session" in item) {
         const source = sessions.get(item.session);
-        if (!source || (item.leaf && !await hasLeaf(source.file("session.jsonl"), item.leaf))) return "reference_not_found";
+        if (!source || source.meta.cue_new_pending || (item.leaf && !await hasLeaf(source.file("session.jsonl"), item.leaf))) return "reference_not_found";
       }
+      if (independent) return "size_source_not_independent";
     }
   }
   const findings: DispatchFinding[] = [];
@@ -112,10 +119,16 @@ export async function checkReferences(input: DispatchInput, workspace: string, r
     if (problem) add(referenceLabel(item), problem);
   }
   const size = input.limits?.size;
-  if (size && !size.source) add("limits.size.source", "size_source_not_independent");
-  else if (size?.source) {
-    const problem = await reason(size.source, true);
+  if (size?.source && !findings.length) {
+    const problem = await reason(size.source, false);
     if (problem) add(referenceLabel(size.source), problem);
+  }
+  if (checkForm && !findings.length && size) {
+    if (!size.source) add("limits.size.source", "size_source_not_independent");
+    else {
+      const problem = await reason(size.source, true);
+      if (problem) add(referenceLabel(size.source), problem);
+    }
   }
   return findings;
 }
