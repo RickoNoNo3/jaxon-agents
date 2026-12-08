@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { UserMessage } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
 import { readMedia } from "../sessions/attachment-object.ts";
 import type { AttachmentRecord } from "../sessions/attachments.ts";
 import * as fs from "node:fs";
@@ -171,13 +171,27 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const compactRatio = Number(process.env.JAXON_CONTEXT_COMPACTION_RATIO ?? '0.55');
   const needsCompaction = (ctx: ExtensionContext) => Boolean(memberId && Number.isFinite(compactRatio) && compactRatio > 0 &&
     (ctx.getContextUsage()?.percent ?? 0) >= compactRatio * 100);
-  let lazyMemberContext = false;
+  let lazyMemberPrompt: string | undefined;
   if (memberId) {
     const binding = path.join(sessionDir, 'embedded-system.json');
     const current = fs.existsSync(binding) ? JSON.parse(fs.readFileSync(binding, 'utf8')) : null;
-    lazyMemberContext = current?.embedded_prompt_version === LAZY_CONTEXT_PROMPT_VERSION;
-    const systemPrompt = (lazyMemberContext || current?.embedded_prompt_version === 2) ? current.system_prompt : fs.readFileSync(path.join(sessionDir, 'embedded-system.txt'), 'utf8');
-    pi.on('before_agent_start', () => ({ systemPrompt }));
+    if (current?.embedded_prompt_version === LAZY_CONTEXT_PROMPT_VERSION) {
+      lazyMemberPrompt = current.system_prompt;
+      if (typeof lazyMemberPrompt !== 'string' || !lazyMemberPrompt) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
+      pi.on('before_agent_start', ({ systemPromptOptions }) => {
+        // Returning systemPrompt installs Pi's post-transform forced projection,
+        // which throws away the request-local managed section.
+        systemPromptOptions.forceSystemPrompt = undefined;
+        systemPromptOptions.customPrompt = lazyMemberPrompt;
+        systemPromptOptions.appendSystemPrompt = '';
+        systemPromptOptions.contextFiles = [];
+        systemPromptOptions.skills = [];
+        systemPromptOptions.sections = {};
+      });
+    } else {
+      const systemPrompt = current?.embedded_prompt_version === 2 ? current.system_prompt : fs.readFileSync(path.join(sessionDir, 'embedded-system.txt'), 'utf8');
+      pi.on('before_agent_start', () => ({ systemPrompt }));
+    }
     let manual = false;
     pi.on('session_before_compact', () => manual ? undefined : { cancel: true });
     pi.registerCommand('jaxon-compact', {
@@ -248,7 +262,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
         const current = batch && batch.batch_id === batchRun?.id;
         let output: UserMessage;
         if (record?.visible && current && record.data.batchOutboundParts) output = { ...message, content: record.data.batchOutboundParts };
-        else if (record?.visible && ((!lazyMemberContext && record.data.origin === 'context_update') ||
+        else if (record?.visible && ((!lazyMemberPrompt && record.data.origin === 'context_update') ||
             (record.data.origin === 'cue' && (current || !batch && record.data.turn_id === turnId)))) output = message;
         else if (record?.data.batchOutboundParts) output = { ...message, content: mapText(record.data.batchOutboundParts, displayText) };
         else output = { ...message, content: mapText(message.content, record?.data.dispatchProjection !== undefined
@@ -459,15 +473,20 @@ export default function mcpBridge(pi: ExtensionAPI) {
     }
   };
   pi.on("context_with_system", hydrateMedia);
-  if (lazyMemberContext) pi.on('context_with_system', async (event, ctx) => {
+  const fixedMemberPrompt = lazyMemberPrompt;
+  if (fixedMemberPrompt) pi.on('context_with_system', async (event, ctx) => {
     try {
-      const [head, ...tail] = event.messages;
-      if (!turnId || syncTurn || head?.role !== 'system') throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
+      const head = getCurrentSystemMessage(event.messages);
+      if (!turnId || syncTurn || !head) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
       const snapshot = await operation<{ context_generation: number; blocks: ContextBlock[] }>(FREEZE_MEMBER_CONTEXT, { turn_id: turnId });
       const rendered = snapshot.blocks.map(renderBlock).join('\n');
       emit('member_context_frozen', { context_generation: snapshot.context_generation,
         blocks: snapshot.blocks.map(({ id, version, payload }) => ({ id, version, op: payload === null ? 'delete' : 'upsert' })) }, ctx);
-      return { messages: [{ ...head, sections: { ...head.sections, [MEMBER_CONTEXT_SECTION]: rendered } }, ...tail] };
+      // A distinct generation also prevents an opaque provider continuation from
+      // eliding this snapshot when the authoritative versions happen to match.
+      const managed = `<${MEMBER_CONTEXT_SECTION} context_generation="${snapshot.context_generation}">\n${rendered}\n</${MEMBER_CONTEXT_SECTION}>`;
+      return { messages: [{ ...head, content: fixedMemberPrompt, sections: { [MEMBER_CONTEXT_SECTION]: managed } },
+        ...event.messages.filter(message => message.role !== 'system')] };
     } catch {
       emit('member_context_unavailable', {}, ctx);
       // Pi catches extension exceptions. A fatal host exit prevents an incomplete
