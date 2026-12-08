@@ -2375,6 +2375,14 @@ export class SessionSupervisor {
     }
   }
 
+  private versionedContextBlocks(s: ManagedSession, snapshot: ContextSnapshot) {
+    const sequenceFile = s.file('context-sequence.json');
+    const last = readJson(sequenceFile);
+    const metaSeq = (last?.seq ?? 0) + Number(last?.revision !== snapshot.revision);
+    if (last?.revision !== snapshot.revision) writeJson(sequenceFile, { revision: snapshot.revision, seq: metaSeq });
+    return snapshotBlocks(snapshot, s.meta.session_id, metaSeq);
+  }
+
   private captureContext(s: ManagedSession, force = true) {
     if (!s.meta.station || !this.readContext || !isPiSessionSource(s.meta.source)) return;
     const id = s.meta.session_id;
@@ -2383,11 +2391,7 @@ export class SessionSupervisor {
       if (!force && this.contextFingerprint(snapshot) === s.meta.context_deferred) return;
       s.meta.context_deferred = null;
     }
-    const sequenceFile = s.file('context-sequence.json');
-    const last = readJson(sequenceFile);
-    const metaSeq = (last?.seq ?? 0) + Number(last?.revision !== snapshot.revision);
-    if (last?.revision !== snapshot.revision) writeJson(sequenceFile, { revision: snapshot.revision, seq: metaSeq });
-    const blocks = snapshotBlocks(snapshot, id, metaSeq);
+    const blocks = this.versionedContextBlocks(s, snapshot);
     const { epoch, reset, entries } = this.visibleContext(s);
     if (s.contextEpoch !== epoch) {
       const prior = s.contextCompaction;
@@ -2503,8 +2507,7 @@ export class SessionSupervisor {
     const id = randomUUID();
     const oldEpoch = s.contextEpoch;
     const current = this.readContext(s.meta.station, s.meta.agent, s.meta.session_id);
-    const seq = readJson(s.file('context-sequence.json')).seq;
-    s.contextCompaction = snapshotBlocks(current, s.meta.session_id, seq);
+    s.contextCompaction = this.versionedContextBlocks(s, current);
     const resetIntent = s.file('context-compaction-intent.json');
     atomic(resetIntent, JSON.stringify({ baseline_epoch: (oldEpoch ?? 0) + 1, blocks: s.contextCompaction }));
     try {
