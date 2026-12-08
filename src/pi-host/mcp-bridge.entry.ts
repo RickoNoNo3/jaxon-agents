@@ -11,7 +11,8 @@ import { AgentSession, type ContextEventResult, type ContextWithSystemEvent, typ
 import { BATCH_TRIGGER, type BatchState } from "../sessions/merged-batch.ts";
 import { ThinkingStream } from "./thinking-stream.ts";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
-import { displayText, verifiedTurn, type ContextAck } from '../stations/context-blocks.ts';
+import { displayText, FREEZE_MEMBER_CONTEXT, LAZY_CONTEXT_PROMPT_VERSION, MEMBER_CONTEXT_SECTION, renderBlock, verifiedTurn, type ContextAck, type ContextBlock } from '../stations/context-blocks.ts';
+import { operation } from '../stations/member-control.ts';
 import { getBlockedTerms } from "../dispatch/settings.ts";
 import { StationStore } from "../stations/station-store.ts";
 import { blockedAssistantText, blockedTermPolicy, blockedToolText, blockedWarningLine,
@@ -170,10 +171,12 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const compactRatio = Number(process.env.JAXON_CONTEXT_COMPACTION_RATIO ?? '0.55');
   const needsCompaction = (ctx: ExtensionContext) => Boolean(memberId && Number.isFinite(compactRatio) && compactRatio > 0 &&
     (ctx.getContextUsage()?.percent ?? 0) >= compactRatio * 100);
+  let lazyMemberContext = false;
   if (memberId) {
     const binding = path.join(sessionDir, 'embedded-system.json');
     const current = fs.existsSync(binding) ? JSON.parse(fs.readFileSync(binding, 'utf8')) : null;
-    const systemPrompt = current?.embedded_prompt_version === 2 ? current.system_prompt : fs.readFileSync(path.join(sessionDir, 'embedded-system.txt'), 'utf8');
+    lazyMemberContext = current?.embedded_prompt_version === LAZY_CONTEXT_PROMPT_VERSION;
+    const systemPrompt = (lazyMemberContext || current?.embedded_prompt_version === 2) ? current.system_prompt : fs.readFileSync(path.join(sessionDir, 'embedded-system.txt'), 'utf8');
     pi.on('before_agent_start', () => ({ systemPrompt }));
     let manual = false;
     pi.on('session_before_compact', () => manual ? undefined : { cancel: true });
@@ -245,7 +248,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
         const current = batch && batch.batch_id === batchRun?.id;
         let output: UserMessage;
         if (record?.visible && current && record.data.batchOutboundParts) output = { ...message, content: record.data.batchOutboundParts };
-        else if (record?.visible && (record.data.origin === 'context_update' ||
+        else if (record?.visible && ((!lazyMemberContext && record.data.origin === 'context_update') ||
             (record.data.origin === 'cue' && (current || !batch && record.data.turn_id === turnId)))) output = message;
         else if (record?.data.batchOutboundParts) output = { ...message, content: mapText(record.data.batchOutboundParts, displayText) };
         else output = { ...message, content: mapText(message.content, record?.data.dispatchProjection !== undefined
@@ -456,6 +459,22 @@ export default function mcpBridge(pi: ExtensionAPI) {
     }
   };
   pi.on("context_with_system", hydrateMedia);
+  if (lazyMemberContext) pi.on('context_with_system', async (event, ctx) => {
+    try {
+      const [head, ...tail] = event.messages;
+      if (!turnId || syncTurn || head?.role !== 'system') throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
+      const snapshot = await operation<{ context_generation: number; blocks: ContextBlock[] }>(FREEZE_MEMBER_CONTEXT, { turn_id: turnId });
+      const rendered = snapshot.blocks.map(renderBlock).join('\n');
+      emit('member_context_frozen', { context_generation: snapshot.context_generation,
+        blocks: snapshot.blocks.map(({ id, version, payload }) => ({ id, version, op: payload === null ? 'delete' : 'upsert' })) }, ctx);
+      return { messages: [{ ...head, sections: { ...head.sections, [MEMBER_CONTEXT_SECTION]: rendered } }, ...tail] };
+    } catch {
+      emit('member_context_unavailable', {}, ctx);
+      // Pi catches extension exceptions. A fatal host exit prevents an incomplete
+      // request from escaping, and leaves turn settlement to the normal host-loss path.
+      process.exit(1);
+    }
+  });
 
   const usedBatchAttempts = new Set<string>();
   pi.registerCommand("jaxon-execute-batch", {

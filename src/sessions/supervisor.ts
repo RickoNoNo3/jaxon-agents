@@ -16,7 +16,7 @@ import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitM
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
-import { ackBlock, displayText, needsBlock, renderBlock, snapshotBlocks, verifiedTurn, xml,
+import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, needsBlock, renderBlock, snapshotBlocks, verifiedTurn, xml,
   type ContextAck, type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
 import { renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type RecordedQuestion, type UserMandate } from '../dispatch/envelope.ts';
 import type { SelfWrite } from '../stations/boards.ts';
@@ -2343,7 +2343,7 @@ export class SessionSupervisor {
 
   contextSelfWrite(sessionId: string, toolCallId: unknown): SelfWrite | undefined {
     const s = this.get(sessionId);
-    if (!BUSY.includes(s.meta.status) || typeof toolCallId !== 'string') return;
+    if (!BUSY.includes(s.meta.status) || typeof toolCallId !== 'string' || this.lazyMemberContext(s)) return;
     const { epoch, entries } = this.visibleContext(s);
     const turnIndex = entries.findLastIndex(entry => entry.customType === 'mcp_turn_intent' && entry.data?.turn_id === s.meta.active_turn_id &&
       entry.data?.session_id === sessionId && entry.data?.origin !== 'context_update');
@@ -2351,8 +2351,31 @@ export class SessionSupervisor {
       return { baseline_epoch: epoch, tool_call_id: toolCallId };
   }
 
+  private lazyMemberContext(s: ManagedSession) {
+    return Boolean(s.meta.station && isPiSessionSource(s.meta.source) &&
+      readJson(s.file('embedded-system.json'))?.embedded_prompt_version === LAZY_CONTEXT_PROMPT_VERSION);
+  }
+
   private needsPromptUpgrade(s: ManagedSession) {
-    return Boolean(s.meta.station && isPiSessionSource(s.meta.source) && readJson(s.file('embedded-system.json'))?.embedded_prompt_version !== 2);
+    return Boolean(s.meta.station && isPiSessionSource(s.meta.source) &&
+      ![2, LAZY_CONTEXT_PROMPT_VERSION].includes(readJson(s.file('embedded-system.json'))?.embedded_prompt_version));
+  }
+
+  freezeMemberContext(sessionId: string, turnId: unknown) {
+    const s = this.get(sessionId);
+    if (!this.lazyMemberContext(s) || !this.readContext || typeof turnId !== 'string' ||
+        turnId !== s.meta.active_turn_id || s.meta.turn_origin === 'context_update') return fail('MEMBER_CONTEXT_UNAVAILABLE');
+    // Synchronous in the same daemon that commits Station and board writes. Do not
+    // wait on s.run: a submission there may be waiting for this very host.
+    const blocks = this.versionedContextBlocks(s, this.readContext(s.meta.station, s.meta.agent, sessionId));
+    const file = s.file('request-context.json');
+    const prior = readJson(file);
+    const context_generation = (prior?.context_generation ?? 0) + 1;
+    if (!Number.isSafeInteger(context_generation) || context_generation < 1) return fail('MEMBER_CONTEXT_UNAVAILABLE');
+    // No retained provider state is assumed. A freeze is not a model receipt.
+    writeJson(file, { context_generation, prompt_versions: {} }, true);
+    syncDirectory(s.dir);
+    return { context_generation, blocks };
   }
 
   private async upgradePromptAtBoundary(s: ManagedSession) {
@@ -2369,6 +2392,7 @@ export class SessionSupervisor {
     for (const s of this.sessions.values()) {
       if (s.meta.station?.station_id !== stationId || !LIVE.includes(s.meta.status)) continue;
       try {
+        if (this.lazyMemberContext(s)) continue;
         this.captureContext(s, false);
         this.scheduleContext(s);
       } catch (error) { console.error('Capturing context', s.meta.session_id, error); }
@@ -2384,7 +2408,7 @@ export class SessionSupervisor {
   }
 
   private captureContext(s: ManagedSession, force = true) {
-    if (!s.meta.station || !this.readContext || !isPiSessionSource(s.meta.source)) return;
+    if (!s.meta.station || !this.readContext || !isPiSessionSource(s.meta.source) || this.lazyMemberContext(s)) return;
     const id = s.meta.session_id;
     const snapshot = this.readContext(s.meta.station, s.meta.agent, id);
     if (s.meta.context_deferred) {
@@ -2436,6 +2460,8 @@ export class SessionSupervisor {
     if (paused(s.meta) || resumingQueue(s.meta) || s.meta.explicitly_closed || s.steering || s.meta.active_batch ||
         s.cueWaking || s.contextBackoff || !isPiSessionSource(s.meta.source)) return;
     const compact = s.meta.status === 'idle' && Boolean(s.meta.context_compaction_due);
+    const lazy = this.lazyMemberContext(s);
+    if (lazy && !compact) return;
     if (s.meta.status !== 'idle' && this.needsPromptUpgrade(s)) return;
     if ((!s.contextQueue.length && !compact && !fs.existsSync(s.file('context-pending.json'))) || s.contextScheduled || !['idle', 'running'].includes(s.meta.status)) return;
     const done = this.admission.tryEnter(`context_update:${s.meta.session_id}`);
@@ -2445,6 +2471,7 @@ export class SessionSupervisor {
       await this.refresh(s);
       if (paused(s.meta) || resumingQueue(s.meta) || s.meta.explicitly_closed) return;
       if ((!s.contextQueue.length && !s.meta.context_compaction_due && !fs.existsSync(s.file('context-pending.json'))) || !['idle', 'running'].includes(s.meta.status)) return;
+      if (lazy && s.meta.status !== 'idle') return;
       if (s.meta.status === 'running' && s.meta.turn_origin !== 'context_update') {
         if (!await this.stopAtCueBoundary(s, s.meta.active_turn_id, new AbortController().signal, true)) return;
       }
@@ -2531,6 +2558,7 @@ export class SessionSupervisor {
 
   private async drainContext(s: ManagedSession) {
     if (!s.meta.station || !isPiSessionSource(s.meta.source)) return;
+    if (this.lazyMemberContext(s)) return;
     await this.upgradePromptAtBoundary(s);
     const receiptFile = s.file('context-pending.json');
     const pending: string | undefined = readJson(receiptFile)?.turn_id;

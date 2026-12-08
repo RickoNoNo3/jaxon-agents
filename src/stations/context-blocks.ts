@@ -2,6 +2,10 @@ import type { CoordinationReservation } from './coordination.ts';
 import { coordinationInstructions } from './member-instructions.ts';
 import { contentSha256 } from '../pi-host/history-reader.ts';
 
+export const LAZY_CONTEXT_PROMPT_VERSION = 3;
+export const FREEZE_MEMBER_CONTEXT = '_freeze_member_context';
+export const MEMBER_CONTEXT_SECTION = 'jaxon_station_context';
+
 export type ContextBlock = { id: string; version: number; payload: string | null };
 export type ContextAck = { id: string; version: number; state: 'present' | 'deleted'; self_write?: true };
 export type ContextSnapshot = { revision: string; description: string; descriptionVersion: number; coordination: CoordinationReservation;

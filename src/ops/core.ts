@@ -1,3 +1,4 @@
+import { FREEZE_MEMBER_CONTEXT } from "../stations/context-blocks.ts";
 import type { CoordinationReservation } from "../stations/coordination.ts";
 import { attachmentPrincipal, attachmentRequestIdentity } from "../sessions/attachments.ts";
 import * as store from "../agents/directory-store.ts";
@@ -765,6 +766,7 @@ export class OperationsCore {
     const done = this.begin(name);
     try {
       const member = this.supervisor.memberIdentity(credentials);
+      if (name === FREEZE_MEMBER_CONTEXT) return this.supervisor.freezeMemberContext(member.session_id, params?.turn_id);
       if (!memberOps.has(name)) fail("MEMBER_OP_FORBIDDEN", name, { op: name });
       const ref = member.station;
       if (params?.station !== undefined || (name === "board_write" &&
