@@ -563,21 +563,21 @@ class Bridge {
 
   private route(request: Business) {
     const { id, method } = request;
-    const args = request.params?.arguments as Record<string, unknown> | undefined;
-    const hasPromise = method === "tools/call" && Boolean(args && (Object.hasOwn(args, "promise_key") || Object.hasOwn(args, "source_promise_key")));
     const generation = this.generation;
     const backendId = generation?.wire.send(method, request.params, response => this.complete(request, generation, response), () => {
       this.forwarded.delete(id);
       this.reject(request, lostRequest(method, request.admission?.name, request.params?.arguments as Record<string, unknown> | undefined), generation);
     });
-    if (hasPromise && args) {
-      const { promise_key: _, source_promise_key: _source, ...clean } = args;
-      request.params = { ...request.params, arguments: clean };
-    }
-    if (generation && backendId !== undefined) this.forwarded.set(id, { generation, backendId });
-    else {
+    if (generation && backendId !== undefined) {
+      const args = request.params?.arguments as Record<string, unknown> | undefined;
+      if (method === "tools/call" && args && (Object.hasOwn(args, "promise_key") || Object.hasOwn(args, "source_promise_key"))) {
+        const { promise_key: _, source_promise_key: _source, ...clean } = args;
+        request.params = { ...request.params, arguments: clean };
+      }
+      this.forwarded.set(id, { generation, backendId });
+    } else {
       if (generation) this.drop(generation);
-      if (this.ordinaryOutage() && !hasPromise) {
+      if (this.ordinaryOutage()) {
         this.waiting.set(id, { request, failures: 0, due: performance.now() });
         this.scheduleProbe();
       } else this.reject(request, unavailable(this.outage));

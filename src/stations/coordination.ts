@@ -19,7 +19,7 @@ export const coordinationFields = {
   coordination,
   creation_mode: creationMode,
   coordination_version: z.number().int().positive(),
-  coordination_source: z.enum(['explicit', 'migrated_default']),
+  coordination_source: z.literal('explicit'),
 };
 export type StationMode = z.infer<typeof stationMode>;
 export type Coordination = z.infer<typeof coordination>;

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { operationDefs, operationSchema } from "../ops/catalog.ts";
+import { operationDefs, mcpOperationSchema } from "../ops/catalog.ts";
 import { promiseDescription, promiseInstructions } from "./promise-copy.ts";
 import { promiseRequired } from "../ops/promise.ts";
 import { operationOutputSchema, promiseOutputSchema } from "./mcp-output-schemas.ts";
@@ -35,9 +35,9 @@ export const STATION_PRODUCT_PROMPT = `Stations
 export const SERVER_INSTRUCTIONS = `${MASTER_PRODUCT_PROMPT}\n\n${STATION_PRODUCT_PROMPT}`;
 
 export function publicDiscovery() {
-  const tools = operationDefs.map(({ name, description, schema }) => ({ name, description,
-    inputSchema: z.toJSONSchema(operationSchema({ name, schema }), { target: "draft-07", io: "input" }) as { type: "object" },
-    outputSchema: operationOutputSchema(name),
+  const tools = operationDefs.map(def => ({ name: def.name, description: def.description,
+    inputSchema: z.toJSONSchema(mcpOperationSchema(def), { target: "draft-07", io: "input" }) as { type: "object" },
+    outputSchema: operationOutputSchema(def.name),
   }));
   return {
     tools,

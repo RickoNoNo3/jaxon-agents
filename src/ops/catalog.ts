@@ -50,6 +50,22 @@ export const initJaxonSchema = {
   provider: nonBlank.optional(), client_request_id: requestId,
 };
 
+const agentUpdateShape = {
+  name: z.string(), patch, description: z.string().optional(), instructions: z.string().optional(), connection: z.string().nullable().optional(), session_switch,
+  from_revision: z.string().optional(), expected_rev: z.string().optional(), client_request_id: requestId,
+  apply_to_sessions: z.union([z.literal("all"), z.literal("none"), z.array(z.string())]).optional()
+    .describe("Which live sessions of this preset take the new source: all, none, or explicit session_ids. Defaults to all when the revision's source fields change, otherwise none."),
+  source_revision: z.string().optional()
+    .describe("Apply an existing revision's source to the selected sessions without publishing a revision. Cannot be combined with patch, description, connection, from_revision or session_switch."),
+};
+const boardWriteShape = {
+  station, owner, session_id: z.string().optional(), content: z.string(), expected_version, client_request_id: requestId,
+};
+const sessionReplyShape = {
+  session_id: z.string(), request_id: z.string(),
+  answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }).optional(),
+  text: z.string().optional(), reply: z.string().optional(), client_request_id: requestId,
+};
 const defs = [
   { name: "session_start", description: "Start a ready preset as a new member session. Starting a role that already has sessions creates another equal session and returns the others in same_role_sessions; to continue an existing session use session_send.", write: true, schema: {
     agent: z.string(), workspace: z.string(), prompt: goal.optional().describe(goal.description!), text: goal.optional().describe(goal.description!), ...dispatchFields, attachments, task_id: z.string().optional(), station: station.optional(), client_request_id: requestId,
@@ -79,11 +95,7 @@ const defs = [
     context_confirmed: z.boolean().optional()
       .describe("Set true after confirming that this dispatch should continue in this session despite its continuity signals; all independent delivery gates still apply."),
   } },
-  { name: "session_reply", description: "Answer a blocking TUI prompt using the field required by its kind.", write: true, schema: {
-    session_id: z.string(), request_id: z.string(),
-    answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }).optional(),
-    text: z.string().optional(), reply: z.string().optional(), client_request_id: requestId,
-  } },
+  { name: "session_reply", description: "Answer a blocking TUI prompt using the field required by its kind.", write: true, schema: sessionReplyShape },
   { name: "session_interrupt", description: "Stop the session's live turn and clear its queue, or cancel only the queued turns named by turn_ids without affecting the live turn. Use session_send delivery=steer to redirect instead.", write: true, schema: {
     session_id: z.string(), turn_ids: z.array(z.string().min(1)).min(1).max(8).optional(), client_request_id: requestId,
   } },
@@ -111,14 +123,7 @@ const defs = [
     source: z.string(), name: presetName, description: z.string().optional(), from_revision: z.string().optional(), instructions: z.string().optional(),
     tools, thinking: thinkingLevel.optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, session_switch, client_request_id: requestId,
   } },
-  { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision. apply_to_sessions pushes the revision's source (provider, model, thinking, connection) to the preset's live sessions; source_revision applies an existing revision's source without publishing.", write: true, schema: {
-    name: z.string(), patch, description: z.string().optional(), instructions: z.string().optional(), connection: z.string().nullable().optional(), session_switch,
-    from_revision: z.string().optional(), expected_rev: z.string().optional(), client_request_id: requestId,
-    apply_to_sessions: z.union([z.literal("all"), z.literal("none"), z.array(z.string())]).optional()
-      .describe("Which live sessions of this preset take the new source: all, none, or explicit session_ids. Defaults to all when the revision's source fields change, otherwise none."),
-    source_revision: z.string().optional()
-      .describe("Apply an existing revision's source to the selected sessions without publishing a revision. Cannot be combined with patch, description, connection, from_revision or session_switch."),
-  } },
+  { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision. apply_to_sessions pushes the revision's source (provider, model, thinking, connection) to the preset's live sessions; source_revision applies an existing revision's source without publishing.", write: true, schema: agentUpdateShape },
   { name: "agent_delete", description: "Delete a non-JaXon preset. Existing session snapshots keep working.", write: true, schema: {
     name: z.string(), expected_rev: z.string().optional(), client_request_id: requestId,
   } },
@@ -142,9 +147,7 @@ const defs = [
   } },
   { name: "station_delete", description: "Delete a Station and its boards if it has no unclosed member sessions.", write: true, schema: { station, expected_rev, client_request_id: requestId } },
   { name: "board_read", description: "Read one Station board in full or list all board metadata.", write: false, schema: { station, owner, session_id: z.string().optional() } },
-  { name: "board_write", description: "Replace a Station board with Markdown (up to 16 KiB). The MCP caller can only write master.", write: true, schema: {
-    station, owner, session_id: z.string().optional(), content: z.string(), expected_version, client_request_id: requestId,
-  } },
+  { name: "board_write", description: "Replace a Station board with Markdown (up to 16 KiB). The MCP caller can only write master.", write: true, schema: boardWriteShape },
   { name: "board_clear", description: "Reset Station boards. MCP callers skip members with active sessions.", write: true, schema: {
     station, owners: z.array(z.string()).optional(), client_request_id: requestId,
   } },
@@ -170,6 +173,15 @@ export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "s
     : name === "session_reply" ? z.object(schema).refine(p => p.answer !== undefined || p.text !== undefined || p.reply !== undefined, { path: ["answer"] })
       .meta({ anyOf: [{ required: ["answer"] }, { required: ["text"] }, { required: ["reply"] }] })
     : strictOperation(name) ? z.strictObject(schema) : z.object(schema);
+const mcpInputOverrides: Partial<Record<PublicOperationName, z.ZodObject>> = {
+  agent_update: z.strictObject(agentUpdateShape).omit({ instructions: true }),
+  board_write: z.strictObject(boardWriteShape).omit({ owner: true, session_id: true }),
+  session_reply: z.strictObject(sessionReplyShape).omit({ text: true, reply: true }).extend({ answer: z.strictObject(sessionReplyShape.answer.unwrap().shape) }),
+};
+
+export const mcpOperationSchema = (def: (typeof operationDefs)[number]) => mcpInputOverrides[def.name] ?? operationSchema(def);
+export const mcpRestrictedInput = (name: string) => mcpInputOverrides[name as PublicOperationName];
+
 export const operationNames = new Set([
   ...defs.map((d) => d.name),
   "connection_create", "connection_relogin", "connection_test", "connection_delete", "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms",

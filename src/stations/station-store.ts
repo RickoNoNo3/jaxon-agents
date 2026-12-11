@@ -93,7 +93,10 @@ function parseConfig(text: string): Record<string, unknown> {
 
 /** Called only under the daemon host lock. Publication is synchronous (no interleaving writers). */
 const coordinationSettings = z.object(coordinationFields);
-const activeCoordinationSettings = coordinationSettings.extend({ coordination_source: z.literal('explicit') });
+const preNormalizationCoordination = coordinationSettings.partial().extend({
+  coordination: coordinationFields.coordination.partial().optional(),
+  coordination_source: z.enum(['explicit', 'migrated_default']).optional(),
+});
 
 export class StationStore {
   readonly root: string;
@@ -131,10 +134,8 @@ export class StationStore {
       if (!fs.lstatSync(file).isFile()) invalid('Station configuration is not a regular file');
       const config = parseConfig(read(file));
       parseRoster(config);
-      if (activeCoordinationSettings.safeParse(config).success) continue;
-      // Only legacy omissions are migratable. Malformed supplied values fail startup.
-      const partial = coordinationSettings.partial().extend({ coordination: coordinationFields.coordination.partial().optional() });
-      partial.parse(config);
+      if (coordinationSettings.safeParse(config).success) continue;
+      preNormalizationCoordination.parse(config);
       const normalized = {
         ...config,
         coordination: modeDefaults.supervision,
@@ -142,13 +143,13 @@ export class StationStore {
         coordination_version: typeof config.coordination_version === 'number' ? config.coordination_version : 1,
         coordination_source: 'explicit',
       };
-      activeCoordinationSettings.parse(normalized);
+      coordinationSettings.parse(normalized);
       atomic(file, json(normalized));
       syncDirectory(path.dirname(file));
     }
     for (const name of names) {
       const ref = this.resolve(name);
-      activeCoordinationSettings.parse(parseConfig(read(this.configFile(ref, ref.revision))));
+      coordinationSettings.parse(parseConfig(read(this.configFile(ref, ref.revision))));
     }
   }
 
@@ -165,9 +166,9 @@ export class StationStore {
     const config = parseConfig(read(this.configFile(ref, revision)));
     const current = read(path.join(dir, 'CURRENT')).trim();
     if (!revisionPattern.test(current)) invalid('Invalid Station revision pointer');
-    const settings = revision === current ? activeCoordinationSettings.parse(config) :
-      (activeCoordinationSettings.safeParse(config).data ??
-        activeCoordinationSettings.parse(parseConfig(read(this.configFile(ref, current)))));
+    const settings = revision === current ? coordinationSettings.parse(config) :
+      (coordinationSettings.safeParse(config).data ??
+        coordinationSettings.parse(parseConfig(read(this.configFile(ref, current)))));
     const context_revision = typeof config.context_revision === 'string' && revisionPattern.test(config.context_revision)
       ? config.context_revision : undefined;
     const promise_revision = typeof config.promise_revision === 'string' && revisionPattern.test(config.promise_revision)
@@ -223,7 +224,7 @@ export class StationStore {
     return { station_id, name, revision, blocked_terms, ...settings, prompt_review, lint: lint(md) };
   }
 
-  prepareCreate(p: StationCreate, source?: CoordinationSettings & { prompt_review?: PromptReviewSettings }, station_id = `stn_${randomUUID().replaceAll('-', '')}`) {
+  prepareCreate(p: StationCreate, source?: CoordinationSettings, station_id = `stn_${randomUUID().replaceAll('-', '')}`) {
     if (!namePattern.test(p.name) || idPattern.test(p.name)) invalid('Invalid Station name');
     if (fs.existsSync(this.dir(p.name))) fail('STATION_EXISTS', p.name);
     if (p.mode === 'command' && p.coordination?.cue_permission !== undefined && p.coordination.cue_permission !== 'active_only')
@@ -241,10 +242,10 @@ export class StationStore {
     const agents = validate(p.description, p.station_md, { agents: p.agents });
     return { station_id, name: p.name, revision, description: p.description, station_md: p.station_md, agents, settings,
       blocked_terms: normalizeBlockedTerms(p.blocked_terms ?? []), local_prompts: updateLocalPrompts(agents, revision, {}, p.local_prompts),
-      prompt_review: promptReviewPolicy(settings.creation_mode, source?.prompt_review), duplicated_from: p.duplicated_from };
+      prompt_review: promptReviewPolicy(settings.creation_mode), duplicated_from: p.duplicated_from };
   }
 
-  create(p: StationCreate, record?: (value: StationRef) => void, source?: CoordinationSettings & { prompt_review?: PromptReviewSettings }, commit?: PromiseCommit, id?: string) {
+  create(p: StationCreate, record?: (value: StationRef) => void, source?: CoordinationSettings, commit?: PromiseCommit, id?: string) {
     return this.createVersion(this.prepareCreate(p, source, id), record, commit);
   }
 
@@ -260,7 +261,7 @@ export class StationStore {
       coordination: { ...current.coordination, ...p.coordination },
       creation_mode: 'custom',
       coordination_version: current.coordination_version + Number(p.coordination !== undefined),
-      coordination_source: p.coordination === undefined ? current.coordination_source : 'explicit',
+      coordination_source: 'explicit',
     };
     const contextRevision = (p.coordination !== undefined || p.prompt_review !== undefined) && p.from_revision === undefined && p.description === undefined &&
       p.station_md === undefined && p.agents === undefined && p.local_prompts === undefined && p.blocked_terms === undefined

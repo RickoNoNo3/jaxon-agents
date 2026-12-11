@@ -5,6 +5,7 @@ import { fail, errorData } from "../ops/errors.ts";
 import { APP_VERSION } from "../root.ts";
 import { consoleInfoFrom, consoleUrl } from "../console/console-info.ts";
 import type { OperationsCore } from "../ops/core.ts";
+import { mcpRestrictedInput } from "../ops/catalog.ts";
 import { separatePromise } from "../ops/promise-scope.ts";
 import type { UpdateNotice } from "../release/update.ts";
 import { MCP_CAPABILITIES, MCP_SERVER_NAME, promisedDiscovery, publicDiscovery, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
@@ -65,6 +66,11 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
     try {
       const { name, arguments: params = {} } = request;
       if (!names.has(name)) fail("UNKNOWN_OPERATION", name);
+      const schema = mcpRestrictedInput(name);
+      if (schema) {
+        const input = schema.safeParse(authorization ? separatePromise(name, params).params : params);
+        if (!input.success) fail("INVALID_PARAMS", "", { issues: input.error.issues });
+      }
       if (bridge && name === "service_status") ops.admission.assertOpen();
       const token = request._meta?.progressToken;
       const client = server.server.getClientVersion();

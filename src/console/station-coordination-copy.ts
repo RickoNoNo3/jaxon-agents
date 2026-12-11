@@ -7,7 +7,6 @@ export const stationCoordinationCopy = {
   "save": "Save coordination",
   "keep": "Keep source coordination",
   "timing": "Changes apply immediately without waiting in the Station queue.",
-  "migrated": "Defaulted to Supervision for an existing Station until updated.",
   "intro": "Choose how the master agent, members, and peer requests (cues) work together. You can adjust any setting later.",
   "cue_hop_limit": "Max peer-request hops",
   "cue_permission": "Peer-request scope",

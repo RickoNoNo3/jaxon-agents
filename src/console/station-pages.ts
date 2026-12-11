@@ -115,7 +115,7 @@ function creationCoordination() {
 function coordinationSettings(station: StationDetails) {
   const values = station.coordination;
   return `<section class="card editor"><h2>${coordinationCopy.title} ${badge(coordinationCopy[station.creation_mode])}</h2>
-    <p class="muted">${coordinationCopy.timing}</p>${station.coordination_source === "migrated_default" ? `<p class="muted">${coordinationCopy.migrated}</p>` : ""}
+    <p class="muted">${coordinationCopy.timing}</p>
     ${form("station_update", 'class="grid-form coordination-form" data-success="reload" data-kind="station-coordination"')}${revisionTarget(station)}
     <label>${coordinationCopy.cue_hop_limit}<input required type="number" min="0" max="32" step="1" name="cue_hop_limit" value="${values.cue_hop_limit}" data-number></label>
     ${Object.entries(coordinationOptions).map(([key, options]) => `<label>${coordinationCopy[key as keyof typeof coordinationOptions]}
