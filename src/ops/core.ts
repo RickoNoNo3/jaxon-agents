@@ -49,7 +49,7 @@ interface PromisePolicy {
   snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
-const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve"]);
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete"]);
 type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
@@ -1661,22 +1661,24 @@ export class OperationsCore {
             if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
           }
         }
+        let authorizedSelection: "none" | string[] | undefined;
         const checkDraft = promiseCommit ? (draft: string, revision: string, base: store.RevisionInfo) => {
           const selection = applyTo ?? (sameSourceFields(readSourceLayer(draft, revision), readSourceLayer(base.dir, base.rev)) ? "none" : "all");
-          if (selection === "none") return;
-          if ([...this.supervisor.sessions.values()].some(({ meta }) => meta.agent === p.name && meta.station &&
-              (selection === "all" || selection.includes(meta.session_id)))) fail("PROMISE_SCOPE_MISMATCH");
+          const targets = selection === "none" ? [] : [...this.supervisor.sessions.values()].filter(({ meta }) =>
+            meta.agent === p.name && (selection === "all" || selection.includes(meta.session_id)));
+          if (targets.some(({ meta }) => meta.station)) fail("PROMISE_SCOPE_MISMATCH");
+          authorizedSelection = targets.length ? targets.map(({ meta }) => meta.session_id as string) : "none";
         } : undefined;
         const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch, promiseCommit, checkDraft);
         this.recordTierChange(p.name, tierBefore, store.sessionSwitchFields(p.name).session_switch, front);
         const after = sourceOfRevision(p.name, result.revision);
-        const selection = applyTo ?? (sameSourceFields(before, after) ? "none" : "all");
+        const selection = authorizedSelection ?? applyTo ?? (sameSourceFields(before, after) ? "none" : "all");
         const switchResult = selection === "none" ? undefined
           : await this.applySourceToSessions(p.name, after, selection);
         return { ...result, readiness: this.readiness.status(p.name).readiness, ...(switchResult ? { switch: switchResult } : {}) };
       }
       case "agent_delete": {
-        const result = await store.deletePreset(p.name, p.expected_rev);
+        const result = await store.deletePreset(p.name, p.expected_rev, promiseCommit);
         return result;
       }
       case "agent_test": {

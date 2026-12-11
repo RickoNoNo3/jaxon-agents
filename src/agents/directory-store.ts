@@ -523,11 +523,34 @@ export function cloneResource(name: string, source: string, kind: string, item: 
   });
 }
 
-export function deletePreset(name: string, expectedRev?: string) {
+export function deletePreset(name: string, expectedRev?: string, commit?: PromiseCommit) {
   if (name === JAXON) fail("CANNOT_DELETE_JAXON");
   return withPresetLock(name, () => {
     const cur = current(name);
     if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
+    if (commit) {
+      const dir = presetDir(name);
+      const live = path.join(dir, "credentials");
+      const tomb = path.join(AGENTS, `.deleted-${cur.presetId}-${randomUUID()}`);
+      const orphan = orphanDir(cur.presetId);
+      const staged = `${orphan}.tmp-${randomUUID()}`;
+      let publishedOrphan = false;
+      try {
+        if (presetInUse(cur.presetId) && fs.existsSync(live)) {
+          platform.createPrivateDirectory(path.dirname(orphan));
+          fs.cpSync(live, staged, { recursive: true, verbatimSymlinks: true });
+          fs.rmSync(orphan, { recursive: true, force: true });
+          fs.renameSync(staged, orphan);
+          publishedOrphan = true;
+        }
+        commit(() => fs.renameSync(dir, tomb));
+      } catch (error) {
+        if (publishedOrphan) fs.rmSync(orphan, { recursive: true, force: true });
+        throw error;
+      } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+      fs.rmSync(tomb, { recursive: true, force: true });
+      return { deleted: name, preset_id: cur.presetId };
+    }
     const live = path.join(presetDir(name), "credentials");
     if (presetInUse(cur.presetId) && fs.existsSync(live)) {
       fs.mkdirSync(path.dirname(orphanDir(cur.presetId)), { recursive: true });
