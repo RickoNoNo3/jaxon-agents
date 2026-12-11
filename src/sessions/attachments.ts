@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { STATE } from "../agents/directory-store.ts";
 import { fail } from "../ops/errors.ts";
+import { readMedia } from "./attachment-object.ts";
 import { discardPrivateReadOnlyFile, platform, writePrivateReadOnlyFile } from "../platform/index.ts";
 
 export const attachmentPrincipal = Symbol("attachmentPrincipal");
@@ -109,12 +110,6 @@ function decode(data: string) {
   return bytes;
 }
 
-/** A recorded grant is only usable while its immutable object is still present at the recorded size. */
-function objectPresent(record: AttachmentRecord) {
-  const stat = fs.statSync(path.join(objects, record.sha256), { throwIfNoEntry: false });
-  return Boolean(stat?.isFile() && stat.size === record.bytes && record.bytes <= MAX_MEDIA_BYTES);
-}
-
 export function prepareMedia(inputs: AttachmentInput[], workspace: string, principal: string | undefined,
   resolve: (id: string, workspace: string, principal: string) => AttachmentRecord | undefined,
   forwarded: AttachmentRecord[] = []) {
@@ -132,7 +127,8 @@ export function prepareMedia(inputs: AttachmentInput[], workspace: string, princ
   for (const input of media) {
     if (input.type === "attachment_ref") {
       const record = resolve(input.attachment_id, root, principal) ?? fail("ATTACHMENT_NOT_AVAILABLE");
-      if (!objectPresent(record)) fail("ATTACHMENT_NOT_AVAILABLE");
+      try { readMedia(objects, record); }
+      catch { fail("ATTACHMENT_NOT_AVAILABLE"); }
       prepared.push({ record });
       total += record.bytes;
     } else {
@@ -178,4 +174,4 @@ export function commitMedia(media: PreparedMedia[]) {
   return media.map(({ record }) => record);
 }
 
-export { readMedia } from "./attachment-object.ts";
+export { readMedia };

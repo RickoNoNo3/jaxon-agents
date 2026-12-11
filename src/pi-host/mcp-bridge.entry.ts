@@ -173,6 +173,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
     if (current?.embedded_prompt_version !== LAZY_CONTEXT_PROMPT_VERSION ||
         typeof current.system_prompt !== 'string' || !current.system_prompt) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
     lazyMemberPrompt = current.system_prompt;
+    pi.on('cache_warming_decision', () => ({ action: 'stop' }));
     pi.on('before_agent_start', ({ systemPromptOptions }) => {
       // The forced-prompt projection would discard the request-local managed section.
       systemPromptOptions.forceSystemPrompt = undefined;

@@ -83,7 +83,7 @@ async function assertMediaSupported(source: SessionSource | null, snapshot: stri
   if (!records.length) return;
   if (source && !isPiSessionSource(source)) {
     const blocked = records.some(record => nativeMediaQualification[record.media_type.startsWith("image/") ? "image" : "audio"] === "BLOCKED_CLI_CAPABILITY");
-    if (blocked) return fail("ATTACHMENT_UNSUPPORTED");
+    if (blocked) return fail("ATTACHMENT_UNSUPPORTED", "", { reason: "BLOCKED_CLI_CAPABILITY" });
   }
   if (!source || records.some(record => !record.media_type.startsWith("image/"))) return fail("ATTACHMENT_UNSUPPORTED");
   let config: any;
@@ -991,6 +991,8 @@ export class SessionSupervisor {
    * into human media, and the reference is checked against the stored object byte for byte.
    */
   resolveMandateHumanMedia(refs: readonly HumanMediaRef[], stationId?: string): AttachmentRecord[] {
+    const checked = new Set<string>();
+    let total = 0;
     return refs.map(ref => {
       const unavailable = () => fail("MANDATE_MEDIA_NOT_DELIVERED", "The human media could not be delivered.",
         { reason: "mandate_media_unavailable" });
@@ -1006,9 +1008,16 @@ export class SessionSupervisor {
         if (!record || record.owner_binding.principal !== "human" || record.human_message_id !== turnId ||
             record.human_ordinal !== ref.ordinal || record.attachment_id !== ref.attachment_id ||
             record.sha256 !== ref.sha256.toLowerCase() || record.media_type !== ref.media_type) return unavailable();
-        readMedia(path.join(STATE, "attachment-objects"), record);
         return record;
       } catch { return unavailable(); }
+    }).map(record => {
+      if (checked.has(record.attachment_id)) return record;
+      checked.add(record.attachment_id);
+      total += record.bytes;
+      if (checked.size > 16 || total > 64 * MB) fail("ATTACHMENT_TOO_LARGE");
+      try { readMedia(path.join(STATE, "attachment-objects"), record); }
+      catch { fail("MANDATE_MEDIA_NOT_DELIVERED", "", { reason: "mandate_media_unavailable" }); }
+      return record;
     });
   }
 

@@ -192,7 +192,7 @@ export class OperationsCore {
           if (this.stations.version(ref, revision).station_md !== description) break;
           descriptionVersion = Number(revision.slice(4));
         }
-        previous = { current: selected.revision, revision: version.context_revision ?? selected.revision, description, descriptionVersion,
+        previous = { current: selected.revision, revision: selected.revision, description, descriptionVersion,
           coordination: { version: version.coordination_version, settings: version.coordination } };
         descriptions.set(ref.station_id, previous);
       }
