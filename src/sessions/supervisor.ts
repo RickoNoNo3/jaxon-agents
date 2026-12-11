@@ -356,6 +356,7 @@ const writeJson = (file: string, data: unknown, durable = false, commit?: Promis
     fs.writeFileSync(temp, JSON.stringify(data, null, 2), { flush: durable || Boolean(commit) });
     if (commit) commit(() => fs.renameSync(temp, file));
     else fs.renameSync(temp, file);
+    if (commit) syncDirectory(path.dirname(file));
   } finally { if (commit) fs.rmSync(temp, { force: true }); }
 };
 const readJson = (file: string) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
@@ -483,6 +484,7 @@ class ManagedSession {
       await archive.restore(temporary, signal);
       const meta = publication?.prepare(temporary) ?? this.meta;
       writeJson(path.join(temporary, "meta.json"), diskMeta(meta), true);
+      if (publication) syncDirectory(path.join(temporary, "inbox"));
       syncDirectory(temporary);
       if (publication) publication.commit(() => fs.renameSync(temporary, this.dir));
       else fs.renameSync(temporary, this.dir);
@@ -2337,8 +2339,11 @@ export class SessionSupervisor {
     }
     writeJson(draft.file("meta.json"), diskMeta(draft.meta), true);
     validate?.();
+    syncDirectory(path.join(temp, "inbox"));
+    syncDirectory(temp);
     staged.commit(() => fs.renameSync(temp, final));
     published.value = true;
+    syncDirectory(path.dirname(final));
     const session = new ManagedSession(final, draft.meta, this.onSave);
     this.sessions.set(session.meta.session_id, session);
     if (session.meta.active_batch) this.scheduleBatch(session);
@@ -2368,6 +2373,7 @@ export class SessionSupervisor {
       const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master, created);
       attachments = readJson(envelope)?.attachments;
       writeJson(state, { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, Boolean(options.commit || options.stagedObjects));
+      if (options.commit) syncDirectory(path.dirname(envelope));
       s.set({ turn_seq: seq, queue: [...queue, item], pending_media: undefined, pending_text: undefined }, options.commit && (effect => {
         const result = options.commit!(effect);
         published = true;
@@ -2583,7 +2589,7 @@ export class SessionSupervisor {
     const envelope = { turn_id: turnId, content, dispatchProjection, dispatch_meta,
       ...(mandates ? { user_mandates: mandates } : {}),
       ...(attachments.length ? { attachments, content_fingerprint, client_request_id: params.client_request_id } : {}) };
-    writeJson(s.file(`inbox/${turnId}.json`), envelope, Boolean(attachments.length));
+    writeJson(s.file(`inbox/${turnId}.json`), envelope, Boolean(attachments.length || created));
     return dispatch_meta;
   }
 
@@ -3021,6 +3027,7 @@ export class SessionSupervisor {
       const input = this.batchInput(s, turnId);
       attachments = input.attachments;
       writeJson(state, { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
+      syncDirectory(path.dirname(envelope));
       this.commitBatch(s, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta, reopensClosed: s.meta.explicitly_closed === true }, masterDispatch: master,
         authorize: effect => {
           const result = authorize(effect);
@@ -3060,7 +3067,10 @@ export class SessionSupervisor {
     let input: BatchInput | undefined;
     try {
       const dispatchMeta = content === undefined ? undefined : this.writeBusinessEnvelope(s, instructionId, content, params, master, created);
-      if (content !== undefined) input = this.batchInput(s, instructionId);
+      if (content !== undefined) {
+        input = this.batchInput(s, instructionId);
+        syncDirectory(path.dirname(envelope));
+      }
       result = this.commitBatch(s, [...(s.meta.queue ?? [])], { active, instructionId, input,
         immediate: { seq, dispatchMeta }, masterDispatch: master,
         authorize: effect => {
@@ -3159,6 +3169,7 @@ export class SessionSupervisor {
       fs.writeFileSync(tmp, Buffer.concat([prefix, Buffer.from(rows.join("\n") + "\n")]), { mode: platform.privateFileMode, flush: true });
       if (commit) commit(() => fs.renameSync(tmp, file));
       else fs.renameSync(tmp, file);
+      if (commit) syncDirectory(path.dirname(file));
     } finally { fs.rmSync(tmp, { force: true }); }
     s.meta.leaf_id = parentId;
   }
