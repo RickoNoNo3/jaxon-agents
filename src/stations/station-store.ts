@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { JAXON, current, listPresets } from '../agents/directory-store.ts';
 import { DATA_ROOT } from '../root.ts';
+import { isDeepStrictEqual } from 'node:util';
+import type { PromiseCommit } from '../ops/promise.ts';
 import { fail, OpError } from '../ops/errors.ts';
 import { normalizeBlockedTerms, readBlockedTerms } from '../dispatch/blocked-terms.ts';
 
@@ -26,12 +28,16 @@ export const lint = (md: string) => {
   return { missing_sections: sections.filter((section, i) => !headings.some((h) => h.includes(section) || englishSections[i]!.test(h))) };
 };
 export const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
-export function atomic(file: string, value: string) {
+export function atomic(file: string, value: string, commit?: PromiseCommit) {
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temp, value, { mode: platform.privateFileMode, flush: true });
-    fs.renameSync(temp, file);
+    publishRename(temp, file, commit);
   } finally { fs.rmSync(temp, { force: true }); }
+}
+function publishRename(from: string, to: string, commit?: PromiseCommit) {
+  if (commit) commit(() => fs.renameSync(from, to));
+  else fs.renameSync(from, to);
 }
 const read = (file: string) => fs.readFileSync(file, 'utf8');
 export interface StationRef { station_id: string; name: string; revision: string }
@@ -50,7 +56,7 @@ function updateLocalPrompts(agents: readonly string[], revision: string, base: L
   }
   return Object.fromEntries(prompts);
 }
-export interface StationVersion extends StationRef, CoordinationSettings { context_revision?: string; local_prompts: LocalPrompts; description: string; station_md: string; agents: string[]; blocked_terms: string[]; duplicated_from?: DuplicatedFromStation }
+export interface StationVersion extends StationRef, CoordinationSettings { context_revision?: string; promise_revision: string; local_prompts: LocalPrompts; description: string; station_md: string; agents: string[]; blocked_terms: string[]; duplicated_from?: DuplicatedFromStation }
 export interface StationCreate { mode?: StationMode; coordination?: Partial<Coordination>; name: string; description: string; station_md: string; agents: string[]; local_prompts?: Record<string, string>; blocked_terms?: string[]; duplicated_from?: DuplicatedFromStation }
 export interface Snapshot extends StationRef { agents: string[]; description: string }
 
@@ -124,7 +130,9 @@ export class StationStore {
       : z.object(coordinationFields).parse(config);
     const context_revision = typeof config.context_revision === 'string' && revisionPattern.test(config.context_revision)
       ? config.context_revision : undefined;
-    return { ...ref, revision, ...settings, ...(context_revision ? { context_revision } : {}), station_md, description: read(fs.existsSync(description) ? description : path.join(dir, 'DESCRIPTION')).trim(),
+    const promise_revision = typeof config.promise_revision === 'string' && revisionPattern.test(config.promise_revision)
+      ? config.promise_revision : revision;
+    return { ...ref, revision, promise_revision, ...settings, ...(context_revision ? { context_revision } : {}), station_md, description: read(fs.existsSync(description) ? description : path.join(dir, 'DESCRIPTION')).trim(),
       agents: parseRoster(config), local_prompts: localPromptSchema.parse(config.local_prompts ?? {}), blocked_terms: readBlockedTerms(config.blocked_terms),
       ...(duplicated_from ? { duplicated_from } : {}) };
   }
@@ -147,37 +155,38 @@ export class StationStore {
     ].join('\n') };
   }
 
-  private publish(dir: string, revision: string, description: string, md: string, agents: string[], blocked_terms: string[], settings: CoordinationSettings, local_prompts: LocalPrompts, context_revision?: string) {
+  private publish(dir: string, revision: string, description: string, md: string, agents: string[], blocked_terms: string[], settings: CoordinationSettings, local_prompts: LocalPrompts, promise_revision: string, context_revision?: string) {
     const revisions = path.join(dir, 'revisions');
     const temp = path.join(revisions, `.tmp-${randomUUID()}`);
     fs.mkdirSync(temp, { recursive: true });
     try {
       fs.writeFileSync(path.join(temp, 'DESCRIPTION'), description + '\n');
       fs.writeFileSync(path.join(temp, 'STATION.md'), md);
-      fs.writeFileSync(path.join(temp, 'station.json'), json({ agents, blocked_terms, ...settings, local_prompts, context_revision }), { flush: true });
+      fs.writeFileSync(path.join(temp, 'station.json'), json({ agents, blocked_terms, ...settings, local_prompts, promise_revision, context_revision }), { flush: true });
       fs.renameSync(temp, path.join(revisions, revision));
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   }
 
   private createVersion(name: string, description: string, md: string, agents: string[], blocked_terms: string[],
-    settings: CoordinationSettings, localPrompts?: Record<string, string>, record?: (value: StationRef) => void, duplicated_from?: DuplicatedFromStation) {
+    settings: CoordinationSettings, localPrompts?: Record<string, string>, record?: (value: StationRef) => void, duplicated_from?: DuplicatedFromStation, commit?: PromiseCommit) {
     const station_id = `stn_${randomUUID().replaceAll('-', '')}`;
     const revision = 'rev_0001';
     const prompts = updateLocalPrompts(agents, revision, {}, localPrompts);
-    record?.({ station_id, name, revision });
+    if (!commit) record?.({ station_id, name, revision });
     const temp = this.dir(`.tmp-${station_id}`);
     try {
-      this.publish(temp, revision, description, md, agents, blocked_terms, settings, prompts);
+      this.publish(temp, revision, description, md, agents, blocked_terms, settings, prompts, revision);
       atomic(path.join(temp, 'STATION_ID'), station_id + '\n');
       atomic(path.join(temp, 'DESCRIPTION'), description + '\n');
       if (duplicated_from) atomic(path.join(temp, 'DUPLICATED_FROM'), json(duplicated_from));
       atomic(path.join(temp, 'CURRENT'), revision + '\n');
-      fs.renameSync(temp, this.dir(name));
+      publishRename(temp, this.dir(name), commit);
+      if (commit) record?.({ station_id, name, revision });
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
     return { station_id, name, revision, blocked_terms, ...settings, lint: lint(md) };
   }
 
-  create(p: StationCreate, record?: (value: StationRef) => void, source?: CoordinationSettings) {
+  create(p: StationCreate, record?: (value: StationRef) => void, source?: CoordinationSettings, commit?: PromiseCommit) {
     if (!namePattern.test(p.name) || idPattern.test(p.name)) invalid('Invalid Station name');
     if (fs.existsSync(this.dir(p.name))) fail('STATION_EXISTS', p.name);
     if (p.mode === 'command' && p.coordination?.cue_permission !== undefined && p.coordination.cue_permission !== 'active_only')
@@ -192,7 +201,7 @@ export class StationStore {
       coordination_source: 'explicit',
     };
     return this.createVersion(p.name, p.description, p.station_md, validate(p.description, p.station_md, { agents: p.agents }),
-      normalizeBlockedTerms(p.blocked_terms ?? []), settings, p.local_prompts, record, p.duplicated_from);
+      normalizeBlockedTerms(p.blocked_terms ?? []), settings, p.local_prompts, record, p.duplicated_from, commit);
   }
 
   checkRevision(ref: StationRef, expected?: string) {
@@ -200,7 +209,7 @@ export class StationStore {
   }
 
   update(ref: StationRef, p: { from_revision?: string; expected_rev?: string; station_md?: string; agents?: string[]; local_prompts?: Record<string, string | null>; description?: string; blocked_terms?: string[]; coordination?: Partial<Coordination> },
-    record?: (value: StationRef) => void) {
+    record?: (value: StationRef) => void, commit?: PromiseCommit) {
     this.checkRevision(ref, p.expected_rev);
     const base = this.version(ref, p.from_revision);
     const current = p.from_revision === undefined ? base : this.version(ref);
@@ -222,7 +231,10 @@ export class StationStore {
     const revision = 'rev_' + String(Number(revisions[0]!.slice(4)) + 1).padStart(4, '0');
     const prompts = updateLocalPrompts(agents, revision, base.local_prompts, p.local_prompts);
     const dir = this.dir(ref.name);
-    record?.({ ...ref, revision });
+    const promptChanged = p.station_md !== undefined || p.local_prompts !== undefined ||
+      md !== current.station_md || description !== current.description ||
+      !isDeepStrictEqual(agents, current.agents) || !isDeepStrictEqual(prompts, current.local_prompts);
+    if (!commit) record?.({ ...ref, revision });
     // Legacy Station revisions share the root DESCRIPTION. Pin those values
     // before updating that compatibility projection; CURRENT selects the actual tuple.
     const legacy = read(path.join(dir, 'DESCRIPTION'));
@@ -230,15 +242,21 @@ export class StationStore {
       const file = path.join(dir, 'revisions', old, 'DESCRIPTION');
       if (!fs.existsSync(file)) atomic(file, legacy);
     }
-    this.publish(dir, revision, description, md, agents, blocked_terms, settings, prompts, contextRevision);
-    atomic(path.join(dir, 'CURRENT'), revision + '\n');
+    this.publish(dir, revision, description, md, agents, blocked_terms, settings, prompts,
+      promptChanged ? revision : current.promise_revision, contextRevision);
+    try { atomic(path.join(dir, 'CURRENT'), revision + '\n', commit); }
+    catch (error) {
+      if (commit) fs.rmSync(path.join(dir, 'revisions', revision), { recursive: true, force: true });
+      throw error;
+    }
+    if (commit) record?.({ ...ref, revision });
     if (legacy.trim() !== description) atomic(path.join(dir, 'DESCRIPTION'), description + '\n');
     return { station_id: ref.station_id, revision, blocked_terms, ...settings, lint: lint(md) };
   }
 
-  delete(ref: StationRef) {
+  delete(ref: StationRef, commit?: PromiseCommit) {
     const tomb = this.dir(`.deleted-${ref.station_id}`);
-    fs.renameSync(this.dir(ref.name), tomb);
+    publishRename(this.dir(ref.name), tomb, commit);
     fs.rmSync(tomb, { recursive: true, force: true });
   }
 }

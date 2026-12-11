@@ -1416,7 +1416,7 @@ export class OperationsCore {
         const snapshot = frozen && (p.revision === undefined || p.revision === frozen.revision) ? frozen : this.stations.snapshot(version);
         const roster = new Set(frozen?.agents ?? (p.revision === undefined ? version.agents : this.activity.roster(ref)));
         const members = this.activity.members(ref.station_id).map(({ session_id, agent, status }) => ({ session_id, agent, status, in_roster: roster.has(agent) }));
-        const { context_revision: _, ...publicVersion } = version;
+        const { context_revision: _, promise_revision: _promiseRevision, ...publicVersion } = version;
         return { ...publicVersion, agents: version.agents.map((agent) => {
           const policy = store.sessionSwitchFields(agent);
           try { return { name: agent, readiness: this.readiness.status(agent).readiness, ...policy }; }

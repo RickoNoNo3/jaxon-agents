@@ -1,0 +1,51 @@
+import { promiseRequired } from "./promise.ts";
+import { fail } from "./errors.ts";
+
+interface ScopeLookups {
+  stationId: (selector: string) => string;
+  sessionStation: (sessionId: string) => string | undefined;
+  abortSession: (abortId: string) => string | undefined;
+  assertSourceReadable: (selector: string) => void;
+}
+
+export function separatePromise(name: string, args: Record<string, unknown>) {
+  if (!Object.hasOwn(args, "promise_key")) return { params: args, key: undefined };
+  if (!promiseRequired.has(name)) return fail("INVALID_ARGUMENT", "", { field: "promise_key" });
+  const { promise_key: key, ...params } = args;
+  return { params, key };
+}
+
+export function requirePromiseScope(name: string, params: Record<string, unknown>, scope: string, lookups: ScopeLookups) {
+  const expect = (target: string) => { if (target !== scope) fail("PROMISE_SCOPE_MISMATCH"); };
+  const text = (key: string) => {
+    const value = params[key];
+    return typeof value === "string" && value.trim() ? value : fail("INVALID_ARGUMENT", "", { field: key });
+  };
+  switch (name) {
+    case "session_start":
+      return expect(params.station === undefined ? "global" : lookups.stationId(text("station")));
+    case "session_duplicate":
+      return expect(lookups.sessionStation(text("source")) ?? "global");
+    case "session_send": case "session_reply": case "session_interrupt": case "session_close":
+      return expect(lookups.sessionStation(text("session_id")) ?? "global");
+    case "session_abort_resolve": {
+      const ids = params.abort_ids;
+      if (!Array.isArray(ids) || ids.length === 0 || ids.some(id => typeof id !== "string" || !id.trim()))
+        return fail("INVALID_ARGUMENT", "", { field: "abort_ids" });
+      for (const id of new Set<string>(ids)) {
+        const session = lookups.abortSession(id);
+        if (session !== undefined) expect(lookups.sessionStation(session) ?? "global");
+      }
+      return;
+    }
+    case "station_update": case "station_delete": case "board_write": case "board_clear":
+      return expect(lookups.stationId(text("station")));
+    case "station_duplicate":
+      expect("global");
+      return lookups.assertSourceReadable(text("source"));
+    case "station_create": case "agent_create": case "agent_test": case "agent_duplicate": case "agent_update": case "agent_delete":
+      return expect("global");
+    default:
+      return fail("UNKNOWN_OPERATION", name);
+  }
+}
