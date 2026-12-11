@@ -1159,7 +1159,7 @@ export class SessionSupervisor {
     const workspace = p.workspace ?? source.meta.workspace;
     if (!path.isAbsolute(workspace)) fail("WORKSPACE_MUST_BE_ABSOLUTE");
     if (!fs.statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) fail("INVALID_WORKSPACE");
-    if (p.preset_revision !== undefined && !["same", "latest"].includes(p.preset_revision)) fail("INVALID_PARAMS", "Invalid preset_revision");
+    if (p.preset_revision !== undefined && !["same", "latest"].includes(p.preset_revision)) fail("INVALID_ARGUMENT", "Invalid preset_revision");
     this.gatePreset(source.meta.agent, "session_duplicate", p);
     if ((p.preset_revision ?? "same") === "same") this.gateSnapshot(source, "session_duplicate", p, false);
     let fork;

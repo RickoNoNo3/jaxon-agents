@@ -59,7 +59,7 @@ export function readHistoryFork(file: string, atLeaf: string | undefined, active
   let end = valid.at(-1)?.end ?? 0;
   if (atLeaf !== undefined) {
     const selected = valid.find(line => line.entry.id === atLeaf);
-    if (!selected) fail("INVALID_PARAMS", "Fork leaf does not exist in the source session", { at_leaf: atLeaf });
+    if (!selected) fail("INVALID_ARGUMENT", "Fork leaf does not exist in the source session", { at_leaf: atLeaf });
     end = selected!.end;
   } else if (activeTurnId && !activeTurnSettled) {
     const live = valid.findIndex(line => line.entry.customType === "mcp_turn_intent" && line.entry.data?.turn_id === activeTurnId);

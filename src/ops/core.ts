@@ -30,7 +30,7 @@ import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
-import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation, memberAbortSchema, type ReplacementMode } from "./catalog.ts";
+import { operationDefs, operationNames, nonIdempotent, operationSchema, dispatchOperation, memberAbortSchema, type ReplacementMode } from "./catalog.ts";
 import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
 import { checkReferences } from "../dispatch/references.ts";
 import { getBlockedTerms } from "../dispatch/settings.ts";
@@ -291,8 +291,7 @@ export class OperationsCore {
     const def = operationDefs.find((d) => d.name === name);
     if (!def) return params;
     const parsed = operationSchema(def).safeParse(params);
-    if (!parsed.success) fail(name === "agent_create" || name === "agent_duplicate" || dispatchOperation(name) || name === "session_read" || parsed.error.issues.some(issue => ["session_switch", "turn_ids", "blocked_terms"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
-      : stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
+    if (!parsed.success) fail("INVALID_ARGUMENT",
       parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
     return parsed.data;
   }
@@ -706,7 +705,7 @@ export class OperationsCore {
       "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "login_flow_respond"]);
     if (actor !== "human" && humanOnly.has(name)) fail("HUMAN_ONLY", name);
     // `session_list` is a snapshot; waiting belongs to session_read (PLAN §16.13.1). Checked before the
-    // schema strips unknown keys, and thrown as an OpError so the message is not prefixed.
+    // schema validation to retain the dedicated message without an error-code prefix.
     if (name === "session_list" && params && typeof params === "object")
       for (const retired of ["wait_ms", "wait_any"] as const)
         if (Object.hasOwn(params, retired))
@@ -721,7 +720,7 @@ export class OperationsCore {
       if (replay !== undefined) return replay;
       throw new OpError("INVALID_ARGUMENT", "done_when has been removed. Omit it and put any essential observable outcome in the dispatch goal.", { field: "done_when" });
     }
-    // Continuity and dispatch checks have no bypass switch (0.3 I13): refuse them before parsing strips them.
+    // Report a dedicated diagnostic for attempts to bypass dispatch checks.
     if (name === "session_send" || name === "session_start" || name === "session_duplicate")
       for (const forbidden of ["force", "bypass", "skip_check"])
         if (params && Object.hasOwn(params, forbidden)) fail("INVALID_ARGUMENT", `${forbidden} is not a dispatch parameter`, { field: forbidden });
@@ -734,7 +733,7 @@ export class OperationsCore {
       if (front !== "human" || options.consoleBrowser !== true) fail("HUMAN_ONLY", "prompt_review");
       const { prompt_review, ...rest } = params;
       const patch = z.strictObject({ enabled: z.boolean() }).safeParse(prompt_review);
-      if (!patch.success) fail("INVALID_PARAMS", "prompt_review");
+      if (!patch.success) fail("INVALID_ARGUMENT", "prompt_review");
       reviewSettings = patch.data;
       params = rest;
     }
@@ -904,7 +903,7 @@ export class OperationsCore {
       if (name === "cue") return this.sendCue(member, params);
       if (name === "abort") {
         const parsed = memberAbortSchema.safeParse(params);
-        if (!parsed.success) fail("INVALID_PARAMS", parsed.error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; "), { issues: parsed.error.issues });
+        if (!parsed.success) fail("INVALID_ARGUMENT", parsed.error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; "), { issues: parsed.error.issues });
         const result = await this.supervisor.abortMember(member.session_id, parsed.data!.reason, () => {
           this.supervisor.memberIdentity(credentials);
         });
@@ -1001,6 +1000,8 @@ export class OperationsCore {
 
   private async sendCue(member: { station: StationRef; session_id: string; agent: string }, params: any) {
     const ref = member.station;
+    const unknown = params && typeof params === "object" ? Object.keys(params).filter(key => key !== "to" && key !== "message") : [];
+    if (unknown.length) fail("INVALID_ARGUMENT", "", { fields: unknown });
     if (!Array.isArray(params?.to)) fail("CUE_INVALID_TARGET", "to must contain 1-8 targets");
     const targets = [...new Set(params.to)] as string[];
     if (!targets.length || targets.length > 8 || targets.some(target => typeof target !== "string" || !target))
@@ -1761,7 +1762,7 @@ export class OperationsCore {
       }
       case "station_update": {
         if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.local_prompts === undefined && p.from_revision === undefined && p.blocked_terms === undefined && p.coordination === undefined && p.prompt_review === undefined)
-          fail("INVALID_PARAMS", "", { fields: ["description", "station_md", "agents", "local_prompts", "blocked_terms", "coordination", "from_revision"] });
+          fail("INVALID_ARGUMENT", "", { fields: ["description", "station_md", "agents", "local_prompts", "blocked_terms", "coordination", "from_revision"] });
         const ref = this.stations.resolve(p.station);
         const draft = this.stations.prepareUpdate(ref, p);
         const candidates = this.excludeDirectConsoleEdits(front, promptFront, this.stationPromptCandidates(draft, draft.current, p), p);
@@ -1918,7 +1919,7 @@ export class OperationsCore {
         const files: store.Patch = { ...(p.patch ?? {}) };
         if (p.instructions !== undefined) files["APPEND_SYSTEM.md"] = p.instructions + "\n";
         if (!edits)
-          fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, from_revision, or session_switch");
+          fail("INVALID_ARGUMENT", "Specify a nonempty patch, description, connection, from_revision, or session_switch");
         const before = sourceOfRevision(p.name);
         const targetBinding = p.connection !== undefined ? p.connection : files["harness.json"]
           ? JSON.parse(files["harness.json"]).connection : p.from_revision ? store.harnessOf(store.current(p.name, p.from_revision).dir).connection : before.connection;

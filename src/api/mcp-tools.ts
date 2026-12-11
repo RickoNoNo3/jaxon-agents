@@ -69,7 +69,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const schema = mcpRestrictedInput(name);
       if (schema) {
         const input = schema.safeParse(authorization ? separatePromise(name, params).params : params);
-        if (!input.success) fail("INVALID_PARAMS", "", { issues: input.error.issues });
+        if (!input.success) fail("INVALID_ARGUMENT", "", { issues: input.error.issues });
       }
       if (bridge && name === "service_status") ops.admission.assertOpen();
       const token = request._meta?.progressToken;

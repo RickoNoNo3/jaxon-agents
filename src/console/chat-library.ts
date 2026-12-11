@@ -30,7 +30,7 @@ ${CONVERSATION_HISTORY_JS}
     CONNECTION_NOT_FOUND: "The preset connection is missing.",
     PRESET_NOT_FOUND: "This preset no longer exists.",
     SESSION_BUSY: "This session cannot accept another message yet. Wait for a turn to finish or interrupt it.",
-    INVALID_PARAMS: "That message could not be sent. Check it and try again.",
+    INVALID_ARGUMENT: "That message could not be sent. Check it and try again.",
     NOT_FOUND: "This session no longer exists.",
     CONSOLE_NOT_AVAILABLE: "The console did not answer; try again.",
     TURN_FAILED: "The turn failed."

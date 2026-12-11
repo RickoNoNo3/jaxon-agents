@@ -10,9 +10,9 @@ const expected_rev = z.string().optional();
 const owner = z.string().optional();
 const expected_version = z.number().int().min(0).optional();
 const legacyAttachments = z.array(z.union([
-  z.object({ type: z.literal("image_file"), path: z.string() }),
-  z.object({ type: z.literal("image_base64"), mime_type: z.string(), data: z.string() }),
-  z.object({ type: z.literal("text_file"), path: z.string(), text: z.string().optional(), content: z.string().optional() }),
+  z.strictObject({ type: z.literal("image_file"), path: z.string() }),
+  z.strictObject({ type: z.literal("image_base64"), mime_type: z.string(), data: z.string() }),
+  z.strictObject({ type: z.literal("text_file"), path: z.string(), text: z.string().optional(), content: z.string().optional() }),
 ])).optional();
 const mediaMime = z.string().regex(/^(image|audio)\/[a-z0-9][a-z0-9.+-]*$/);
 const attachments = z.array(z.discriminatedUnion("type", [
@@ -24,7 +24,7 @@ const attachments = z.array(z.discriminatedUnion("type", [
 const patch = z.record(z.string(), z.string().nullable()).optional();
 export const replacementModes = ["start_new", "start_new_keep_old"] as const;
 export type ReplacementMode = typeof replacementModes[number];
-const resolveUnknown = z.object({ turn_id: z.string(), action: z.enum(["retry", "abandon"]) }).optional();
+const resolveUnknown = z.strictObject({ turn_id: z.string(), action: z.enum(["retry", "abandon"]) }).optional();
 const tools = z.array(z.string()).optional();
 const session_switch = z.enum(sessionSwitchValues).nullable().optional().describe("How much context redundancy this role tolerates, from strictly_eager (lowest) to conservative (highest); null clears it to the default Balanced. It belongs to the role and applies to all its sessions. Not applicable to JaXon.");
 
@@ -63,7 +63,7 @@ const boardWriteShape = {
 };
 const sessionReplyShape = {
   session_id: z.string(), request_id: z.string(),
-  answer: z.object({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }).optional(),
+  answer: z.strictObject({ confirm: z.boolean().optional(), select_index: z.number().int().min(0).optional(), text: z.string().optional() }).optional(),
   text: z.string().optional(), reply: z.string().optional(), client_request_id: requestId,
 };
 const defs = [
@@ -155,9 +155,7 @@ const defs = [
 
 export type PublicOperationName = typeof defs[number]["name"];
 export const operationDefs: readonly (OperationDef & { name: PublicOperationName })[] = defs;
-export const stationPublishing = (name: string) => name === "station_create" || name === "station_update";
 export const dispatchOperation = (name: string) => ["session_start", "session_send", "session_duplicate"].includes(name);
-const strictOperation = (name: string) => name === "agent_create" || stationPublishing(name) || name === "station_duplicate" || dispatchOperation(name);
 export const initJaxonInput = z.strictObject(initJaxonSchema)
   .refine(p => p.model !== undefined || p.model_id !== undefined)
   .meta({
@@ -170,13 +168,13 @@ export const operationSchema = ({ name, schema }: Pick<OperationDef, "name" | "s
   name === "init_jaxon" ? initJaxonInput
     : name === "session_start" ? z.strictObject(schema).refine(p => p.prompt !== undefined || p.text !== undefined, { path: ["prompt"] })
       .meta({ anyOf: [{ required: ["prompt"] }, { required: ["text"] }] })
-    : name === "session_reply" ? z.object(schema).refine(p => p.answer !== undefined || p.text !== undefined || p.reply !== undefined, { path: ["answer"] })
+    : name === "session_reply" ? z.strictObject(schema).refine(p => p.answer !== undefined || p.text !== undefined || p.reply !== undefined, { path: ["answer"] })
       .meta({ anyOf: [{ required: ["answer"] }, { required: ["text"] }, { required: ["reply"] }] })
-    : strictOperation(name) ? z.strictObject(schema) : z.object(schema);
+    : z.strictObject(schema);
 const mcpInputOverrides: Partial<Record<PublicOperationName, z.ZodObject>> = {
   agent_update: z.strictObject(agentUpdateShape).omit({ instructions: true }),
   board_write: z.strictObject(boardWriteShape).omit({ owner: true, session_id: true }),
-  session_reply: z.strictObject(sessionReplyShape).omit({ text: true, reply: true }).extend({ answer: z.strictObject(sessionReplyShape.answer.unwrap().shape) }),
+  session_reply: z.strictObject(sessionReplyShape).omit({ text: true, reply: true }).required({ answer: true }),
 };
 
 export const mcpOperationSchema = (def: (typeof operationDefs)[number]) => mcpInputOverrides[def.name] ?? operationSchema(def);
