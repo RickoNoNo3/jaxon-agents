@@ -1,8 +1,8 @@
 import * as path from "node:path";
-import { DATA_ROOT } from "../root.ts";
+import { DATA_ROOT, PACKAGE } from "../root.ts";
 import { callDaemon } from "../daemon/client.ts";
 import { readCurrent } from "../launcher.ts";
-import { coldRollback } from "./cold-start.ts";
+import { coldRepairNode, coldRollback, coldStart } from "./cold-start.ts";
 import { failures, file, pending, readOptional, sleep } from "./store.ts";
 
 type Action = "check" | "plan" | "stage" | "hold" | "resume" | "rollback" | "retry" | "repair";
@@ -47,8 +47,19 @@ export async function upgradeCli(args: string[]) {
       (has("--allow-major") && !["stage", "retry", "rollback"].includes(selectedAction))) throw new Error("INVALID_UPGRADE_OPTIONS");
   if (selectedAction === "repair" && !has("--accept-no-rollback")) throw new Error("ROLLBACK_UNAVAILABLE_REQUIRES_CONSENT");
   if (selectedAction === "stage" && selector?.endsWith(".tgz")) selector = path.resolve(selector);
+  const repair = selectedAction === "repair"
+    ? await coldRepairNode(DATA_ROOT, PACKAGE.name, node ?? process.env.JAXON_OFFER_NODE ?? process.execPath) : null;
   let result;
-  try {
+  if (repair) {
+    if (has("--wait")) {
+      const status = await callDaemon("agent", "service_status", {});
+      if (status.runtime?.release !== repair.id) throw new Error("UPGRADE_SUPERSEDED");
+      result = status.runtime;
+    } else {
+      await coldStart(DATA_ROOT, PACKAGE.name);
+      result = { release: repair.id, version: repair.version };
+    }
+  } else try {
     result = await callDaemon("agent", "upgrade", { action: selectedAction, selector, node,
       allowMajor: has("--allow-major"), allowDowngrade: has("--allow-downgrade"), acceptNoRollback: has("--accept-no-rollback") },
       { explicitRollback: selectedAction === "rollback" });

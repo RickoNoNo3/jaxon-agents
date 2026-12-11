@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { OpError } from "../ops/errors.ts";
 import { readReleaseState } from "./state-preflight.ts";
 import { acquireRootLock, checkPinnedNode, diskSchema, installSelf, nodeStat, readCurrent, writeCurrent } from "../launcher.ts";
 import { assertRestartable, releaseTier } from "./meta.ts";
@@ -45,6 +46,38 @@ export async function coldRollback(root: string, allowMajor: boolean) {
       switchBack(root, selected, previous);
       startReleaseDaemon(root, previous, recordBoot(root, previous.id));
       return previous;
+    } finally { await unlock(); }
+  });
+}
+
+export async function coldRepairNode(root: string, packageName: string, node: string) {
+  return storeLock(root, async () => {
+    if (pending(root)) return null;
+    let unlock;
+    try { unlock = await acquireRootLock(root, "host", 0); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "LOCK_BUSY") return null;
+      throw error;
+    }
+    try {
+      const selected = readCurrent(root);
+      if (!selected) throw new Error("RUNTIME_STORE_CORRUPT");
+      if (recentBoots(root).some(boot => bootAlive(boot))) return null;
+      const { marker, releaseRoot } = selected;
+      let target;
+      try {
+        if (diskSchema(root) !== marker.runtime.state_schema) throw new Error("STATE_SCHEMA_UNSUPPORTED");
+        readReleaseState(root, false);
+        const executable = fs.realpathSync(node);
+        target = await installSelf(root, releaseRoot, packageName, { executable });
+        if (target.id === marker.id) throw new Error("no distinct ABI variant to activate");
+        if (target.node.exec_path !== executable) throw new Error("NODE_RUNTIME_CHANGED");
+        assertRestartable(target.node);
+        writeCurrent(root, { release: target.id, previous: null, committed_at: new Date().toISOString() });
+      } catch (error) {
+        throw new OpError("NODE_RUNTIME_INCOMPATIBLE", `NODE_RUNTIME_INCOMPATIBLE: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return target;
     } finally { await unlock(); }
   });
 }
