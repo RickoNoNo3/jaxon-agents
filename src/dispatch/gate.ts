@@ -11,7 +11,7 @@ import { platform } from "../platform/index.ts";
 import type { BoardStore } from "../stations/boards.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { dispatchDirectory } from "./settings.ts";
-import { dispatchEnvelopeSize, dispatchText, renderDispatch, type DispatchInput } from "./envelope.ts";
+import { dispatchEnvelopeSize, dispatchText, mandateOrigin, mandateQuestions, renderDispatch, type DispatchInput } from "./envelope.ts";
 import { DISPATCH_RULESET_VERSION, inspectStructure, inspectCopies, normalizeDispatchText, type DispatchFinding, type ClerkClass } from "./rules.ts";
 import { checkReferences, DispatchOutputIndex, type SessionSources } from "./references.ts";
 
@@ -202,8 +202,8 @@ export class DispatchGateService {
     const prior = this.prior(target, now);
     const priorTexts = prior.map(row => row.text);
     const items = input.user_mandates ?? [];
-    const mandates = items.map(item => typeof item === "string" ? item : item.answer);
-    const questions = items.flatMap(item => typeof item === "string" ? [] : [item.question]);
+    const mandates = items.map(mandateOrigin);
+    const questions = mandateQuestions(input);
     const text = dispatchText(input);
     const findings: DispatchFinding[] = [];
     let clerkRejected = false, clerkCached = false, clerkFingerprint: string | undefined;

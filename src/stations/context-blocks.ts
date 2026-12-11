@@ -2,8 +2,12 @@ import type { CoordinationReservation } from './coordination.ts';
 import { coordinationInstructions } from './member-instructions.ts';
 import { contentSha256 } from '../pi-host/history-reader.ts';
 
+export const LAZY_CONTEXT_PROMPT_VERSION = 3;
+export const FREEZE_MEMBER_CONTEXT = '_freeze_member_context';
+export const MEMBER_CONTEXT_SECTION = 'jaxon_station_context';
+
 export type ContextBlock = { id: string; version: number; payload: string | null };
-export type ContextAck = { id: string; version: number; state: 'present' | 'deleted'; self_write?: true };
+export type ContextAck = { id: string; version: number; state: 'present' | 'deleted' };
 export type ContextSnapshot = { revision: string; description: string; descriptionVersion: number; coordination: CoordinationReservation;
   master: { version: number; content: string }; own: { version: number; content: string } };
 
@@ -35,10 +39,6 @@ export function snapshotBlocks(snapshot: ContextSnapshot, sessionId: string, met
     { id: `your_board:${sessionId}`, version: own.version, payload: own.content ? `<your_board session="${xml(sessionId, true)}">${xml(own.content)}</your_board>` : null },
     { id: 'station_coordination', version: coordination.version, payload: `<station_coordination>${xml(JSON.stringify({ ...coordination.settings, instructions: coordinationInstructions(coordination.settings) }))}</station_coordination>` },
   ];
-}
-
-export function needsBlock(previous: ContextAck | undefined, block: ContextBlock): boolean {
-  return block.version > (previous?.version ?? 0) && (block.payload !== null || previous?.state === 'present');
 }
 
 export function verifiedTurn(entry: any, parent: any, sessionId: string): boolean {
