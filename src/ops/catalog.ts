@@ -35,11 +35,14 @@ export interface OperationDef {
 }
 
 const nonBlank = z.string().regex(/\S/);
+const presetName = z.string().regex(/^[A-Za-z0-9_-]+$/).refine(name => !["jaxon", "master"].includes(name.toLowerCase()));
+const oneLine = nonBlank.regex(/^[^\r\n]*$/);
+const thinkingLevel = z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
 export const memberAbortSchema = z.strictObject({ reason: nonBlank });
 export const initJaxonSchema = {
   connection: nonBlank.optional(), connection_id: nonBlank.optional(),
   model: nonBlank.optional(), model_id: nonBlank.optional(),
-  thinking: z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]).optional(),
+  thinking: thinkingLevel.optional(),
   base_url: nonBlank.optional(),
   protocol: z.enum(["openai-completions", "openai-responses", "anthropic-messages"]).optional(),
   provider: nonBlank.optional(), client_request_id: requestId,
@@ -93,17 +96,17 @@ const defs = [
   } },
   { name: "init_jaxon", description: "Initialize built-in JaXon once on cold start by binding a registered connection (by ID, label, or sole usable connection) or a credential-free loopback base_url (127.0.0.1/localhost/[::1]) with a required model, then verify readiness synchronously. Never pass credentials. Permanently locked once ready; use ask_jaxon thereafter.", write: true, schema: initJaxonSchema },
   { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
-    text: z.string(), attachments: legacyAttachments, session_id: z.string().optional(), delivery: z.literal("steer").optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
+    text: z.string(), attachments: legacyAttachments, session_id: z.string().optional(), delivery: z.enum(["queued", "steer"]).optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
   } },
   { name: "agent_list", description: "List presets with descriptions, connections and derived readiness.", write: false, schema: {} },
   { name: "agent_get", description: "Get a preset's redacted files, revisions, connection and readiness.", write: false, schema: { name: z.string() } },
   { name: "agent_create", description: "Create a preset, optionally without a connection; readiness testing starts automatically.", write: true, schema: {
-    name: z.string(), description: z.string(), provider: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(),
-    thinking: z.string().optional(), tools, instructions: z.string().optional(), files: patch, session_switch, client_request_id: requestId,
+    name: presetName, description: oneLine, provider: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(),
+    thinking: thinkingLevel.optional(), tools, instructions: z.string().optional(), files: patch, session_switch, client_request_id: requestId,
   } },
   { name: "agent_duplicate", description: "Duplicate a preset revision with optional overrides. Model credentials stay shared; MCP credentials are not copied.", write: true, schema: {
-    source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), instructions: z.string().optional(),
-    tools, thinking: z.string().optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, session_switch, client_request_id: requestId,
+    source: z.string(), name: presetName, description: z.string().optional(), from_revision: z.string().optional(), instructions: z.string().optional(),
+    tools, thinking: thinkingLevel.optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, session_switch, client_request_id: requestId,
   } },
   { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision. apply_to_sessions pushes the revision's source (provider, model, thinking, connection) to the preset's live sessions; source_revision applies an existing revision's source without publishing.", write: true, schema: {
     name: z.string(), patch, description: z.string().optional(), instructions: z.string().optional(), connection: z.string().nullable().optional(), session_switch,
@@ -122,7 +125,7 @@ const defs = [
   { name: "station_search", description: "Find Stations by name, ID, description or rules.", write: false, schema: { query: z.string().optional() } },
   { name: "station_get", description: "Read Station rules, roster, activation, revisions and any pending changes.", write: false, schema: { station, revision: z.string().optional() } },
   { name: "station_create", description: "Publish a Station with shared Markdown rules and a member roster, not a workflow graph. Optional blocked_terms apply to the master's tool calls and member output inside this Station.", write: true, schema: {
-    name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), blocked_terms: z.array(z.string()).optional(), mode: stationMode.optional(), coordination: coordinationPatch.optional(), client_request_id: requestId,
+    name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), local_prompts: z.record(z.string(), z.string()).optional(), blocked_terms: z.array(z.string()).optional(), mode: stationMode.optional(), coordination: coordinationPatch.optional(), client_request_id: requestId,
   } },
   { name: "station_duplicate", description: "Duplicate Station configuration from CURRENT or a selected revision, optionally mapping roles and copying boards. The new Station is inactive and has no sessions.", write: true, schema: {
     source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), station_md: z.string().optional(),
@@ -130,7 +133,7 @@ const defs = [
     agent_map: z.record(z.string(), z.string()).optional(), include_boards: z.enum(["none", "master", "all"]).optional(), mode: stationMode.optional(), coordination: coordinationPatch.optional(), client_request_id: requestId,
   } },
   { name: "station_update", description: "Publish a new Station revision or roll back from a previous revision. An active Station switches when all in-flight turns finish and leaving members' sessions are closed.", write: true, schema: {
-    station, description: z.string().optional(), station_md: z.string().optional(), agents: z.array(z.string()).optional(),
+    station, description: z.string().optional(), station_md: z.string().optional(), agents: z.array(z.string()).optional(), local_prompts: patch,
     blocked_terms: z.array(z.string()).optional().describe("Replace this Station's blocked terms; the new list applies immediately without queueing a Station switch. Omit to keep CURRENT, or to inherit the from_revision list."),
     from_revision: z.string().optional(), expected_rev, coordination: coordinationPatch.optional(), client_request_id: requestId,
   } },
@@ -148,7 +151,7 @@ export type PublicOperationName = typeof defs[number]["name"];
 export const operationDefs: readonly (OperationDef & { name: PublicOperationName })[] = defs;
 export const stationPublishing = (name: string) => name === "station_create" || name === "station_update";
 export const dispatchOperation = (name: string) => ["session_start", "session_send", "session_duplicate"].includes(name);
-const strictOperation = (name: string) => stationPublishing(name) || name === "station_duplicate" || dispatchOperation(name);
+const strictOperation = (name: string) => name === "agent_create" || stationPublishing(name) || name === "station_duplicate" || dispatchOperation(name);
 export const initJaxonInput = z.strictObject(initJaxonSchema)
   .refine(p => p.model !== undefined || p.model_id !== undefined)
   .meta({

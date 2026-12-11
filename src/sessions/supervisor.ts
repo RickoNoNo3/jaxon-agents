@@ -540,6 +540,7 @@ export class SessionSupervisor {
 
   beforeMemberLaunch?: (ref: StationRef) => StationRef;
   readContext?: (ref: StationRef, agent: string, session: string) => ContextSnapshot;
+  readLocalPrompt?: (ref: StationRef, agent: string) => string | undefined;
   private readonly admission: ActivityRegistry;
   private readonly executions: ExecutionDiagnostics;
   private readonly activeLeases = new Map<string, () => void>();
@@ -1177,7 +1178,11 @@ export class SessionSupervisor {
         created_at: now, queue: [], turn_outcomes: {}, abort_reason: null,
         ...(membership ? { station: { ...membership.ref } } : {}),
       };
-      if (membership) this.bindEmbeddedPrompt(temp, source.meta.agent, id);
+      if (membership) {
+        const local = latest ? this.readLocalPrompt?.(membership.ref, source.meta.agent)
+          : readJson(source.file('embedded-system.json'))?.station_local_prompt;
+        this.bindEmbeddedPrompt(temp, source.meta.agent, id, typeof local === 'string' ? local : undefined);
+      }
       const initial = membership && this.readContext ? this.readContext(membership.ref, source.meta.agent, id) : undefined;
       if (initial) {
         const blocks = snapshotBlocks(initial, id, 1);
@@ -1257,6 +1262,12 @@ export class SessionSupervisor {
       await this.refresh(s);
       if (p.delivery === "steer" && BUSY.includes(s.meta.status)) {
         return { session_id: s.meta.session_id, ...await this.steer(s, p, content, rec, { master: false }) };
+      }
+      if (p.delivery === "queued" && BUSY.includes(s.meta.status)) {
+        const queued = this.enqueueTurn(s, {}, content, { master: false });
+        rec({ turn_id: queued.turn_id });
+        return { session_id: s.meta.session_id, turn_id: queued.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
+          delivery: "queued", queued: true, queue_position: queued.position, queue_notice: QUEUE_NOTICE };
       }
       const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "ask_jaxon", p);
       return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id };
@@ -2115,13 +2126,14 @@ export class SessionSupervisor {
           const header = SessionManager.open(file, dir, workspace).getHeader();
           fs.writeFileSync(file, JSON.stringify(header) + "\n", { flush: true });
         }
+        if (membership && isPiSessionSource(source))
+          this.bindEmbeddedPrompt(dir, agent, id, this.readLocalPrompt?.(membership.ref, agent));
         return { ...snapshot, source };
       } catch (e) {
         fs.rmSync(dir, { recursive: true, force: true });
         throw e;
       }
     })();
-    if (membership && isPiSessionSource(source)) this.bindEmbeddedPrompt(dir, agent, id);
     const s = new ManagedSession(dir, {
       session_id: id, agent, workspace, task_id: taskId, preset_id: presetId, preset_revision: rev,
       source: { ...source, confirmed: true },
@@ -2305,14 +2317,14 @@ export class SessionSupervisor {
     });
   }
 
-  private bindEmbeddedPrompt(dir: string, agent: string, session: string, upgrade = false) {
+  private bindEmbeddedPrompt(dir: string, agent: string, session: string, local?: string, upgrade = false) {
     const snapshot = path.join(dir, 'preset-snapshot');
     const preset = ['SYSTEM.md', 'APPEND_SYSTEM.md'].flatMap(name => {
       const file = path.join(snapshot, name);
       return fs.existsSync(file) ? [fs.readFileSync(file, 'utf8')] : [];
     }).join('\n\n');
     const fixed = `<station_member agent="${xml(agent, true)}" session="${xml(session, true)}">\n${stationMemberInstructions(agent)}\n</station_member>`;
-    const prompt = preset ? `${preset}\n\n${fixed}` : fixed;
+    const prompt = [preset, local, fixed].filter(Boolean).join('\n\n');
     const file = path.join(dir, 'embedded-system.json');
     const old = readJson(file);
     const hash = createHash('sha256').update(prompt).digest('hex');
@@ -2320,7 +2332,8 @@ export class SessionSupervisor {
     const previous = fs.existsSync(text) ? fs.readFileSync(text) : undefined;
     const prevHash = old?.system_prefix_hash ?? (previous ? createHash('sha256').update(previous).digest('hex') : hash);
     if (!previous?.equals(Buffer.from(prompt))) atomic(text, prompt);
-    atomic(file, JSON.stringify({ embedded_prompt_version: LAZY_CONTEXT_PROMPT_VERSION, system_prefix_hash: hash, system_prompt: prompt,
+    atomic(file, JSON.stringify({ embedded_prompt_version: LAZY_CONTEXT_PROMPT_VERSION, system_prefix_hash: hash,
+      system_prompt: prompt, station_local_prompt: local,
       system_prefix_events: [...(old?.system_prefix_events ?? []), ...(upgrade ? [{ reason: 'embedded_prompt_upgrade',
         prev_version: old?.embedded_prompt_version ?? 1, new_version: LAZY_CONTEXT_PROMPT_VERSION, prev_prefix_hash: prevHash, new_prefix_hash: hash,
         cache_write_est: Math.ceil(Buffer.byteLength(prompt) / 4) }] : [])] }));
@@ -2401,7 +2414,8 @@ export class SessionSupervisor {
   private async upgradePromptAtBoundary(s: ManagedSession) {
     if (!this.needsPromptUpgrade(s)) return;
     await this.stopProcess(s);
-    this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id, true);
+    const local = readJson(s.file('embedded-system.json'))?.station_local_prompt;
+    this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id, typeof local === 'string' ? local : undefined, true);
   }
 
   private versionedContextBlocks(s: ManagedSession, snapshot: ContextSnapshot) {
@@ -3686,8 +3700,11 @@ export class SessionSupervisor {
       }
     }
     await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s.meta.session_id, error));
-    if (member && !this.lazyMemberContext(s)) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id,
-      fs.existsSync(s.file('embedded-system.txt')));
+    if (member && !this.lazyMemberContext(s)) {
+      const local = readJson(s.file('embedded-system.json'))?.station_local_prompt;
+      this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id,
+        typeof local === 'string' ? local : undefined, fs.existsSync(s.file('embedded-system.txt')));
+    }
     if (member) this.configureMemberCompaction(s);
     const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     truncatePartialTail(spec.eventFile);

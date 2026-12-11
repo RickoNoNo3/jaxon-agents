@@ -36,8 +36,22 @@ export function atomic(file: string, value: string) {
 const read = (file: string) => fs.readFileSync(file, 'utf8');
 export interface StationRef { station_id: string; name: string; revision: string }
 export interface DuplicatedFromStation { station_id: string; revision: string }
-export interface StationVersion extends StationRef, CoordinationSettings { context_revision?: string; description: string; station_md: string; agents: string[]; blocked_terms: string[]; duplicated_from?: DuplicatedFromStation }
-export interface StationCreate { mode?: StationMode; coordination?: Partial<Coordination>; name: string; description: string; station_md: string; agents: string[]; blocked_terms?: string[]; duplicated_from?: DuplicatedFromStation }
+export type LocalPrompts = Record<string, { content: string; revision: string }>;
+const localPromptSchema = z.record(z.string(), z.object({ content: z.string(), revision: z.string().regex(revisionPattern) }));
+function updateLocalPrompts(agents: readonly string[], revision: string, base: LocalPrompts, edits?: Record<string, string | null>): LocalPrompts {
+  const members = new Set(agents);
+  const prompts = new Map(Object.entries(base).filter(([agent]) => members.has(agent)));
+  for (const [agent, content] of Object.entries(edits ?? {})) {
+    if (agent.toLowerCase() === JAXON.toLowerCase())
+      fail('INVALID_ARGUMENT', 'jaxon_station_membership_forbidden', { reason: 'jaxon_station_membership_forbidden', agent });
+    if (!members.has(agent)) fail('INVALID_ARGUMENT', '', { field: 'local_prompts', agent });
+    if (content === null) prompts.delete(agent);
+    else prompts.set(agent, { content, revision });
+  }
+  return Object.fromEntries(prompts);
+}
+export interface StationVersion extends StationRef, CoordinationSettings { context_revision?: string; local_prompts: LocalPrompts; description: string; station_md: string; agents: string[]; blocked_terms: string[]; duplicated_from?: DuplicatedFromStation }
+export interface StationCreate { mode?: StationMode; coordination?: Partial<Coordination>; name: string; description: string; station_md: string; agents: string[]; local_prompts?: Record<string, string>; blocked_terms?: string[]; duplicated_from?: DuplicatedFromStation }
 export interface Snapshot extends StationRef { agents: string[]; description: string }
 
 function parseRoster(value: unknown, publishing = false) {
@@ -111,7 +125,7 @@ export class StationStore {
     const context_revision = typeof config.context_revision === 'string' && revisionPattern.test(config.context_revision)
       ? config.context_revision : undefined;
     return { ...ref, revision, ...settings, ...(context_revision ? { context_revision } : {}), station_md, description: read(fs.existsSync(description) ? description : path.join(dir, 'DESCRIPTION')).trim(),
-      agents: parseRoster(config), blocked_terms: readBlockedTerms(config.blocked_terms),
+      agents: parseRoster(config), local_prompts: localPromptSchema.parse(config.local_prompts ?? {}), blocked_terms: readBlockedTerms(config.blocked_terms),
       ...(duplicated_from ? { duplicated_from } : {}) };
   }
 
@@ -133,26 +147,27 @@ export class StationStore {
     ].join('\n') };
   }
 
-  private publish(dir: string, revision: string, description: string, md: string, agents: string[], blocked_terms: string[], settings: CoordinationSettings, context_revision?: string) {
+  private publish(dir: string, revision: string, description: string, md: string, agents: string[], blocked_terms: string[], settings: CoordinationSettings, local_prompts: LocalPrompts, context_revision?: string) {
     const revisions = path.join(dir, 'revisions');
     const temp = path.join(revisions, `.tmp-${randomUUID()}`);
     fs.mkdirSync(temp, { recursive: true });
     try {
       fs.writeFileSync(path.join(temp, 'DESCRIPTION'), description + '\n');
       fs.writeFileSync(path.join(temp, 'STATION.md'), md);
-      fs.writeFileSync(path.join(temp, 'station.json'), json({ agents, blocked_terms, ...settings, context_revision }), { flush: true });
+      fs.writeFileSync(path.join(temp, 'station.json'), json({ agents, blocked_terms, ...settings, local_prompts, context_revision }), { flush: true });
       fs.renameSync(temp, path.join(revisions, revision));
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   }
 
   private createVersion(name: string, description: string, md: string, agents: string[], blocked_terms: string[],
-    settings: CoordinationSettings, record?: (value: StationRef) => void, duplicated_from?: DuplicatedFromStation) {
+    settings: CoordinationSettings, localPrompts?: Record<string, string>, record?: (value: StationRef) => void, duplicated_from?: DuplicatedFromStation) {
     const station_id = `stn_${randomUUID().replaceAll('-', '')}`;
     const revision = 'rev_0001';
+    const prompts = updateLocalPrompts(agents, revision, {}, localPrompts);
     record?.({ station_id, name, revision });
     const temp = this.dir(`.tmp-${station_id}`);
     try {
-      this.publish(temp, revision, description, md, agents, blocked_terms, settings);
+      this.publish(temp, revision, description, md, agents, blocked_terms, settings, prompts);
       atomic(path.join(temp, 'STATION_ID'), station_id + '\n');
       atomic(path.join(temp, 'DESCRIPTION'), description + '\n');
       if (duplicated_from) atomic(path.join(temp, 'DUPLICATED_FROM'), json(duplicated_from));
@@ -177,14 +192,14 @@ export class StationStore {
       coordination_source: 'explicit',
     };
     return this.createVersion(p.name, p.description, p.station_md, validate(p.description, p.station_md, { agents: p.agents }),
-      normalizeBlockedTerms(p.blocked_terms ?? []), settings, record, p.duplicated_from);
+      normalizeBlockedTerms(p.blocked_terms ?? []), settings, p.local_prompts, record, p.duplicated_from);
   }
 
   checkRevision(ref: StationRef, expected?: string) {
     if (expected !== undefined && expected !== ref.revision) fail('REVISION_CONFLICT', `current is ${ref.revision}`, { current_revision: ref.revision });
   }
 
-  update(ref: StationRef, p: { from_revision?: string; expected_rev?: string; station_md?: string; agents?: string[]; description?: string; blocked_terms?: string[]; coordination?: Partial<Coordination> },
+  update(ref: StationRef, p: { from_revision?: string; expected_rev?: string; station_md?: string; agents?: string[]; local_prompts?: Record<string, string | null>; description?: string; blocked_terms?: string[]; coordination?: Partial<Coordination> },
     record?: (value: StationRef) => void) {
     this.checkRevision(ref, p.expected_rev);
     const base = this.version(ref, p.from_revision);
@@ -196,7 +211,7 @@ export class StationStore {
       coordination_source: p.coordination === undefined ? current.coordination_source : 'explicit',
     };
     const contextRevision = p.coordination !== undefined && p.from_revision === undefined && p.description === undefined &&
-      p.station_md === undefined && p.agents === undefined && p.blocked_terms === undefined
+      p.station_md === undefined && p.agents === undefined && p.local_prompts === undefined && p.blocked_terms === undefined
       ? current.context_revision ?? current.revision : undefined;
     const md = p.station_md ?? base.station_md;
     const description = p.description ?? base.description;
@@ -205,6 +220,7 @@ export class StationStore {
     const blocked_terms = p.blocked_terms === undefined ? base.blocked_terms : normalizeBlockedTerms(p.blocked_terms);
     const revisions = this.revisions(ref);
     const revision = 'rev_' + String(Number(revisions[0]!.slice(4)) + 1).padStart(4, '0');
+    const prompts = updateLocalPrompts(agents, revision, base.local_prompts, p.local_prompts);
     const dir = this.dir(ref.name);
     record?.({ ...ref, revision });
     // Legacy Station revisions share the root DESCRIPTION. Pin those values
@@ -214,7 +230,7 @@ export class StationStore {
       const file = path.join(dir, 'revisions', old, 'DESCRIPTION');
       if (!fs.existsSync(file)) atomic(file, legacy);
     }
-    this.publish(dir, revision, description, md, agents, blocked_terms, settings, contextRevision);
+    this.publish(dir, revision, description, md, agents, blocked_terms, settings, prompts, contextRevision);
     atomic(path.join(dir, 'CURRENT'), revision + '\n');
     if (legacy.trim() !== description) atomic(path.join(dir, 'DESCRIPTION'), description + '\n');
     return { station_id: ref.station_id, revision, blocked_terms, ...settings, lint: lint(md) };
