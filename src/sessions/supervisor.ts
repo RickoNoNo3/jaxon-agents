@@ -1772,7 +1772,8 @@ export class SessionSupervisor {
         count++;
       }
       const truncated = end < text.length;
-      return { turn_id: item.turn_id, position: index + 1, preview: text.slice(0, end), truncated,
+      return { turn_id: item.turn_id, position: index + 1, sender: item.master === false ? "human" : "master",
+        preview: text.slice(0, end), truncated,
         ...(truncated ? { full_text: text } : {}) };
     });
   }
