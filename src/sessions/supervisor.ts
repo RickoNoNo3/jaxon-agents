@@ -1400,8 +1400,7 @@ export class SessionSupervisor {
         } finally { release?.(); }
       }
       if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
-        if ((reopening && s.host) || s.nativeRun || s.steering || s.cueWaking)
-          fail("UNKNOWN_OPERATION", "session_send");
+        if (s.nativeRun || s.steering || s.cueWaking) fail("SESSION_BUSY");
         if (reopening) {
           if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
           this.gatePreset(s.meta.agent, "session_send", p);
@@ -1411,7 +1410,7 @@ export class SessionSupervisor {
         try {
           this.gateSnapshot(s, "session_send", p);
           const recovered = s.meta.status === "failed";
-          const result = this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted);
+          const result = await this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted, reopening);
           return recovered ? { ...result, recovered } : result;
         } finally { release?.(); }
       }
@@ -3002,8 +3001,12 @@ export class SessionSupervisor {
         : { delivery: "started", ...(recovered ? { recovered: true } : {}) }) };
   }
 
-  private commitImmediateInput(s: ManagedSession, params: any, content: Content, rec: Rec,
-    authorize: PromiseCommit, master?: boolean, accepted?: () => void) {
+  private async commitImmediateInput(s: ManagedSession, params: any, content: Content, rec: Rec,
+    authorize: PromiseCommit, master?: boolean, accepted?: () => void, reopening = false) {
+    const host = reopening ? s.host : undefined;
+    const instance = s.meta.instance_id;
+    if (host && !instance) return fail("SESSION_BUSY");
+    let handoff: { ready: string; scratch: string } | undefined;
     let seq = s.meta.turn_seq + 1;
     while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
     const turnId = `turn_${seq}`;
@@ -3018,21 +3021,35 @@ export class SessionSupervisor {
       attachments = input.attachments;
       writeJson(state, { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
       syncDirectory(path.dirname(envelope));
-      this.commitBatch(s, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta, reopensClosed: s.meta.explicitly_closed === true }, masterDispatch: master,
-        authorize: effect => {
-          const result = authorize(effect);
-          published = true;
-          return result;
-        },
-      });
+      const publish = () => {
+        if (host && (s.host !== host || BUSY.includes(s.meta.status) || paused(s.meta) || s.meta.error_code === "DELIVERY_UNKNOWN"))
+          return fail("SESSION_BUSY");
+        return this.commitBatch(s, [], { instructionId: turnId, input,
+          immediate: { seq, dispatchMeta, reopensClosed: s.meta.explicitly_closed === true }, masterDispatch: master,
+          afterPublication: host ? () => { s.piHistoryReturning = true; } : undefined,
+          authorize: effect => {
+            const result = authorize(effect);
+            published = true;
+            return result;
+          },
+        });
+      };
+      if (host) handoff = await this.withPiHistoryHandoff(s, instance, publish);
+      else publish();
     } catch (error) {
       if (!published) {
         for (const file of [envelope, state, `${envelope}.tmp`, `${state}.tmp`]) fs.rmSync(file, { force: true });
         for (const file of created) discardPrivateReadOnlyFile(file);
       }
+      s.piHistoryReturning = false;
       throw error;
     }
-    this.scheduleBatch(s);
+    try {
+      if (handoff && !(await this.finishPiHistoryHandoff(s, handoff))) await this.stopProcess(s, "close_pty");
+      this.scheduleBatch(s);
+    } catch {
+      this.settleBatch(s, "failed", "START_FAILED", failureForRecordedOutcome("failed", "START_FAILED"), false);
+    }
     if (master) this.noteDispatch(s, { queued: false, chain: true, follows: Boolean(params.follows) });
     accepted?.();
     const media = mediaResult(attachments);
