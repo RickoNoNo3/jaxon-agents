@@ -175,7 +175,7 @@ const turnSend = turnResult.extend(sendFields);
 const sessionSend = z.union([
   turnSend.extend({ delivery: z.literal("started"), recovered: bool.optional(), promoted: bool.optional(),
     task_id: nullableText.optional(), workspace: str.optional(), preset_revision: str.optional(), station: stationRef.optional(),
-    switched_from: str.optional(), old_closed: bool.optional(), old_left_open: z.literal("busy").optional(), handoff: handoff.optional() }),
+    switched_from: str.optional(), old_closed: bool.optional(), handoff: handoff.optional() }),
   turnSend.extend({ delivery: z.literal("queued"), queued: bool, queue_position: count, queue_notice: str }),
   turnSend.extend({ delivery: z.literal("steered"), promoted: bool.optional(), ...steerFields }),
   object({ turn_id: z.null(), status: z.literal("closed"), leaf_id: nullableText, delivery: z.literal("not_delivered"),

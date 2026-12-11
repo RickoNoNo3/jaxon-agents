@@ -1703,33 +1703,47 @@ export class SessionSupervisor {
   closeSession(sessionId: string, onClosed?: () => void, commit?: PromiseCommit) {
     const s = this.get(sessionId);
     if (!commit) s.cueSteer?.abort();
-    return s.run(async () => {
-      if (!s.meta.explicitly_closed || (commit && (s.meta.status !== "closed" || s.meta.queue?.length)))
-        s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null, segment_transition: null }, commit);
-      if (commit) s.cueSteer?.abort();
-      if (s.meta.status !== "closed" || s.meta.queue?.length) {
-        if (s.archive) await s.restore();
-        if (s.meta.member_abort_stop) this.finishMemberStop(s);
-        this.cancelQueued(s);
-        if (["pending", "applying"].includes(s.meta.source?.switch?.state))
-          s.meta.source.switch = { ...s.meta.source.switch, state: "rejected", reason: "session_closed", error_code: "SESSION_CLOSED", since: Date.now() };
-        this.pump(s);
-        await this.stopProcess(s, s.meta.pending_request ? "close_pty" : "graceful");
-        this.pump(s); // events written while the process was shutting down
-        this.syncDisk(s);
-        if (s.meta.turn_origin === "cue" && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome &&
-            s.meta.delivery?.stage !== "sent_to_terminal")
-          this.recordOutcome(s, s.meta.active_turn_id, "aborted", null, s.meta.abort_reason ?? null);
-        if (s.meta.active_batch) this.settleBatch(s, "failed", "SESSION_CLOSED", failureForReason("runtime_exit", this.currentRetries(s)), false);
-        this.finishExecution(s, s.meta.active_turn_id, "cancelled");
-        s.set({ status: "closed", pending_request: null });
-        store.releaseOrphanCredentials(s.meta.preset_id);
-      }
-      const result = { closed: true, status: "closed" as const, leaf_id: s.meta.leaf_id, total_usage: sumUsage(this.ownEntries(s)) };
-      // Claim a Station revision from this close before notified readers resume.
-      onClosed?.();
-      return result;
+    return s.run(() => this.closeManagedSession(s, onClosed, commit));
+  }
+
+  withReplacementTarget<T>(sessionId: string, replace: (close: (onClosed?: () => void) => Promise<unknown>) => Promise<T>) {
+    const s = this.get(sessionId);
+    return s.run(() => {
+      if (publicStatus(s.meta) === "running" || s.meta.queue?.length)
+        fail("SESSION_BUSY", "", { reason: "replace_busy" });
+      return replace(onClosed => {
+        s.cueSteer?.abort();
+        return this.closeManagedSession(s, onClosed);
+      });
     });
+  }
+
+  private async closeManagedSession(s: ManagedSession, onClosed?: () => void, commit?: PromiseCommit) {
+    if (!s.meta.explicitly_closed || (commit && (s.meta.status !== "closed" || s.meta.queue?.length)))
+      s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null, segment_transition: null }, commit);
+    if (commit) s.cueSteer?.abort();
+    if (s.meta.status !== "closed" || s.meta.queue?.length) {
+      if (s.archive) await s.restore();
+      if (s.meta.member_abort_stop) this.finishMemberStop(s);
+      this.cancelQueued(s);
+      if (["pending", "applying"].includes(s.meta.source?.switch?.state))
+        s.meta.source.switch = { ...s.meta.source.switch, state: "rejected", reason: "session_closed", error_code: "SESSION_CLOSED", since: Date.now() };
+      this.pump(s);
+      await this.stopProcess(s, s.meta.pending_request ? "close_pty" : "graceful");
+      this.pump(s); // events written while the process was shutting down
+      this.syncDisk(s);
+      if (s.meta.turn_origin === "cue" && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome &&
+          s.meta.delivery?.stage !== "sent_to_terminal")
+        this.recordOutcome(s, s.meta.active_turn_id, "aborted", null, s.meta.abort_reason ?? null);
+      if (s.meta.active_batch) this.settleBatch(s, "failed", "SESSION_CLOSED", failureForReason("runtime_exit", this.currentRetries(s)), false);
+      this.finishExecution(s, s.meta.active_turn_id, "cancelled");
+      s.set({ status: "closed", pending_request: null });
+      store.releaseOrphanCredentials(s.meta.preset_id);
+    }
+    const result = { closed: true, status: "closed" as const, leaf_id: s.meta.leaf_id, total_usage: sumUsage(this.ownEntries(s)) };
+    // Claim a Station revision from this close before notified readers resume.
+    onClosed?.();
+    return result;
   }
 
   sessionAgentNames(): string[] {

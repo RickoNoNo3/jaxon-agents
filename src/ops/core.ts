@@ -30,7 +30,7 @@ import type { WaitOptions } from "./wait.ts";
 import { CheckpointFeed, previewLine } from "./station-wait.ts";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
-import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation, memberAbortSchema } from "./catalog.ts";
+import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation, memberAbortSchema, type ReplacementMode } from "./catalog.ts";
 import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
 import { checkReferences } from "../dispatch/references.ts";
 import { getBlockedTerms } from "../dispatch/settings.ts";
@@ -1279,7 +1279,7 @@ export class OperationsCore {
   private continuityOptions(session: any, p: any) {
     const follows = p.follows as string | undefined;
     const proceed = (p.proceed ?? []) as string[];
-    const onReplace = p.on_replace as "start_new" | "start_new_close_old" | undefined;
+    const onReplace = p.on_replace as ReplacementMode | undefined;
     const contextConfirmed = p.context_confirmed === true;
     if (p.context_confirmed !== undefined && !contextConfirmed)
       fail("INVALID_ARGUMENT", "context_confirmed accepts only true",
@@ -1288,7 +1288,7 @@ export class OperationsCore {
     if (proceed.some((code) => code === "exhausted" || code === "new_task"))
       fail("INVALID_ARGUMENT", "proceed accepts only unrelated_goal or many_versions",
         { field: "proceed", reason: "proceed_not_allowed" });
-    if (onReplace !== undefined && (follows !== undefined || proceed.length || p.context_confirmed !== undefined))
+    if (onReplace !== undefined && (follows !== undefined || p.proceed !== undefined || p.context_confirmed !== undefined))
       fail("INVALID_ARGUMENT", "on_replace cannot be combined with follows, proceed or context_confirmed",
         { field: "on_replace", reason: "conflicting_continuity_options" });
     return { follows, proceed, onReplace, contextConfirmed };
@@ -1423,51 +1423,52 @@ export class OperationsCore {
   }
 
   /** `on_replace` (§22.11.5): the master authorised creating a new session of the same role. */
-  private async replaceSession(session: any, p: any, mode: "start_new" | "start_new_close_old", summary: any,
+  private async replaceSession(session: any, p: any, mode: ReplacementMode, summary: any,
     rec: Rec, claimRevised?: (ref: StationRef) => void, work: readonly { object: string; version?: string }[] = [], renderedPrompt?: string, commit?: PromiseCommit) {
     const meta = session.meta;
     const ref = this.stations.resolve(meta.station.station_id);
-    const closeOld = mode === "start_new_close_old" && ["idle", "closed"].includes(meta.status) && !(meta.queue ?? []).length;
+    const closeOld = mode === "start_new";
     await this.waitForPendingCueNew(ref, meta.agent);
-    const session_id = allocateSessionId();
-    const admission = this.activity.admitStart(ref, meta.agent, session_id, { reportPending: false,
-      exclude: closeOld ? [meta.session_id] : [] });
-    let created: any;
-    try {
-      created = await this.supervisor.startSession({ agent: meta.agent, workspace: meta.workspace, prompt: p.prompt,
-        refs: p.refs, limits: p.limits, user_mandates: p.user_mandates, attachments: p.attachments,
-        [attachmentPrincipal]: p[attachmentPrincipal], [checkedTextAttachments]: p[checkedTextAttachments],
-        [forwardedHumanMedia]: p[forwardedHumanMedia], [verifiedMandateQuestions]: p[verifiedMandateQuestions], task_id: meta.task_id ?? undefined }, rec, {
-        ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
-        validate: () => this.activity.validateAdmittedStart(ref, meta.agent), started: admission.release,
-      }, { master: true, renderedPrompt, commit });
-    } catch (error) {
-      const partial = this.supervisor.sessions.get(session_id);
-      if (partial && partial.meta.status !== "closed") {
-        try { await this.supervisor.closeSession(session_id, claimRevised ? () => claimRevised(ref) : undefined); }
-        catch (cleanupError) { console.error("Closing failed replacement session", session_id, cleanupError); }
-      }
-      throw error;
-    } finally { admission.release(); }
-
-    if (work.length) this.supervisor.noteDispatchWork(session_id, work);
-    let old_closed = false;
-    let handoff: any;
-    if (closeOld) {
+    return this.supervisor.withReplacementTarget(meta.session_id, async (closeTarget) => {
+      const session_id = allocateSessionId();
+      const admission = this.activity.admitStart(ref, meta.agent, session_id, { reportPending: false,
+        exclude: closeOld ? [meta.session_id] : [] });
+      let created: any;
       try {
-        await this.supervisor.closeSession(meta.session_id, claimRevised ? () => claimRevised(ref) : undefined);
-        old_closed = true;
-        handoff = this.handoffFor(session);
-      } catch (error) { console.error("Closing the replaced session", meta.session_id, error); }
-    }
-    continuityLedger.record({ kind: "replace", ...summary, via: "replace",
-      switched_from: meta.session_id, old_closed });
-    return {
-      ...created, delivery: "started", continuity: { advice: summary.advice, signals: summary.signals, via: "replace" },
-      switched_from: meta.session_id, old_closed,
-      ...(!old_closed && mode === "start_new_close_old" ? { old_left_open: "busy" } : {}),
-      ...(handoff ? { handoff } : {}),
-    };
+        created = await this.supervisor.startSession({ agent: meta.agent, workspace: meta.workspace, prompt: p.prompt,
+          refs: p.refs, limits: p.limits, user_mandates: p.user_mandates, attachments: p.attachments,
+          [attachmentPrincipal]: p[attachmentPrincipal], [checkedTextAttachments]: p[checkedTextAttachments],
+          [forwardedHumanMedia]: p[forwardedHumanMedia], [verifiedMandateQuestions]: p[verifiedMandateQuestions], task_id: meta.task_id ?? undefined }, rec, {
+          ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
+          validate: () => this.activity.validateAdmittedStart(ref, meta.agent), started: admission.release,
+        }, { master: true, renderedPrompt, commit });
+      } catch (error) {
+        const partial = this.supervisor.sessions.get(session_id);
+        if (partial && partial.meta.status !== "closed") {
+          try { await this.supervisor.closeSession(session_id, claimRevised ? () => claimRevised(ref) : undefined); }
+          catch (cleanupError) { console.error("Closing failed replacement session", session_id, cleanupError); }
+        }
+        throw error;
+      } finally { admission.release(); }
+
+      if (work.length) this.supervisor.noteDispatchWork(session_id, work);
+      let old_closed = false;
+      let handoff: any;
+      if (closeOld) {
+        try {
+          await closeTarget(claimRevised ? () => claimRevised(ref) : undefined);
+          old_closed = true;
+          handoff = this.handoffFor(session);
+        } catch (error) { console.error("Closing the replaced session", meta.session_id, error); }
+      }
+      continuityLedger.record({ kind: "replace", ...summary, via: "replace",
+        switched_from: meta.session_id, old_closed });
+      return {
+        ...created, delivery: "started", continuity: { advice: summary.advice, signals: summary.signals, via: "replace" },
+        switched_from: meta.session_id, old_closed,
+        ...(handoff ? { handoff } : {}),
+      };
+    });
   }
 
   /** §22.10 `session_close.handoff`: facts only, never a blocker. */

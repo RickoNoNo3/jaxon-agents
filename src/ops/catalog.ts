@@ -22,6 +22,8 @@ const attachments = z.array(z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("attachment_ref"), attachment_id: z.string() }),
 ])).max(16).optional();
 const patch = z.record(z.string(), z.string().nullable()).optional();
+export const replacementModes = ["start_new", "start_new_keep_old"] as const;
+export type ReplacementMode = typeof replacementModes[number];
 const resolveUnknown = z.object({ turn_id: z.string(), action: z.enum(["retry", "abandon"]) }).optional();
 const tools = z.array(z.string()).optional();
 const session_switch = z.enum(sessionSwitchValues).nullable().optional().describe("How much context redundancy this role tolerates, from strictly_eager (lowest) to conservative (highest); null clears it to the default Balanced. It belongs to the role and applies to all its sessions. Not applicable to JaXon.");
@@ -72,8 +74,8 @@ const defs = [
       .describe("The turn of this session that this dispatch continues (a follow-up, rework or ruling on it). Leave it out when the goal is new."),
     proceed: z.array(z.string()).optional()
       .describe("Continuity signal codes you accept for this session. Two acknowledged uses per signal per session."),
-    on_replace: z.enum(["start_new", "start_new_close_old"]).optional()
-      .describe("Takes effect only when this dispatch receives replace advice: deliver to a new session of the same role. Otherwise the dispatch continues to the original session. \"start_new_close_old\" also closes the old session if it is idle. Pass it only when you mean to move this goal to a new session, with the handoff refs; do not combine it with follows, proceed or context_confirmed."),
+    on_replace: z.enum(replacementModes).optional()
+      .describe("Takes effect only when this dispatch receives replace advice: deliver to a new session of the same role. Otherwise the dispatch continues to the original session. Pass it only when you mean to move this goal to a new session, with the handoff refs; do not combine it with follows, proceed or context_confirmed."),
     context_confirmed: z.boolean().optional()
       .describe("Set true after confirming that this dispatch should continue in this session despite its continuity signals; all independent delivery gates still apply."),
   } },
