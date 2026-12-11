@@ -5,8 +5,9 @@ import { fail, errorData } from "../ops/errors.ts";
 import { APP_VERSION } from "../root.ts";
 import { consoleInfoFrom, consoleUrl } from "../console/console-info.ts";
 import type { OperationsCore } from "../ops/core.ts";
+import { separatePromise } from "../ops/promise-scope.ts";
 import type { UpdateNotice } from "../release/update.ts";
-import { MCP_CAPABILITIES, MCP_SERVER_NAME, publicDiscovery, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
+import { MCP_CAPABILITIES, MCP_SERVER_NAME, promisedDiscovery, publicDiscovery, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
 import { blockedWarningLine, type BlockedTermWarning } from "../dispatch/blocked-terms.ts";
 import { BlockedWarningObserver } from "../dispatch/blocked-observation.ts";
 import { OBSERVATION_TRANSPORT_KEY, bridgedObservationRequest, observationTransportRequests } from "../ops/observation-request.ts";
@@ -27,10 +28,19 @@ const err = (e: unknown) => {
 /** The agent front door: only operations marked public in the shared catalog. */
 export { SERVER_INSTRUCTIONS };
 
+export interface McpPromiseSurface {
+  surface: ReturnType<OperationsCore["promiseSurface"]>;
+  description: string;
+  instructions: string;
+}
+
 export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSignal, availableUpdate?: () => UpdateNotice | undefined,
-  bridge?: { caller: string; attachmentPrincipal?: string; release?: string; onInitialized: () => void }) {
-  const callerId = bridge?.caller ?? randomUUID();
+  bridge?: { caller: string; attachmentPrincipal?: string; release?: string; onInitialized: () => void }, authorization?: McpPromiseSurface) {
+  const connection = randomUUID();
+  const callerId = bridge?.caller ?? connection;
   const attachmentPrincipal = bridge?.attachmentPrincipal ?? randomUUID();
+  const identity = { connection, principal: attachmentPrincipal };
+  if (authorization && Buffer.byteLength(authorization.instructions, "utf8") > 4096) fail("INVALID_ARGUMENT");
   const blockedWarningObserver = new BlockedWarningObserver();
   const observationRequest = observationTransportRequests();
   const notifiedVersions = new Set<string>();
@@ -44,10 +54,10 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
     return { ...result, update_notice: notice };
   };
   const server = new McpServer({ name: MCP_SERVER_NAME, version: APP_VERSION }, {
-    instructions: SERVER_INSTRUCTIONS,
+    instructions: authorization?.instructions ?? SERVER_INSTRUCTIONS,
     capabilities: { ...MCP_CAPABILITIES, ...(bridge?.release ? { experimental: { "jaxon/bridge": { release: bridge.release } } } : {}) },
   });
-  const { tools, resources: [{ name, uri, ...resource }], resourceTemplates: [{ name: templateName, uriTemplate, ...template }] } = publicDiscovery();
+  const { tools, resources: [{ name, uri, ...resource }], resourceTemplates: [{ name: templateName, uriTemplate, ...template }] } = authorization ? promisedDiscovery(authorization.description) : publicDiscovery();
   const names = new Set<string>(tools.map((tool) => tool.name));
   // Use the protocol handlers so raw arguments reach the shared validation/error schema.
   server.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
@@ -72,8 +82,14 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
         },
       };
       if (name === "session_read") {
+        if (authorization) separatePromise(name, params);
         const { result, images } = await ops.readSession(params, options);
         return ok(withUpdateNotice(name, result), images);
+      }
+      if (authorization) {
+        const result = await authorization.surface.execute(identity, name, params, "master", options);
+        if (name === "promise") return { content: [], structuredContent: result };
+        return ok(withUpdateNotice(name, result));
       }
       return ok(withUpdateNotice(name, await ops.execute("agent", name, params, "master", options)));
     } catch (e) { return err(e); }
