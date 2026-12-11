@@ -1,4 +1,8 @@
 import { FREEZE_MEMBER_CONTEXT } from "../stations/context-blocks.ts";
+import * as path from "node:path";
+import { z } from "zod";
+import { enforceReview, PromptReview, withReviewWarning, type ReviewCandidate } from "../clerk/prompt-review.ts";
+import type { PromptReviewSettings } from "../stations/prompt-review-policy.ts";
 import type { CoordinationReservation } from "../stations/coordination.ts";
 import { attachmentPrincipal, attachmentRequestIdentity, forwardedHumanMedia } from "../sessions/attachments.ts";
 import * as store from "../agents/directory-store.ts";
@@ -16,7 +20,7 @@ import {
   readContinuityConfig, windowHighFor, boardObject, fileObject, sessionObject, urlObject,
 } from "../sessions/continuity.ts";
 import type { UsageBounds } from "../sessions/dashboard-usage.ts";
-import { StationStore, lint, type StationRef } from "../stations/station-store.ts";
+import { StationStore, lint, type StationRef, type StationVersion } from "../stations/station-store.ts";
 import { StationActivity, stationContext, stationRef, type MemberCredentials, type RevisedDelivery } from "../stations/activity.ts";
 import { BoardStore } from "../stations/boards.ts";
 import { StationCueStore, cueContextExhausted, cueExhaustedDetail,
@@ -43,9 +47,11 @@ import { StationActivityGraph } from "../console/activity.ts";
 import type { ObservationOp } from "../stations/observations.ts";
 import { newObservationRequest } from "./observation-request.ts";
 
+type OperationOptions = WaitOptions & PromptFront & { dispatchClient?: DispatchClient };
+
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
-const isLiveOnlyUpdate = (p: Record<string, unknown>) => (p.blocked_terms !== undefined || p.coordination !== undefined) && p.description === undefined &&
+const isLiveOnlyUpdate = (p: Record<string, unknown>) => (p.blocked_terms !== undefined || p.coordination !== undefined || p.prompt_review !== undefined) && p.description === undefined &&
   p.station_md === undefined && p.agents === undefined && p.local_prompts === undefined && p.from_revision === undefined;
 function samePiSettings(next: any, previous: any) {
   if (!next || !previous || typeof next !== "object" || typeof previous !== "object" || Array.isArray(next) || Array.isArray(previous)) return false;
@@ -68,6 +74,7 @@ type PendingCueNew = {
   settle: () => void;
   release: () => void;
 };
+type PromptFront = { signal?: AbortSignal; consoleBrowser?: boolean };
 type Front = "master" | "human" | "jaxon";
 const jaxonOps = new Set([...operationDefs.filter(({ name }) => name.startsWith("agent_") || name.startsWith("station_")).map(({ name }) => name), "connection_list"]);
 const memberOps = new Set(["board_read", "board_write", "cue", "abort"]);
@@ -86,6 +93,7 @@ export class OperationsCore {
   activity = new StationActivity(this.stations, () => this.supervisor.allMetadata(), undefined, this.admission);
   boards = new BoardStore(this.activity);
   readonly clerk = new ClerkRuntime(this.executions);
+  private readonly promptReview = new PromptReview(this.clerk, path.join(this.activity.root, "prompt-review"));
   private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions, this.clerk);
   cues = new StationCueStore(this.activity.root);
   private stationListeners = new Set<(stationId: string) => void>();
@@ -575,12 +583,12 @@ export class OperationsCore {
   }
 
   execute(actor: Actor, name: string, params: any = {}, front: Front = actor === "human" ? "human" : "master",
-    options: WaitOptions & { dispatchClient?: DispatchClient } = {}): Promise<any> {
+    options: WaitOptions & PromptFront & { dispatchClient?: DispatchClient } = {}): Promise<any> {
     return withArchiveReads(() => this.executeOperation(actor, name, params, front, options));
   }
 
   private async executeOperation(actor: Actor, name: string, params: any, front: Front,
-    options: WaitOptions & { dispatchClient?: DispatchClient }): Promise<any> {
+    options: OperationOptions): Promise<any> {
     if (front === "human" && actor !== "human") fail("HUMAN_ONLY", name);
     if (front === "jaxon" && name.startsWith("board_")) fail("BOARD_FORBIDDEN", "JaXon cannot access boards", { owner: params?.owner });
     if (front === "jaxon" && !jaxonOps.has(name)) fail("JAXON_OP_FORBIDDEN", name);
@@ -618,7 +626,17 @@ export class OperationsCore {
       fail("TURN_RESUBMIT_UNAVAILABLE", "", { reason: "not_eligible" });
     if (dispatchOperation(name) && mandateSourceInvalid(params?.user_mandates))
       fail("INVALID_ARGUMENT", "The question source could not be established", { reason: "mandate_question_source_invalid" });
+    let reviewSettings: { enabled: boolean } | undefined;
+    if (name === "station_update" && params && Object.hasOwn(params, "prompt_review")) {
+      if (front !== "human" || options.consoleBrowser !== true) fail("HUMAN_ONLY", "prompt_review");
+      const { prompt_review, ...rest } = params;
+      const patch = z.strictObject({ enabled: z.boolean() }).safeParse(prompt_review);
+      if (!patch.success) fail("INVALID_PARAMS", "prompt_review");
+      reviewSettings = patch.data;
+      params = rest;
+    }
     params = this.parse(name, params);
+    if (reviewSettings) params = { ...params, prompt_review: reviewSettings };
     if (name === "session_start" && params.station !== undefined && params.agent.toLowerCase() === store.JAXON.toLowerCase())
       fail("INVALID_ARGUMENT", "jaxon_station_membership_forbidden", { reason: "jaxon_station_membership_forbidden" });
     if (name === "session_abort_resolve") params = { ...params, abort_ids: [...new Set<string>(params.abort_ids)] };
@@ -687,7 +705,7 @@ export class OperationsCore {
         const send = (rendered?: string) => {
           if (validateQuestions && rendered !== undefined) validateQuestions();
           if (humanMedia.length) params[forwardedHumanMedia] = this.supervisor.resolveMandateHumanMedia(humanMedia, ref?.station_id);
-          return this.dispatch(name, params, rec, front, claim, rendered);
+          return this.dispatch(name, params, rec, front, claim, rendered, options, preflight);
         };
         let target: DispatchTarget | undefined;
         const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
@@ -799,12 +817,18 @@ export class OperationsCore {
         return this.warnBoardRead(this.stations.resolve(ref.name), result);
       }
       const run = async (rec?: Rec) => {
+        const current = this.stations.resolve(ref.station_id);
+        const review = this.reviewBoard("member", {}, current, parsed.content, parsed.expected_version,
+          { owner: member.agent, session_id: member.session_id });
+        const checked = review ? await review : undefined;
+        this.supervisor.memberIdentity(credentials);
+        const decision = checked?.();
         const writer = { kind: "member" as const, session_id: member.session_id };
         const result = this.boards.writeSession(ref, member.agent, parsed.content, writer, parsed.expected_version, rec);
         this.stationChanged(ref.station_id);
         this.supervisor.checkpointBoardWritten(member.session_id);
         this.publishBoardUpdate(ref.station_id, member.agent, result.version, writer, { session_id: member.session_id, agent: member.agent });
-        return result;
+        return withReviewWarning(result, decision);
       };
       const result: any = parsed.client_request_id
         ? await this.idempotency.execute(name, parsed, run, `member:${member.session_id}`) : await run();
@@ -1316,8 +1340,79 @@ export class OperationsCore {
       actor: front, loosened: loosened(before, after), loosened_after_advice: false });
   }
 
+  private stationPromptCandidates(draft: Pick<StationVersion, "station_md" | "local_prompts">, current?: StationVersion,
+    input?: { station_md?: string; local_prompts?: Record<string, string | null> }): ReviewCandidate[] {
+    const candidates: ReviewCandidate[] = [];
+    if (!current || input?.station_md !== undefined || current.station_md !== draft.station_md)
+      candidates.push({ target: { field: "station_md" }, candidate: draft.station_md });
+    for (const owner of new Set([...Object.keys(draft.local_prompts), ...Object.keys(current?.local_prompts ?? {})])) {
+      const candidate = Object.hasOwn(draft.local_prompts, owner) ? draft.local_prompts[owner]!.content : "";
+      const previous = current && Object.hasOwn(current.local_prompts, owner) ? current.local_prompts[owner]!.content : "";
+      if (Object.hasOwn(input?.local_prompts ?? {}, owner) || candidate !== previous)
+        candidates.push({ target: { field: "local_prompt", owner }, candidate });
+    }
+    return candidates;
+  }
+
+  private excludeDirectConsoleEdits(front: Front, options: PromptFront, candidates: ReviewCandidate[],
+    submitted: { station_md?: string; local_prompts?: Record<string, string | null> }) {
+    if (front !== "human" || !options.consoleBrowser) return candidates;
+    return candidates.filter(({ target }) => target.field === "station_md" ? submitted.station_md === undefined
+      : target.field !== "local_prompt" || !target.owner || !Object.hasOwn(submitted.local_prompts ?? {}, target.owner));
+  }
+
+  private reviewPrompts(front: Front | "member", options: PromptFront,
+    draft: Pick<StationVersion, "station_md" | "local_prompts" | "agents"> & { station_id: string; revision: string; prompt_review: PromptReviewSettings },
+    candidates: ReviewCandidate[], context: { master?: string; contextVersion?: string; previous?: StationVersion; previousBoard?: string; boundLocal?: string } = {}) {
+    if (!draft.prompt_review.enabled || !candidates.length) return;
+    return this.promptReview.check({ station_id: draft.station_id, config_version: draft.revision,
+      context_version: context.contextVersion ?? draft.revision, source: front === "human" ? options.consoleBrowser ? "console_browser" : "console_api" : front }, candidates, target => {
+      const owner = target.owner;
+      const local = target.field === "member_board" ? context.boundLocal
+        : owner && Object.hasOwn(draft.local_prompts, owner) ? draft.local_prompts[owner]?.content : undefined;
+      const previous = context.previous;
+      return { agents: draft.agents,
+        station_md: target.field === "station_md" ? undefined : draft.station_md,
+        master_board: target.field === "master_board" ? undefined : context.master,
+        local_prompt: target.field === "local_prompt" ? undefined : local,
+        previous: target.field === "station_md" ? previous?.station_md : target.field === "local_prompt"
+          ? owner && previous && Object.hasOwn(previous.local_prompts, owner) ? previous.local_prompts[owner]?.content : undefined
+          : context.previousBoard };
+    }, options.signal);
+  }
+
+  private checkPromptSnapshot(ref: StationRef, masterVersion: number) {
+    const live = this.stations.resolve(ref.station_id);
+    this.stations.checkRevision(live, ref.revision);
+    this.boards.preflightMaster(live, "", masterVersion);
+  }
+
+  private reviewBoard(front: Front | "member", options: PromptFront, ref: StationRef, content: string,
+    expected?: number, member?: { owner: string; session_id: string }) {
+    const version = this.stations.version(ref);
+    if (!version.prompt_review.enabled || (front === "human" && options.consoleBrowser)) return;
+    const master = this.boards.preflightMaster(ref, member ? "" : content, member ? undefined : expected);
+    const previous = member ? this.boards.preflightSession(ref, member.owner, member.session_id, content, expected).current : master;
+    const target: ReviewCandidate["target"] = member ? { field: "member_board", ...member } : { field: "master_board" };
+    const bound = member && this.supervisor.boundStationLocalPrompt(member.session_id, ref.station_id);
+    return this.reviewPrompts(front, options, version, [{ target, candidate: content }], {
+      master: master.content, contextVersion: `${ref.revision}:${master.version}:${previous.version}${bound ? `:${bound.prefix}` : ""}`,
+      previousBoard: previous.content, boundLocal: bound?.content,
+    })!.then(decision => () => {
+      options.signal?.throwIfAborted();
+      this.checkPromptSnapshot(ref, master.version);
+      if (member) {
+        this.boards.preflightSession(ref, member.owner, member.session_id, content, previous.version);
+        if (this.supervisor.boundStationLocalPrompt(member.session_id, ref.station_id)?.prefix !== bound?.prefix)
+          fail("REVISION_CONFLICT", ref.revision);
+      }
+      enforceReview(decision);
+      return decision;
+    });
+  }
+
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
-    renderedPrompt?: string): Promise<any> {
+    renderedPrompt?: string, promptFront: OperationOptions = {}, preflight?: () => void): Promise<any> {
     switch (name) {
       case "session_start": {
         if (p.station === undefined) {
@@ -1428,13 +1523,21 @@ export class OperationsCore {
           try { return { name: agent, readiness: this.readiness.status(agent).readiness, ...policy }; }
           catch (e) { if (e instanceof OpError && e.code === "PRESET_NOT_FOUND") return { name: agent, readiness: "missing", ...policy }; throw e; }
         }), revisions: this.stations.revisions(ref), members, station_context: stationContext(snapshot, "requested"),
-        lint: lint(version.station_md), ...(front === "human" ? { cue_log: this.cues.list(ref) } : {}) };
+        lint: lint(version.station_md), ...(front === "human" ? { cue_log: this.cues.list(ref),
+          ...(promptFront.consoleBrowser ? { prompt_review_audit: this.promptReview.list(ref.station_id) } : {}) } : {}) };
       }
       case "station_create": {
-        const result = this.stations.create(p, (allocated) => rec({ ...allocated }));
+        const draft = this.stations.prepareCreate(p);
+        const review = this.reviewPrompts(front, promptFront, draft, this.excludeDirectConsoleEdits(front, promptFront, this.stationPromptCandidates(draft), p));
+        const decision = review ? await review : undefined;
+        if (review) promptFront.signal?.throwIfAborted();
+        preflight?.();
+        this.stations.prepareCreate(p, undefined, draft.station_id);
+        enforceReview(decision);
+        const result = this.stations.create(p, allocated => rec({ ...allocated }), undefined, draft.station_id);
         this.boards.ensure(result);
         this.stationChanged(result.station_id);
-        return result;
+        return withReviewWarning(result, decision);
       }
       case "station_duplicate": {
         const sourceRef = this.stations.resolve(p.source);
@@ -1447,10 +1550,26 @@ export class OperationsCore {
         const local_prompts = Object.fromEntries(Object.entries(source.local_prompts).map(([agent, prompt]) => [targetRole(agent), prompt.content]));
         const include = p.include_boards ?? "none";
         const copies = include === "none" ? [] : [{ owner: "master", content: this.boards.contentForDuplicate(sourceRef, "master") }];
-        const created = this.stations.create({ name: p.name, description: p.description ?? source.description,
+        const creation = { name: p.name, description: p.description ?? source.description,
           station_md: p.station_md ?? source.station_md, agents, local_prompts,
           blocked_terms: p.blocked_terms ?? source.blocked_terms, mode: p.mode, coordination: p.coordination,
-          duplicated_from: { station_id: source.station_id, revision: source.revision } }, undefined, source);
+          duplicated_from: { station_id: source.station_id, revision: source.revision } };
+        const draft = this.stations.prepareCreate(creation, source);
+        const review = this.reviewPrompts(front, promptFront, draft, [
+          ...this.excludeDirectConsoleEdits(front, promptFront, this.stationPromptCandidates(draft), { station_md: p.station_md }),
+          ...copies.map(copy => ({ target: { field: "master_board" as const }, candidate: copy.content })),
+        ], { master: copies[0]?.content });
+        const decision = review ? await review : undefined;
+        if (review) {
+          promptFront.signal?.throwIfAborted();
+          this.stations.checkRevision(this.stations.resolve(sourceRef.station_id), sourceRef.revision);
+          if (copies.length && this.boards.contentForDuplicate(sourceRef, "master") !== copies[0]!.content)
+            fail("REVISION_CONFLICT", sourceRef.revision);
+        }
+        preflight?.();
+        this.stations.prepareCreate(creation, source, draft.station_id);
+        enforceReview(decision);
+        const created = this.stations.create(creation, undefined, source, draft.station_id);
         try {
           this.boards.ensure(created);
           for (const copy of copies) this.boards.write(created, copy.owner, copy.content, { kind: "duplicate" });
@@ -1465,12 +1584,25 @@ export class OperationsCore {
           left_in_source: ["sessions", "session_boards", "cues", "activity", "topics", "active_state", "revision_history"],
           duplicated_from: { station_id: source.station_id, revision: source.revision } };
         rec(result);
-        return result;
+        return withReviewWarning(result, decision);
       }
       case "station_update": {
-        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.local_prompts === undefined && p.from_revision === undefined && p.blocked_terms === undefined && p.coordination === undefined)
+        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.local_prompts === undefined && p.from_revision === undefined && p.blocked_terms === undefined && p.coordination === undefined && p.prompt_review === undefined)
           fail("INVALID_PARAMS", "", { fields: ["description", "station_md", "agents", "local_prompts", "blocked_terms", "coordination", "from_revision"] });
         const ref = this.stations.resolve(p.station);
+        const draft = this.stations.prepareUpdate(ref, p);
+        const candidates = this.excludeDirectConsoleEdits(front, promptFront, this.stationPromptCandidates(draft, draft.current, p), p);
+        let decision: Awaited<ReturnType<PromptReview["check"]>> | undefined;
+        if (candidates.length && draft.current.prompt_review.enabled) {
+          const master = this.boards.preflightMaster(ref, "");
+          decision = await this.reviewPrompts(front, promptFront, { ...draft, prompt_review: draft.current.prompt_review, station_id: ref.station_id, revision: ref.revision }, candidates,
+            { master: master.content, contextVersion: `${ref.revision}:${master.version}`, previous: draft.current });
+          promptFront.signal?.throwIfAborted();
+          this.checkPromptSnapshot(ref, master.version);
+          preflight?.();
+          this.stations.prepareUpdate(ref, p);
+          enforceReview(decision);
+        }
         // A live-only edit must not consume a queued revision notice or close a pending change.
         const liveOnly = isLiveOnlyUpdate(p);
         this.activity.frozen(ref); // Materialize the old snapshot before publishing a new CURRENT.
@@ -1480,7 +1612,7 @@ export class OperationsCore {
         const takes_effect = switched === "no_change" && (!sameBlockedTerms(previous, result.blocked_terms) || p.coordination !== undefined) ? "now" : switched;
         if (takes_effect === "switched") claimRevised?.(ref);
         this.stationChanged(ref.station_id);
-        return { ...result, takes_effect };
+        return withReviewWarning({ ...result, takes_effect }, decision);
       }
       case "station_delete": {
         const ref = this.stations.resolve(p.station);
@@ -1514,16 +1646,24 @@ export class OperationsCore {
         if (front === "human" && p.session_id !== undefined) {
           const entry = this.boards.activeEntry(ref, p.session_id, p.owner);
           const updatedBy = { kind: "human" as const, session_id: entry.session_id };
+          const review = this.reviewBoard(front, promptFront, ref, p.content, p.expected_version, entry);
+          const checked = review ? await review : undefined;
+          this.boards.activeEntry(ref, p.session_id, entry.owner);
+          const decision = checked?.();
           const written = this.boards.writeSession(ref, entry.owner, p.content, updatedBy, p.expected_version, rec);
           this.stationChanged(ref.station_id);
           this.publishBoardUpdate(ref.station_id, entry.owner, written.version, updatedBy);
-          return written;
+          return withReviewWarning(written, decision);
         }
         if (owner !== "master" || p.session_id !== undefined) fail("BOARD_FORBIDDEN", owner, { owner });
+        const review = this.reviewBoard(front, promptFront, ref, p.content, p.expected_version);
+        const checked = review ? await review : undefined;
+        preflight?.();
+        const decision = checked?.();
         const written = this.boards.write(ref, owner, p.content, writer, p.expected_version, rec);
         this.stationChanged(ref.station_id);
         this.publishBoardUpdate(ref.station_id, owner, written.version, writer);
-        return written;
+        return withReviewWarning(written, decision);
       }
       case "ask_jaxon": return this.supervisor.askJaXon(p, rec);
       case "agent_list": return { agents: store.listPresets().map(agent => {

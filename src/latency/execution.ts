@@ -7,7 +7,7 @@ export const CLERK_EXECUTION_MS = 60_000;
 export const monotonicMs = () => Number(process.hrtime.bigint()) / 1e6;
 
 type Execution = {
-  path: "chat" | "dispatch" | "topic";
+  path: "chat" | "dispatch" | "topic" | "prompt_review";
   execution_budget_ms: number;
   started_at: number;
   deadline_at: number;

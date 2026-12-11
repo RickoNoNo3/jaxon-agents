@@ -16,7 +16,7 @@ export async function operation<T>(op: string, params: object, signal?: AbortSig
     const failed = (e: unknown) => { close(); reject(e); };
     const abort = () => failed(signal?.reason);
     // Cue delivery can wait for a peer's in-flight tool; retain cancellation and socket close handling.
-    const timer = op === 'cue' ? undefined : setTimeout(() => failed(new Error('DAEMON_CONTROL_TIMEOUT')), 10_000);
+    const timer = op === 'cue' || op === 'board_write' ? undefined : setTimeout(() => failed(new Error('DAEMON_CONTROL_TIMEOUT')), 10_000);
     signal?.addEventListener('abort', abort, { once: true });
     socket.setEncoding('utf8');
     socket.once('error', failed);
@@ -38,11 +38,12 @@ export async function operation<T>(op: string, params: object, signal?: AbortSig
         const result = JSON.parse(buffer.slice(0, index));
         if (result.id !== id) throw new Error('INVALID_CONTROL_RESPONSE');
         if (result.error) {
-          const { code, message, skipped, cue_ids, escalated_to_master, session_id, current_version, current_content } = result.error;
+          const { code, message, skipped, cue_ids, escalated_to_master, session_id, current_version, current_content, findings } = result.error;
           if (op === 'board_write' && code === 'BOARD_VERSION_CONFLICT') {
             // Pi carries thrown tool errors to the model as text, not as error properties.
             throw new Error(JSON.stringify({ code, session_id, current_version, current_content }));
           }
+          if (op === 'board_write' && code === 'PROMPT_REVIEW_FLAGGED') throw new Error(JSON.stringify({ code, findings }));
           if (code === 'CUE_NOT_DELIVERED' && Array.isArray(skipped)) {
             const escalation = Array.isArray(escalated_to_master) ? '\n' + JSON.stringify({ cue_ids, escalated_to_master }) : '';
             throw new Error(`${message}\nSkipped targets: ${JSON.stringify(skipped)}${escalation}`);

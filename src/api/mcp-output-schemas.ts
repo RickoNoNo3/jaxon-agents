@@ -1,3 +1,5 @@
+import { promptReviewSettings } from "../stations/prompt-review-policy.ts";
+import { promptReviewWarningSchema } from "../clerk/prompt-review.ts";
 import { coordinationFields } from "../stations/coordination.ts";
 import { z } from "zod";
 import { sessionSwitchValues } from "../agents/session-switch.ts";
@@ -212,6 +214,8 @@ const serviceStatus = z.union([
   z.strictObject(serviceFields),
 ]);
 
+const reviewWarnings = { warning: str.optional(), warnings: z.array(promptReviewWarningSchema).optional() };
+const boardSoftWarning = object({ code: z.literal("BOARD_SOFT_LIMIT"), bytes: count, soft_limit_bytes: count, message: str });
 const successSchemas = {
   session_start: sessionStart,
   session_duplicate: sessionFork,
@@ -259,16 +263,16 @@ const successSchemas = {
   service_status: serviceStatus,
   station_search: object({ stations: z.array(stationRef.extend({ description: str, agents: names, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(),
     ...stationActivation, active_members: z.array(stationMember), has_pending: bool })), ...stationEvents }),
-  station_get: stationRef.extend({ ...coordinationFields, description: str, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(), ...stationActivation, revisions: names,
+  station_get: stationRef.extend({ ...coordinationFields, prompt_review: promptReviewSettings, description: str, blocked_terms: stationTerms, duplicated_from: stationOrigin.optional(), ...stationActivation, revisions: names,
     agents: z.array(object({ name: str, readiness: z.union([readiness, z.literal("missing")]), session_switch: sessionSwitch })),
     members: z.array(stationMember.extend({ in_roster: bool })), station_md: str,
     local_prompts: z.record(str, object({ content: str, revision: str })), ...stationFields,
     station_context: stationFields.station_context.unwrap(), lint: stationLint }),
-  station_create: stationRef.extend({ ...coordinationFields, blocked_terms: stationTerms, lint: stationLint, ...stationFields }),
-  station_duplicate: stationRef.extend({ ...coordinationFields, blocked_terms: stationTerms, lint: stationLint, agents: names, copied_boards: names,
+  station_create: stationRef.extend({ ...coordinationFields, prompt_review: promptReviewSettings, ...reviewWarnings, blocked_terms: stationTerms, lint: stationLint, ...stationFields }),
+  station_duplicate: stationRef.extend({ ...coordinationFields, prompt_review: promptReviewSettings, ...reviewWarnings, blocked_terms: stationTerms, lint: stationLint, agents: names, copied_boards: names,
     left_in_source: z.tuple([z.literal("sessions"), z.literal("session_boards"), z.literal("cues"), z.literal("activity"), z.literal("topics"), z.literal("active_state"), z.literal("revision_history")]),
     duplicated_from: stationOrigin, ...stationFields }),
-  station_update: stationOrigin.extend({ ...coordinationFields, blocked_terms: stationTerms, takes_effect: z.enum(["now", "switched", "queued", "no_change"]), lint: stationLint, ...stationFields }),
+  station_update: stationOrigin.extend({ ...coordinationFields, prompt_review: promptReviewSettings, ...reviewWarnings, blocked_terms: stationTerms, takes_effect: z.enum(["now", "switched", "queued", "no_change"]), lint: stationLint, ...stationFields }),
   station_delete: object({ deleted: z.literal(true), station_id: str }),
   board_read: z.union([
     object({ board: z.union([
@@ -278,7 +282,7 @@ const successSchemas = {
     object({ boards: z.array(boardMeta.extend({ bytes: count, owner_active: bool, owner_session_id: str.optional(),
       active_sessions: z.array(sessionBoardEntry), in_roster: bool })), blocked_term_warnings: blockedWarnings, ...stationFields }),
   ]),
-  board_write: boardVersion.extend({ warning: object({ code: z.literal("BOARD_SOFT_LIMIT"), bytes: count, soft_limit_bytes: count, message: str }).optional(), ...stationFields }),
+  board_write: boardVersion.extend({ warning: z.union([str, boardSoftWarning]).optional(), warnings: z.array(z.union([promptReviewWarningSchema, boardSoftWarning])).optional(), ...stationFields }),
   board_clear: object({ cleared: names, skipped: z.array(object({ owner: str, reason: z.literal("owner_active") })), ...stationFields }),
 } satisfies Record<PublicOperationName, z.ZodType>;
 

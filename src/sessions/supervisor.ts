@@ -2390,6 +2390,14 @@ export class SessionSupervisor {
     return Boolean(s.meta.station && isPiSessionSource(s.meta.source) && !this.lazyMemberContext(s));
   }
 
+  boundStationLocalPrompt(sessionId: string, stationId: string): { content: string; prefix: string } | undefined {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.meta.station?.station_id !== stationId) return;
+    const snapshot = readJson(session.file('embedded-system.json'));
+    if (typeof snapshot?.station_local_prompt === 'string' && typeof snapshot?.system_prefix_hash === 'string')
+      return { content: snapshot.station_local_prompt, prefix: snapshot.system_prefix_hash };
+  }
+
   freezeMemberContext(sessionId: string, turnId: unknown) {
     const s = this.get(sessionId);
     if (!this.lazyMemberContext(s) || !this.readContext || typeof turnId !== 'string' ||

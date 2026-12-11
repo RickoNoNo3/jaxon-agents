@@ -164,7 +164,7 @@ export class WebConsole {
     return true;
   }
 
-  private async execute(name: string, params: any, signal?: AbortSignal) {
+  private async execute(name: string, params: any, signal?: AbortSignal, consoleBrowser = false) {
     // This operation exists only behind the loopback, same-origin human console.
     // It is deliberately absent from OperationsCore and every agent tool registry.
     if (name === "clerk_settings") return sanitize({ clerk: setClerkConfig(params) });
@@ -176,7 +176,7 @@ export class WebConsole {
     if (name === "dispatch_settings") fail("INVALID_ARGUMENT", "global_dispatch_removed", { reason: "global_dispatch_removed" });
     if (name === "blocked_terms_settings") return { blocked_terms: setBlockedTerms(params?.blocked_terms) };
     if (name === "continuity_settings") return sanitize({ continuity_gate: setContinuityGate(params?.gate, "human_console") });
-    const result = await this.ops.execute("human", name, params, "human", { signal });
+    const result = await this.ops.execute("human", name, params, "human", { signal, consoleBrowser });
     return sanitize(result, secretValues(name, params));
   }
 
@@ -504,7 +504,10 @@ export class WebConsole {
       const closed = () => abort.abort();
       response.once("close", closed);
       try {
-        const result = await this.execute(operation, params, abort.signal);
+        // The Console treats same-origin browser traffic on its loopback listener as local UI traffic.
+        const consoleBrowser = request.headers.origin === `http://${request.headers.host}` &&
+          request.headers["sec-fetch-site"] === "same-origin" && request.headers["sec-fetch-dest"] === "empty";
+        const result = await this.execute(operation, params, abort.signal, consoleBrowser);
         sendJson(response, 200, { ok: true, result });
       } finally { response.off("close", closed); }
     } catch (error) {

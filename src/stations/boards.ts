@@ -131,6 +131,22 @@ export class BoardStore {
     return { owner: session.agent, status: session.status === 'running' ? 'running' as const : 'idle' as const, ...entry };
   }
 
+  preflightSession(ref: StationRef, owner: string, session_id: string, content: string, expected?: number) {
+    const bytes = this.checkSize(content);
+    const current = this.sessionEntry(ref, owner, session_id, this.stored(ref, owner, false));
+    if (expected !== undefined && expected !== current.version)
+      fail('BOARD_VERSION_CONFLICT', owner, { owner, session_id, current_version: current.version, current_content: current.content });
+    return { bytes, current };
+  }
+
+  preflightMaster(ref: StationRef, content: string, expected?: number) {
+    this.checkSize(content);
+    const current = this.stored(ref, 'master', false);
+    if (expected !== undefined && expected !== current.version)
+      fail('BOARD_VERSION_CONFLICT', 'master', { owner: 'master', current_version: current.version, current_content: current.content });
+    return current;
+  }
+
   writeSession(ref: StationRef, owner: string, content: string, writer: SessionWriter, expected?: number,
     record?: (result: { owner: string; version: number; session_id: string }) => void) {
     const { session_id } = writer;

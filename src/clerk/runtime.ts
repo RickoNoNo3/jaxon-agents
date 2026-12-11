@@ -175,7 +175,7 @@ export class ClerkRuntime {
   async run<T>(binding: ClerkBinding, system: string, input: string, maxTokens: number,
     onUsage: (model: string, usage: Record<string, any>) => void,
     decode: (text: string, model: string) => T,
-    options: { path: "dispatch" | "topic"; signal?: AbortSignal; check?: () => void; onStart?: () => void }) {
+    options: { path: "dispatch" | "topic" | "prompt_review"; signal?: AbortSignal; check?: () => void; onStart?: () => void }) {
     const check = () => { options.signal?.throwIfAborted(); options.check?.(); };
     check();
     const root = scratchDirectory("clerk");
