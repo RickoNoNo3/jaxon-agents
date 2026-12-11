@@ -816,7 +816,7 @@ export class OperationsCore {
         const result = await (target ? this.dispatchChecks.apply(params, target, name, options.dispatchClient, send, options.signal) : send());
         const sessionId = result.session_id ?? params.session_id;
         const submittedText = name === "ask_jaxon" && front === "human" ? params.text
-          : !promoting && dispatchOperation(name) ? params.prompt : undefined;
+          : !promoting && dispatchOperation(name) && !(options.promiseCommit && params.resolve_unknown_turn?.action === "retry") ? params.prompt : undefined;
         if (typeof sessionId === "string" && typeof submittedText === "string" &&
             typeof result.turn_id === "string" && result.delivery !== "not_delivered") {
           await this.supervisor.recordUserSegment(sessionId, {
