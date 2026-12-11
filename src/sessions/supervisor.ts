@@ -1295,7 +1295,7 @@ export class SessionSupervisor {
     const s = this.get(p.session_id);
     if (s.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const promoteId = p.promote_turn_id ?? p.promote;
-    if (options.commit && (p.delivery === "steer" || promoteId !== undefined)) fail("UNKNOWN_OPERATION", "session_send");
+    if (options.commit && promoteId !== undefined) fail("UNKNOWN_OPERATION", "session_send");
     if (promoteId !== undefined) {
       if (p.promote_turn_id !== undefined && p.promote !== undefined && p.promote_turn_id !== p.promote)
         fail("INVALID_ARGUMENT", "promote_turn_id and promote must identify the same turn", { reason: "conflicting_promote_targets" });
@@ -1324,17 +1324,25 @@ export class SessionSupervisor {
       if (records.length > 16 || records.reduce((sum, record) => sum + record.bytes, 0) > 64 * MB) fail("ATTACHMENT_TOO_LARGE");
       await this.checkSessionMedia(s, records);
       p = { ...p, [preparedMedia]: [...pending.map(record => ({ record })), ...media] };
-      if (p.delivery === "steer") s.cueSteer?.abort();
+      if (!options.commit && p.delivery === "steer") s.cueSteer?.abort();
       const reopening = ["closed", "failed"].includes(s.meta.status);
       const blocked = paused(s.meta) || resumingQueue(s.meta);
       if (options.commit && s.archive) fail("UNKNOWN_OPERATION", "session_send");
       if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
-        if (s.meta.station || s.meta.status !== "idle" || s.meta.error_code === "DELIVERY_UNKNOWN" || p.resolve_unknown_turn ||
+        if (s.meta.station || s.meta.explicitly_closed || (reopening && s.host) ||
+            s.meta.error_code === "DELIVERY_UNKNOWN" || p.resolve_unknown_turn ||
             s.meta.source?.switch?.state === "pending" || s.nativeRun || s.steering || s.cueWaking)
           fail("UNKNOWN_OPERATION", "session_send");
+        if (reopening) {
+          if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
+          this.gatePreset(s.meta.agent, "session_send", p);
+        }
         this.gateSnapshot(s, "session_send", p);
-        return this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted);
+        const recovered = s.meta.status === "failed";
+        const result = this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted);
+        return recovered ? { ...result, recovered } : result;
       }
+      if (options.commit && p.delivery === "steer") fail("UNKNOWN_OPERATION", "session_send");
       if (reopening && !s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
       let release: (() => void) | undefined;
       const attempt = reopening && !blocked && !s.meta.explicitly_closed ? this.beginRecovery(s, "host") : undefined;
