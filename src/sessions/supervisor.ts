@@ -2148,7 +2148,7 @@ export class SessionSupervisor {
     writeJson(s.turnState(turnId), { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() });
     const master = options.master !== false;
     const follows = Boolean(params?.follows);
-    const { attachments: _input, ...deliveryParams } = publicMedia(params);
+    const { attachments: _input, user_mandates: _mandates, ...deliveryParams } = publicMedia(params);
     const item = { turn_id: turnId, params: deliveryParams, master, follows, mode: "queued",
       public_queue_text: this.publicQueueText(content, params, master) };
     s.set({ queue: [...queue, item], pending_media: undefined, pending_text: undefined });
@@ -2407,7 +2407,7 @@ export class SessionSupervisor {
     const sequenceFile = s.file('context-sequence.json');
     const last = readJson(sequenceFile);
     const metaSeq = (last?.seq ?? 0) + Number(last?.revision !== snapshot.revision);
-    if (last?.revision !== snapshot.revision) writeJson(sequenceFile, { revision: snapshot.revision, seq: metaSeq });
+    if (last?.revision !== snapshot.revision) writeJson(sequenceFile, { revision: snapshot.revision, seq: metaSeq }, true);
     return snapshotBlocks(snapshot, s.meta.session_id, metaSeq);
   }
 
@@ -2446,9 +2446,10 @@ export class SessionSupervisor {
     const reason = reset ? 'compaction' : 'duplicate';
     const summaryTokens = reset ? Math.ceil(Buffer.byteLength(reset.summary) / 4) : 0;
     const rebuiltTokens = Math.ceil(blocks.reduce((bytes, block) => bytes + (block.payload === null ? 0 : Buffer.byteLength(renderBlock(block))), 0) / 4);
-    atomic(file, JSON.stringify({ context_baseline_reset: { baseline_epoch: epoch, reason, compaction_entry: reset?.id,
-      deleted: blocks.filter(block => block.payload === null).map(ackBlock) },
-      history_baseline_events: [...(previous?.history_baseline_events ?? []), { reason, baseline_epoch: epoch,
+    const boundary = { baseline_epoch: epoch, reason, compaction_entry: reset?.id,
+      deleted: blocks.filter(block => block.payload === null).map(ackBlock) };
+    atomic(file, JSON.stringify({ context_baseline_reset: boundary,
+      history_baseline_events: [...(previous?.history_baseline_events ?? []), { ...boundary,
         ...(reset ? { prev_context_tokens: reset.tokensBefore, summary_tokens: summaryTokens, cache_write_est: summaryTokens + rebuiltTokens } : {}) }] }));
   }
 
