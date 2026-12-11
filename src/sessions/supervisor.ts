@@ -474,22 +474,25 @@ class ManagedSession {
   file = (name: string) => this.archive ? archivePath(this.archive, name) : path.join(this.dir, name);
   turnState = (turnId: string) => this.file(`inbox/${turnId}.state.json`);
   hasFile(name: string) { return this.archive ? this.archive.has(name) : fs.existsSync(this.file(name)); }
-  async restore(signal?: AbortSignal) {
+  async restore(signal?: AbortSignal, publication?: { prepare: (directory: string) => Record<string, unknown>; commit: PromiseCommit }) {
     const archive = this.archive;
     if (!archive) return;
     const temporary = archiveTemporary(this.dir, "restore");
     try {
       platform.createPrivateDirectory(temporary);
       await archive.restore(temporary, signal);
-      writeJson(path.join(temporary, "meta.json"), diskMeta(this.meta), true);
+      const meta = publication?.prepare(temporary) ?? this.meta;
+      writeJson(path.join(temporary, "meta.json"), diskMeta(meta), true);
       syncDirectory(temporary);
-      fs.renameSync(temporary, this.dir);
+      if (publication) publication.commit(() => fs.renameSync(temporary, this.dir));
+      else fs.renameSync(temporary, this.dir);
       // The complete installed directory wins even if cleanup is interrupted.
+      this.meta = meta;
       this.archive = undefined;
       syncDirectory(SESSIONS);
     } catch (error) {
       signal?.throwIfAborted();
-      if (this.archive) fail("SESSION_ARCHIVE_UNAVAILABLE", this.meta.session_id,
+      if (this.archive && !(publication && error instanceof OpError)) fail("SESSION_ARCHIVE_UNAVAILABLE", this.meta.session_id,
         { retryable: ["ENOSPC", "EIO", "EBUSY", "EMFILE"].includes((error as NodeJS.ErrnoException).code ?? "") });
       throw error;
     } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
@@ -1356,7 +1359,15 @@ export class SessionSupervisor {
       if (!options.commit && p.delivery === "steer") s.cueSteer?.abort();
       const reopening = ["closed", "failed"].includes(s.meta.status);
       const blocked = paused(s.meta) || resumingQueue(s.meta);
-      if (options.commit && s.archive) fail("UNKNOWN_OPERATION", "session_send");
+      if (options.commit && s.archive) {
+        if (p.delivery === "steer" && blocked) fail("SESSION_BUSY");
+        if (s.meta.station || p.resolve_unknown_turn || s.meta.error_code === "DELIVERY_UNKNOWN" || s.meta.source?.switch?.state === "pending" ||
+            p.delivery === "steer" && publicStatus(s.meta) === "running") fail("UNKNOWN_OPERATION", "session_send");
+        if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
+        if (reopening) this.gatePreset(s.meta.agent, "session_send", p);
+        return this.commitArchivedSend(s, p, content, blocked || publicStatus(s.meta) === "running", rec,
+          options.commit, options.master, options.accepted);
+      }
       if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
         if (s.meta.station || (reopening && s.host) ||
             s.meta.error_code === "DELIVERY_UNKNOWN" || p.resolve_unknown_turn ||
@@ -2323,21 +2334,21 @@ export class SessionSupervisor {
     return session;
   }
 
-  private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean; commit?: PromiseCommit } = {}) {
+  private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean; commit?: PromiseCommit; stagedObjects?: string[] } = {}) {
     const native = this.nativeSelection(s);
     if (native) this.connections.native.assertEnabled(native.connection, native.kind);
     else this.requirePiSession(s);
     const queue = s.meta.queue ?? [];
     if (queue.length >= MAX_QUEUED_TURNS) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     let seq = s.meta.turn_seq + 1;
-    if (options.commit) while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
+    if (options.commit || options.stagedObjects) while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
     const turnId = `turn_${seq}`;
     const master = options.master !== false;
     const follows = Boolean(params?.follows);
     const { attachments: _input, ...deliveryParams } = publicMedia(params);
     const item = { turn_id: turnId, params: deliveryParams, master, follows, mode: "queued",
       public_queue_text: this.publicQueueText(content, params, master) };
-    const created: string[] = [];
+    const created = options.stagedObjects ?? [];
     const envelope = s.file(`inbox/${turnId}.json`);
     const state = s.turnState(turnId);
     let published = false;
@@ -2345,7 +2356,7 @@ export class SessionSupervisor {
     try {
       const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master, created);
       attachments = readJson(envelope)?.attachments;
-      writeJson(state, { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, Boolean(options.commit));
+      writeJson(state, { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, Boolean(options.commit || options.stagedObjects));
       s.set({ turn_seq: seq, queue: [...queue, item], pending_media: undefined, pending_text: undefined }, options.commit && (effect => {
         const result = options.commit!(effect);
         published = true;
@@ -2358,8 +2369,8 @@ export class SessionSupervisor {
       }
       throw error;
     }
-    if (options.master && s.meta.station) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
-    if (master) this.noteDispatch(s, { queued: true, follows });
+    if (!options.stagedObjects && options.master && s.meta.station) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
+    if (!options.stagedObjects && master) this.noteDispatch(s, { queued: true, follows });
     return { turn_id: turnId, position: queue.length + 1, ...mediaResult(attachments) };
   }
 
@@ -2923,6 +2934,56 @@ export class SessionSupervisor {
     const envelope = readJson(s.file(`inbox/${id}.json`));
     if (envelope?.content === undefined) fail("QUEUE_ENVELOPE_MISSING");
     return envelope;
+  }
+
+  private async commitArchivedSend(s: ManagedSession, params: any, content: Content, queued: boolean, rec: Rec,
+    authorize: PromiseCommit, master?: boolean, accepted?: () => void) {
+    const created: string[] = [];
+    let published = false;
+    let turnId!: string;
+    let attachments: AttachmentRecord[] | undefined;
+    let position: number | undefined;
+    const recovered = s.meta.status === "failed";
+    try {
+      await s.restore(undefined, {
+        prepare: dir => {
+          const draft = new ManagedSession(dir, structuredClone(s.meta), () => {});
+          this.gateSnapshot(draft, "session_send", params);
+          if (queued) {
+            const item = this.enqueueTurn(draft, params, content, { master, stagedObjects: created });
+            turnId = item.turn_id;
+            attachments = readJson(draft.file(`inbox/${turnId}.json`))?.attachments;
+            position = item.position;
+          } else {
+            const seq = draft.meta.turn_seq + 1;
+            turnId = `turn_${seq}`;
+            const dispatchMeta = this.writeBusinessEnvelope(draft, turnId, content, params, master, created);
+            const input = this.batchInput(draft, turnId);
+            attachments = input.attachments;
+            writeJson(draft.turnState(turnId), { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
+            this.commitBatch(draft, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta, reopensClosed: draft.meta.explicitly_closed === true } });
+          }
+          return draft.meta;
+        },
+        commit: effect => {
+          const result = authorize(effect);
+          published = true;
+          return result;
+        },
+      });
+    } catch (error) {
+      if (!published) for (const file of created) discardPrivateReadOnlyFile(file);
+      throw error;
+    }
+    const media = mediaResult(attachments);
+    rec({ turn_id: turnId, ...media });
+    if (queued) this.scheduleDrain(s);
+    else this.scheduleBatch(s);
+    if (master) this.noteDispatch(s, { queued, chain: !queued, follows: Boolean(params.follows) });
+    accepted?.();
+    return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, ...media,
+      ...(queued ? { delivery: "queued", queued: true, queue_position: position, queue_notice: QUEUE_NOTICE }
+        : { delivery: "started", ...(recovered ? { recovered: true } : {}) }) };
   }
 
   private commitImmediateInput(s: ManagedSession, params: any, content: Content, rec: Rec,
