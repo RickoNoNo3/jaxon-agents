@@ -438,6 +438,7 @@ class ManagedSession {
   deadlineCleanup?: Promise<void>;
   lastScreen?: string;
   // The PTY can echo and wrap the agent's full input; expose only the projected conversation in that case.
+  jaxonControl?: { instanceId: string; tokenDigest: Buffer };
   privateTerminal = false;
   watcher?: fs.FSWatcher;
   listeners = new Set<() => void>();
@@ -2059,6 +2060,17 @@ export class SessionSupervisor {
       };
       return { result, images };
     });
+  }
+
+  jaxonIdentity(credentials: { session_id?: string; instance_id?: string; jaxon_token?: string }) {
+    const session = typeof credentials.session_id === "string" ? this.sessions.get(credentials.session_id) : undefined;
+    const identity = session?.jaxonControl;
+    if (!session || session.meta.agent !== JAXON || session.meta.explicitly_closed || !identity ||
+        identity.instanceId !== credentials.instance_id || identity.instanceId !== session.meta.instance_id ||
+        !["starting", "running", "waiting_input"].includes(session.meta.status) ||
+        typeof credentials.jaxon_token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(credentials.jaxon_token) ||
+        !timingSafeEqual(tokenHash(credentials.jaxon_token), identity.tokenDigest)) return fail("JAXON_OP_FORBIDDEN");
+    return { connection: identity.instanceId, principal: session.meta.session_id as string };
   }
 
   memberIdentity(credentials: MemberCredentials) {
@@ -4002,6 +4014,12 @@ export class SessionSupervisor {
     if (member && !fs.existsSync(s.file('embedded-system.txt'))) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id);
     if (member) this.configureMemberCompaction(s);
     const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
+    if (s.meta.agent === JAXON) {
+      const token = randomBytes(32).toString("base64url");
+      s.jaxonControl = { instanceId, tokenDigest: tokenHash(token) };
+      spec.mcpServerEnv.MCP_JAXON_ADMIN_TOKEN = token;
+      spec.mcpServerEnv.MCP_SESSION_ID = s.meta.session_id;
+    }
     truncatePartialTail(spec.eventFile);
     s.ready = false;
     s.lastScreen = undefined;
@@ -4042,6 +4060,7 @@ export class SessionSupervisor {
   }
 
   private async stopProcess(s: ManagedSession, mode: "graceful" | "close_pty" = "graceful") {
+    s.jaxonControl = undefined;
     if (s.nativeRun) {
       await s.nativeRun.route.stop(s.nativeRun.execution, s.meta.abort_reason ?? "close");
       this.pollNative(s);

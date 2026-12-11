@@ -40,7 +40,8 @@ async function operation(op: string, params: Record<string, unknown>, fingerprin
     let buffer = "";
     socket.on("connect", async () => {
       try {
-        const header = await ipcHeader(socket, STATE, { type: "control", identity: "jaxon", fingerprint });
+        const header = await ipcHeader(socket, STATE, { type: "control", identity: "jaxon", fingerprint,
+          session_id: process.env.MCP_SESSION_ID, instance_id: process.env.MCP_INSTANCE_ID, jaxon_token: process.env.MCP_JAXON_ADMIN_TOKEN });
         socket.on("data", onData);
         socket.write(JSON.stringify(header) + "\n" + JSON.stringify({ id, op, params }) + "\n");
       } catch (error) { clearTimeout(timer); socket.destroy(); reject(error); }

@@ -35,6 +35,7 @@ interface ConnectionHeader extends MemberCredentials {
   bridge_instance?: string;
   attachment_key?: string;
   ipc_token?: string;
+  jaxon_token?: string;
   nonce?: string;
   offer?: { node?: string };
 }
@@ -238,11 +239,12 @@ export async function main() {
         try {
           const request = JSON.parse(line) as { id: unknown; op: string; params?: unknown };
           id = request.id;
+          const jaxon = header.identity === "jaxon" ? ops.supervisor.jaxonIdentity(header) : undefined;
           // `agent` is the CLI's service-status probe, not an MCP master.
           if (header.identity === "agent" && request.op !== "service_status" && (request.op !== "upgrade" || !updater)) fail("CONTROL_OP_FORBIDDEN", request.op);
           const result = header.identity === "agent" && request.op === "upgrade" ? await updater!.command(request.params, header.offer?.node)
             : header.identity === "member" ? await ops.executeMember(header, request.op, request.params ?? {})
-            : await ops.execute("agent", request.op, request.params ?? {}, header.identity === "jaxon" ? "jaxon" : "master");
+            : await ops.execute("agent", request.op, request.params ?? {}, jaxon ? "jaxon" : "master", jaxon ? { callerId: jaxon.principal } : undefined);
           // The human CLI guide needs one bit, not the connection list or a new public tool.
           const guide = (request.params as { include_connections_configured?: boolean } | null | undefined)?.include_connections_configured === true;
           const payload = header.identity === "agent" && request.op === "service_status" && guide
