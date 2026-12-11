@@ -3639,7 +3639,9 @@ export class SessionSupervisor {
   }
 
   private beginExecution(s: ManagedSession, turnId: string, start?: number, startedAt?: number) {
-    if (s.execution || s.meta.turn_outcomes?.[turnId] || s.meta.abort_reason) return;
+    this.discardStaleExecution(s);
+    if (s.execution || s.meta.explicitly_closed || s.meta.active_turn_id !== turnId ||
+        !BUSY.includes(s.meta.status) || s.meta.turn_outcomes?.[turnId] || s.meta.abort_reason) return;
     const call = this.executions.start("chat", start, startedAt);
     const tick = () => {
       const active = s.execution;
@@ -3660,7 +3662,15 @@ export class SessionSupervisor {
     this.executions.finish(active.call, outcome, this.currentRetries(s));
   }
 
+  private discardStaleExecution(s: ManagedSession) {
+    const active = s.execution;
+    if (active && (s.meta.explicitly_closed || s.meta.active_turn_id !== active.turnId ||
+        !BUSY.includes(s.meta.status) || s.meta.last_turn_outcome || s.meta.turn_outcomes?.[active.turnId]))
+      this.finishExecution(s, active.turnId, "cancelled");
+  }
+
   private expireTurnBudget(s: ManagedSession) {
+    this.discardStaleExecution(s);
     const active = s.execution;
     if (!active || monotonicMs() < active.call.deadline) return false;
     const { turnId } = active;
@@ -3998,7 +4008,10 @@ export class SessionSupervisor {
         if (this.expireTurnBudget(s)) break;
         if (m.abort_reason === "steer" && ev.aborted) {
           if (s.steering?.turnId === m.active_turn_id) this.steerBoundary(s, ev.leaf_id);
-          else Object.assign(m, { status: "idle", pending_request: null, abort_reason: null, last_activity: Date.now() });
+          else {
+            this.finishExecution(s, m.active_turn_id, "cancelled");
+            Object.assign(m, { status: "idle", pending_request: null, abort_reason: null, last_activity: Date.now() });
+          }
           continue;
         }
         const outcome = m.abort_reason === MEMBER_ABORT || (m.abort_reason === "interrupt" && ev.aborted) ? "stopped" : ev.aborted ? "model_error" : s.lastStop === "error" ? "model_error" : s.lastStop === "length" ? "max_tokens" : "completed";
