@@ -49,7 +49,7 @@ interface PromisePolicy {
   snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
-const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete", "session_start", "session_duplicate"]);
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete", "session_start", "session_duplicate", "session_interrupt"]);
 type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
@@ -1437,7 +1437,7 @@ export class OperationsCore {
       }
       case "session_interrupt": {
         const accepted = () => this.publishIntervention(this.supervisor.sessions.get(p.session_id)?.meta, front === "human", "session_interrupt");
-        return this.supervisor.interruptSession(p, accepted);
+        return this.supervisor.interruptSession(p, accepted, promiseCommit);
       }
       case "session_close": {
         const session = this.supervisor.sessions.get(p.session_id);

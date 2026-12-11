@@ -1510,19 +1510,19 @@ export class SessionSupervisor {
   }
 
   /** Without turn_ids, interrupt the live turn and cancel the whole queue (§16.9.4). */
-  interruptSession(p: any, accepted?: () => void) {
+  interruptSession(p: any, accepted?: () => void, commit?: PromiseCommit) {
     const s = this.get(p.session_id);
-    if (p.turn_ids === undefined) s.cueSteer?.abort();
+    if (!commit && p.turn_ids === undefined) s.cueSteer?.abort();
     return s.run(async () => {
       await this.refresh(s);
       if (p.turn_ids !== undefined) {
-        if (s.archive && s.meta.queue?.length) await s.restore();
+        if (!commit && s.archive && s.meta.queue?.length) await s.restore();
         const queue = (s.meta.queue ?? []) as any[];
         const cancelled = new Set<string>();
         const results = (p.turn_ids as string[]).map(turnId => {
           if (queue.some(item => item.turn_id === turnId) && !cancelled.has(turnId)) {
             cancelled.add(turnId);
-            this.recordOutcome(s, turnId, "cancelled", null, "interrupt");
+            if (!commit) this.recordOutcome(s, turnId, "cancelled", null, "interrupt");
             return { turn_id: turnId, result: "cancelled" };
           }
           if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) return { turn_id: turnId, result: "running" };
@@ -1532,20 +1532,30 @@ export class SessionSupervisor {
         });
         if (cancelled.size) {
           const remaining = queue.filter(item => !cancelled.has(item.turn_id));
-          s.set({ queue: remaining, ...(!remaining.length ? { segment_transition: null } : {}) });
-        }
+          if (commit) this.commitInterrupt(s, cancelled, commit);
+          else s.set({ queue: remaining, ...(!remaining.length ? { segment_transition: null } : {}) });
+        } else if (commit) commit(() => undefined);
         accepted?.();
         return { interrupted: false, results,
           queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })) };
       }
       const turnId = s.meta.active_turn_id;
       if (!turnId || !BUSY.includes(s.meta.status)) {
-        if (paused(s.meta) && s.meta.queue?.length) { accepted?.(); this.cancelQueued(s, "interrupt"); }
+        if (paused(s.meta) && s.meta.queue?.length) {
+          if (commit) this.commitInterrupt(s, new Set(s.meta.queue.map((item: { turn_id: string }) => item.turn_id)), commit, undefined, true);
+          else this.cancelQueued(s, "interrupt");
+          accepted?.();
+        }
         return { interrupted: false, ...statusFields(s.meta) };
       }
+      const reason = s.meta.member_abort_stop === turnId ? MEMBER_ABORT : "interrupt";
+      if (commit) {
+        this.commitInterrupt(s, new Set((s.meta.queue ?? []).map((item: { turn_id: string }) => item.turn_id)), commit, reason);
+        s.cueSteer?.abort();
+      }
       accepted?.();
-      this.cancelQueued(s, "interrupt");
-      await this.requestInterrupt(s, turnId, s.meta.member_abort_stop === turnId ? MEMBER_ABORT : "interrupt");
+      if (!commit) this.cancelQueued(s, "interrupt");
+      await this.requestInterrupt(s, turnId, reason);
       if (!await this.waitFor(s, () => !BUSY.includes(s.meta.status) || s.meta.active_turn_id !== turnId, STOP_TIMEOUT_MS)) {
         await this.stopProcess(s, "close_pty");
         if (s.meta.member_abort_stop === turnId) this.finishMemberStop(s);
@@ -1559,6 +1569,20 @@ export class SessionSupervisor {
         ...(s.meta.turn_outcomes?.[turnId]?.outcome === "stopped" ? { stop_reason: stopReason(s.meta.abort_reason) } : {}),
         ...statusFields(s.meta), abort_reason: s.meta.abort_reason ?? null };
     });
+  }
+
+  private commitInterrupt(s: ManagedSession, cancelled: ReadonlySet<string>, commit: PromiseCommit,
+    abortReason?: "interrupt" | "member_abort", cancelledLast = false) {
+    const at = Date.now();
+    const outcomes = { ...s.meta.turn_outcomes };
+    for (const id of cancelled) outcomes[id] ??= { outcome: "cancelled", error_code: null, abort_reason: "interrupt", at, queued: true, read: false };
+    const queue = (s.meta.queue ?? []).filter((item: { turn_id: string }) => !cancelled.has(item.turn_id));
+    s.set({ queue, turn_outcomes: outcomes, ...(!queue.length ? { segment_transition: null } : {}),
+      ...(abortReason ? { abort_reason: abortReason } : {}), ...(cancelledLast ? { last_turn_outcome: "cancelled" } : {}) }, commit);
+    if (!s.archive) for (const id of cancelled) {
+      const file = s.turnState(id);
+      writeJson(file, { ...readJson(file), state: "finished", outcome: "cancelled", error_code: null, abort_reason: "interrupt", updated_at: at });
+    }
   }
 
   async recordUserSegment(sessionId: string, segment: UserSegment) {
