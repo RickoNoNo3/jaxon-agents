@@ -1125,6 +1125,10 @@ export class OperationsCore {
       const notFound = item.detail?.not_found === true;
       if (item.session_id === member.session_id) { publishSkipped(item, { session_id: item.session_id, reason: "self" }); continue; }
       if (notFound) { publishSkipped(item, { session_id: item.session_id, reason: "not_found" }); continue; }
+      if (item.session_id) {
+        const closedFailure = this.supervisor.cueClosedFailure(item.session_id);
+        if (closedFailure) { publishSkipped(item, { session_id: item.session_id, ...closedFailure }); continue; }
+      }
       if (item.detail?.permission === true) { publishSkipped(item, { reason: "blocked" }); continue; }
       if (hopLimited) {
         publishSkipped(item, { ...(item.session_id ? { session_id: item.session_id } : {}), reason: "hop_limit" });

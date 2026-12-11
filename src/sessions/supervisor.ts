@@ -3726,6 +3726,13 @@ export class SessionSupervisor {
     return Number.isInteger(hop) && hop >= 0 ? hop + 1 : 1;
   }
 
+  cueClosedFailure(sessionId: string): CueRefusal | undefined {
+    const meta = this.sessions.get(sessionId)?.meta;
+    if (!meta || publicStatus(meta) !== "closed" || !["failed", "not_delivered"].includes(meta.last_turn_outcome) ||
+        !(meta.error_code || meta.last_error)) return;
+    return { reason: "not_runnable", ...(meta.error_code ? { error_code: meta.error_code } : {}) };
+  }
+
   private cueNotRunnable(s: ManagedSession): CueRefusal | undefined {
     const m = s.meta;
     if (m.status === "failed" || m.error_code === "DELIVERY_UNKNOWN" || (m.status === "closed" &&
@@ -3746,8 +3753,10 @@ export class SessionSupervisor {
     const s = this.get(sessionId, true);
     const immediate = (result: CueResult) => ({ waits: false, result: Promise.resolve(result) });
     const { reservation } = options;
-    if ((cue.hop ?? 0) >= reservation.settings.cue_hop_limit) return immediate({ reason: "hop_limit" });
     if (s.meta.status === "closed" && !s.meta.cue_new_pending && !this.hasHistory(sessionId)) return immediate({ reason: "not_found" });
+    const closedFailure = this.cueClosedFailure(sessionId);
+    if (closedFailure) return immediate(closedFailure);
+    if ((cue.hop ?? 0) >= reservation.settings.cue_hop_limit) return immediate({ reason: "hop_limit" });
     const exhausted = this.cueExhaustion(s);
     if (exhausted) return immediate(exhausted);
     const notRunnable = this.cueNotRunnable(s);
@@ -3843,6 +3852,8 @@ export class SessionSupervisor {
           ? { delivery: "steered", turn_id, steered_turn_id: steeredTurnId } : { delivery: "woken", turn_id };
         try {
           await this.refresh(s);
+          const closedFailure = this.cueClosedFailure(s.meta.session_id);
+          if (closedFailure) return closedFailure;
           if (paused(s.meta) || resumingQueue(s.meta)) return blocked();
           await this.applyNativeBoundarySwitch(s);
           const native = this.nativeSelection(s);
