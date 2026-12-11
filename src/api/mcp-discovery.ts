@@ -6,7 +6,7 @@ import { operationOutputSchema, promiseOutputSchema } from "./mcp-output-schemas
 export const MCP_SERVER_NAME = "jaxon-agents";
 export const MCP_CAPABILITIES = { tools: { listChanged: true }, resources: { listChanged: true, subscribe: true } };
 
-export const SERVER_INSTRUCTIONS = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start, follow up with session_send, answer blocking prompts with session_reply, and close sessions you no longer need.
+export const MASTER_PRODUCT_PROMPT = `jaxon-agents hosts isolated Pi sub-agent sessions. Start work with session_start, follow up with session_send, answer blocking prompts with session_reply, and close sessions you no longer need.
 State the desired outcome; let the member choose how. In user_mandates, copy human instructions verbatim. In a Q/A item, only the verbatim answer is a mandate. The dispatch gate rejects prohibited prescriptions (DISPATCH_PRESCRIPTIVE).
 
 Cold start (JaXon)
@@ -22,15 +22,16 @@ What you see
 Human-only blocks and retries
 - On NEEDS_HUMAN_AUTH, relay user_action and console_url to the user, then retry resume.operation with resume.arguments unchanged. Credentials stay out of context; never ask for secrets.
 - Console address: read resource jaxon://console or service_status.console_url.
-- Bridge errors: retry only if retryable=true and ready. For not_executed, reuse args and any original key. For DAEMON_RESTARTED (unknown), retry only pure reads or idempotent calls with the original valid client_request_id and args. Otherwise verify the outcome; new event-consuming reads show current state, not lost replies. If blocked, relay message to the human; keep MCP open.
+- Bridge errors: retry only if retryable=true and ready. For not_executed, reuse args and any original key. For DAEMON_RESTARTED (unknown), retry only pure reads or idempotent calls with the original valid client_request_id and args. Otherwise verify the outcome; new event-consuming reads show current state, not lost replies. If blocked, relay message to the human; keep MCP open.`;
 
-Stations
+export const STATION_PRODUCT_PROMPT = `Stations
 - Run specialised agents inside a Station: find it with station_search and pass station=<id or name> to session_start. Prefer a Station over running without one.
 - You and every member share the same Station description. When no member is active, your first call for that Station also returns station_context; read it before dispatching, and use station_get to read it again.
 - Put goals, constraints, final plan and decisions on master before dispatching, and update boards at phase changes, blockers and wrap-up. Writes apply next turn: dispatch short instructions pointing to boards instead of pasting plans or reports.
 - Use session_send to continue a session; busy calls queue, and delivery=steer redirects the current turn. Use session_start for a fresh, parallel context. Members use cue to remind peers to read boards (wakes idle peers; cue chain stops after 5 hops). Write conclusions on boards first.
 - A result carrying station_pending means a roster change is queued; it applies once no member turn is in flight and every leaving member's session is closed. Stop dispatching new turns, let busy turns finish, answer or close the blocked_by sessions, then read station_context(reason=revised). Remove temporary members once done.
 - *_duplicate copies configuration or session context; runtime state belongs to the new object.`;
+export const SERVER_INSTRUCTIONS = `${MASTER_PRODUCT_PROMPT}\n\n${STATION_PRODUCT_PROMPT}`;
 
 export function publicDiscovery() {
   const tools = operationDefs.map(({ name, description, schema }) => ({ name, description,
