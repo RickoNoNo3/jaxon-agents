@@ -101,7 +101,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let lastCheckpointPreview = 0;
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
-  type MediaDescriptor = Pick<AttachmentRecord, "attachment_id" | "media_type" | "bytes" | "sha256" | "display_name" | "human_message_id" | "human_ordinal">;
+  type MediaDescriptor = Pick<AttachmentRecord, "attachment_id" | "media_type" | "bytes" | "sha256" | "object_ref" | "display_name" | "human_message_id" | "human_ordinal">;
   let activeMediaToken: string | undefined;
   let acceptedMedia = false;
   let mediaFailed = false;
@@ -421,7 +421,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
     await reconcileSource(ctx);
   };
 
-  const attachmentObjects = path.resolve(inboxDir, "../../../attachment-objects");
+  const attachmentDataRoot = path.resolve(sessionDir, "../../..");
   const failMedia = (ctx: ExtensionContext) => {
     if (mediaFailed) return;
     mediaFailed = true;
@@ -450,7 +450,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
         if (!records?.length) throw new Error();
         const content = typeof clean.content === "string" ? [{ type: "text" as const, text: clean.content }] : clean.content;
         const images = records.map(record => ({ type: "image" as const, mimeType: record.media_type,
-          data: readMedia(attachmentObjects, record).toString("base64") }));
+          data: readMedia(attachmentDataRoot, record).toString("base64") }));
         return [message, { ...clean, content: [...content.filter(part => part.type !== "text" || part.text.length), ...images] }] as const;
       }));
       if (users.some(message => message.jaxonMediaToken === activeMediaToken)) acceptedMedia = true;
@@ -562,8 +562,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       batchRun = undefined;
       stoppedForCue = null;
       const attachments: MediaDescriptor[] | undefined = envelope.attachments?.map(
-        ({ attachment_id, media_type, bytes, sha256, display_name, human_message_id, human_ordinal }: AttachmentRecord) =>
-          ({ attachment_id, media_type, bytes, sha256, display_name, human_message_id, human_ordinal }));
+        ({ attachment_id, media_type, bytes, sha256, object_ref, display_name, human_message_id, human_ordinal }: AttachmentRecord) =>
+          ({ attachment_id, media_type, bytes, sha256, object_ref, display_name, human_message_id, human_ordinal }));
       activeMediaToken = attachments?.length ? randomUUID() : undefined;
       acceptedMedia = false;
       mediaFailed = false;

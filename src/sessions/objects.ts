@@ -15,7 +15,7 @@ export function syncDirectory(dir: string) {
 
 export interface ObjectRef {
   object_id: string;
-  kind: "preset_prompt" | "preset_executable" | "preset_config";
+  kind: "preset_prompt" | "preset_executable" | "preset_config" | "attachment_media";
   logical_name: string;
   bytes: number;
 }
@@ -45,7 +45,8 @@ export function snapshotObjectKind(name: string): ObjectRef["kind"] | undefined 
 }
 
 export function readSnapshotObject(ref: ObjectRef, dataRoot = DATA_ROOT) {
-  if (snapshotObjectKind(ref.logical_name) !== ref.kind || !ref.kind)
+  const kind = ref.logical_name === "attachment-media" ? "attachment_media" : snapshotObjectKind(ref.logical_name);
+  if (!kind || kind !== ref.kind)
     throw new Error("Invalid snapshot object kind");
   const dir = objectDirectory(ref.object_id, dataRoot);
   const metadata = path.join(dir, "meta.json");

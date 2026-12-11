@@ -29,7 +29,7 @@ import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { monotonicMs, type ExecutionDiagnostics } from "../latency/execution.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
-import { discardPrivateReadOnlyFile, platform } from "../platform/index.ts";
+import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import { MAX_STAGED_CUES_PER_TURN, cueContextExhausted, cueExhaustedDetail, cueWakeContent,
   type Cue, type CueCommit, type CueDelivery, type CueResult, type CueSessionFacts, type CueSkip, type PersistedCue } from "../stations/cues.ts";
@@ -1059,7 +1059,7 @@ export class SessionSupervisor {
       checked.add(record.attachment_id);
       total += record.bytes;
       if (checked.size > 16 || total > 64 * MB) fail("ATTACHMENT_TOO_LARGE");
-      try { readMedia(path.join(STATE, "attachment-objects"), record); }
+      try { readMedia(DATA_ROOT, record); }
       catch { fail("MANDATE_MEDIA_NOT_DELIVERED", "", { reason: "mandate_media_unavailable" }); }
       return record;
     });
@@ -1177,7 +1177,6 @@ export class SessionSupervisor {
     const temp = path.join(SESSIONS, `.tmp-duplicate-${id}`);
     fs.rmSync(temp, { recursive: true, force: true });
     let s: ManagedSession | undefined;
-    const createdObjects: string[] = [];
     const published = { value: false };
     try {
       for (const child of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(temp, child), { recursive: true });
@@ -1210,7 +1209,7 @@ export class SessionSupervisor {
         confirmed: latest ? false : source.meta.source?.confirmed ?? true,
       };
       if (content !== undefined) await assertMediaSupported(sourceRecord, snapshotDir, media.map(m => m.record));
-      const pendingMedia = content === undefined ? commitMedia(media, createdObjects).map(record => bindMedia(record, root, id)) : [];
+      const pendingMedia = content === undefined ? commitMedia(media).map(record => bindMedia(record, root, id)) : [];
       const now = Date.now();
       const meta = {
         session_id: id, agent: source.meta.agent, workspace, task_id: p.task_id ?? source.meta.task_id ?? null,
@@ -1247,7 +1246,7 @@ export class SessionSupervisor {
       }
       const readyMeta = meta;
       if (staged) {
-        s = this.publishStagedSession(temp, dir, readyMeta, staged, createdObjects, published, membership?.validate);
+        s = this.publishStagedSession(temp, dir, readyMeta, staged, published, membership?.validate);
         rec({ session_id: id, ...(s.meta.active_turn_id ? { turn_id: s.meta.active_turn_id } : {}) });
         membership?.started();
       } else {
@@ -1272,7 +1271,6 @@ export class SessionSupervisor {
       return result;
     } catch (error) {
       if (staged && published.value) throw error;
-      if (staged) for (const file of createdObjects) discardPrivateReadOnlyFile(file);
       if (s) {
         try { await this.stopProcess(s); } catch { /* Best-effort process cleanup before removing the fork. */ }
         this.sessions.delete(id);
@@ -2107,7 +2105,7 @@ export class SessionSupervisor {
               try {
                 const record = this.resolveMedia(item.attachment_id, fs.realpathSync(s.meta.workspace), options.attachmentPrincipal);
                 if (record && record.bytes <= 2 * MB && record.media_type.startsWith("image/"))
-                  images.push({ type: "image", data: readMedia(path.join(STATE, "attachment-objects"), record).toString("base64"), mimeType: record.media_type });
+                  images.push({ type: "image", data: readMedia(DATA_ROOT, record).toString("base64"), mimeType: record.media_type });
               } catch { /* The metadata remains readable even if the preview cannot be produced. */ }
             }
           }
@@ -2342,17 +2340,15 @@ export class SessionSupervisor {
       ...(membership ? { station: { ...membership.ref } } : {}),
     };
     if (staged) {
-      const created: string[] = [];
       const published = { value: false };
       try {
-        const s = this.publishStagedSession(dir, final, meta, staged, created, published, membership?.validate);
+        const s = this.publishStagedSession(dir, final, meta, staged, published, membership?.validate);
         rec({ session_id: id, ...(s.meta.active_turn_id ? { turn_id: s.meta.active_turn_id } : {}) });
         if (s.meta.station && staged.master && s.meta.active_turn_id)
           this.onActivityStart?.(s.meta.station, s.meta.agent, id, s.meta.active_turn_id, "session_start");
         return s;
       } catch (error) {
         if (!published.value) {
-          for (const file of created) discardPrivateReadOnlyFile(file);
           fs.rmSync(dir, { recursive: true, force: true });
         }
         throw error;
@@ -2365,13 +2361,13 @@ export class SessionSupervisor {
     return s;
   }
 
-  private publishStagedSession(temp: string, final: string, meta: any, staged: StagedInput, created: string[], published: { value: boolean }, validate?: () => void) {
+  private publishStagedSession(temp: string, final: string, meta: any, staged: StagedInput, published: { value: boolean }, validate?: () => void) {
     const draft = new ManagedSession(temp, meta, () => {});
     if (staged.content !== undefined) {
       this.gateSnapshot(draft, staged.operation, staged.params);
       const seq = draft.meta.turn_seq + 1;
       const turnId = `turn_${seq}`;
-      const dispatchMeta = this.writeBusinessEnvelope(draft, turnId, staged.content, staged.params, staged.master, created);
+      const dispatchMeta = this.writeBusinessEnvelope(draft, turnId, staged.content, staged.params, staged.master, true);
       writeJson(draft.turnState(turnId), { state: "staged", topic_input: this.topicUserInput(staged.content, dispatchMeta), updated_at: Date.now() }, true);
       this.commitBatch(draft, [], { instructionId: turnId, input: this.batchInput(draft, turnId), immediate: { seq, dispatchMeta } });
     }
@@ -2388,29 +2384,28 @@ export class SessionSupervisor {
     return session;
   }
 
-  private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean; commit?: PromiseCommit; stagedObjects?: string[] } = {}) {
+  private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean; commit?: PromiseCommit; staged?: boolean } = {}) {
     const native = this.nativeSelection(s);
     if (native) this.connections.native.assertEnabled(native.connection, native.kind);
     else this.requirePiSession(s);
     const queue = s.meta.queue ?? [];
     if (queue.length >= MAX_QUEUED_TURNS) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
     let seq = s.meta.turn_seq + 1;
-    if (options.commit || options.stagedObjects) while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
+    if (options.commit || options.staged) while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
     const turnId = `turn_${seq}`;
     const master = options.master !== false;
     const follows = Boolean(params?.follows);
     const { attachments: _input, user_mandates: _mandates, ...deliveryParams } = publicMedia(params);
     const item = { turn_id: turnId, params: deliveryParams, master, follows, mode: "queued",
       public_queue_text: this.publicQueueText(content, params, master) };
-    const created = options.stagedObjects ?? [];
     const envelope = s.file(`inbox/${turnId}.json`);
     const state = s.turnState(turnId);
     let published = false;
     let attachments: AttachmentRecord[] | undefined;
     try {
-      const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master, created);
+      const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master, Boolean(options.commit || options.staged));
       attachments = readJson(envelope)?.attachments;
-      writeJson(state, { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, Boolean(options.commit || options.stagedObjects));
+      writeJson(state, { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, Boolean(options.commit || options.staged));
       if (options.commit) syncDirectory(path.dirname(envelope));
       s.set({ turn_seq: seq, queue: [...queue, item], pending_media: undefined, pending_text: undefined }, options.commit && (effect => {
         const result = options.commit!(effect);
@@ -2420,12 +2415,11 @@ export class SessionSupervisor {
     } catch (error) {
       if (options.commit && !published) {
         for (const file of [envelope, state, `${envelope}.tmp`, `${state}.tmp`]) fs.rmSync(file, { force: true });
-        for (const file of created) discardPrivateReadOnlyFile(file);
       }
       throw error;
     }
-    if (!options.stagedObjects && options.master && s.meta.station) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
-    if (!options.stagedObjects && master) this.noteDispatch(s, { queued: true, follows });
+    if (!options.staged && options.master && s.meta.station) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
+    if (!options.staged && master) this.noteDispatch(s, { queued: true, follows });
     return { turn_id: turnId, position: queue.length + 1, ...mediaResult(attachments) };
   }
 
@@ -2611,7 +2605,7 @@ export class SessionSupervisor {
     return text.startsWith(params.prompt) ? publicDispatchText(params.prompt) : "";
   }
 
-  private writeBusinessEnvelope(s: ManagedSession, turnId: string, content: Content, params: any, master?: boolean, created?: string[]) {
+  private writeBusinessEnvelope(s: ManagedSession, turnId: string, content: Content, params: any, master?: boolean, durable = false) {
     let dispatchProjection: string | undefined;
     let dispatch_meta: DispatchMeta | undefined;
     const text = typeof content === 'string' ? content : content[0]?.type === 'text' ? content[0].text : '';
@@ -2624,7 +2618,7 @@ export class SessionSupervisor {
     }
     const fromHuman = params?.[attachmentPrincipal] === "human";
     let ordinal = 0;
-    const attachments = commitMedia(params?.[preparedMedia] ?? [], created).map(record => {
+    const attachments = commitMedia(params?.[preparedMedia] ?? []).map(record => {
       const bound = bindMedia(record, record.owner_binding.workspace, s.meta.session_id, turnId);
       // Only the trusted human entry points set this principal, so an agent cannot claim human media.
       return fromHuman ? { ...bound, human_message_id: turnId, human_ordinal: ordinal++ } : bound;
@@ -2639,7 +2633,7 @@ export class SessionSupervisor {
     const envelope = { turn_id: turnId, content, dispatchProjection, dispatch_meta,
       ...(mandates ? { user_mandates: mandates } : {}),
       ...(attachments.length ? { attachments, content_fingerprint, client_request_id: params.client_request_id } : {}) };
-    writeJson(s.file(`inbox/${turnId}.json`), envelope, Boolean(attachments.length || created));
+    writeJson(s.file(`inbox/${turnId}.json`), envelope, Boolean(attachments.length || durable));
     return dispatch_meta;
   }
 
@@ -2917,7 +2911,6 @@ export class SessionSupervisor {
     this.gatePreset(s.meta.agent, "session_send", params);
     this.checkImmediateContext(s);
     const release = s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
-    const created: string[] = [];
     const retry = resolution.action === "retry";
     let published = false;
     let stagedEnvelope: string | undefined;
@@ -2937,7 +2930,7 @@ export class SessionSupervisor {
       if (!retry) {
         do { seq++; id = `turn_${seq}`; } while (fs.existsSync(draft.file(`inbox/${id}.json`)) || fs.existsSync(draft.turnState(id)));
         stagedEnvelope = draft.file(`inbox/${id}.json`);
-        dispatchMeta = this.writeBusinessEnvelope(draft, id, content, params, master, created);
+        dispatchMeta = this.writeBusinessEnvelope(draft, id, content, params, master, true);
         syncDirectory(path.dirname(stagedEnvelope));
       }
       const input = this.batchInput(draft, id);
@@ -2963,7 +2956,6 @@ export class SessionSupervisor {
     } catch (error) {
       if (!published) {
         if (stagedEnvelope) for (const file of [stagedEnvelope, `${stagedEnvelope}.tmp`]) fs.rmSync(file, { force: true });
-        for (const file of created) discardPrivateReadOnlyFile(file);
       }
       s.piHistoryReturning = false;
       throw error;
@@ -2987,43 +2979,32 @@ export class SessionSupervisor {
 
   private async commitArchivedSend(s: ManagedSession, params: any, content: Content, queued: boolean, rec: Rec,
     authorize: PromiseCommit, master?: boolean, accepted?: () => void) {
-    const created: string[] = [];
-    let published = false;
     let turnId!: string;
     let attachments: AttachmentRecord[] | undefined;
     let position: number | undefined;
     const recovered = s.meta.status === "failed";
-    try {
-      await s.restore(undefined, {
-        prepare: dir => {
-          const draft = new ManagedSession(dir, structuredClone(s.meta), () => {});
-          this.gateSnapshot(draft, "session_send", params);
-          if (queued) {
-            const item = this.enqueueTurn(draft, params, content, { master, stagedObjects: created });
-            turnId = item.turn_id;
-            attachments = readJson(draft.file(`inbox/${turnId}.json`))?.attachments;
-            position = item.position;
-          } else {
-            const seq = draft.meta.turn_seq + 1;
-            turnId = `turn_${seq}`;
-            const dispatchMeta = this.writeBusinessEnvelope(draft, turnId, content, params, master, created);
-            const input = this.batchInput(draft, turnId);
-            attachments = input.attachments;
-            writeJson(draft.turnState(turnId), { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
-            this.commitBatch(draft, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta, reopensClosed: draft.meta.explicitly_closed === true } });
-          }
-          return draft.meta;
-        },
-        commit: effect => {
-          const result = authorize(effect);
-          published = true;
-          return result;
-        },
-      });
-    } catch (error) {
-      if (!published) for (const file of created) discardPrivateReadOnlyFile(file);
-      throw error;
-    }
+    await s.restore(undefined, {
+      prepare: dir => {
+        const draft = new ManagedSession(dir, structuredClone(s.meta), () => {});
+        this.gateSnapshot(draft, "session_send", params);
+        if (queued) {
+          const item = this.enqueueTurn(draft, params, content, { master, staged: true });
+          turnId = item.turn_id;
+          attachments = readJson(draft.file(`inbox/${turnId}.json`))?.attachments;
+          position = item.position;
+        } else {
+          const seq = draft.meta.turn_seq + 1;
+          turnId = `turn_${seq}`;
+          const dispatchMeta = this.writeBusinessEnvelope(draft, turnId, content, params, master, true);
+          const input = this.batchInput(draft, turnId);
+          attachments = input.attachments;
+          writeJson(draft.turnState(turnId), { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
+          this.commitBatch(draft, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta, reopensClosed: draft.meta.explicitly_closed === true } });
+        }
+        return draft.meta;
+      },
+      commit: authorize,
+    });
     const media = mediaResult(attachments);
     rec({ turn_id: turnId, ...media });
     if (queued) this.scheduleDrain(s);
@@ -3050,11 +3031,10 @@ export class SessionSupervisor {
     const turnId = `turn_${seq}`;
     const envelope = s.file(`inbox/${turnId}.json`);
     const state = s.turnState(turnId);
-    const created: string[] = [];
     let published = false;
     let attachments: AttachmentRecord[] | undefined;
     try {
-      const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, master, created);
+      const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, master, true);
       const input = this.batchInput(s, turnId);
       attachments = input.attachments;
       writeJson(state, { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
@@ -3077,7 +3057,6 @@ export class SessionSupervisor {
     } catch (error) {
       if (!published) {
         for (const file of [envelope, state, `${envelope}.tmp`, `${state}.tmp`]) fs.rmSync(file, { force: true });
-        for (const file of created) discardPrivateReadOnlyFile(file);
       }
       s.piHistoryReturning = false;
       throw error;
@@ -3182,13 +3161,12 @@ export class SessionSupervisor {
     while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
     const instructionId = promoteId ?? `turn_${seq}`;
     const envelope = s.file(`inbox/${instructionId}.json`);
-    const created: string[] = [];
     let published = false;
     let result: BatchCommit;
     let input: BatchInput | undefined;
     let handoff: { ready: string; scratch: string } | undefined;
     try {
-      const dispatchMeta = content === undefined ? undefined : this.writeBusinessEnvelope(s, instructionId, content, params, master, created);
+      const dispatchMeta = content === undefined ? undefined : this.writeBusinessEnvelope(s, instructionId, content, params, master, true);
       if (content !== undefined) {
         input = this.batchInput(s, instructionId);
         syncDirectory(path.dirname(envelope));
@@ -3221,7 +3199,6 @@ export class SessionSupervisor {
     } catch (error) {
       if (!published) {
         if (content !== undefined) for (const file of [envelope, `${envelope}.tmp`]) fs.rmSync(file, { force: true });
-        for (const file of created) discardPrivateReadOnlyFile(file);
       }
       s.piHistoryReturning = false;
       throw error;

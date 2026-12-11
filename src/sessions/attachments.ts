@@ -1,10 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { STATE } from "../agents/directory-store.ts";
+import { DATA_ROOT } from "../root.ts";
 import { fail } from "../ops/errors.ts";
 import { readMedia } from "./attachment-object.ts";
-import { discardPrivateReadOnlyFile, platform, writePrivateReadOnlyFile } from "../platform/index.ts";
+import { storeSnapshotObject, type ObjectRef } from "./objects.ts";
 
 export const attachmentPrincipal = Symbol("attachmentPrincipal");
 /** Human media the master forwards verbatim; resolved before any dispatch is accepted. */
@@ -12,7 +12,6 @@ export const forwardedHumanMedia = Symbol("forwardedHumanMedia");
 export const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_TOTAL = 64 * 1024 * 1024;
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
-const objects = path.join(STATE, "attachment-objects");
 
 export type MediaInput =
   | { type: "media"; media_type: string; data_base64: string; display_name?: string }
@@ -25,6 +24,7 @@ export const MAX_MEDIA_ITEMS = 16;
 export type AttachmentRecord = {
   attachment_id: string; media_type: string; bytes: number; sha256: string;
   source: AttachmentSource; display_name?: string;
+  object_ref?: ObjectRef;
   owner_binding: { principal: string; workspace: string; session_id?: string };
   /** Set only on media the human attached: which human turn carries it and its position there. */
   human_message_id?: string; human_ordinal?: number;
@@ -127,7 +127,7 @@ export function prepareMedia(inputs: AttachmentInput[], workspace: string, princ
   for (const input of media) {
     if (input.type === "attachment_ref") {
       const record = resolve(input.attachment_id, root, principal) ?? fail("ATTACHMENT_NOT_AVAILABLE");
-      try { readMedia(objects, record); }
+      try { readMedia(DATA_ROOT, record); }
       catch { fail("ATTACHMENT_NOT_AVAILABLE"); }
       prepared.push({ record });
       total += record.bytes;
@@ -158,21 +158,17 @@ export function bindMedia(record: AttachmentRecord, workspace: string, session_i
   return { ...record, owner_binding: { ...record.owner_binding, workspace, session_id }, retain_refs: { session_id, turn_id } };
 }
 
-export function commitMedia(media: PreparedMedia[], created?: string[]) {
-  if (!media.length) return [];
-  platform.createPrivateDirectory(objects);
-  for (const { record, bytes } of media) {
-    if (!bytes) continue;
-    const file = path.join(objects, record.sha256);
-    if (fs.existsSync(file)) continue;
-    const temp = path.join(objects, `.tmp-${randomUUID()}`);
-    try {
-      writePrivateReadOnlyFile(temp, bytes);
-      fs.renameSync(temp, file);
-      created?.push(file);
-    } finally { discardPrivateReadOnlyFile(temp); }
-  }
-  return media.map(({ record }) => record);
+export function commitMedia(media: PreparedMedia[]) {
+  return media.map(({ record, bytes }) => {
+    if (record.object_ref !== undefined && bytes === undefined) {
+      readMedia(DATA_ROOT, record);
+      return record;
+    }
+    const content = bytes ?? readMedia(DATA_ROOT, record);
+    if (content.length !== record.bytes || hash(content) !== record.sha256) throw new Error("ATTACHMENT_DELIVERY_FAILED");
+    const object_ref = storeSnapshotObject("attachment-media", "attachment_media", content);
+    return { ...record, object_ref };
+  });
 }
 
 export { readMedia };

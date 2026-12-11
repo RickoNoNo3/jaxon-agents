@@ -1,12 +1,21 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { readSnapshotObject } from "./objects.ts";
 import type { AttachmentRecord } from "./attachments.ts";
 
-export function readMedia(objects: string, record: Pick<AttachmentRecord, "sha256" | "bytes">) {
+export function readMedia(dataRoot: string, record: Pick<AttachmentRecord, "sha256" | "bytes" | "object_ref">) {
   if (!/^[a-f0-9]{64}$/.test(record.sha256)) throw new Error("ATTACHMENT_DELIVERY_FAILED");
   if (!Number.isSafeInteger(record.bytes) || record.bytes < 1 || record.bytes > 20 * 1024 * 1024) throw new Error("ATTACHMENT_DELIVERY_FAILED");
-  const fd = fs.openSync(path.join(objects, record.sha256), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+  if (record.object_ref !== undefined) {
+    const ref = record.object_ref;
+    if (!ref || ref.kind !== "attachment_media" || ref.logical_name !== "attachment-media" ||
+        ref.bytes !== record.bytes || ref.object_id !== `sha256:${record.sha256}`)
+      throw new Error("ATTACHMENT_DELIVERY_FAILED");
+    return readSnapshotObject(ref, dataRoot);
+  }
+  // Existing attachment records still address the pre-object-store bytes.
+  const fd = fs.openSync(path.join(dataRoot, "state", "attachment-objects", record.sha256), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size !== record.bytes) throw new Error("ATTACHMENT_DELIVERY_FAILED");
