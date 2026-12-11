@@ -95,7 +95,6 @@ export class OperationsCore {
     return () => { this.stationListeners.delete(listener); };
   }
   private stationChanged(id: string) {
-    this.supervisor.contextChanged(id);
     for (const listener of this.stationListeners) listener(id);
   }
 
@@ -200,7 +199,6 @@ export class OperationsCore {
       return { ...previous, master: this.boards.own(ref, 'master'),
         own: this.boards.sessionEntry(ref, agent, sessionId) };
     };
-    this.supervisor.readContextAck = (...args) => this.boards.selfWriteAck(...args);
     this.supervisor.recoverOnStartup();
     // Every finished turn and every blocking/failed transition is reported by the supervisor itself.
     this.supervisor.onCheckpointTurnEnd = (ref, sessionId, agent, status, outcome) =>
@@ -782,7 +780,7 @@ export class OperationsCore {
         this.stationChanged(ref.station_id);
         return result;
       }
-      const { tool_call_id, ...publicParams } = params;
+      const { tool_call_id: _, ...publicParams } = params;
       const parsed: any = this.parse(name, { ...publicParams, station: ref.station_id });
       if (name === "board_read") {
         const result = this.boards.read(ref, parsed.owner, parsed.session_id);
@@ -793,8 +791,7 @@ export class OperationsCore {
       }
       const run = async (rec?: Rec) => {
         const writer = { kind: "member" as const, session_id: member.session_id };
-        const self = this.supervisor.contextSelfWrite(member.session_id, tool_call_id);
-        const result = this.boards.writeSession(ref, member.agent, parsed.content, writer, parsed.expected_version, rec, self);
+        const result = this.boards.writeSession(ref, member.agent, parsed.content, writer, parsed.expected_version, rec);
         this.stationChanged(ref.station_id);
         this.supervisor.checkpointBoardWritten(member.session_id);
         this.publishBoardUpdate(ref.station_id, member.agent, result.version, writer, { session_id: member.session_id, agent: member.agent });

@@ -5,14 +5,11 @@ import { createHash } from 'node:crypto';
 import { fail } from '../ops/errors.ts';
 import { atomic, json, TEXT_LIMIT, type StationRef } from './station-store.ts';
 import { type MemberSession, type StationActivity } from './activity.ts';
-import type { ContextAck } from './context-blocks.ts';
 
 export type Writer = { kind: 'master' | 'human' | 'duplicate' } | { kind: 'member'; session_id: string };
 interface Metadata { version: number; updated_at: number | null; updated_by: Writer | null; sha256: string }
 type SessionWriter = Extract<Writer, { kind: 'member' }> | { kind: 'human' | 'master'; session_id: string };
-export type SelfWrite = { baseline_epoch: number; tool_call_id: string };
-type SessionEntry = { session_id: string; content: string; version: number; updated_at: number | null; updated_by: SessionWriter | null;
-  context_baseline_ack?: ContextAck & SelfWrite };
+type SessionEntry = { session_id: string; content: string; version: number; updated_at: number | null; updated_by: SessionWriter | null };
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 
 /** All mutations are synchronous; no awaited work can interleave the version check and commit. */
@@ -97,7 +94,10 @@ export class BoardStore {
   }
 
   sessionEntry(ref: StationRef, owner: string, session_id: string, legacy?: ReturnType<BoardStore['stored']>): SessionEntry {
-    try { return JSON.parse(fs.readFileSync(this.entryFile(ref, owner, session_id), 'utf8')); }
+    try {
+      const { content, version, updated_at, updated_by } = JSON.parse(fs.readFileSync(this.entryFile(ref, owner, session_id), 'utf8'));
+      return { session_id, content, version, updated_at, updated_by };
+    }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     legacy ??= this.stored(ref, owner);
     if (legacy.updated_by?.kind === 'member' && legacy.updated_by.session_id === session_id)
@@ -108,7 +108,7 @@ export class BoardStore {
   private roleView(ref: StationRef, owner: string, members: MemberSession[], repair = true) {
     const legacy = this.stored(ref, owner, repair);
     const sessions = members.map(({ session_id, status }) => {
-      const { context_baseline_ack: _, ...entry } = this.sessionEntry(ref, owner, session_id, legacy);
+      const entry = this.sessionEntry(ref, owner, session_id, legacy);
       return { ...entry, status: status === 'running' ? 'running' as const : 'idle' as const };
     }).sort((a, b) => (a.updated_at ?? 0) - (b.updated_at ?? 0) || a.session_id.localeCompare(b.session_id));
     const content = owner === 'master' ? legacy.content :
@@ -127,12 +127,12 @@ export class BoardStore {
     const session = this.activity.activeMembers(ref.station_id).find(member => member.session_id === sessionId &&
       (owner === undefined || member.agent === owner));
     if (!session) return fail('BOARD_NOT_FOUND', sessionId, { session_id: sessionId, owner });
-    const { context_baseline_ack: _, ...entry } = this.sessionEntry(ref, session.agent, sessionId);
+    const entry = this.sessionEntry(ref, session.agent, sessionId);
     return { owner: session.agent, status: session.status === 'running' ? 'running' as const : 'idle' as const, ...entry };
   }
 
   writeSession(ref: StationRef, owner: string, content: string, writer: SessionWriter, expected?: number,
-    record?: (result: { owner: string; version: number; session_id: string }) => void, self?: SelfWrite) {
+    record?: (result: { owner: string; version: number; session_id: string }) => void) {
     const { session_id } = writer;
     const bytes = this.checkSize(content);
     const current = this.sessionEntry(ref, owner, session_id);
@@ -148,26 +148,8 @@ export class BoardStore {
       platform.createPrivateDirectory(history);
       atomic(path.join(history, `${current.version}.json`), json(current));
     }
-    const context_baseline_ack = self && writer.kind === 'member' ? { ...self, id: `your_board:${session_id}`, version,
-      state: content ? 'present' : 'deleted', self_write: true } : undefined;
-    atomic(file, json({ session_id, version, content, updated_at: Date.now(), updated_by: writer, context_baseline_ack }));
+    atomic(file, json({ session_id, version, content, updated_at: Date.now(), updated_by: writer }));
     return result;
-  }
-
-  selfWriteAck(ref: StationRef, owner: string, sessionId: string, epoch: number, visible: ReadonlySet<string>) {
-    const current = this.sessionEntry(ref, owner, sessionId);
-    const eligible = (entry: SessionEntry) => {
-      const ack = entry.context_baseline_ack;
-      return ack?.baseline_epoch === epoch && visible.has(ack.tool_call_id) ? ack : undefined;
-    };
-    const latest = eligible(current);
-    if (latest || !visible.size) return latest;
-    const history = this.entryHistory(ref, owner, sessionId);
-    if (!fs.existsSync(history)) return;
-    for (const version of fs.readdirSync(history).flatMap(f => /^\d+\.json$/.test(f) ? [Number(f.split('.')[0])] : []).sort((a,b) => b-a)) {
-      const ack = eligible(JSON.parse(fs.readFileSync(path.join(history, `${version}.json`), 'utf8')));
-      if (ack) return ack;
-    }
   }
 
   /** Pure source read for duplication: no repair, cleanup, metadata update, or .prev removal. */

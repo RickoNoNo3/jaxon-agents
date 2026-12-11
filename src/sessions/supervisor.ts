@@ -16,10 +16,9 @@ import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitM
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
-import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, needsBlock, renderBlock, snapshotBlocks, verifiedTurn, xml,
-  type ContextAck, type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
+import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, renderBlock, snapshotBlocks, xml,
+  type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
 import { renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type RecordedQuestion, type UserMandate } from '../dispatch/envelope.ts';
-import type { SelfWrite } from '../stations/boards.ts';
 import * as store from "../agents/directory-store.ts";
 import { JAXON, STATE } from "../agents/directory-store.ts";
 import { ConnectionManager } from "../connections/manager.ts";
@@ -421,12 +420,8 @@ class ManagedSession {
   lastAutoAdvance: string[] = [];
   cueBatch?: { cues: Map<string, CueBatchEntry>; reservation: CoordinationReservation };
   cueSteer?: AbortController;
-  contextQueue: ContextBlock[] = [];
-  contextBackoff?: ReturnType<typeof setTimeout>;
-  contextScheduled = false;
-  contextEpoch?: number;
-  contextCompaction?: ContextBlock[];
-  contextProjected?: Map<string, ContextAck>;
+  compactionScheduled = false;
+  contextResetCheckedFor?: string;
   lastStop: string | null = null;
   execution?: { turnId: string; call: ReturnType<ExecutionDiagnostics["start"]>; timer: ReturnType<typeof setTimeout> };
   deadlineCleanup?: Promise<void>;
@@ -545,7 +540,6 @@ export class SessionSupervisor {
 
   beforeMemberLaunch?: (ref: StationRef) => StationRef;
   readContext?: (ref: StationRef, agent: string, session: string) => ContextSnapshot;
-  readContextAck?: (ref: StationRef, agent: string, session: string, epoch: number, visible: ReadonlySet<string>) => ContextAck | undefined;
   private readonly admission: ActivityRegistry;
   private readonly executions: ExecutionDiagnostics;
   private readonly activeLeases = new Map<string, () => void>();
@@ -571,13 +565,8 @@ export class SessionSupervisor {
     if (s.meta.station && s.activityChanged()) this.onActivityStateChanged?.(s.meta.station);
     if (s.meta.station && before !== after) this.onStationStatus?.(s.meta.station,
       publicStatus({ status: before }), publicStatus(s.meta));
-    if (publicStatus(s.meta) === 'closed') {
-      s.contextQueue = [];
-      s.contextEpoch = undefined;
-      s.contextCompaction = undefined;
-    }
     this.scheduleBatch(s);
-    this.scheduleContext(s);
+    this.scheduleCompaction(s);
     this.scheduleDrain(s);
     if (s.meta.source?.switch?.state === "pending") this.scheduleSourceSwitch(s);
   };
@@ -762,10 +751,6 @@ export class SessionSupervisor {
         continue;
       }
       killOwned(s.meta.instance_id, children, s.meta.pids);
-      if (s.meta.station && !s.meta.context_deferred && !this.idleExpired(s)) {
-        try { this.captureContext(s); }
-        catch (error) { console.error('Restoring context baseline', s.meta.session_id, error); }
-      }
       const done = this.admission.enter(`session_recovery:${s.meta.session_id}`);
       s.run(async () => {
         if (s.meta.member_abort_stop || s.meta.segment_transition) return this.recover(s, "HOST_RESTARTED");
@@ -1168,11 +1153,10 @@ export class SessionSupervisor {
         meta.leaf_id = resetId;
         this.recordContextReset(path.join(temp, 'context-baseline.json'), 1, undefined, blocks);
       }
-      writeJson(path.join(temp, "meta.json"), { ...meta, ...(initial && p.prompt === undefined ? { context_deferred: this.contextFingerprint(initial) } : {}) });
+      writeJson(path.join(temp, "meta.json"), meta);
       fs.renameSync(temp, dir);
       s = new ManagedSession(dir, meta, this.onSave);
       this.sessions.set(id, s);
-      if (initial && p.prompt === undefined) s.meta.context_deferred = this.contextFingerprint(initial);
       s.save();
       // The copy needs its own window before any advice is computed for it.
       await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s!.meta.session_id, error));
@@ -1976,7 +1960,7 @@ export class SessionSupervisor {
       s.ticking = true;
       s.run(async () => {
         await this.refresh(s, !s.watcher);
-        if (this.idleExpired(s) && !s.cueWaking && !s.contextQueue.length && !s.contextScheduled &&
+        if (this.idleExpired(s) && !s.cueWaking && !s.compactionScheduled &&
             !this.admission.waiting.some(lease => lease.startsWith("op:") && !lease.startsWith("op:read:"))) {
           await this.stopProcess(s);
           s.set({ status: "closed" });
@@ -2284,9 +2268,9 @@ export class SessionSupervisor {
     const text = path.join(dir, 'embedded-system.txt');
     if (!fs.existsSync(text)) atomic(text, prompt);
     const prevHash = old?.system_prefix_hash ?? createHash('sha256').update(fs.readFileSync(text)).digest('hex');
-    atomic(file, JSON.stringify({ embedded_prompt_version: 2, system_prefix_hash: hash, system_prompt: prompt,
+    atomic(file, JSON.stringify({ embedded_prompt_version: LAZY_CONTEXT_PROMPT_VERSION, system_prefix_hash: hash, system_prompt: prompt,
       system_prefix_events: [...(old?.system_prefix_events ?? []), ...(upgrade ? [{ reason: 'embedded_prompt_upgrade',
-        prev_version: old?.embedded_prompt_version ?? 1, new_version: 2, prev_prefix_hash: prevHash, new_prefix_hash: hash,
+        prev_version: old?.embedded_prompt_version ?? 1, new_version: LAZY_CONTEXT_PROMPT_VERSION, prev_prefix_hash: prevHash, new_prefix_hash: hash,
         cache_write_est: Math.ceil(Buffer.byteLength(prompt) / 4) }] : [])] }));
   }
 
@@ -2325,40 +2309,13 @@ export class SessionSupervisor {
     return dispatch_meta;
   }
 
-  private visibleContext(s: ManagedSession) {
-    const entries = s.entries();
-    const ownIds = new Set(this.ownEntries(s, entries).map(entry => entry.id));
-    const currentBranch = branch(entries, entries.at(-1)?.id ?? null);
-    const i = currentBranch.findLastIndex(entry => entry.type === 'compaction' && ownIds.has(entry.id));
-    const ownCompactions = currentBranch.filter(entry => entry.type === 'compaction' && ownIds.has(entry.id));
-    const epoch = ownCompactions.length + Number(Boolean(s.meta.duplicated_from));
-    return { epoch, reset: ownCompactions.at(-1), entries: currentBranch.slice(i + 1).filter(entry => ownIds.has(entry.id)) };
-  }
-
-  private boardCalls(entries: any[]) {
-    return new Set<string>(entries.flatMap(entry => entry.message?.role === 'assistant' ?
-      (entry.message.content ?? []).filter((part: any) => part.type === 'toolCall' && part.name === 'board_write')
-        .map((part: any) => part.id) : []));
-  }
-
-  contextSelfWrite(sessionId: string, toolCallId: unknown): SelfWrite | undefined {
-    const s = this.get(sessionId);
-    if (!BUSY.includes(s.meta.status) || typeof toolCallId !== 'string' || this.lazyMemberContext(s)) return;
-    const { epoch, entries } = this.visibleContext(s);
-    const turnIndex = entries.findLastIndex(entry => entry.customType === 'mcp_turn_intent' && entry.data?.turn_id === s.meta.active_turn_id &&
-      entry.data?.session_id === sessionId && entry.data?.origin !== 'context_update');
-    if (turnIndex >= 0 && this.boardCalls(entries.slice(turnIndex + 1)).has(toolCallId))
-      return { baseline_epoch: epoch, tool_call_id: toolCallId };
-  }
-
   private lazyMemberContext(s: ManagedSession) {
     return Boolean(s.meta.station && isPiSessionSource(s.meta.source) &&
       readJson(s.file('embedded-system.json'))?.embedded_prompt_version === LAZY_CONTEXT_PROMPT_VERSION);
   }
 
   private needsPromptUpgrade(s: ManagedSession) {
-    return Boolean(s.meta.station && isPiSessionSource(s.meta.source) &&
-      ![2, LAZY_CONTEXT_PROMPT_VERSION].includes(readJson(s.file('embedded-system.json'))?.embedded_prompt_version));
+    return Boolean(s.meta.station && isPiSessionSource(s.meta.source) && !this.lazyMemberContext(s));
   }
 
   freezeMemberContext(sessionId: string, turnId: unknown) {
@@ -2368,6 +2325,10 @@ export class SessionSupervisor {
     // Synchronous in the same daemon that commits Station and board writes. Do not
     // wait on s.run: a submission there may be waiting for this very host.
     const blocks = this.versionedContextBlocks(s, this.readContext(s.meta.station, s.meta.agent, sessionId));
+    if (s.contextResetCheckedFor !== s.meta.instance_id) {
+      this.recordCompactionReset(s, blocks);
+      s.contextResetCheckedFor = s.meta.instance_id;
+    }
     const file = s.file('request-context.json');
     const prior = readJson(file);
     const context_generation = (prior?.context_generation ?? 0) + 1;
@@ -2384,21 +2345,6 @@ export class SessionSupervisor {
     this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id, true);
   }
 
-  private contextFingerprint(snapshot: ContextSnapshot) {
-    return [snapshot.revision, snapshot.descriptionVersion, snapshot.master.version, snapshot.own.version, snapshot.coordination.version].join(':');
-  }
-
-  contextChanged(stationId: string) {
-    for (const s of this.sessions.values()) {
-      if (s.meta.station?.station_id !== stationId || !LIVE.includes(s.meta.status)) continue;
-      try {
-        if (this.lazyMemberContext(s)) continue;
-        this.captureContext(s, false);
-        this.scheduleContext(s);
-      } catch (error) { console.error('Capturing context', s.meta.session_id, error); }
-    }
-  }
-
   private versionedContextBlocks(s: ManagedSession, snapshot: ContextSnapshot) {
     const sequenceFile = s.file('context-sequence.json');
     const last = readJson(sequenceFile);
@@ -2407,91 +2353,33 @@ export class SessionSupervisor {
     return snapshotBlocks(snapshot, s.meta.session_id, metaSeq);
   }
 
-  private captureContext(s: ManagedSession, force = true) {
-    if (!s.meta.station || !this.readContext || !isPiSessionSource(s.meta.source) || this.lazyMemberContext(s)) return;
-    const id = s.meta.session_id;
-    const snapshot = this.readContext(s.meta.station, s.meta.agent, id);
-    if (s.meta.context_deferred) {
-      if (!force && this.contextFingerprint(snapshot) === s.meta.context_deferred) return;
-      s.meta.context_deferred = null;
-    }
-    const blocks = this.versionedContextBlocks(s, snapshot);
-    const { epoch, reset, entries } = this.visibleContext(s);
-    if (s.contextEpoch !== epoch) {
-      const prior = s.contextCompaction;
-      const during = prior && s.contextEpoch !== undefined ? s.contextQueue : [];
-      s.contextCompaction = undefined;
-      s.contextEpoch = epoch;
-      s.contextQueue = [];
-      s.contextProjected = new Map();
-      const intent = reset ? readJson(s.file('context-compaction-intent.json')) : null;
-      const rebased: ContextBlock[] = prior ?? (intent?.baseline_epoch === epoch ? intent.blocks : blocks);
-      if (epoch > 0) {
-        const file = s.file('context-baseline.json');
-        this.recordContextReset(file, epoch, reset, rebased);
-        const deleted: ContextAck[] = readJson(file)?.context_baseline_reset?.deleted ?? [];
-        for (const ack of deleted) s.contextProjected.set(ack.id, ack);
-      }
-      if (prior) {
-        for (const block of [...prior, ...during]) {
-          if (!needsBlock(s.contextProjected.get(block.id), block)) continue;
-          s.contextQueue.push(block);
-          s.contextProjected.set(block.id, ackBlock(block));
-        }
-      }
-      for (let i = 1; i < entries.length; i++) {
-        const parent = entries[i - 1];
-        if (!verifiedTurn(entries[i], parent, id) || parent.data?.baseline_epoch !== epoch) continue;
-        const ack: ContextAck | undefined = parent.data.context_baseline_ack;
-        if (ack && ack.version > (s.contextProjected.get(ack.id)?.version ?? 0)) s.contextProjected.set(ack.id, ack);
-      }
-    }
-    const base = s.contextProjected!;
-    const self = this.readContextAck?.(s.meta.station, s.meta.agent, id, epoch, this.boardCalls(entries));
-    if (self && self.version > (base.get(self.id)?.version ?? 0)) base.set(self.id, self);
-    for (const block of blocks) {
-      if (!needsBlock(base.get(block.id), block)) continue;
-      s.contextQueue.push(block);
-      base.set(block.id, ackBlock(block));
-    }
-  }
-
-  private scheduleContext(s: ManagedSession) {
-    if (paused(s.meta) || resumingQueue(s.meta) || s.meta.explicitly_closed || s.steering || s.meta.active_batch ||
-        s.cueWaking || s.contextBackoff || !isPiSessionSource(s.meta.source)) return;
-    const compact = s.meta.status === 'idle' && Boolean(s.meta.context_compaction_due);
-    const lazy = this.lazyMemberContext(s);
-    if (lazy && !compact) return;
-    if (s.meta.status !== 'idle' && this.needsPromptUpgrade(s)) return;
-    if ((!s.contextQueue.length && !compact && !fs.existsSync(s.file('context-pending.json'))) || s.contextScheduled || !['idle', 'running'].includes(s.meta.status)) return;
-    const done = this.admission.tryEnter(`context_update:${s.meta.session_id}`);
+  private scheduleCompaction(s: ManagedSession) {
+    if (!s.host || s.meta.status !== 'idle' || !s.meta.context_compaction_due || s.compactionScheduled ||
+        paused(s.meta) || resumingQueue(s.meta) || s.meta.explicitly_closed || s.steering || s.meta.active_batch || s.cueWaking) return;
+    const done = this.admission.tryEnter(`history_compaction:${s.meta.session_id}`);
     if (!done) return;
-    s.contextScheduled = true;
+    s.compactionScheduled = true;
     queueMicrotask(() => void s.run(async () => {
       await this.refresh(s);
       if (paused(s.meta) || resumingQueue(s.meta) || s.meta.explicitly_closed) return;
-      if ((!s.contextQueue.length && !s.meta.context_compaction_due && !fs.existsSync(s.file('context-pending.json'))) || !['idle', 'running'].includes(s.meta.status)) return;
-      if (lazy && s.meta.status !== 'idle') return;
-      if (s.meta.status === 'running' && s.meta.turn_origin !== 'context_update') {
-        if (!await this.stopAtCueBoundary(s, s.meta.active_turn_id, new AbortController().signal, true)) return;
-      }
-      if (s.meta.status !== 'idle') return;
       await this.alignContext(s);
-    }).catch(error => {
-      console.error('Context update', s.meta.session_id, error);
-      s.contextQueue = [];
-      s.contextEpoch = undefined;
-      s.contextBackoff = setTimeout(() => {
-        s.contextBackoff = undefined;
-        this.scheduleContext(s);
-        this.scheduleDrain(s);
-      }, 1000).unref();
-    }).finally(() => {
-      s.contextScheduled = false;
-      this.scheduleContext(s);
+    }).catch(error => console.error('Compacting history', s.meta.session_id, error)).finally(() => {
+      s.compactionScheduled = false;
       this.scheduleDrain(s);
       done();
     }));
+  }
+
+  private recordCompactionReset(s: ManagedSession, blocks: ContextBlock[]) {
+    const entries = s.entries();
+    const current = branch(entries, entries.at(-1)?.id ?? null);
+    const own = new Set(this.ownEntries(s, entries).map(entry => entry.id));
+    const reset = current.findLast(entry => entry.type === 'compaction' && own.has(entry.id));
+    if (!reset) return;
+    const file = s.file('context-baseline.json');
+    const previous = readJson(file)?.context_baseline_reset;
+    if (previous?.compaction_entry === reset.id) return;
+    this.recordContextReset(file, (previous?.baseline_epoch ?? 0) + 1, reset, blocks);
   }
 
   private recordContextReset(file: string, epoch: number, reset: any, blocks: ContextBlock[]) {
@@ -2528,99 +2416,28 @@ export class SessionSupervisor {
 
   private async alignContext(s: ManagedSession) {
     if (!s.meta.station || !isPiSessionSource(s.meta.source)) return;
-    await this.drainContext(s);
     if (!s.meta.context_compaction_due || !s.host || s.meta.status !== 'idle' || !this.readContext) return;
     s.set({ context_compaction_due: false });
     const id = randomUUID();
-    const oldEpoch = s.contextEpoch;
-    const current = this.readContext(s.meta.station, s.meta.agent, s.meta.session_id);
-    s.contextCompaction = this.versionedContextBlocks(s, current);
-    const resetIntent = s.file('context-compaction-intent.json');
-    atomic(resetIntent, JSON.stringify({ baseline_epoch: (oldEpoch ?? 0) + 1, blocks: s.contextCompaction }));
-    try {
-      await s.host.type(`/jaxon-compact ${id}`);
-      const file = s.file('inbox/context-compaction.json');
-      const complete = await this.waitFor(s, () => s.host?.closed || readJson(file)?.id === id, 30 * 60_000);
-      const receipt = complete && !s.host?.closed ? readJson(file) : null;
-      if (!receipt || receipt.reason === 'history_flush_error') {
-        await this.stopProcess(s);
-        const code = receipt ? 'CONTEXT_HISTORY_FLUSH_FAILED' : 'CONTEXT_COMPACTION_FAILED';
-        s.set({ status: 'failed', error_code: code, last_error: code });
-        fail(code);
-      }
-      this.syncDisk(s);
-      await this.drainContext(s);
-    } finally {
-      if (s.contextEpoch === oldEpoch) s.contextCompaction = undefined;
-      fs.rmSync(resetIntent, { force: true });
-    }
-  }
-
-  private async drainContext(s: ManagedSession) {
-    if (!s.meta.station || !isPiSessionSource(s.meta.source)) return;
-    if (this.lazyMemberContext(s)) return;
-    await this.upgradePromptAtBoundary(s);
-    const receiptFile = s.file('context-pending.json');
-    const pending: string | undefined = readJson(receiptFile)?.turn_id;
-    if (pending) {
-      const entries = this.visibleContext(s).entries;
-      const committed = entries.findIndex((entry, i) => verifiedTurn(entry, entries[i - 1], s.meta.session_id) &&
-        entries[i - 1]?.data?.origin === 'context_update' && entries[i - 1]?.data?.turn_id === pending);
-      if (committed > 0 && s.meta.turn_outcomes?.[pending]?.outcome !== 'completed') {
-        await this.stopProcess(s);
-        await this.launch(s);
-        s.set({ turn_origin: 'context_update', status: 'running', active_turn_id: pending, last_turn_outcome: null,
-          turn_started_at: null, turn_event_at: null, abort_reason: null, error_code: null, last_error: null,
-          turn_error_raw: null, turn_failure: null, cue_starting: false, delivery: { turn_id: pending, stage: 'persisted' } });
-        s.lastStop = null;
-        await s.host!.type(`/jaxon-resume-context ${pending}`);
-        if (!await this.waitFor(s, () => Boolean(s.meta.turn_started_at || s.meta.last_turn_outcome || s.host?.closed), ACK_TIMEOUT_MS)) {
-          await this.stopProcess(s, 'close_pty');
-          s.set({ status: 'failed', error_code: 'CONTEXT_UPDATE_FAILED' });
-          fail('CONTEXT_UPDATE_FAILED', pending);
-        }
-        await this.awaitContext(s, pending);
-      }
-      if (committed > 0) {
-        const ack: ContextAck | undefined = entries[committed - 1]?.data?.context_baseline_ack;
-        if (ack) s.contextQueue = s.contextQueue.filter(block => block.id !== ack.id || block.version !== ack.version);
-      }
-      fs.rmSync(receiptFile, { force: true });
-    }
-    this.captureContext(s);
-    while (s.contextQueue.length) {
-      const block = s.contextQueue[0]!;
-      if (!s.host) await this.launch(s);
-      const turnId = `turn_${++s.meta.turn_seq}`;
-      writeJson(s.file(`inbox/${turnId}.json`), { turn_id: turnId, origin: 'context_update', content: renderBlock(block),
-        baseline_epoch: s.contextEpoch, context_baseline_ack: ackBlock(block) });
-      writeJson(s.turnState(turnId), { state: 'staged', updated_at: Date.now(), origin: 'context_update' });
-      atomic(receiptFile, JSON.stringify({ turn_id: turnId }));
-      await this.submit(s, turnId);
-      await this.awaitContext(s, turnId);
-      fs.rmSync(receiptFile, { force: true });
-      s.contextQueue.shift();
-      this.captureContext(s);
-    }
-  }
-
-  private async awaitContext(s: ManagedSession, turnId: string) {
-    while (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status) && !s.meta.last_turn_outcome) {
-      if (s.host?.closed) { await this.refresh(s); break; }
-      await sleep(100);
-      this.pump(s);
+    await s.host.type(`/jaxon-compact ${id}`);
+    const file = s.file('inbox/context-compaction.json');
+    const complete = await this.waitFor(s, () => s.host?.closed || readJson(file)?.id === id, 30 * 60_000);
+    const receipt = complete && !s.host?.closed ? readJson(file) : null;
+    if (!receipt || receipt.reason === 'history_flush_error') {
+      await this.stopProcess(s);
+      const code = receipt ? 'CONTEXT_HISTORY_FLUSH_FAILED' : 'CONTEXT_COMPACTION_FAILED';
+      s.set({ status: 'failed', error_code: code, last_error: code });
+      fail(code);
     }
     this.syncDisk(s);
-    if (s.meta.turn_outcomes?.[turnId]?.outcome !== 'completed' || s.meta.delivery?.stage !== 'persisted') {
-      s.contextQueue = [];
-      s.contextEpoch = undefined;
-      fail('CONTEXT_UPDATE_FAILED', turnId);
-    }
+    if (receipt.state !== 'committed') return;
+    const blocks = this.versionedContextBlocks(s, this.readContext(s.meta.station, s.meta.agent, s.meta.session_id));
+    this.recordCompactionReset(s, blocks);
   }
 
   private scheduleDrain(s: ManagedSession) {
-    if (paused(s.meta) || s.meta.explicitly_closed || s.steering || s.meta.active_batch || s.drainRetry || s.drainScheduled || s.contextScheduled ||
-        s.contextBackoff || !s.meta.queue?.length || (s.meta.status !== "idle" && !(resumingQueue(s.meta) && !BUSY.includes(s.meta.status)))) return;
+    if (paused(s.meta) || s.meta.explicitly_closed || s.steering || s.meta.active_batch || s.drainRetry || s.drainScheduled || s.compactionScheduled ||
+        !s.meta.queue?.length || (s.meta.status !== "idle" && !(resumingQueue(s.meta) && !BUSY.includes(s.meta.status)))) return;
     // Reserve the lease before scheduling: a handoff must not find the host
     // quiet between an idle transition and delivery of its next queued turn.
     const done = this.admission.tryEnter(`session_queue:${s.meta.session_id}`);
@@ -2927,8 +2744,6 @@ export class SessionSupervisor {
       return { cue_commit: commit };
     });
     this.commitHistory(s, entries);
-    s.contextQueue = [];
-    s.contextEpoch = undefined;
     s.meta.cue_group = { id: group, pending: units.slice(1), hop: commit.cue_hop };
     this.installBatch(s, units[0]!, units[0]!.independent?.origin === "cue" ? commit : undefined);
     this.recordCueCommit(s, commit, units.at(-1)!.batch_id);
@@ -3223,7 +3038,7 @@ export class SessionSupervisor {
     return { waits: true, result };
   }
 
-  private async stopAtCueBoundary(s: ManagedSession, turnId: string, signal: AbortSignal, sync = false) {
+  private async stopAtCueBoundary(s: ManagedSession, turnId: string, signal: AbortSignal) {
     if (s.meta.status === "stopping") {
       await this.waitFor(s, () => signal.aborted || s.meta.status !== "stopping", STEER_TIMEOUT_MS);
       return !signal.aborted && s.meta.status === "idle";
@@ -3233,13 +3048,13 @@ export class SessionSupervisor {
       return !signal.aborted && s.meta.status === "idle";
     }
     if (!s.host || s.meta.status !== "running") return false;
-    const file = s.file(sync ? 'inbox/context-steer.json' : 'inbox/cue-steer.json');
+    const file = s.file('inbox/cue-steer.json');
     const previous = s.meta.abort_reason;
     s.set({ abort_reason: "steer" });
     try {
       writeJson(file, { instance_id: s.meta.instance_id, turn_id: turnId });
       const deadline = Date.now() + STEER_TIMEOUT_MS;
-      while (!signal.aborted && !this.admission.closed && (sync || !this.cueWakePaused?.()) &&
+      while (!signal.aborted && !this.admission.closed && !this.cueWakePaused?.() &&
           s.meta.active_turn_id === turnId && s.meta.status === "running" && !s.steering?.boundary && Date.now() < deadline) {
         await sleep(100);
         this.pump(s);
@@ -3366,7 +3181,7 @@ export class SessionSupervisor {
       s.cueSteer = undefined;
       s.cueWaking = false;
       this.scheduleBatch(s);
-      this.scheduleContext(s);
+      this.scheduleCompaction(s);
       this.scheduleDrain(s);
     }
   }
@@ -3810,7 +3625,8 @@ export class SessionSupervisor {
       }
     }
     await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s.meta.session_id, error));
-    if (member && !fs.existsSync(s.file('embedded-system.txt'))) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id);
+    if (member && !this.lazyMemberContext(s)) this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id,
+      fs.existsSync(s.file('embedded-system.txt')));
     if (member) this.configureMemberCompaction(s);
     const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     truncatePartialTail(spec.eventFile);
@@ -4199,14 +4015,13 @@ export class SessionSupervisor {
           instance_id: null, pids: [], pending_request: null });
         return;
       }
-      await this.drainContext(s);
       return this.submit(s, turnId);
     }
     if (state?.state === "dispatched" && m.delivery?.stage !== "persisted") return this.markUnknown(s, turnId, reason);
     if (state?.state === "persisted") this.recordCueWake(s, turnId, state);
     const failure = failureForReason("runtime_exit", this.currentRetries(s));
     this.recordOutcome(s, turnId, "model_error", reason, m.abort_reason ?? null, failure);
-    const resumeQueued = reason === "HOST_RESTARTED" && Boolean(m.queue?.length || s.contextQueue.length);
+    const resumeQueued = reason === "HOST_RESTARTED" && Boolean(m.queue?.length);
     s.set({ status: resumeQueued ? "idle" : "failed", last_turn_outcome: "failed", error_code: reason,
       last_error: failure.message, pending_request: null, pids: [], turn_retry: { retries: this.currentRetries(s) } });
   }
