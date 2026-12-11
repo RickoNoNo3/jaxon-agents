@@ -71,6 +71,7 @@ export function createMcpServer(ops: OperationsCore, connectionSignal?: AbortSig
       const options = {
         dispatchClient: client ? { name: client.name, version: client.version } : undefined,
         callerId, attachmentPrincipal, blockedWarningObserver, trustedMaster: true,
+        jaxonCaller: { identity, active: () => !(connectionSignal?.aborted ?? false) },
         observationRequestId: name === "session_read" || name === "session_list"
           ? (bridge && bridgedObservationRequest(callerId, request._meta?.[OBSERVATION_TRANSPORT_KEY])) ?? observationRequest(extra.requestId)
           : undefined,
