@@ -17,6 +17,10 @@ export function separatePromise(name: string, args: Record<string, unknown>) {
   return { params, key, sourceKey };
 }
 
+export function changesPreset(params: Record<string, unknown>) {
+  return ["patch", "description", "instructions", "connection", "session_switch", "from_revision"].some(field => params[field] !== undefined);
+}
+
 export function requirePromiseScope(name: string, params: Record<string, unknown>, scope: string, lookups: ScopeLookups) {
   const expect = (target: string) => { if (target !== scope) fail("PROMISE_SCOPE_MISMATCH"); };
   const text = (key: string) => {
@@ -45,7 +49,12 @@ export function requirePromiseScope(name: string, params: Record<string, unknown
     case "station_duplicate":
       expect("global");
       return lookups.assertSourceReadable(text("source"));
-    case "station_create": case "agent_create": case "agent_test": case "agent_duplicate": case "agent_update": case "agent_delete":
+    case "agent_update":
+      if (changesPreset(params)) return expect("global");
+      if (scope !== "global" && params.apply_to_sessions !== "none" && !Array.isArray(params.apply_to_sessions))
+        fail("PROMISE_SCOPE_MISMATCH");
+      return;
+    case "station_create": case "agent_create": case "agent_test": case "agent_duplicate": case "agent_delete":
       return expect("global");
     default:
       return fail("UNKNOWN_OPERATION", name);

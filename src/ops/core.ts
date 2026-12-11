@@ -43,14 +43,14 @@ import type { ObservationOp } from "../stations/observations.ts";
 import { newObservationRequest } from "./observation-request.ts";
 
 import { PromiseAuthority, promiseRequired, type PromiseCommit, type PromiseIdentity, type PromiseSnapshot } from "./promise.ts";
-import { requirePromiseScope, separatePromise } from "./promise-scope.ts";
+import { changesPreset, requirePromiseScope, separatePromise } from "./promise-scope.ts";
 
 interface PromisePolicy {
   snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
 const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete", "session_start", "session_duplicate", "session_interrupt", "board_clear", "session_reply"]);
-type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
+type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit; promiseScope?: string };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
@@ -618,7 +618,7 @@ export class OperationsCore {
             committed = true;
             return result;
           };
-          const result = await this.executeOperation("agent", name, params, front, { ...options, promiseCommit: commit });
+          const result = await this.executeOperation("agent", name, params, front, { ...options, promiseCommit: commit, promiseScope: grant.scope });
           if (!committed) commit(() => undefined);
           return result;
         }),
@@ -738,7 +738,7 @@ export class OperationsCore {
         if (canDeliverCold) cold = this.activity.cold(ref);
         const send = (rendered?: string) => {
           if (validateQuestions && rendered !== undefined) validateQuestions();
-          return this.dispatch(name, params, rec, front, claim, rendered, options.promiseCommit);
+          return this.dispatch(name, params, rec, front, claim, rendered, options.promiseCommit, options.promiseScope);
         };
         let target: DispatchTarget | undefined;
         const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
@@ -1140,7 +1140,35 @@ export class OperationsCore {
       fail("INVALID_ARGUMENT", "Every session_id in apply_to_sessions must belong to this preset", { not_of_preset });
   }
 
-  private async applySourceToSessions(name: string, target: SessionSource, selection: "all" | "none" | string[]) {
+  private scopedSourceTargets(name: string, selection: "all" | "none" | string[], scope: string) {
+    if (selection === "none") return [];
+    if (selection === "all") {
+      if (scope !== "global") return fail("PROMISE_SCOPE_MISMATCH");
+      return [...this.supervisor.sessions.values()].filter(({ meta }) => meta.agent === name && !meta.station)
+        .map(({ meta }) => meta.session_id as string);
+    }
+    this.validateApplySelection(name, selection);
+    const ids = [...new Set(selection)];
+    if (ids.some(id => (this.supervisor.sessions.get(id)?.meta.station?.station_id ?? "global") !== scope))
+      fail("PROMISE_SCOPE_MISMATCH");
+    return ids;
+  }
+
+  promiseTarget(name: string, args: Record<string, unknown>) {
+    if (name === "station_duplicate" && typeof args.source === "string")
+      return { scope: "global", source: this.stations.resolve(args.source).station_id };
+    if ((name === "station_update" || name === "station_delete") && typeof args.station === "string")
+      return { scope: this.stations.resolve(args.station).station_id };
+    if (name === "agent_update" && !changesPreset(args) && Array.isArray(args.apply_to_sessions) && typeof args.name === "string") {
+      this.validateApplySelection(args.name, args.apply_to_sessions);
+      const scopes = new Set(args.apply_to_sessions.map(id => this.supervisor.sessions.get(id)?.meta.station?.station_id ?? "global"));
+      if (scopes.size > 1) return fail("PROMISE_SCOPE_MISMATCH");
+      return { scope: scopes.values().next().value ?? "global" };
+    }
+    return { scope: "global" };
+  }
+
+  private async applySourceToSessions(name: string, target: SessionSource, selection: "all" | "none" | string[], commit?: PromiseCommit) {
     const sessions = [...this.supervisor.sessions.values()].filter((s) => s.meta.agent === name);
     let selected: typeof sessions;
     if (selection === "all") selected = sessions;
@@ -1150,7 +1178,7 @@ export class OperationsCore {
       selected = [...new Set(selection)].map((id) => byId.get(id)!);
     }
     selected.sort((a, b) => (a.meta.created_at ?? 0) - (b.meta.created_at ?? 0) || a.meta.session_id.localeCompare(b.meta.session_id, "en"));
-    const outcomes = selected.length ? await this.supervisor.applySources(selected.map((s) => s.meta.session_id), target) : [];
+    const outcomes = selected.length || commit ? await this.supervisor.applySources(selected.map((s) => s.meta.session_id), target, commit) : [];
     const summary = { switched: 0, recorded: 0, pending: 0, rejected: 0, unchanged: 0 };
     for (const outcome of outcomes) summary[outcome.state]++;
     return { target: { preset_revision: target.preset_revision, provider: target.provider, model: target.model,
@@ -1375,7 +1403,7 @@ export class OperationsCore {
   }
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
-    renderedPrompt?: string, promiseCommit?: PromiseCommit): Promise<any> {
+    renderedPrompt?: string, promiseCommit?: PromiseCommit, promiseScope?: string): Promise<any> {
     switch (name) {
       case "session_start": {
         if (p.station === undefined) {
@@ -1624,9 +1652,29 @@ export class OperationsCore {
       case "agent_update": {
         const applyTo = p.apply_to_sessions as "all" | "none" | string[] | undefined;
         const tierBefore = p.session_switch !== undefined ? store.sessionSwitchFields(p.name).session_switch : undefined;
+        const edits = changesPreset(p);
+        if (promiseCommit && !edits) {
+          if (p.source_revision === undefined && applyTo === undefined) fail("INVALID_ARGUMENT");
+          const scope = promiseScope!;
+          const selected = this.scopedSourceTargets(p.name, applyTo ?? "all", scope);
+          return store.withCurrentPreset(p.name, p.expected_rev, async current => {
+            const target = p.source_revision === undefined ? readSourceLayer(current.dir, current.rev) : sourceOfRevision(p.name, p.source_revision);
+            const info = store.getPresetRedacted(p.name, false);
+            const commit: PromiseCommit = effect => {
+              const live = store.current(p.name);
+              if (p.expected_rev !== undefined && live.rev !== p.expected_rev)
+                fail("REVISION_CONFLICT", `current is ${live.rev}`);
+              this.scopedSourceTargets(p.name, selected, scope);
+              return promiseCommit(effect);
+            };
+            const switchResult = await this.applySourceToSessions(p.name, target, selected, commit);
+            return { name: p.name, description: info.description, preset_id: info.preset_id, revision: info.revision,
+              connection: info.connection, ...store.sessionSwitchFields(p.name), readiness: this.readiness.status(p.name).readiness,
+              switch: switchResult };
+          });
+        }
         // Applying an existing revision's source does not publish anything (16.14.3).
         if (p.source_revision !== undefined) {
-          if (promiseCommit) fail("UNKNOWN_OPERATION", name);
           if (p.patch !== undefined || p.description !== undefined || p.instructions !== undefined || p.connection !== undefined ||
               p.from_revision !== undefined || p.session_switch !== undefined)
             fail("INVALID_ARGUMENT", "source_revision cannot be combined with patch, description, connection, from_revision or session_switch",
@@ -1642,7 +1690,7 @@ export class OperationsCore {
         if (Array.isArray(applyTo)) this.validateApplySelection(p.name, applyTo);
         const files: store.Patch = { ...(p.patch ?? {}) };
         if (p.instructions !== undefined) files["APPEND_SYSTEM.md"] = p.instructions + "\n";
-        if (!Object.keys(files).length && p.description === undefined && p.connection === undefined && p.from_revision === undefined && p.session_switch === undefined)
+        if (!edits)
           fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, from_revision, or session_switch");
         const before = sourceOfRevision(p.name);
         const targetBinding = p.connection !== undefined ? p.connection : files["harness.json"]
@@ -1666,12 +1714,10 @@ export class OperationsCore {
         let authorizedSelection: "none" | string[] | undefined;
         const checkDraft = promiseCommit ? (draft: string, revision: string, base: store.RevisionInfo) => {
           const selection = applyTo ?? (sameSourceFields(readSourceLayer(draft, revision), readSourceLayer(base.dir, base.rev)) ? "none" : "all");
-          const targets = selection === "none" ? [] : [...this.supervisor.sessions.values()].filter(({ meta }) =>
-            meta.agent === p.name && (selection === "all" || selection.includes(meta.session_id)));
-          if (targets.some(({ meta }) => meta.station)) fail("PROMISE_SCOPE_MISMATCH");
-          authorizedSelection = targets.length ? targets.map(({ meta }) => meta.session_id as string) : "none";
+          const targets = this.scopedSourceTargets(p.name, selection, promiseScope!);
+          authorizedSelection = targets.length ? targets : "none";
         } : undefined;
-        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch, promiseCommit, checkDraft);
+        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch, promiseCommit, checkDraft, Boolean(promiseCommit));
         this.recordTierChange(p.name, tierBefore, store.sessionSwitchFields(p.name).session_switch, front);
         const after = sourceOfRevision(p.name, result.revision);
         const selection = authorizedSelection ?? applyTo ?? (sameSourceFields(before, after) ? "none" : "all");

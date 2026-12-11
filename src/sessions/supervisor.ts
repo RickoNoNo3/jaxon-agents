@@ -4764,7 +4764,23 @@ export class SessionSupervisor {
   }
 
   /** Applies one target source to several sessions, in order, one recorded outcome each. */
-  async applySources(sessionIds: string[], target: SessionSource): Promise<SwitchOutcome[]> {
+  async applySources(sessionIds: string[], target: SessionSource, commit?: PromiseCommit): Promise<SwitchOutcome[]> {
+    if (commit) {
+      const head = sessionIds[0];
+      if (!head) { commit(() => undefined); return []; }
+      const owner = this.get(head);
+      const first = await owner.run(async () => {
+        await this.refresh(owner);
+        owner.set({ source_apply_admission: { session_ids: sessionIds, target, committed_at: Date.now() } }, commit);
+        try { return await this.switchSource(owner, target); }
+        catch (error) {
+          return this.outcome(owner, { state: "rejected", reason: "relaunch_failed", error_code: (error as { code?: string }).code ?? "START_FAILED" });
+        }
+      });
+      const rest = await this.applySources(sessionIds.slice(1), target);
+      await owner.run(async () => { owner.set({ source_apply_admission: undefined }); });
+      return [first, ...rest];
+    }
     const outcomes: SwitchOutcome[] = new Array(sessionIds.length);
     let cursor = 0;
     // A few sessions switch at once; results keep the caller's order.

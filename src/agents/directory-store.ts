@@ -76,6 +76,14 @@ async function withPresetLock<T>(name: string, fn: () => T | Promise<T>): Promis
   try { return await fn(); } finally { release(); }
 }
 
+export function withCurrentPreset<T>(name: string, expected: string | undefined, action: (current: RevisionInfo) => T | Promise<T>) {
+  return withPresetLock(name, () => {
+    const selected = current(name);
+    if (expected !== undefined && expected !== selected.rev) fail("REVISION_CONFLICT", `current is ${selected.rev}`);
+    return action(selected);
+  });
+}
+
 const presetDir = (name: string) => {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) fail("INVALID_PRESET_NAME", name);
   return path.join(AGENTS, name);
@@ -412,12 +420,12 @@ export async function duplicatePreset(source: string, name: string, o: Duplicate
   return { ...result, not_copied: { mcp_auth: mcpAuth } };
 }
 
-export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit, checkDraft?: (draft: string, revision: string, base: RevisionInfo) => void) {
+export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit, checkDraft?: (draft: string, revision: string, base: RevisionInfo) => void, forceRevision = false) {
   return withPresetLock(name, () => {
     const cur = current(name);
-    if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
+    if (expectedRev !== undefined && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
     const base = fromRevision ? current(name, fromRevision) : cur;
-    const publishesRevision = Object.keys(patch).length || fromRevision !== undefined || sessionSwitch !== undefined;
+    const publishesRevision = forceRevision || Object.keys(patch).length || fromRevision !== undefined || sessionSwitch !== undefined;
     if (!publishesRevision) checkDraft?.(cur.dir, cur.rev, cur);
     const rev = publishesRevision
       ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1, undefined, sessionSwitch, commit,
