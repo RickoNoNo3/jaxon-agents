@@ -3144,7 +3144,6 @@ export class SessionSupervisor {
     options: { reservation: CoordinationReservation; newSession?: boolean; skipPendingBarrier?: boolean; onStage?: () => void }): { waits: boolean; result: Promise<CueResult> } {
     const s = this.get(sessionId, true);
     const immediate = (result: CueResult) => ({ waits: false, result: Promise.resolve(result) });
-    if (paused(s.meta) || resumingQueue(s.meta)) return immediate({ reason: "blocked" });
     const { reservation } = options;
     if ((cue.hop ?? 0) >= reservation.settings.cue_hop_limit) return immediate({ reason: "hop_limit" });
     if (s.meta.status === "closed" && !s.meta.cue_new_pending && !this.hasHistory(sessionId)) return immediate({ reason: "not_found" });
@@ -3160,12 +3159,15 @@ export class SessionSupervisor {
     const queuedAtBoundary = (s.meta.status === "idle" || s.meta.turn_origin === "context_update" ||
       s.drainScheduled && !s.meta.active_batch)
       ? (s.meta.queue ?? []).filter((item: any) => item.master !== false).map((item: any) => item.turn_id as string) : [];
-    if (queuedAtBoundary.length && reservation.settings.coordination_priority === "master_first") return immediate({ reason: "priority" });
     const existing = s.cueBatch;
+    if ((existing && existing.reservation.version !== reservation.version) || s.meta.cue_group ||
+        (BUSY.includes(s.meta.status) && s.meta.turn_origin === "cue" && !s.meta.last_turn_outcome))
+      return immediate({ reason: "reentrant" });
+    if (existing && !existing.cues.has(cue.from.session_id) && existing.cues.size >= MAX_STAGED_CUES_PER_TURN)
+      return immediate({ reason: "blocked", detail: { limit: MAX_STAGED_CUES_PER_TURN } });
+    if (s.cueWaking && !existing) return immediate({ reason: "reentrant" });
+    if (queuedAtBoundary.length && reservation.settings.coordination_priority === "master_first") return immediate({ reason: "priority" });
     if (existing) {
-      if (existing.reservation.version !== reservation.version) return immediate({ reason: "reentrant" });
-      if (!existing.cues.has(cue.from.session_id) && existing.cues.size >= MAX_STAGED_CUES_PER_TURN)
-        return immediate({ reason: "blocked", detail: { limit: MAX_STAGED_CUES_PER_TURN } });
       let resolve!: (result: CueResult) => void;
       const result = new Promise<CueResult>(done => { resolve = done; });
       const previous = existing.cues.get(cue.from.session_id);
@@ -3175,8 +3177,6 @@ export class SessionSupervisor {
       previous?.resolve({ reason: "superseded" });
       return { waits: true, result };
     }
-    if (s.cueWaking || s.meta.cue_group || (BUSY.includes(s.meta.status) && s.meta.turn_origin === "cue" && !s.meta.last_turn_outcome))
-      return immediate({ reason: "reentrant" });
     const cues = new Map<string, CueBatchEntry>();
     let resolve!: (result: CueResult) => void;
     const result = new Promise<CueResult>(done => { resolve = done; });

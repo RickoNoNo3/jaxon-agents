@@ -911,8 +911,7 @@ export class OperationsCore {
           ? { target: item.target, agent: meta.agent, session_id: item.session_id }
           : { target: item.target, agent: "", session_id: item.session_id, blocked: false, detail: { not_found: true } };
       }
-      if (!canCreate && !hopLimited) return { target: item.target, agent: item.agent, blocked: true,
-        ...(item.agent === member.agent ? { session_id: member.session_id } : {}) };
+      if (!canCreate) return { target: item.target, agent: item.agent, blocked: true, detail: { permission: true } };
       const key = cueNewKey(ref.station_id, item.agent);
       const workspace = !hopLimited || item.agent === member.agent
         ? canonicalCueWorkspace(item.workspace, sender.workspace) : item.workspace;
@@ -997,6 +996,7 @@ export class OperationsCore {
       const notFound = item.detail?.not_found === true;
       if (item.session_id === member.session_id) { publishSkipped(item, { session_id: item.session_id, reason: "self" }); continue; }
       if (notFound) { publishSkipped(item, { session_id: item.session_id, reason: "not_found" }); continue; }
+      if (item.detail?.permission === true) { publishSkipped(item, { reason: "blocked" }); continue; }
       if (hopLimited) {
         publishSkipped(item, { ...(item.session_id ? { session_id: item.session_id } : {}), reason: "hop_limit" });
         continue;

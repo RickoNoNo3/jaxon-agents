@@ -60,7 +60,7 @@ export function usableCueWorkspace(workspace: string): boolean {
  */
 export function parseCueTarget(target: string, roster: ReadonlySet<string>, senderWorkspace: string,
   resolveSymlinks = true): ParsedCueTarget | CueTargetParseError {
-  if (target === "master") return { target, reason: "master_not_cue_target" };
+  if (target === "master" || target === "JaXon") return { target, reason: "master_not_cue_target" };
   const match = /^\[NEW:([^\]]*)\]([\s\S]*)$/.exec(target);
   if (match) {
     const agent = match[1]!;
