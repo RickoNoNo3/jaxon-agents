@@ -24,6 +24,7 @@ export type BatchCommit = {
   transition_id?: string;
   retry_attempt_id: string;
   resumed_queue?: true;
+  committed_input?: true;
   independent?: { group: string; origin: "context_update" | "cue"; index: number };
   authorization: { turn_ids: string[]; committed_at: number };
 };

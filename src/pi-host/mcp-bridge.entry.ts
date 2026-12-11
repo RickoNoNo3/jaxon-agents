@@ -468,7 +468,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       try {
         const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
         if (meta.instance_id !== instanceId || meta.active_batch?.batch_id !== id) return;
-        if (meta.active_batch.resumed_queue && !ctx.sessionManager.getBranch().some(entry => entry.type === 'custom' &&
+        if ((meta.active_batch.resumed_queue || meta.active_batch.committed_input) && !ctx.sessionManager.getBranch().some(entry => entry.type === 'custom' &&
             entry.customType === 'mcp_turn_intent' && (entry.data as any)?.merged_batch?.batch_id === id)) {
           await ctx.waitForIdle();
           const file = host.sessionFile;

@@ -1312,7 +1312,14 @@ export class SessionSupervisor {
       if (p.delivery === "steer") s.cueSteer?.abort();
       const reopening = ["closed", "failed"].includes(s.meta.status);
       const blocked = paused(s.meta) || resumingQueue(s.meta);
-      if (options.commit && (s.archive || (!blocked && publicStatus(s.meta) !== "running"))) fail("UNKNOWN_OPERATION", "session_send");
+      if (options.commit && s.archive) fail("UNKNOWN_OPERATION", "session_send");
+      if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
+        if (s.meta.station || s.meta.status !== "idle" || s.meta.error_code === "DELIVERY_UNKNOWN" || p.resolve_unknown_turn ||
+            s.meta.source?.switch?.state === "pending" || s.nativeRun || s.steering || s.cueWaking)
+          fail("UNKNOWN_OPERATION", "session_send");
+        this.gateSnapshot(s, "session_send", p);
+        return this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted);
+      }
       if (reopening && !s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
       let release: (() => void) | undefined;
       const attempt = reopening && !blocked && !s.meta.explicitly_closed ? this.beginRecovery(s, "host") : undefined;
@@ -2744,10 +2751,48 @@ export class SessionSupervisor {
     return envelope;
   }
 
+  private commitImmediateInput(s: ManagedSession, params: any, content: Content, rec: Rec,
+    authorize: PromiseCommit, master?: boolean, accepted?: () => void) {
+    let seq = s.meta.turn_seq + 1;
+    while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
+    const turnId = `turn_${seq}`;
+    const envelope = s.file(`inbox/${turnId}.json`);
+    const state = s.turnState(turnId);
+    const created: string[] = [];
+    let published = false;
+    let attachments: AttachmentRecord[] | undefined;
+    try {
+      const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, master, created);
+      const input = this.batchInput(s, turnId);
+      attachments = input.attachments;
+      writeJson(state, { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
+      this.commitBatch(s, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta }, masterDispatch: master,
+        authorize: effect => {
+          const result = authorize(effect);
+          published = true;
+          return result;
+        },
+      });
+    } catch (error) {
+      if (!published) {
+        for (const file of [envelope, state, `${envelope}.tmp`, `${state}.tmp`]) fs.rmSync(file, { force: true });
+        for (const file of created) discardPrivateReadOnlyFile(file);
+      }
+      throw error;
+    }
+    this.scheduleBatch(s);
+    if (master) this.noteDispatch(s, { queued: false, chain: true, follows: Boolean(params.follows) });
+    accepted?.();
+    const media = mediaResult(attachments);
+    rec({ turn_id: turnId, ...media });
+    return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, delivery: "started", ...media };
+  }
+
   private commitBatch(s: ManagedSession, queue: Array<{ turn_id: string }>, options: { active?: string; instructionId?: string;
-    input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean } = {}) {
+    input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean;
+    immediate?: { seq: number; dispatchMeta?: DispatchMeta }; authorize?: PromiseCommit } = {}) {
     const absorbed_turn_ids = queue.map(item => item.turn_id);
-    const turn_id = options.resume ? queue[0]!.turn_id : options.active ?? `turn_${++s.meta.turn_seq}`;
+    const turn_id = options.resume ? queue[0]!.turn_id : options.immediate ? `turn_${options.immediate.seq}` : options.active ?? `turn_${++s.meta.turn_seq}`;
     const cue = options.cue?.(turn_id);
     const inputs = [...absorbed_turn_ids.map(id => this.batchInput(s, id)), ...(options.input ? [options.input] : [])];
     if (cue) inputs.push({ content: cueWakeContent(cue.cues, turn_id, isPiSessionSource(s.meta.source)), control: true });
@@ -2759,16 +2804,18 @@ export class SessionSupervisor {
     const event: SteerEvent | undefined = options.active ? { event_id: randomUUID(), turn_id, type: "steer", at,
       ...(options.instructionId ? { instruction_turn_id: options.instructionId } : {}),
       ...(transition?.segment_leaf_id ? { segment_leaf_id: transition.segment_leaf_id } : {}), absorbed_turn_ids } : undefined;
-    const commit: BatchCommit = { batch_id: randomUUID(), turn_id, allocated_seq: s.meta.turn_seq, absorbed_turn_ids,
+    const commit: BatchCommit = { batch_id: randomUUID(), turn_id, allocated_seq: options.immediate?.seq ?? s.meta.turn_seq, absorbed_turn_ids,
       ...(event ? { event, transition_id: transition?.transition_id } : {}), retry_attempt_id: randomUUID(),
       ...(options.resume ? { resumed_queue: true as const } : {}),
+      ...(options.immediate ? { committed_input: true as const } : {}),
       authorization: { turn_ids: [...absorbed_turn_ids, ...(options.instructionId && options.input ? [options.instructionId] : [])], committed_at: at } };
     const media_token = attachments.length ? randomUUID() : undefined;
     this.commitHistory(s, [{ type: "custom", customType: "mcp_turn_intent", data: {
       session_id: s.meta.session_id, turn_id, content_sha256: contentSha256(content), merged_batch: commit,
       ...(attachments.length ? { attachments, media_token } : {}), dispatchProjectionParts: projection, batchOutboundParts: outbound,
       ...(cue ? { origin: "cue", cue_commit: cue } : {}),
-    } }, { type: "message", message: { role: "user", content, timestamp: at, ...(media_token ? { jaxonMediaToken: media_token } : {}) } }]);
+      ...(options.immediate?.dispatchMeta ? { dispatch_meta: options.immediate.dispatchMeta } : {}),
+    } }, { type: "message", message: { role: "user", content, timestamp: at, ...(media_token ? { jaxonMediaToken: media_token } : {}) } }], options.authorize);
     if (options.masterDispatch && s.meta.station) {
       if (event && options.instructionId)
         this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, options.instructionId, "steered");
