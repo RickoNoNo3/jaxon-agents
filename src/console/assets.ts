@@ -1264,6 +1264,9 @@ document.addEventListener("submit", async event => {
   if (form.dataset.kind === "station-coordination") {
     const { station, expected_rev, ...coordination } = params;
     params = { station, expected_rev, coordination };
+  } else if (form.dataset.kind === "station-prompt-review") {
+    const { station, expected_rev, enabled } = params;
+    params = { station, expected_rev, prompt_review: { enabled: enabled === "on" } };
   }
   if (operation === "station_duplicate") {
     const mappings = [...form.querySelectorAll("[data-agent-map-source]")].map(select => [select.dataset.agentMapSource, select.value]).filter(([, value]) => value);

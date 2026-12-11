@@ -16,7 +16,7 @@ import { continuityGate } from "../sessions/continuity.ts";
 import { CLERK_COPY } from "./clerk-copy.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const CONSOLE_UI_VERSION = "station-ui-13";
+const CONSOLE_UI_VERSION = "station-ui-14";
 const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {

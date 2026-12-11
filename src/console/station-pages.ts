@@ -49,6 +49,7 @@ export interface StationDetails extends Omit<StationSummary, "agents">, Coordina
   revisions: string[];
   lint: { missing_sections: string[] };
   station_context: { description: string };
+  prompt_review?: { enabled: boolean; source: "mode_default" | "explicit" };
   station_pending?: StationPending;
   cue_log?: CueLog[];
 }
@@ -120,6 +121,16 @@ function coordinationSettings(station: StationDetails) {
     ${Object.entries(coordinationOptions).map(([key, options]) => `<label>${coordinationCopy[key as keyof typeof coordinationOptions]}
       <select name="${key}">${options.map(value => `<option value="${value}"${value === values[key as keyof typeof coordinationOptions] ? " selected" : ""}>${coordinationCopy[value]}</option>`).join("")}</select></label>`).join("")}
     <button type="submit">${coordinationCopy.save}</button></form></section>`;
+}
+
+function promptReviewSettings(station: StationDetails) {
+  const review = station.prompt_review;
+  if (!review) return "";
+  return `<section class="card editor"><div class="section-heading"><h2>Prompt coarse review</h2><div class="status-group">${badge(review.enabled ? "On" : "Off")}<code>${esc(review.source)}</code></div></div>
+    <p class="muted"><code>command: on · supervision: on · advice: off · custom/unknown: on</code></p>
+    ${form("station_update", 'class="settings-row" data-success="reload" data-kind="station-prompt-review"')}${revisionTarget(station)}
+    <label>Mode<select name="enabled"><option value="on"${review.enabled ? " selected" : ""}>On</option><option value="off"${review.enabled ? "" : " selected"}>Off</option></select></label>
+    <button type="submit">Save</button></form></section>`;
 }
 
 export function stationsPage(stations: StationSummary[], agentNames: string[], filters: StationFilters, pages: PageQuery, creating: boolean) {
@@ -388,6 +399,7 @@ export function stationDetailPage(station: StationDetails, members: MemberSessio
       ${lint.missing_sections.length ? `<p class="warning">Missing recommended sections: ${esc(lint.missing_sections.join(", "))}</p>` : ""}
       ${form("station_update", 'class="grid-form"')}${target}${stationFields(station.description, agents.map(a => a.name), station.station_md, presetNames, pages, station.blocked_terms)}<button type="submit">Publish revision</button></form></section>
       ${coordinationSettings(station)}
+      ${promptReviewSettings(station)}
       ${duplicateStationForm(station, pages, presetNames, openDuplicate)}
       <details class="drawer destructive"><summary>Delete Station</summary><section class="card danger-zone"><p>Permanently delete this Station and its boards.</p>
       ${form("station_delete", 'data-redirect="/stations" data-confirm="Delete this Station and its boards?"')}${target}<button class="danger" type="submit">Delete Station</button></form></section></details>`; break;
