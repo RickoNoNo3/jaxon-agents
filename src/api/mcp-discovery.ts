@@ -68,7 +68,7 @@ export function promisedDiscovery(description: string) {
   }] };
 }
 
-const externalPromiseEnabled = false;
+const externalPromiseEnabled = true;
 export function publicPromiseContract(): { description: string; instructions: string } | undefined {
   return externalPromiseEnabled ? { description: promiseDescription, instructions: promiseInstructions } : undefined;
 }
