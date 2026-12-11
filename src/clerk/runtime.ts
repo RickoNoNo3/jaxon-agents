@@ -155,8 +155,7 @@ export function resolveClerk(qualify = true) {
   const modelData = inherited ? readModels(inherited.rev.dir) :
     connection ? independentModelData(connection, provider, model) : undefined;
   const retrySource: RetrySource = { harness: "pi", provider, model, connection: connection ?? null, modelData,
-    settings: { defaultProvider: provider, defaultModel: model, defaultThinkingLevel: "off" },
-    refresh: (): RetrySource => resolveClerk(false).retrySource };
+    settings: { defaultProvider: provider, defaultModel: model, defaultThinkingLevel: "off" } };
   const id = createHash("sha256").update(JSON.stringify([connection, credential?.generation, provider, model, modelData])).digest("hex");
   if (qualify) requireRetryCapability(retrySource);
   return { connection, provider, model, modelData, id, retrySource };

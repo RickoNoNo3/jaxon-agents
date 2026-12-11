@@ -436,7 +436,7 @@ class ManagedSession {
   cueBatch?: { cues: Map<string, CueBatchEntry>; reservation: CoordinationReservation };
   cueSteer?: AbortController;
   compactionScheduled = false;
-  contextResetCheckedFor?: string;
+  contextHistory?: { instance: string; root: string | null };
   lastStop: string | null = null;
   execution?: { turnId: string; call: ReturnType<ExecutionDiagnostics["start"]>; timer: ReturnType<typeof setTimeout> };
   deadlineCleanup?: Promise<void>;
@@ -958,6 +958,13 @@ export class SessionSupervisor {
     if (!kind || !source?.connection || sessionSourceKind(store.settingsOf(s.file("preset-snapshot"))) !== kind ||
       store.snapshotConnection(s.file("preset-snapshot")) !== source.connection) return fail("BACKEND_UNAVAILABLE");
     return { kind, source, connection: source.connection };
+  }
+
+  *retryCapabilitySources() {
+    for (const s of this.sessions.values()) {
+      try { yield retrySourceForDirectory(s.file("preset-snapshot")); }
+      catch { continue; }
+    }
   }
 
   private gateRetrySnapshot(s: ManagedSession) {
@@ -2739,18 +2746,33 @@ export class SessionSupervisor {
     // Synchronous in the same daemon that commits Station and board writes. Do not
     // wait on s.run: a submission there may be waiting for this very host.
     const blocks = this.versionedContextBlocks(s, this.readContext(s.meta.station, s.meta.agent, s.meta.session_id));
-    if (s.contextResetCheckedFor !== s.meta.instance_id) {
-      this.recordCompactionReset(s, blocks);
-      s.contextResetCheckedFor = s.meta.instance_id;
+    const harness = sessionSourceKind(s.meta.source);
+    if (harness === 'pi' && (!s.contextHistory || s.contextHistory.instance !== s.meta.instance_id)) {
+      const entries = s.entries();
+      this.recordCompactionReset(s, blocks, entries);
+      s.contextHistory = { instance: s.meta.instance_id, root: entries[0]?.id ?? null };
     }
+    const context_generation = this.persistContextGeneration(s);
+    return { context_generation, blocks };
+  }
+
+  private persistContextGeneration(s: ManagedSession): number {
     const file = s.file('request-context.json');
     const prior = readJson(file);
-    const context_generation = (prior?.context_generation ?? 0) + 1;
+    const harness = sessionSourceKind(s.meta.source);
+    const root = harness === 'pi' ? s.contextHistory?.root ?? null : null;
+    const baseline_epoch = readJson(s.file('context-baseline.json'))?.context_baseline_reset?.baseline_epoch ?? 0;
+    const changedHarness = prior?.harness !== undefined && prior.harness !== harness;
+    const changedHistory = !changedHarness && prior?.history_root != null && prior.history_root !== root;
+    const newerBaseline = baseline_epoch !== (prior?.baseline_epoch ?? baseline_epoch);
+    const context_generation = prior ? prior.context_generation + Number(changedHarness || changedHistory || newerBaseline) : 1;
     if (!Number.isSafeInteger(context_generation) || context_generation < 1) return fail('MEMBER_CONTEXT_UNAVAILABLE');
-    // No retained provider state is assumed. A freeze is not a model receipt.
-    writeJson(file, { context_generation, prompt_versions: {} }, true);
-    syncDirectory(s.dir);
-    return { context_generation, blocks };
+    if (!prior || prior.context_generation !== context_generation || prior.harness !== harness ||
+        prior.history_root !== root || prior.baseline_epoch !== baseline_epoch) {
+      writeJson(file, { context_generation, prompt_versions: {}, harness, history_root: root, baseline_epoch }, true);
+      syncDirectory(s.dir);
+    }
+    return context_generation;
   }
 
   private nativeMemberSystemPrompt(s: ManagedSession): string {
@@ -2796,8 +2818,7 @@ export class SessionSupervisor {
     }));
   }
 
-  private recordCompactionReset(s: ManagedSession, blocks: ContextBlock[]) {
-    const entries = s.entries();
+  private recordCompactionReset(s: ManagedSession, blocks: ContextBlock[], entries = s.entries()) {
     const current = branch(entries, entries.at(-1)?.id ?? null);
     const own = new Set(this.ownEntries(s, entries).map(entry => entry.id));
     const reset = current.findLast(entry => entry.type === 'compaction' && own.has(entry.id));
@@ -2860,6 +2881,7 @@ export class SessionSupervisor {
     if (receipt.state !== 'committed') return;
     const blocks = this.versionedContextBlocks(s, this.readContext(s.meta.station, s.meta.agent, s.meta.session_id));
     this.recordCompactionReset(s, blocks);
+    this.persistContextGeneration(s);
   }
 
   private scheduleDrain(s: ManagedSession) {

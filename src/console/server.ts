@@ -24,7 +24,7 @@ import { PAGE_SIZE, PageQuery } from "./pagination.ts";
 import { setBlockedTerms } from "../dispatch/settings.ts";
 import { dispatchSettingsPage, setActivitySettings } from "./dispatch-settings.ts";
 import { clerkSettingsCard } from "./clerk-settings.ts";
-import { setClerkConfig } from "../clerk/runtime.ts";
+import { resolveClerk, setClerkConfig } from "../clerk/runtime.ts";
 import { continuityGate, continuityLedger, setContinuityGate } from "../sessions/continuity.ts";
 import { withArchiveReads } from "../sessions/archive.ts";
 import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
@@ -185,8 +185,15 @@ export class WebConsole {
       const decide = name === "retry_capability_decide";
       if (typeof params?.fingerprint !== "string" || Object.keys(params).some(key => key !== "fingerprint" && !(decide && key === "decision")))
         fail("INVALID_ARGUMENT");
-      return { capability: decide ? decideRetryCapability(params.fingerprint, params.decision)
-        : await probeRegisteredRetryCapability(params.fingerprint) };
+      const supervisor = this.ops.supervisor;
+      function* runtimeSources() {
+        try { yield resolveClerk(false).retrySource; }
+        catch { /* A source with no current Clerk binding cannot match. */ }
+        yield* supervisor.retryCapabilitySources();
+      }
+      return withArchiveReads(async () => ({ capability: decide
+        ? decideRetryCapability(params.fingerprint, params.decision, runtimeSources)
+        : await probeRegisteredRetryCapability(params.fingerprint, runtimeSources) }));
     }
     const result = await this.ops.execute("human", name, params, "human", { signal, consoleBrowser, jaxonCaller: name === "ask_jaxon" ? consoleJaXonCaller : undefined });
     return sanitize(result, secretValues(name, params));

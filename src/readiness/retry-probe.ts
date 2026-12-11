@@ -111,11 +111,13 @@ const isRecord = (value: unknown): value is Record<string, any> =>
 async function declaredApi(snapshot: string, provider: string, model: string): Promise<string | null> {
   const declared = readJson(path.join(snapshot, "models.json"));
   const entry = isRecord(declared) && isRecord(declared.providers) ? declared.providers[provider] : undefined;
-  if (isRecord(entry) && typeof entry.api === "string" && entry.api) return entry.api;
+  const custom = isRecord(entry) && Array.isArray(entry.models)
+    ? entry.models.filter(isRecord).findLast(item => item.id === model) : undefined;
+  const api = custom && (custom.api ?? entry.api);
+  if (typeof api === "string" && api) return api;
   try {
     const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
-    const found = builtinModels().getModel(provider, model);
-    return found && typeof found.api === "string" ? found.api : null;
+    return builtinModels().getModel(provider, model)?.api ?? null;
   } catch {
     return null;
   }
@@ -139,17 +141,13 @@ function providerDeclaration(snapshot: string, provider: string, api: string, mo
       for (const field of ["baseUrl", "headers", "apiKey", "oauth"]) delete override[field];
     }
   }
-  const models = Array.isArray(entry.models) ? entry.models : [];
-  const cleaned = models.filter(isRecord).map((item: Record<string, any>) => {
-    const copy: Record<string, any> = { ...item };
-    for (const field of ["baseUrl", "headers", "apiKey", "oauth"]) delete copy[field];
-    return copy;
-  });
-  if (!cleaned.some((item: Record<string, any>) => item.id === model))
-    cleaned.push({ id: model, name: model, input: ["text"], contextWindow: 131072, maxTokens: 8192 });
-  entry.models = cleaned;
+  const selected = Array.isArray(entry.models) ? entry.models.filter(isRecord).findLast(item => item.id === model) : undefined;
+  delete entry.models;
+  if (selected) {
+    for (const field of ["baseUrl", "headers", "apiKey", "oauth"]) delete selected[field];
+    entry.models = [{ ...selected, api }];
+  }
   entry.baseUrl = baseUrl;
-  entry.api = api;
   entry.apiKey = LOOPBACK_SDK_PLACEHOLDER;
   return { providers: { [provider]: entry } };
 }

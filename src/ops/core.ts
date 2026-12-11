@@ -640,32 +640,38 @@ export class OperationsCore {
           }
           checkConnection();
           const grant = requestAuthority.check(caller, key);
-          const sourceGrant = name === "station_duplicate" ? requestAuthority.check(caller, sourceKey) : undefined;
-          key = sourceKey = undefined;
-          const validateScope = () => requirePromiseScope(name, params, grant.scope, {
-            stationId: selector => this.stations.resolve(selector).station_id,
-            sessionStation: sessionId => this.supervisor.sessions.get(sessionId)?.meta.station?.station_id,
-            abortSession: id => this.supervisor.sessionForAbort(id),
-            assertSourceReadable: selector => {
-              const source = this.stations.resolve(selector);
-              if (!canRead(source.station_id)) fail("STATION_NOT_FOUND");
-              if (sourceGrant?.scope !== source.station_id) fail("PROMISE_SCOPE_MISMATCH");
-            },
-          });
-          validateScope();
-          let committed = false;
-          const commit: PromiseCommit = effect => {
-            checkConnection();
-            const result = grant.commit(() => {
-              validateScope();
-              return effect();
-            }, sourceGrant);
-            committed = true;
+          let sourceGrant: typeof grant | undefined;
+          try {
+            sourceGrant = name === "station_duplicate" ? requestAuthority.check(caller, sourceKey) : undefined;
+            key = sourceKey = undefined;
+            const validateScope = () => requirePromiseScope(name, params, grant.scope, {
+              stationId: selector => this.stations.resolve(selector).station_id,
+              sessionStation: sessionId => this.supervisor.sessions.get(sessionId)?.meta.station?.station_id,
+              abortSession: id => this.supervisor.sessionForAbort(id),
+              assertSourceReadable: selector => {
+                const source = this.stations.resolve(selector);
+                if (!canRead(source.station_id)) fail("STATION_NOT_FOUND");
+                if (sourceGrant?.scope !== source.station_id) fail("PROMISE_SCOPE_MISMATCH");
+              },
+            });
+            validateScope();
+            let committed = false;
+            const commit: PromiseCommit = effect => {
+              checkConnection();
+              const result = grant.commit(() => {
+                validateScope();
+                return effect();
+              }, sourceGrant);
+              committed = true;
+              return result;
+            };
+            const result = await this.executeOperation("agent", name, params, front, { ...options, promiseCommit: commit, promiseScope: grant.scope });
+            if (!committed) commit(() => undefined);
             return result;
-          };
-          const result = await this.executeOperation("agent", name, params, front, { ...options, promiseCommit: commit, promiseScope: grant.scope });
-          if (!committed) commit(() => undefined);
-          return result;
+          } finally {
+            grant.release();
+            sourceGrant?.release();
+          }
         });
     return {
       execute,

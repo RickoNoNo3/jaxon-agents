@@ -19,9 +19,9 @@ import type { AddressInfo, Socket } from "node:net";
  */
 
 /** Wire protocols this endpoint can produce, and therefore the only ones a probe can verify. */
-export type ProbeProtocol = "openai-completions" | "anthropic-messages" | "google-generative-ai";
+export type ProbeProtocol = "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai";
 
-const PROBE_PROTOCOLS: readonly ProbeProtocol[] = ["openai-completions", "anthropic-messages", "google-generative-ai"];
+const PROBE_PROTOCOLS: readonly ProbeProtocol[] = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
 
 export function isProbeProtocol(api: string): api is ProbeProtocol {
   return PROBE_PROTOCOLS.some((candidate) => candidate === api);
@@ -86,6 +86,31 @@ const openAiCompletions = (model: string) => {
   };
 };
 
+const openAiResponses = (model: string) => {
+  const response = { id: "resp_jaxon_probe", object: "response", model };
+  const item = { id: "msg_jaxon_probe", type: "message", role: "assistant" };
+  const delta = (res: http.ServerResponse, value: string) => event(res, "response.output_text.delta", {
+    type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: value,
+  });
+  return {
+    start(res: http.ServerResponse) {
+      res.writeHead(200, sseHeaders());
+      event(res, "response.created", { type: "response.created", response: { ...response, status: "in_progress", output: [] } });
+      event(res, "response.output_item.added", { type: "response.output_item.added", output_index: 0,
+        item: { ...item, status: "in_progress", content: [] } });
+      delta(res, PROBE_MODEL_DATA);
+    },
+    finish(res: http.ServerResponse) {
+      delta(res, ".");
+      const completed = { ...item, status: "completed", content: [{ type: "output_text", text: `${PROBE_MODEL_DATA}.`, annotations: [] }] };
+      event(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: completed });
+      event(res, "response.completed", { type: "response.completed", response: { ...response, status: "completed", output: [completed],
+        usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 } } });
+      res.end();
+    },
+  };
+};
+
 const anthropicMessages = (model: string) => ({
   start(res: http.ServerResponse) {
     res.writeHead(200, { ...sseHeaders(), "request-id": "req_jaxon_probe" });
@@ -121,6 +146,7 @@ const googleGenerativeAi = () => ({
 const scriptFor = (protocol: ProbeProtocol, model: string) => {
   if (protocol === "anthropic-messages") return anthropicMessages(model);
   if (protocol === "google-generative-ai") return googleGenerativeAi();
+  if (protocol === "openai-responses") return openAiResponses(model);
   return openAiCompletions(model);
 };
 
@@ -140,10 +166,21 @@ export async function reserveProbeEndpoint(options: {
   const sockets = new Set<Socket>();
   const timers = new Set<NodeJS.Timeout>();
 
+  const route = {
+    "openai-completions": /\/chat\/completions$/,
+    "openai-responses": /\/responses$/,
+    "anthropic-messages": /\/messages$/,
+    "google-generative-ai": /\/models\/[^/]+:streamGenerateContent$/,
+  }[options.protocol];
   const server = http.createServer((req, res) => {
-    const served = ++requests;
     // The request body is never read or logged: a probe must not retain provider input.
     req.resume();
+    const pathname = req.url?.split("?", 1)[0] ?? "";
+    if (req.method !== "POST" || !route.test(pathname)) {
+      res.writeHead(404).end();
+      return;
+    }
+    const served = ++requests;
     // A response whose socket the client already dropped must not surface as a probe error.
     res.on("error", () => {});
     let timer: NodeJS.Timeout | undefined;
@@ -154,7 +191,7 @@ export async function reserveProbeEndpoint(options: {
     });
     script.start(res);
     if (options.fault === "mid_stream" && served === 1) {
-      timer = setTimeout(() => { timers.delete(timer!); timer = undefined; res.end(); }, HOLD_MS);
+      timer = setTimeout(() => { timers.delete(timer!); timer = undefined; res.destroy(); }, HOLD_MS);
       timers.add(timer);
       return;
     }

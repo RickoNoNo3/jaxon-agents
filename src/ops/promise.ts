@@ -124,18 +124,23 @@ export class PromiseAuthority {
     const handle: PromiseGrant = {
       scope: grant.scope,
       commit: (effect, companion) => {
-        const own = { caller, id, grant };
+        const own = this.handles.get(handle);
         const other = companion && this.handles.get(companion);
-        if (companion && (!other || other.id === id || other.caller.connection !== caller.connection || other.caller.principal !== caller.principal))
-          return fail("PROMISE_INVALID");
-        const grants = other ? [own, other] : [own];
-        for (const item of grants) this.validate(item.caller, item.id, item.grant);
-        const now = Date.now();
-        if (grants.some(item => now >= item.grant.expires)) return fail("PROMISE_EXPIRED");
-        const result = effect();
-        for (const item of grants) this.grants.delete(item.id);
-        return result;
+        try {
+          if (!own || (companion && (!other || other.id === own.id ||
+              other.caller.connection !== own.caller.connection || other.caller.principal !== own.caller.principal)))
+            return fail("PROMISE_INVALID");
+          const grants = other ? [own, other] : [own];
+          for (const item of grants) this.validate(item.caller, item.id, item.grant);
+          const now = Date.now();
+          if (grants.some(item => now >= item.grant.expires)) return fail("PROMISE_EXPIRED");
+          return effect();
+        } finally {
+          handle.release();
+          companion?.release();
+        }
       },
+      release: () => { this.handles.delete(handle); },
     };
     this.handles.set(handle, { caller, id, grant });
     return handle;
@@ -147,5 +152,6 @@ export class PromiseAuthority {
 export type PromiseCommit = <T>(effect: () => T extends PromiseLike<unknown> ? never : T) => T extends PromiseLike<unknown> ? never : T;
 interface PromiseGrant {
   scope: string;
+  release: () => void;
   commit: <T>(effect: () => T extends PromiseLike<unknown> ? never : T, companion?: PromiseGrant) => T extends PromiseLike<unknown> ? never : T;
 }

@@ -34,7 +34,6 @@ export type RetrySource = {
   modelData?: string;
   settings?: Record<string, unknown>;
   extensionsFingerprint?: string;
-  refresh?: () => RetrySource;
 };
 
 const file = path.join(STATE, "harness-retry-capabilities.json");
@@ -71,7 +70,7 @@ export function retrySourceForDirectory(dir: string): RetrySource {
   const extensionsFingerprint = entries.length ? createHash("sha256").update(JSON.stringify(entries.map(leaf => [leaf,
     createHash("sha256").update(fs.readFileSync(path.join(extensions, leaf))).digest("hex"),
   ]))).digest("hex") : undefined;
-  return { refresh: () => retrySourceForDirectory(dir), extensionsFingerprint, harness: sessionSourceKind(settings) ?? "unsupported", provider: settings.defaultProvider ?? "",
+  return { extensionsFingerprint, harness: sessionSourceKind(settings) ?? "unsupported", provider: settings.defaultProvider ?? "",
     model: settings.defaultModel ?? "", connection: harnessOf(dir).connection, modelData, settings };
 }
 function executableIdentity(executable: string | null) {
@@ -83,7 +82,6 @@ function executableIdentity(executable: string | null) {
   } catch { return [executable, "unavailable"]; }
 }
 const safeLabel = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(value) ? value : "unknown";
-const observed = new Map<string, RetrySource>();
 let probeInFlight = false;
 
 function providerDefinition(source: RetrySource) {
@@ -112,8 +110,6 @@ function identify(source: RetrySource) {
 }
 export function observeRetryCapability(source: RetrySource): RetryCapabilityRecord {
   const identity = identify(source);
-  if (observed.size >= 2048 && !observed.has(identity.fingerprint)) observed.delete(observed.keys().next().value!);
-  observed.set(identity.fingerprint, source);
   const rows = registry();
   const current = rows[identity.fingerprint];
   if (current) return current;
@@ -125,28 +121,28 @@ export function observeRetryCapability(source: RetrySource): RetryCapabilityReco
 export function listRetryCapabilities(): RetryCapabilityRecord[] {
   return Object.values(registry());
 }
-function registeredSource(fingerprint: string): RetrySource | undefined {
-  const original = observed.get(fingerprint);
-  if (original) {
-    try {
-      const source = original.refresh?.() ?? original;
-      if (identify(source).fingerprint === fingerprint) return source;
-    } catch { /* The old projection may no longer exist. */ }
-  }
+type RuntimeSources = () => Iterable<RetrySource>;
+function* registeredSources(runtimeSources: RuntimeSources): Iterable<RetrySource> {
   for (const { name } of listPresets()) {
-    try {
-      const source = retrySourceForDirectory(current(name).dir);
-      if (identify(source).fingerprint === fingerprint) return source;
-    } catch { /* Other presets do not determine this source. */ }
+    try { yield retrySourceForDirectory(current(name).dir); }
+    catch { continue; }
+  }
+  yield* runtimeSources();
+}
+
+function registeredSource(fingerprint: string, runtimeSources: RuntimeSources): RetrySource | undefined {
+  for (const source of registeredSources(runtimeSources)) {
+    try { if (identify(source).fingerprint === fingerprint) return source; }
+    catch { continue; }
   }
 }
 
-export function decideRetryCapability(fingerprint: string, decision: RetryCapabilityDecision): RetryCapabilityRecord {
+export function decideRetryCapability(fingerprint: string, decision: RetryCapabilityDecision, runtimeSources: RuntimeSources): RetryCapabilityRecord {
   if (!/^[a-f0-9]{64}$/.test(fingerprint)) return fail("INVALID_ARGUMENT");
   const rows = registry();
   const current = rows[fingerprint];
   if (!current || !["authorize", "reject", "revoke"].includes(decision) ||
-      (decision === "authorize" && (current.state !== "pending_human" || !registeredSource(fingerprint)))) return fail("INVALID_ARGUMENT");
+      (decision === "authorize" && (current.state !== "pending_human" || !registeredSource(fingerprint, runtimeSources)))) return fail("INVALID_ARGUMENT");
   const next: RetryCapabilityRecord = { ...current,
     state: decision === "reject" ? "rejected" : current.state,
     blocker: decision === "reject" ? RETRY_CAPABILITY_BLOCK : current.blocker,
@@ -168,19 +164,13 @@ function recordRetryProbe(fingerprint: string, phases: { connect: boolean; strea
   save(rows);
   return rows[fingerprint]!;
 }
-export async function probeRegisteredRetryCapability(fingerprint: string): Promise<RetryCapabilityRecord> {
-  const current = () => registeredSource(fingerprint) ?? fail("INVALID_ARGUMENT");
+export async function probeRegisteredRetryCapability(fingerprint: string, runtimeSources: RuntimeSources): Promise<RetryCapabilityRecord> {
+  if (!/^[a-f0-9]{64}$/.test(fingerprint)) return fail("INVALID_ARGUMENT");
+  const current = () => registeredSource(fingerprint, runtimeSources) ?? fail("INVALID_ARGUMENT");
   const source = current();
   if (registry()[fingerprint]?.state === "rejected") return fail("INVALID_ARGUMENT");
   if (probeInFlight) return fail("SESSION_BUSY");
-  const definition = providerDefinition(source);
-  const model = Array.isArray(definition?.models) ? definition.models.find((item: any) => item?.id === source.model) : undefined;
-  const override = definition?.modelOverrides?.[source.model];
-  const baseUrl = override?.baseUrl ?? model?.baseUrl ?? definition?.baseUrl;
-  let plainHttp = false;
-  try { plainHttp = new URL(baseUrl).protocol === "http:"; } catch { /* No controllable transport. */ }
-  if (source.harness !== "pi" || !plainHttp || source.extensionsFingerprint ||
-      (model?.api && model.api !== definition?.api) || (override?.api && override.api !== definition?.api))
+  if (source.harness !== "pi" || source.extensionsFingerprint)
     return recordRetryProbe(fingerprint, { connect: false, stream: false });
   const root = scratchDirectory("harness-retry");
   const children = new Map<number, NonNullable<ReturnType<typeof registerChild>>>();
@@ -205,9 +195,8 @@ export async function probeRegisteredRetryCapability(fingerprint: string): Promi
       },
     });
     current();
-    const validTransport = typeof definition?.api === "string" && probe.api === definition.api;
-    return recordRetryProbe(fingerprint, { connect: validTransport && probe.connection_establishment.outcome === "passed" && probe.connection_establishment.connection_failures > 0,
-      stream: validTransport && probe.mid_stream.outcome === "passed" && probe.mid_stream.model_data_before_break });
+    return recordRetryProbe(fingerprint, { connect: probe.connection_establishment.outcome === "passed" && probe.connection_establishment.connection_failures > 0,
+      stream: probe.mid_stream.outcome === "passed" && probe.mid_stream.model_data_before_break });
   } finally {
     process.off("exit", kill);
     for (const child of children.values()) forgetExitedChild(STATE, child);
