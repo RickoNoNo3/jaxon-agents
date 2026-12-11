@@ -15,7 +15,7 @@ export function syncDirectory(dir: string) {
 
 export interface ObjectRef {
   object_id: string;
-  kind: "preset_prompt" | "preset_executable";
+  kind: "preset_prompt" | "preset_executable" | "preset_config";
   logical_name: string;
   bytes: number;
 }
@@ -39,6 +39,7 @@ function objectDirectory(id: string, dataRoot = DATA_ROOT) {
 
 /** Only known frozen resources. Harness configuration and caches remain private files. */
 export function snapshotObjectKind(name: string): ObjectRef["kind"] | undefined {
+  if (/^preset-snapshot\/(?:settings|harness)\.json$/.test(name)) return "preset_config";
   if (name === "embedded-system.txt" || /^preset-snapshot\/(?:SYSTEM|APPEND_SYSTEM)\.md$/.test(name)) return "preset_prompt";
   if (/^preset-snapshot\/bin\/(?:fd|rg)(?:\.exe)?$/.test(name)) return "preset_executable";
 }

@@ -1,3 +1,4 @@
+import { snapshotConfigNames, snapshotConfigRef } from "./snapshot-config.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -81,7 +82,7 @@ function readLink(file: string, name: string, meta: any): CredentialRef | Entry 
   }
   const kind = snapshotObjectKind(name);
   const legacy = path.relative(path.join(STATE, "snapshot-objects"), target).split(path.sep);
-  if (kind && legacy.length === 2 && /^[0-9a-f]{64}$/.test(legacy[0]) && /^payload-[0-5]{3}$/.test(legacy[1]) &&
+  if (kind && kind !== "preset_config" && legacy.length === 2 && /^[0-9a-f]{64}$/.test(legacy[0]) && /^payload-[0-5]{3}$/.test(legacy[1]) &&
       samePath(fs.realpathSync(target), path.join(fs.realpathSync(path.join(STATE, "snapshot-objects")), ...legacy))) {
     const stat = fs.lstatSync(target);
     const bytes = fs.readFileSync(target);
@@ -104,6 +105,7 @@ function restoreCredential(ref: CredentialRef, meta: any, to: string) {
 function sessionEntries(dir: string, prefix = ""): string[] {
   return fs.readdirSync(dir).flatMap(local => {
     const name = prefix + local;
+    if (name === "home/pi-agent") return [];
     if (!validName(name)) throw new Error("Unsupported session filename");
     const file = path.join(dir, local);
     return fs.lstatSync(file).isDirectory() ? [name, ...sessionEntries(file, `${name}/`)] : [name];
@@ -146,7 +148,7 @@ export async function writeArchive(dir: string, filename: string, id: string, su
             throw new Error(`Session has inline credentials: ${name}`);
         }
         const kind = snapshotObjectKind(name);
-        if (kind) {
+        if (kind && kind !== "preset_config") {
           entries.push({ type: "object", name, mode, ref: storeSnapshotObject(name, kind, fs.readFileSync(file)) });
           continue;
         }
@@ -198,7 +200,7 @@ export class SessionArchive {
   readonly summary: unknown;
   readonly identity: string;
   readonly filename: string;
-  private readonly embeddedRef?: ObjectRef;
+  private readonly bindingRefs: ObjectRef[] = [];
 
   constructor(filename: string, id: string) {
     this.filename = filename;
@@ -266,7 +268,14 @@ export class SessionArchive {
       if (binding) {
         if (binding.type !== "file") throw new Error("Invalid embedded prompt binding");
         const snapshot = JSON.parse(Buffer.concat([...this.fileBlocks(fd, binding)]).toString("utf8"));
-        if (snapshot && Object.hasOwn(snapshot, "system_prompt_ref")) this.embeddedRef = embeddedPromptRef(snapshot);
+        if (snapshot && Object.hasOwn(snapshot, "system_prompt_ref")) this.bindingRefs.push(embeddedPromptRef(snapshot));
+      }
+      for (const name of snapshotConfigNames) {
+        const entry = this.entries.get(`preset-snapshot/${name}`);
+        if (entry?.type !== "file") continue;
+        const data = JSON.parse(Buffer.concat([...this.fileBlocks(fd, entry)]).toString("utf8"));
+        const ref = snapshotConfigRef(name, data);
+        if (ref) this.bindingRefs.push(ref);
       }
       if (this.meta.session_id !== id || this.meta.status !== "closed")
         throw new Error("Only closed sessions can be archived");
@@ -293,7 +302,7 @@ export class SessionArchive {
 
   objectsReadable(checked = new Map<string, boolean>()) {
     const refs = [...this.entries.values()].flatMap(entry => entry.type === "object" ? [entry.ref] : []);
-    if (this.embeddedRef) refs.push(this.embeddedRef);
+    refs.push(...this.bindingRefs);
     for (const ref of refs) {
       // The manifest already binds the logical name and kind. Identical references in
       // a collective snapshot can share the payload check; each new read rechecks disk.
@@ -310,7 +319,7 @@ export class SessionArchive {
   }
 
   private *unpack(root: string, name?: string) {
-    if (this.embeddedRef) readSnapshotObject(this.embeddedRef);
+    for (const ref of this.bindingRefs) readSnapshotObject(ref);
     const fd = fs.openSync(this.filename, "r");
     const directories: { to: string; mode: number }[] = [];
     const missing: CredentialRef[] = [];
@@ -364,7 +373,7 @@ export class SessionArchive {
   }
 
   async verify() {
-    if (this.embeddedRef) readSnapshotObject(this.embeddedRef);
+    for (const ref of this.bindingRefs) readSnapshotObject(ref);
     const fd = fs.openSync(this.filename, "r");
     try {
       for (const entry of this.entries.values()) {

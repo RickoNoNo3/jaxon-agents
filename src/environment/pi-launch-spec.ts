@@ -1,3 +1,4 @@
+import { projectRuntimeAgent } from "../sessions/snapshot-config.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -62,7 +63,7 @@ export function piArguments(snapshot: string, agent: string, sessionFile?: strin
 
 export function buildLaunchSpec(sessionDir: string, agent: string, workspace: string, instanceId: string,
   member?: { session_id: string; token: string }): PiLaunchSpec {
-  const snapshot = path.join(sessionDir, "preset-snapshot");
+  const snapshot = projectRuntimeAgent(sessionDir);
   const home = path.join(sessionDir, "home");
   const spec = {
     cwd: agent === JAXON ? AGENTS : workspace,

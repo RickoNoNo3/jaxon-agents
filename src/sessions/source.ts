@@ -1,3 +1,4 @@
+import { readSnapshotConfig, runtimeAgentPath, writeSnapshotConfig } from "./snapshot-config.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as store from "../agents/directory-store.ts";
@@ -125,7 +126,6 @@ export function writeSourceLayer(dir: string, source: SessionSource, modelsFallb
   if (!fs.existsSync(dir)) throw new Error("SOURCE_SNAPSHOT_MISSING: " + dir);
   let changed = false;
 
-  const settingsFile = path.join(dir, "settings.json");
   const settings = store.settingsOf(dir) ?? {};
   const merged: Record<string, unknown> = { ...settings, defaultProvider: source.provider, defaultModel: source.model };
   if (native) merged.backend_kind = kind;
@@ -135,8 +135,8 @@ export function writeSourceLayer(dir: string, source: SessionSource, modelsFallb
   if (custom.settings.defaultProvider !== source.provider)
     throw new Error(`SOURCE_PROVIDER_MISMATCH: ${source.connection ?? "no connection"} is ${custom.settings.defaultProvider}, session needs ${source.provider}`);
   const settingsText = JSON.stringify(custom.settings, null, 2) + "\n";
-  if (readText(settingsFile) !== settingsText) {
-    writeAtomic(settingsFile, settingsText);
+  if (readSnapshotConfig(dir, "settings.json")?.toString("utf8") !== settingsText) {
+    writeSnapshotConfig(dir, "settings.json", settingsText);
     changed = true;
   }
 
@@ -152,10 +152,9 @@ export function writeSourceLayer(dir: string, source: SessionSource, modelsFallb
     changed = true;
   }
 
-  const harnessFile = path.join(dir, "harness.json");
   const harnessText = JSON.stringify({ connection: source.connection }, null, 2) + "\n";
-  if (readText(harnessFile) !== harnessText) {
-    writeAtomic(harnessFile, harnessText);
+  if (readSnapshotConfig(dir, "harness.json")?.toString("utf8") !== harnessText) {
+    writeSnapshotConfig(dir, "harness.json", harnessText);
     changed = true;
   }
 
@@ -191,7 +190,17 @@ export function writeSourceLayer(dir: string, source: SessionSource, modelsFallb
 /** Rewrites `<session>/preset-snapshot` from the record; returns true when files changed. */
 export function syncSnapshotSource(sessionDir: string, agent: string, source: SessionSource): boolean {
   const models = revisionModels(agent, source.preset_revision);
-  return writeSourceLayer(path.join(sessionDir, "preset-snapshot"), source, models);
+  const snapshot = path.join(sessionDir, "preset-snapshot");
+  const changed = writeSourceLayer(snapshot, source, models);
+  const runtime = runtimeAgentPath(sessionDir);
+  if (fs.existsSync(runtime)) {
+    const models = readText(path.join(snapshot, "models.json"));
+    const file = path.join(runtime, "models.json");
+    if (models !== null) {
+      if (readText(file) !== models) writeAtomic(file, models, platform.privateFileMode);
+    } else fs.rmSync(file, { force: true });
+  }
+  return changed;
 }
 
 /** The `source` object exposed by session_list / session_read (§16.14.7). */

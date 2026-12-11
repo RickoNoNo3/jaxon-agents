@@ -1,3 +1,4 @@
+import { assertNoPresetConfigRefs, readSnapshotConfig } from "../sessions/snapshot-config.ts";
 import { readNativeConnection } from "../connections/native.ts";
 import { copySkill, overlaySkills, skillEntries, skillsLocation, workingSkills } from "./skills-directory.ts";
 import { changeServer, serverChange } from "./mcp-server-config.ts";
@@ -113,7 +114,12 @@ export function current(name: string, revision?: string): RevisionInfo {
   return { presetId: read(path.join(dir, "PRESET_ID")), rev, dir: revDir };
 }
 
-export const settingsOf = (dir: string) => readJson(path.join(dir, "settings.json"), {});
+function snapshotConfigOf(dir: string, name: "settings.json" | "harness.json") {
+  if (path.basename(dir) !== "preset-snapshot") return readJson(path.join(dir, name), {});
+  const bytes = readSnapshotConfig(dir, name);
+  return bytes === null ? {} : JSON.parse(bytes.toString("utf8"));
+}
+export const settingsOf = (dir: string) => snapshotConfigOf(dir, "settings.json");
 export const hasDefaultModel = (settings: any): boolean =>
   isPiSessionSource(settings) && typeof settings?.defaultProvider === "string" && !!settings.defaultProvider.trim() &&
   typeof settings.defaultModel === "string" && !!settings.defaultModel.trim();
@@ -130,7 +136,7 @@ export function sessionSwitchFields(name: string, dir?: string): { session_switc
   return { session_switch: isSessionSwitch(value) ? value : defaultSessionSwitch };
 }
 export const harnessOf = (dir: string): { connection: string | null } => {
-  const h = readJson(path.join(dir, "harness.json"), {});
+  const h = snapshotConfigOf(dir, "harness.json");
   return { connection: typeof h.connection === "string" && h.connection ? h.connection : null };
 };
 export function connectionMeta(id: string): ConnectionMeta | null {
@@ -628,6 +634,7 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     fs.rmSync(path.join(targetDir, INITIALIZATION), { force: true });
     for (const name of internalRevisionFiles) fs.rmSync(path.join(targetDir, name), { force: true });
     if (candidatePatch) applySnapshotPatch(targetDir, candidatePatch);
+    assertNoPresetConfigRefs(targetDir);
     // Only JaXon uses this key. Keep it out of Pi's runtime settings, including probe snapshots.
     const settings = settingsOf(targetDir);
     if (!isPiSessionSource(settings)) validateRevision(name, targetDir);

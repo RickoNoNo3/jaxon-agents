@@ -1,3 +1,4 @@
+import { runtimeAgentPath, sealSnapshotConfigs, writeSnapshotConfig } from "./snapshot-config.ts";
 import type { CoordinationReservation } from "../stations/coordination.ts";
 import { thinkingBlockId, thinkingPrefix, type ThinkingFinal, type ThinkingSnapshot } from "../pi-host/thinking-stream.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -1193,6 +1194,7 @@ export class SessionSupervisor {
           })();
       membership?.validate();
       const snapshotDir = path.join(temp, "preset-snapshot");
+      sealSnapshotConfigs(snapshotDir);
       const inherited = latest ? null : sourceOfMeta(source.meta);
       if (!latest && !inherited) fail("AGENT_NOT_READY", "The source session has no usable source record");
       // Copy authoritative source fields, never the source session's pending/rejected switch runtime.
@@ -2314,6 +2316,7 @@ export class SessionSupervisor {
         membership?.validate();
         const snapshotDir = path.join(dir, "preset-snapshot");
         const source = readSourceLayer(snapshotDir, snapshot.rev);
+        sealSnapshotConfigs(snapshotDir);
         if (media.length) await assertMediaSupported(source, snapshotDir, media);
         if (idle) {
           const file = path.join(dir, "session.jsonl");
@@ -2321,7 +2324,8 @@ export class SessionSupervisor {
           fs.writeFileSync(file, JSON.stringify(header) + "\n", { flush: true });
         }
         if (membership)
-          this.bindEmbeddedPrompt(dir, agent, id, this.readLocalPrompt?.(membership.ref, agent));
+          this.bindEmbeddedPrompt(dir, agent, id, this.readLocalPrompt?.(membership.ref, agent), false,
+            isPiSessionSource(source) ? "pi" : "native");
         return { ...snapshot, source };
       } catch (e) {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -2572,14 +2576,14 @@ export class SessionSupervisor {
     });
   }
 
-  private bindEmbeddedPrompt(dir: string, agent: string, session: string, local?: string, upgrade = false) {
+  private bindEmbeddedPrompt(dir: string, agent: string, session: string, local?: string, upgrade = false, profile: "pi" | "native" = "pi") {
     const snapshot = path.join(dir, 'preset-snapshot');
     const preset = ['SYSTEM.md', 'APPEND_SYSTEM.md'].flatMap(name => {
       const file = path.join(snapshot, name);
       return fs.existsSync(file) ? [fs.readFileSync(file, 'utf8')] : [];
     }).join('\n\n');
     const fixed = `<station_member agent="${xml(agent, true)}" session="${xml(session, true)}">\n${stationMemberInstructions(agent)}\n</station_member>`;
-    const prompt = [preset, local, fixed].filter(Boolean).join('\n\n');
+    const prompt = [preset, local, profile === "pi" ? fixed : undefined].filter(Boolean).join('\n\n');
     const file = path.join(dir, 'embedded-system.json');
     const old = readJson(file);
     const hash = createHash('sha256').update(prompt).digest('hex');
@@ -2588,7 +2592,7 @@ export class SessionSupervisor {
     const prevHash = old?.system_prefix_hash ?? (previous ? createHash('sha256').update(previous).digest('hex') : hash);
     const ref = storeSnapshotObject('embedded-system.txt', 'preset_prompt', Buffer.from(prompt));
     atomic(file, JSON.stringify({ embedded_prompt_version: LAZY_CONTEXT_PROMPT_VERSION, system_prefix_hash: hash,
-      system_prompt_ref: ref, station_local_prompt: local,
+      system_prompt_ref: ref, station_local_prompt: local, prompt_profile: profile,
       system_prefix_events: [...(old?.system_prefix_events ?? []), ...(upgrade ? [{ reason: 'embedded_prompt_upgrade',
         prev_version: old?.embedded_prompt_version ?? 1, new_version: LAZY_CONTEXT_PROMPT_VERSION, prev_prefix_hash: prevHash, new_prefix_hash: hash,
         cache_write_est: Math.ceil(Buffer.byteLength(prompt) / 4) }] : [])] }));
@@ -2641,7 +2645,12 @@ export class SessionSupervisor {
 
   private lazyMemberContext(s: ManagedSession) {
     return Boolean(s.meta.station && isPiSessionSource(s.meta.source) &&
-      readJson(s.file('embedded-system.json'))?.embedded_prompt_version === LAZY_CONTEXT_PROMPT_VERSION);
+      this.hasEmbeddedPrompt(s, 'pi'));
+  }
+
+  private hasEmbeddedPrompt(s: ManagedSession, profile: "pi" | "native") {
+    const binding = readJson(s.file('embedded-system.json'));
+    return binding?.embedded_prompt_version === LAZY_CONTEXT_PROMPT_VERSION && binding.prompt_profile === profile;
   }
 
   private needsPromptUpgrade(s: ManagedSession) {
@@ -2683,10 +2692,10 @@ export class SessionSupervisor {
   }
 
   private nativeMemberSystemPrompt(s: ManagedSession): string {
-    if (readJson(s.file('embedded-system.json'))?.embedded_prompt_version !== LAZY_CONTEXT_PROMPT_VERSION) {
+    if (!this.hasEmbeddedPrompt(s, 'native')) {
       const local = readJson(s.file('embedded-system.json'))?.station_local_prompt;
       this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id, typeof local === 'string' ? local : undefined,
-        fs.existsSync(s.file('embedded-system.txt')));
+        true, 'native');
     }
     const fixed = readSnapshotObject(embeddedPromptRef(readJson(s.file('embedded-system.json')))).toString('utf8');
     const { blocks, context_generation } = this.freezeContextSnapshot(s);
@@ -4381,8 +4390,8 @@ export class SessionSupervisor {
   private configureMemberCompaction(s: ManagedSession) {
     const window = this.continuityMeta(s).window;
     if (!Number.isFinite(window) || window <= 0) return;
-    const file = s.file('preset-snapshot/settings.json');
-    const settings = readJson(file) ?? {};
+    const snapshot = s.file("preset-snapshot");
+    const settings = store.settingsOf(snapshot) ?? {};
     const source = sourceOfMeta(s.meta);
     if (!source) return;
     const key = `${source.provider}/${source.model}`;
@@ -4392,9 +4401,9 @@ export class SessionSupervisor {
     // Pi's default retained token budget can exceed the entire window of a small model.
     const ratio = Number(process.env.JAXON_CONTEXT_COMPACTION_RATIO ?? '0.55');
     if (!Number.isFinite(ratio) || ratio <= 0) return;
-    writeJson(file, { ...settings, compaction: { ...compaction, modelOverrides: { ...overrides,
+    writeSnapshotConfig(snapshot, "settings.json", JSON.stringify({ ...settings, compaction: { ...compaction, modelOverrides: { ...overrides,
       [key]: { ...overrides[key], keepRecentTokens: Math.max(1, Math.min(20_000, Math.floor(window * ratio / 4))) },
-    } } });
+    } } }, null, 2) + "\n");
   }
 
   private async launch(s: ManagedSession, started?: () => void) {
@@ -4418,6 +4427,7 @@ export class SessionSupervisor {
         typeof local === 'string' ? local : undefined, fs.existsSync(s.file('embedded-system.txt')));
     }
     if (member) this.configureMemberCompaction(s);
+    sealSnapshotConfigs(s.file("preset-snapshot"));
     const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
     if (s.meta.agent === JAXON) {
       const token = randomBytes(32).toString("base64url");
@@ -4478,6 +4488,7 @@ export class SessionSupervisor {
     if (mode === "close_pty") await host?.terminate();
     else await host?.gracefulTerminate(5_000);
     if (s.meta.instance_id) killOwned(s.meta.instance_id, registeredChildren(STATE), s.meta.pids);
+    fs.rmSync(runtimeAgentPath(s.dir), { force: true, recursive: true });
     s.set({ pids: [] });
   }
 
