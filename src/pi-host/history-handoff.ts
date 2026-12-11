@@ -24,7 +24,8 @@ export function pollHistoryHandoff(sessionDir: string, instanceId: string, handl
   const result = spawnSync(process.execPath, [fileURLToPath(new URL("./history-handoff-client.js", import.meta.url)),
     socket, path.resolve(sessionDir, "../.."), request.nonce], { stdio: "ignore", windowsHide: true });
   const claimed = `${file}.${request.nonce}.claimed`;
-  if (result.status === 0) { fs.rmSync(claimed, { force: true }); process.exit(0); }
+  const cleanClaim = () => { try { fs.rmSync(claimed, { force: true }); } catch { /* cleanup is not authority to resume */ } };
+  if (result.status === 0) { cleanClaim(); process.exit(0); }
   if (result.status !== 1) {
     // Compete with the daemon's atomic claim. If it won and transport failed, do not
     // resume: it may still be publishing. A missing claim means no writer owns it.
@@ -32,7 +33,7 @@ export function pollHistoryHandoff(sessionDir: string, instanceId: string, handl
       if (fs.existsSync(claimed)) process.exit(0);
     }
   }
-  fs.rmSync(claimed, { force: true });
+  cleanClaim();
   // A lost acknowledgement must not let the old in-memory session manager write onto new history.
   try { if (digest() === before) return; } catch { /* do not continue with an unknown history */ }
   process.exit(0);
