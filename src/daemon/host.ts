@@ -367,6 +367,7 @@ export async function main() {
           await handleMcp(socket, header);
         }
         else if (header.type === "control") handleControl(socket, header);
+        else if (header.type === "pi_history_handoff") socket.end(ops.supervisor.acceptPiHistoryHandoff(header.nonce) ? "1\n" : "0\n");
         else socket.destroy();
       }).catch(() => socket.destroy());
     });

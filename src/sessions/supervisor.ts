@@ -1393,8 +1393,7 @@ export class SessionSupervisor {
         } finally { release?.(); }
       }
       if (options.commit && p.delivery === "steer") {
-        if (!s.nativeRun) fail("UNKNOWN_OPERATION", "session_send");
-        return this.commitNativeSteer(s, p, content, rec, options.commit, options.master, options.accepted);
+        return this.commitAuthorizedSteer(s, p, content, rec, options.commit, options.master, options.accepted);
       }
       if (reopening && !s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
       let release: (() => void) | undefined;
@@ -3050,12 +3049,60 @@ export class SessionSupervisor {
     return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, delivery: "started", ...media };
   }
 
-  private async commitNativeSteer(s: ManagedSession, params: any, content: Content | undefined, rec: Rec,
+  private readonly piHistoryHandoffs = new Map<string, () => boolean>();
+
+  acceptPiHistoryHandoff(nonce: unknown) {
+    if (typeof nonce !== "string" || !/^[a-f0-9]{64}$/.test(nonce)) return false;
+    const receive = this.piHistoryHandoffs.get(nonce);
+    if (!receive) return false;
+    this.piHistoryHandoffs.delete(nonce);
+    return receive();
+  }
+
+  private async withPiHistoryHandoff<T>(s: ManagedSession, instance: string, publish: () => T) {
+    const nonce = randomBytes(32).toString("hex");
+    const file = s.file("inbox/history-handoff.json");
+    const claimed = `${file}.${nonce}.claimed`;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const result = new Promise<T>((resolve, reject) => {
+        timer = setTimeout(() => reject(new OpError("SESSION_BUSY")), 5_000);
+        this.piHistoryHandoffs.set(nonce, () => {
+          try {
+            fs.renameSync(file, claimed);
+            if (!s.host || s.meta.instance_id !== instance) return fail("SESSION_BUSY");
+            this.pump(s);
+            resolve(publish());
+            return true;
+          } catch (error) {
+            reject(error);
+            return false;
+          }
+        });
+      });
+      try {
+        writeJson(file, { instance, nonce });
+      } catch (error) {
+        void result.catch(() => {});
+        throw error;
+      }
+      return await result;
+    } finally {
+      clearTimeout(timer);
+      this.piHistoryHandoffs.delete(nonce);
+      fs.rmSync(file, { force: true });
+    }
+  }
+
+  private async commitAuthorizedSteer(s: ManagedSession, params: any, content: Content | undefined, rec: Rec,
     authorize: PromiseCommit, master?: boolean, accepted?: () => void, promoteId?: string) {
     const native = s.nativeRun;
     const active = s.meta.active_turn_id;
-    if (!native || native.turn !== active || !BUSY.includes(s.meta.status) || s.steering || s.cueWaking || s.meta.member_abort_stop)
+    const host = s.host;
+    const instance = s.meta.instance_id;
+    if (!active || (native ? native.turn !== active : !host || !instance) || !BUSY.includes(s.meta.status) || s.steering || s.cueWaking || s.meta.member_abort_stop)
       return fail("SESSION_BUSY");
+    if (!native) this.checkImmediateContext(s);
     this.gateSnapshot(s, "session_send", params);
     let seq = s.meta.turn_seq + 1;
     while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
@@ -3071,19 +3118,25 @@ export class SessionSupervisor {
         input = this.batchInput(s, instructionId);
         syncDirectory(path.dirname(envelope));
       }
-      result = this.commitBatch(s, [...(s.meta.queue ?? [])], { active, instructionId, input,
-        immediate: { seq, dispatchMeta }, masterDispatch: master,
-        authorize: effect => {
-          const value = authorize(effect);
-          published = true;
-          return value;
-        },
-        afterPublication: () => {
-          s.nativeRun = undefined;
-          s.cueSteer?.abort();
-          this.finishExecution(s, active, "cancelled");
-        },
-      });
+      const publish = () => {
+        if (s.meta.active_turn_id !== active || !BUSY.includes(s.meta.status) || s.meta.last_turn_outcome ||
+            s.meta.member_abort_stop || s.steering || s.cueWaking || s.host !== host || s.nativeRun !== native)
+          return fail("SESSION_BUSY");
+        return this.commitBatch(s, [...(s.meta.queue ?? [])], { active, instructionId, input,
+          immediate: { seq, dispatchMeta }, masterDispatch: master,
+          authorize: effect => {
+            const value = authorize(effect);
+            published = true;
+            return value;
+          },
+          afterPublication: () => {
+            s.nativeRun = undefined;
+            s.cueSteer?.abort();
+            this.finishExecution(s, active, "cancelled");
+          },
+        });
+      };
+      result = native ? publish() : await this.withPiHistoryHandoff(s, instance, publish);
     } catch (error) {
       if (!published) {
         if (content !== undefined) for (const file of [envelope, `${envelope}.tmp`]) fs.rmSync(file, { force: true });
@@ -3096,8 +3149,9 @@ export class SessionSupervisor {
     rec({ turn_id: receipt, ...media });
     accepted?.();
     try {
-      const stopped = await native.route.stop(native.execution, "steer");
-      if (stopped.state === "unknown") this.settleBatch(s, "failed", stopped.failure.code, failureForRecordedOutcome("failed", stopped.failure.code), false);
+      const stopped = native ? await native.route.stop(native.execution, "steer") : undefined;
+      if (!native) await this.stopProcess(s, "close_pty");
+      if (stopped?.state === "unknown") this.settleBatch(s, "failed", stopped.failure.code, failureForRecordedOutcome("failed", stopped.failure.code), false);
       else this.scheduleBatch(s);
     } catch {
       this.settleBatch(s, "failed", "DELIVERY_UNKNOWN", failureForRecordedOutcome("failed", "DELIVERY_UNKNOWN"), false);
@@ -3514,7 +3568,7 @@ export class SessionSupervisor {
     const queue = [...(s.meta.queue ?? [])];
     if (!queue.some(item => item.turn_id === turnId)) fail("INVALID_ARGUMENT", "", { turn_id: turnId, reason: "turn_not_found" });
     if (options.commit) {
-      if (s.nativeRun) return this.commitNativeSteer(s, { session_id: s.meta.session_id, promote_turn_id: turnId }, undefined,
+      if (s.nativeRun || (s.host && BUSY.includes(s.meta.status))) return this.commitAuthorizedSteer(s, { session_id: s.meta.session_id, promote_turn_id: turnId }, undefined,
         rec, options.commit, true, options.accepted);
       if (s.meta.status !== "idle" || s.archive || s.steering || s.cueWaking || s.nativeRun)
         fail("UNKNOWN_OPERATION", "session_send");
