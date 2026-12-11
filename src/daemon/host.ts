@@ -1,3 +1,4 @@
+import { readReleaseState } from "../release/state-preflight.ts";
 import { StationStore } from '../stations/station-store.ts';
 import * as fs from "node:fs";
 import type * as net from "node:net";
@@ -30,7 +31,7 @@ import { runtimeNode, setNodeDriftHandler } from "../environment/runtime-binarie
 import { candidateHandoff, commitHandoff } from "../release/handoff.ts";
 import { collect, markBoot, pending, scheduleStable, storeLock } from "../release/store.ts";
 import { UpdateService } from "../release/update.ts";
-import { candidateTimeout, checkCandidate, checkReleaseRuntime, readStateForHandoff } from "./candidate.ts";
+import { candidateTimeout, checkCandidate, checkReleaseRuntime } from "./candidate.ts";
 
 interface ConnectionHeader extends MemberCredentials {
   type?: string;
@@ -132,7 +133,7 @@ export async function main() {
       forgetSelfOnExit(STATE, registeredChildren(STATE).find(child => child.kind === "candidate" &&
         child.handoff_id === nonce && child.pid === process.pid && child.starttime === handoff.candidate?.starttime));
       candidateTimer = candidateTimeout(handoff);
-      readStateForHandoff();
+      readReleaseState(DATA_ROOT, false);
     } else if (RELEASE) {
       const running = RELEASE;
       await storeLock(DATA_ROOT, () => {
@@ -142,7 +143,7 @@ export async function main() {
     }
     if (RELEASE) {
       runtimeNode();
-      if (!handoff) { readStateForHandoff(); await checkReleaseRuntime(RELEASE.node); }
+      if (!handoff) { readReleaseState(DATA_ROOT, false); await checkReleaseRuntime(RELEASE.node); }
     }
     const fingerprint = computeFingerprint({ checkMtime: true });
     if (!fingerprint) throw new Error("No complete build is available; run npm run build.");

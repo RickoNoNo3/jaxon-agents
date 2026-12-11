@@ -5,7 +5,7 @@ import { acquireRootLock, readCurrent, writeCurrent, type ReleaseMarker } from "
 import { platform } from "../platform/index.ts";
 import { childMismatch, handoffEnvironmentEntry, registeredChildren, trackCandidate } from "../platform/children.ts";
 import { assertRestartable, releaseTier, sameNode } from "./meta.ts";
-import { attachBoot, file, forgetPending, isAlive, markBoot, pending, processIdentity, recordBoot, recordFailure, releaseFor,
+import { attachBoot, file, forgetPending, isAlive, linkBootToHandoff, markBoot, pending, processIdentity, recordBoot, recordFailure, releaseFor,
   releasePath, sleep, storeLock, writeAtomic, type Pending, type ProcessIdentity } from "./store.ts";
 
 const logPath = (root: string, id: string) => file(root, `logs/handoff-${id}.log`);
@@ -292,6 +292,7 @@ export async function commitHandoff(root: string, expected: Pending) {
       !p.deadline || Date.now() >= p.deadline || !current || current.marker.id !== p.from) throw new Error("HANDOFF_NOT_AUTHORIZED");
     guardHandoff(current.marker, releaseFor(root, p.to), p.rollback);
     if (Date.now() >= p.deadline) throw new Error("HANDOFF_NOT_AUTHORIZED");
+    linkBootToHandoff(root, process.env.JAXON_BOOT_ID, p.handoff_id);
     writeCurrent(root, { release: p.to, previous: p.from, handoff_id: p.handoff_id, committed_at: new Date().toISOString() });
     forgetPending(root);
     fs.rmSync(file(root, "recovery-blocked.json"), { force: true });

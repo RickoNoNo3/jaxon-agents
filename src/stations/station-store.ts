@@ -128,6 +128,7 @@ export class StationStore {
     for (const name of names) {
       const ref = this.resolve(name);
       const file = this.configFile(ref, ref.revision);
+      if (!fs.lstatSync(file).isFile()) invalid('Station configuration is not a regular file');
       const config = parseConfig(read(file));
       parseRoster(config);
       if (activeCoordinationSettings.safeParse(config).success) continue;

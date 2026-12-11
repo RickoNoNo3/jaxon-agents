@@ -151,7 +151,7 @@ function observeRecovery(id: string, first: boolean) {
 }
 
 let activeStartup: Promise<void> | undefined;
-let startupGate: { reason: string; stamp: string } | undefined;
+let startupGate: { reason: string; stamp: string; retryAt: number } | undefined;
 const disk = <T>(name: string) => readOptional<T>(file(DATA_ROOT, name));
 const startupStamp = (release: string | undefined) => JSON.stringify({ release, schema: diskSchema(DATA_ROOT),
   blocked: disk("recovery-blocked.json"), repair: disk("cold-repair-failed.json") });
@@ -172,7 +172,7 @@ function startMcpDaemon(release?: string) {
   })().catch(error => {
     const reason = errorCode(error);
     if (hardGates.has(reason)) {
-      try { startupGate = { reason, stamp: startupStamp(release) }; } catch { /* reevaluate from disk next cycle */ }
+      try { startupGate = { reason, stamp: startupStamp(release), retryAt: Date.now() + 2_000 }; } catch { /* reevaluate from disk next cycle */ }
     }
   }).finally(() => { activeStartup = undefined; });
 }
@@ -206,7 +206,7 @@ export async function probeMcpDaemon(signal: AbortSignal,
     const blocked = RELEASE && disk<{ release?: string; reason?: string; handoff_id?: string }>("recovery-blocked.json");
     if (blocked && blocked.release === release) return { phase: "blocked", reason: "NODE_RUNTIME_INCOMPATIBLE", handoff_id: blocked.handoff_id, release };
     if (startupGate?.stamp === startupStamp(release)) {
-      if (startupGate.reason === "CRASH_LOOP_NEEDS_ROLLBACK" && release && !crashLoop(DATA_ROOT, release)) startupGate = undefined;
+      if (startupGate.reason === "CRASH_LOOP_NEEDS_ROLLBACK" && release && (!crashLoop(DATA_ROOT, release) || Date.now() >= startupGate.retryAt)) startupGate = undefined;
       else if (startupGate.reason === "NODE_RUNTIME_INCOMPATIBLE" && selected) {
         try { checkPinnedNode(selected.marker.node); startupGate = undefined; } catch { /* pin is unchanged */ }
       }

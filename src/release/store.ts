@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { acquireRootLock, missing, readJson, readRelease, safeId, unpublishedReleasePrefix, type ReleaseMarker } from "../launcher.ts";
+import { acquireRootLock, missing, readCurrent, readJson, readRelease, safeId, unpublishedReleasePrefix, type ReleaseMarker } from "../launcher.ts";
 
 import { platform, type ProcessIdentity } from "../platform/index.ts";
 
@@ -130,7 +130,7 @@ function removeCollectedDirectory(dir: string) {
 }
 
 interface Boot { id: string; release: string; spawned_at: number; state: "spawned" | "healthy" | "stable" | "handed_off";
-  pid?: number; starttime?: string; stable_at?: number }
+  pid?: number; starttime?: string; stable_at?: number; handoff_id?: string }
 const bootWindow = 10 * 60_000;
 const readBoots = (root: string) => readOptional<Boot[]>(file(root, "boots.json")) ?? [];
 export const recentBoots = (root: string) => readBoots(root).filter(b => Date.now() - b.spawned_at <= bootWindow);
@@ -138,7 +138,11 @@ export function bootAlive(boot: Boot) {
   return boot.pid !== undefined && boot.starttime !== undefined && isAlive({ pid: boot.pid, starttime: boot.starttime });
 }
 export function crashLoop(root: string, release: string) {
-  const relevant = recentBoots(root).filter(b => b.release === release);
+  const current = readCurrent(root)?.current;
+  if (!current || current.release !== release) return false;
+  const since = Date.parse(current.committed_at);
+  const relevant = recentBoots(root).filter(b => b.release === release &&
+    (b.spawned_at >= since || (current.handoff_id !== undefined && b.handoff_id === current.handoff_id)));
   const reset = relevant.findLastIndex(b => b.state === "stable" || b.stable_at !== undefined);
   const last = relevant.slice(reset + 1).filter(b => b.state !== "handed_off").slice(-3);
   return last.length === 3 && last.every(b => !bootAlive(b));
@@ -152,6 +156,12 @@ export function recordBoot(root: string, release: string) {
 export function attachBoot(root: string, id: string, identity: ProcessIdentity | null) {
   if (!identity) return;
   writeAtomic(file(root, "boots.json"), readBoots(root).map(b => b.id === id ? { ...b, ...identity } : b));
+}
+export function linkBootToHandoff(root: string, id: string | undefined, handoffId: string) {
+  if (!id) return;
+  const boots = readBoots(root);
+  if (!boots.some(b => b.id === id)) return;
+  writeAtomic(file(root, "boots.json"), boots.map(b => b.id === id ? { ...b, handoff_id: handoffId } : b));
 }
 export function markBoot(root: string, id: string | undefined, release: string, state: "healthy" | "stable" | "handed_off") {
   const self = processIdentity(process.pid);

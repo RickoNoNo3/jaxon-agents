@@ -1,3 +1,4 @@
+import { readReleaseState } from "./state-preflight.ts";
 import { acquireRootLock, checkPinnedNode, diskSchema, installSelf, nodeStat, readCurrent, writeCurrent } from "../launcher.ts";
 import { assertRestartable, releaseTier } from "./meta.ts";
 import { startReleaseDaemon } from "./handoff.ts";
@@ -15,6 +16,9 @@ function previousTarget(root: string, selected: NonNullable<ReturnType<typeof re
   if (tier.tier !== "T1" && tier.tier !== "T2") throw new Error("reason" in tier ? tier.reason : "NO_PREVIOUS_RELEASE");
   if (diskSchema(root) !== previous.runtime.state_schema) throw new Error("STATE_SCHEMA_UNSUPPORTED");
   assertRestartable(previous.node);
+  // The older runtime may reject unreadable shared state before it starts.
+  // Do not consume the rollback pointer until the data passes its read gate.
+  readReleaseState(root, true);
   return previous;
 }
 
@@ -31,7 +35,9 @@ export async function coldRollback(root: string, allowMajor: boolean) {
       const selected = readCurrent(root);
       if (!selected) throw new Error("RUNTIME_STORE_CORRUPT: no usable current release");
       if (!crashLoop(root, selected.marker.id)) rollbackUnavailable("no active crash loop; retry through the daemon");
-      const previous = previousTarget(root, selected, allowMajor);
+      let previous;
+      try { previous = previousTarget(root, selected, allowMajor); }
+      catch (error) { return rollbackUnavailable((error as Error).message); }
       switchBack(root, selected, previous);
       startReleaseDaemon(root, previous, recordBoot(root, previous.id));
       return previous;
