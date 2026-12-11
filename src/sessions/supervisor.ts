@@ -1378,7 +1378,7 @@ export class SessionSupervisor {
       if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
         if ((reopening && s.host) ||
             s.meta.error_code === "DELIVERY_UNKNOWN" || p.resolve_unknown_turn ||
-            (s.host && s.meta.source?.switch?.state === "pending") || s.nativeRun || s.steering || s.cueWaking)
+            s.nativeRun || s.steering || s.cueWaking)
           fail("UNKNOWN_OPERATION", "session_send");
         if (reopening) {
           if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
@@ -3308,7 +3308,7 @@ export class SessionSupervisor {
     const turn = batch.turn_id;
     try {
       await s.deadlineCleanup;
-      if (batch.committed_input && !batch.event && !retry && !s.host && s.meta.source?.switch?.state === "pending") {
+      if (batch.committed_input && !batch.event && !retry && !s.execution && !s.nativeRun && s.meta.source?.switch?.state === "pending") {
         const target = s.meta.source.switch.target as SessionSource;
         const nativeBoundary = !isPiSessionSource(s.meta.source) || !isPiSessionSource(target);
         await this.runPendingSwitch(s, batch);
@@ -5291,7 +5291,7 @@ export class SessionSupervisor {
     if (!pending || pending.state !== "pending") return;
     const from = sourceOfMeta(s.meta);
     if (!from) return;
-    const atCommittedBoundary = Boolean(batch && batch === s.meta.active_batch && !s.host && !s.nativeRun);
+    const atCommittedBoundary = Boolean(batch && batch === s.meta.active_batch && !s.execution && !s.nativeRun);
     if (BUSY.includes(s.meta.status) && !atCommittedBoundary) return;
     if (!isPiSessionSource(from) || !isPiSessionSource(pending.target)) {
       await this.switchNativeSource(s, pending.target, from, atCommittedBoundary);
