@@ -16,7 +16,8 @@ import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { errorData, fail, OpError } from "../ops/errors.ts";
 import { createMcpServer } from "../api/mcp-tools.ts";
 import { jaxonControl } from "./jaxon-control.ts";
-import { MASTER_PRODUCT_PROMPT, publicPromiseContract, STATION_PRODUCT_PROMPT } from "../api/mcp-discovery.ts";
+import { publicPromiseContract } from "../api/mcp-discovery.ts";
+import { promiseGlobalPrompt, promiseStationPrompt } from "../api/promise-copy.ts";
 import { promiseSnapshot } from "../ops/promise.ts";
 import { WebConsole } from "../console/server.ts";
 import { computeFingerprint } from "./fingerprint.ts";
@@ -165,10 +166,10 @@ export async function main() {
       authorizationSurface = ops.promiseSurface({
         canReadStation: () => true,
         snapshot: ({ principal }, scope) => {
-          if (scope === "global") return promiseSnapshot(MASTER_PRODUCT_PROMPT, principal);
+          if (scope === "global") return promiseSnapshot(promiseGlobalPrompt, principal);
           try {
             const version = ops.stations.version(ops.stations.resolve(scope));
-            return promiseSnapshot(MASTER_PRODUCT_PROMPT, principal, version, STATION_PRODUCT_PROMPT);
+            return promiseSnapshot(promiseGlobalPrompt, principal, version, promiseStationPrompt);
           } catch (error) {
             if (error instanceof OpError && error.code === "STATION_NOT_FOUND") return undefined;
             throw error;

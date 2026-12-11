@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { operationDefs, operationSchema } from "../ops/catalog.ts";
+import { promiseDescription, promiseInstructions } from "./promise-copy.ts";
 import { promiseRequired } from "../ops/promise.ts";
 import { operationOutputSchema, promiseOutputSchema } from "./mcp-output-schemas.ts";
 
@@ -67,8 +68,9 @@ export function promisedDiscovery(description: string) {
   }] };
 }
 
+const externalPromiseEnabled = false;
 export function publicPromiseContract(): { description: string; instructions: string } | undefined {
-  return undefined;
+  return externalPromiseEnabled ? { description: promiseDescription, instructions: promiseInstructions } : undefined;
 }
 
 export function packageDiscovery() {
