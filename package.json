@@ -120,9 +120,7 @@
     "node": ">=22.19.0"
   },
   "os": [
-    "linux",
-    "darwin",
-    "win32"
+    "linux"
   ],
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.0",
