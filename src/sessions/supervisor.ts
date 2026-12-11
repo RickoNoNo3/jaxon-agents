@@ -518,6 +518,7 @@ class ManagedSession {
     }
     const durable = Boolean(this.meta.abort_items?.length || this.meta.member_abort_stop || this.meta.recovery_attempt ||
       this.meta.segment_transition || this.meta.explicitly_closed);
+    if (this.meta.reply_claim && this.meta.reply_claim.request_id !== this.meta.pending_request?.request_id) this.meta.reply_claim = undefined;
     if (this.archive) {
       platform.createPrivateDirectory(ARCHIVE_META);
       writeJson(archiveMetaFile(this.meta.session_id), { archive: this.archive.identity, meta: diskMeta(this.meta) }, durable, commit);
@@ -1498,7 +1499,7 @@ export class SessionSupervisor {
     s.set({ member_abort_stop: null });
   }
 
-  replyToSession(p: any, onAccepted?: () => void) {
+  replyToSession(p: any, onAccepted?: () => void, commit?: PromiseCommit) {
     const s = this.get(p.session_id);
     return s.run(async () => {
       await this.refresh(s);
@@ -1508,10 +1509,16 @@ export class SessionSupervisor {
       const given = ["confirm", "select_index", "text"].filter((k) => a[k] !== undefined);
       const want = ANSWER_FOR_KIND[req.kind];
       if (given.length !== 1 || (want && given[0] !== want)) fail("INVALID_ANSWER", `${req.kind} prompt expects ${want ?? "exactly one of confirm, select_index, text"}`);
+      const host = s.host;
+      if (commit) {
+        if (!host || host.closed || req.expires_at <= Date.now() || s.meta.reply_claim?.request_id === req.request_id)
+          fail("REQUEST_NOT_PENDING");
+        s.set({ reply_claim: { request_id: req.request_id, instance_id: s.meta.instance_id, accepted_at: Date.now() } }, commit);
+      }
       onAccepted?.();
-      if (a.text !== undefined) await s.host!.type(a.text);
-      else if (a.select_index !== undefined) await s.host!.keys([...Array(a.select_index).fill("down"), "enter"]);
-      else await s.host!.keys([a.confirm ? "enter" : "escape"]);
+      if (a.text !== undefined) await host!.type(a.text);
+      else if (a.select_index !== undefined) await host!.keys([...Array(a.select_index).fill("down"), "enter"]);
+      else await host!.keys([a.confirm ? "enter" : "escape"]);
       // Accepted only once Pi reports the prompt closed.
       const accepted = await this.waitFor(s, () => s.meta.pending_request?.request_id !== p.request_id, REPLY_TIMEOUT_MS);
       return { accepted, ...statusFields(s.meta) };
