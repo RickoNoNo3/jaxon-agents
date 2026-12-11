@@ -60,8 +60,6 @@ export function createAntigravitySource(options: AntigravityOptions) {
           marker, probe.cliVersion),
         dispose,
         start: async (request, resumeId, execution) => {
-          if (request.freezeSystemPrompt) return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED,
-            phase: "dispatch", outcome: "not_executed", reason_code: "native_system_context_unsupported" } };
           if (request.model !== undefined) return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED, phase: "dispatch", outcome: "not_executed" } };
           const timeout = options.sessionTimeoutMs ?? 20_000;
           let id: string;
