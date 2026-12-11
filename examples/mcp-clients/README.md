@@ -40,11 +40,11 @@
 ## ④ 接入与启动步骤
 
 1. **完成构建并挂载配置（二选一）**：
-   - **AI 自动配置（推荐）**：把仓库路径和本目录交给你的Agent应用，让它运行一次 `./init.sh`（Windows 为 `node scripts/init.mjs`），把模板里的 `/path/to/jaxon-agents` 替换成真实绝对路径后写入客户端配置；
+   - **AI 自动配置（推荐）**：把仓库路径和本目录交给你的Agent应用，让它运行一次 `./init.sh`（Linux，Node.js `>= 22.19.0`），把模板里的 `/path/to/jaxon-agents` 替换成真实绝对路径后写入客户端配置；
    - **手动配置**：先在仓库根目录运行 `./init.sh` 生成 `dist/index.js`，再把对应配置模板中的 `/path/to/jaxon-agents` 改为你本机实际路径（若全局安装也可直接用 `jaxon-agents` 命令）。
 2. **长超时设置不会拖慢日常响应**：
    主控等待子智能体时，遇到写看板、喊同事或轮次结束会 `< 1 s` 提前返回；把客户端超时设成 30 分钟只是为了避免长编码或长推理任务被误掐断。即使客户端侧意外超时，主控带原游标 `cursor` 续读也不会漏消息。
 3. **验证工具已就绪**：
-   重启你的Agent应用后，确认 `jaxon-agents` MCP 服务已连上，且包含完整的 **28 个工具**（会话 8 + 内置管家 2 + 预设 7 + 连接与状态 2 + Station 与看板 9，完整契约见 [`README.agent.md` `§2`](../../README.agent.md)）。
+   重启你的Agent应用后，确认 `jaxon-agents` MCP 服务已连上，且包含完整的 **30 个工具**（18 个需先调用 `promise` 取 `promise_key` 的受管变更工具 + 12 个豁免工具，完整契约见 [`README.agent.md` `§2`](../../README.agent.md)）。
 4. **冷启动一次绑定 `JaXon`（`init_jaxon`）**：
    在本地 Web 控制台 **Connections** 页填好模型凭据（或准备本机 `127.0.0.1` 免凭据推理端点）后，直接向你的Agent应用提需求即可——主控会自动调用 `connection_list` 和一次 `init_jaxon` 完成内置管家 `JaXon` 的模型绑定与可用性探测（无需再去 **Agents** 页手动绑定），之后统一通过 `ask_jaxon` 管理角色和协作站。

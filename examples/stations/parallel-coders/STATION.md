@@ -1,6 +1,6 @@
 ## 角色编制与职责边界
 
-- **master（主控）**：统筹并行拆分、接口锁定与汇合裁决。在 `master` 看板明确定义全局定稿 `PLAN.md` 路径（含 `sha256`）以及 **模块 A（交 `coder`）与模块 B（交 `coder-alt`）的严格目录/文件正交边界**。派单只传目标（`prompt`）、引用（`refs`）、验收条件（`done_when`）与人类亲口指令（`user_mandates`）。派出第一路编码后不要立即阻塞，紧接着派出第二路编码，随后用 `session_list(station="parallel-coders")` 查看带 `activity_summary` 的全体状态快照，并对目标会话调用 `session_read(session_id, after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`、`watch_station=true`）首探，方向确认或健康长步骤 `timeout` 后按阶段拉长 `wait_ms`（`60000 → 120000 → 240000` ms）。
+- **master（主控）**：统筹并行拆分、接口锁定与汇合裁决。在 `master` 看板明确定义全局定稿 `PLAN.md` 路径（含 `sha256`）以及 **模块 A（交 `coder`）与模块 B（交 `coder-alt`）的严格目录/文件正交边界**。派单只传目标与必要可观察条件（`prompt`）、引用（`refs`）与人类亲口指令（`user_mandates`）。派出第一路编码后不要立即阻塞，紧接着派出第二路编码，随后用 `session_list(station="parallel-coders")` 查看带 `activity_summary` 的全体状态快照，并对目标会话调用 `session_read(session_id, after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`、`watch_station=true`）首探，方向确认或健康长步骤 `timeout` 后按阶段拉长 `wait_ms`（`60000 → 120000 → 240000` ms）。
 - **planner（架构拆解与接口契约）**：在 `PLAN.md` 中先行冻结跨模块共享的 TypeScript 类型定义与接口签名，并将实施任务切分为文件集合完全不相交的模块 A 与模块 B，确保两路编码可零冲突并行推进。
 - **coder（模块 A 编码）** 与 **coder-alt（模块 B 编码）**：开工首步先调用 `board_write` 更新看板写明各自做法，严格在分配的文件边界内按 `PLAN.md` 实现代码，**严禁触碰对方负责的文件或修改 `PLAN.md`**。如需调整公共类型签名，在自己看板写明硬阻塞并停手（或 `cue` 对方/主控对齐）。
 - **reviewer（汇合交叉评审）**：纯只读审查。待两路编码均完成（或收到编码成员 `cue`）后，结合 `PLAN.md`、两块编码看板上的自测记录与实际代码，重点核查**跨模块接口对接一致性**与边界条件，逐项给出「同意 / 不同意」。
@@ -22,4 +22,4 @@
 
 ## 看板与内置横向协同约定
 
-成员每轮 `system` 已注入 `<master_board>`、`<your_board>` 与三项不可变协作本能，无需再读 `master`。`coder` 与 `coder-alt` 开工首步先调用 `board_write` 记录做法，推进中记录已实现的导出符号、改动文件清单与类型检查结果，必要时用 `board_read` 与 `cue` 直接核对对接进度；`reviewer` 开工前用 `board_read` 读取 `coder` 与 `coder-alt` 两块看板。所有看板只写结论与文件路径，不贴长代码或思考过程。
+成员在具备系统通道的宿主（`Pi`）上每轮自动获取 `<master_board>`、`<your_board:<session_id>>` 与固定协作协议，无需再读 `master`。`coder` 与 `coder-alt` 开工首步先调用 `board_write` 更新各自会话看板记录做法，推进中记录已实现的导出符号、改动文件清单与类型检查结果，必要时用 `board_read` 与显式目标 `cue` 直接核对对接进度；`reviewer` 开工前用 `board_read` 读取 `coder` 与 `coder-alt` 的活跃看板。所有看板只写结论与文件路径，不贴长代码或思考过程。

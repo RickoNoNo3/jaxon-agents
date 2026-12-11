@@ -36,7 +36,7 @@
 
 - **蓝图还没落地就会过时**：动手前画死流程图，前提是所有边界在开工前都已看清；真实工程一进入代码深水区，总会浮现意料之外的接口缺口与状态边界。硬绑死箭头要么迫使下游将错就错，要么逼着单智能体悄悄降低标准硬凑交差。
 - **把“走完流程”当成“解决问题”**：刚性SOP让智能体消耗上下文去应付中间交接仪式，而不是回到真正卡住的环节重新划定边界。
-- **让每个角色围绕现实动态调整**：你的Agent应用只给出目标与验收条件，各角色在共享看板写下实际做法与发现，并通过同级提醒直接唤醒相关同事——方案有缺口退回规划，实现或测试有缺陷退回编码，始终贴着真实进展运转。
+- **让每个角色围绕现实动态调整**：你的Agent应用只给出期望目标与必要条件，各角色在会话看板写下实际做法与发现，并通过同级提醒直接唤醒相关同事——方案有缺口退回规划，实现或测试有缺陷退回编码，始终贴着真实进展运转。
 
 ### 2. 老板是老板，员工是员工——换掉你的Agent应用，后台团队照常干活
 
@@ -70,12 +70,12 @@
 <details>
 <summary><strong>若选择手动配置，请展开：</strong></summary>
 
-- **环境要求**：Linux、macOS或Windows x64，**Node.js`>=22.19.0`**。
+- **环境要求**：**Linux**，**Node.js `>= 22.19.0`**。
 - **构建并启动后台服务**：
   ```bash
   git clone https://github.com/RickoNoNo3/jaxon-agents.git
   cd jaxon-agents
-  ./init.sh   # Windows PowerShell: node scripts/init.mjs
+  ./init.sh
   ```
   终端会打印本地Web控制台地址，默认`http://127.0.0.1:7391`。
 - **MCP配置模板**：[`claude-code.json`](./examples/mcp-clients/claude-code.json) · [`codex.toml`](./examples/mcp-clients/codex.toml) · [`opencode.json`](./examples/mcp-clients/opencode.json)
@@ -160,6 +160,6 @@ node dist/index.js console --help  # 查看控制台启动参数
 node dist/index.js console         # 确保后台服务运行并打印Web控制台URL
 node dist/index.js status          # 以JSON打印后台健康状态、代码指纹与活跃会话统计
 npm run typecheck                  # 运行TypeScript类型检查，不改动dist/
-npm run build                      # 原子编译src/ -> dist/，后台服务在静默窗口自动热升级
+npm run build                      # 原子编译src/ -> dist/（源码模式后台服务在静默窗口自动重启生效）
 ```
 

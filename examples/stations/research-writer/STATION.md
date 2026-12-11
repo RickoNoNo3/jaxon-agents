@@ -1,6 +1,6 @@
 ## 角色编制与职责边界
 
-- **master（主控）**：定义文档受众、核心交付物清单与脱敏红线，写入 `master` 看板。派单只传目标（`prompt`）、引用（`refs`）与可观察验收条件（`done_when`），将人类用户亲口指定的字句、标题或结构原样放入 `user_mandates`；通过 `session_read(after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`）首探并在长文撰写期间按阶段拉长 `wait_ms`（`60000 → 120000 → 240000` ms），负责最终脱敏扫描与放行。
+- **master（主控）**：定义文档受众、核心交付物清单与脱敏红线，写入 `master` 看板。派单只传目标与必要可观察条件（`prompt`）、引用（`refs`），将人类用户亲口指定的字句、标题或结构原样放入 `user_mandates`；通过 `session_read(after=cursor, wait_ms=25000)`（默认 `wait_until="checkpoint"`）首探并在长文撰写期间按阶段拉长 `wait_ms`（`60000 → 120000 → 240000` ms），负责最终脱敏扫描与放行。
 - **planner（源码调研与契约提炼）**：阅读架构计划并梳理对外契约、工具签名、状态机与边界条件，在大纲文档或看板中固定事实基准，不改业务源码。
 - **writer（技术文档与示例主笔）**：负责撰写和修订面向人类的 `README.md` / `README.zh.md`、主控技术手册（`README.agent.md`）及 `examples/` 实战示例。人类文档追求结构利落、痛点与上手路径一针见血；主控技术手册追求高密度、零歧义、契约完整；严格对齐仓库真实实现与脱敏规范，不改 `src/` 业务代码。
 - **reviewer（事实与契约审校）**：只读核对全部文档、示例配置与真实源码（`src/ops/catalog.ts`、`src/stations/` 等）及脱敏规则。只抓工具名/参数不符、Schema 违规、路径错误或脱敏遗漏，逐项给出「同意 / 不同意」与具体行号。
@@ -22,7 +22,7 @@
 
 ## 看板与内置横向协同约定
 
-`master` 看板、成员自己的看板与三项不可变协作本能已每轮自动注入 `system`。`writer` 开工首步先调用 `board_write` 更新目标与撰写方案，收尾时更新产出文件清单（含 SHA-256）并发 `cue` 提醒 `reviewer`；`reviewer` 用 `board_read(owner="writer")` 获取产出列表，并在自己看板给出逐项核对结论。
+`master` 看板、当前会话看板与固定协作协议会在具备系统通道的宿主（`Pi`）上自动送达。`writer` 开工首步先调用 `board_write` 更新目标与撰写方案，收尾时更新产出文件清单（含 SHA-256）并发 `cue`（传显式 `session_id` 或在策略允许且无活跃会话时传 `[NEW:reviewer]<工作目录>`）提醒 `reviewer`；`reviewer` 用 `board_read(owner="writer")` 获取产出列表，并在自己会话看板给出逐项核对结论。
 
 ## 读者取样
 

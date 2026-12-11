@@ -34,7 +34,7 @@
 
 - **Blueprints expire on contact with real code**: Drawing fixed flowcharts upfront assumes every constraint is visible before anyone writes a line. Deep in the codebase, missing interfaces and unexpected edge cases always surface—hardwired arrows either force downstream roles to build on a broken premise or pressure a single agent into quietly lowering the bar.
 - **Completing steps is not solving the problem**: Rigid SOPs make agents burn context on handoff rituals instead of returning to the role that owns the actual blocker.
-- **Keep every role aligned with live reality**: Your Agent app states the goal and acceptance criteria; each role records its approach and findings on shared Markdown boards and wakes peers directly with reminders—design gaps return to the planner, and implementation or test failures return to the coder.
+- **Keep every role aligned with live reality**: Your Agent app states the desired outcome and key conditions; each role records its approach and findings on session boards and wakes peers directly with reminders—design gaps return to the planner, and implementation or test failures return to the coder.
 
 ### 2. The Boss Is the Boss; The Staff Are the Staff — Switch Your Agent App Anytime, Keep the Same Background Team
 
@@ -66,12 +66,12 @@ Install the MCP from github.com/rickonono3/jaxon-agents and help me finish confi
 <details>
 <summary><strong>Manual Commands, OS Requirements &amp; MCP Config Templates</strong></summary>
 
-- **Requirements**: Linux, macOS, or Windows x64, plus **Node.js `>= 22.19.0`**.
+- **Requirements**: **Linux**, plus **Node.js `>= 22.19.0`**.
 - **Build & Start**:
   ```bash
   git clone https://github.com/RickoNoNo3/jaxon-agents.git
   cd jaxon-agents
-  ./init.sh   # Windows PowerShell: node scripts/init.mjs
+  ./init.sh
   ```
   Prints the local Web Console URL, default `http://127.0.0.1:7391`.
 - **MCP Config Templates**: [`claude-code.json`](./examples/mcp-clients/claude-code.json) · [`codex.toml`](./examples/mcp-clients/codex.toml) · [`opencode.json`](./examples/mcp-clients/opencode.json)
@@ -156,5 +156,5 @@ node dist/index.js console --help  # Show console startup options
 node dist/index.js console         # Ensure the background service is running and print the Web Console URL
 node dist/index.js status          # Print service health, build fingerprint, and session counts as JSON
 npm run typecheck                  # Run TypeScript typechecks without modifying dist/
-npm run build                      # Atomically build src/ -> dist/ and hot-upgrade the background service
+npm run build                      # Atomically build src/ -> dist/ (a running source-mode daemon restarts cleanly in a quiet window)
 ```

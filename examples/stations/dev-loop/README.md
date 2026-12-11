@@ -18,7 +18,7 @@
 ## ② JaXon 核心机制支撑动态回环与自组织对接
 
 - **无预画 DAG，天然支持多向动态回环**：真实研发不是单向死流水线——`coder` 遇到接口设计硬阻塞可写看板停手退回 `planner` 改方案；`tester` 跑出实现或契约问题按归属退回 `coder` 或 `planner`；`reviewer` 抓出代码 Bug 退回 `coder` 修实现，抓出设计缺陷则退回 `planner`；若是无伤大雅的细枝末节，`master` 可直接在看板拍板放行。
-- **看板每轮自动注入 + 成员内置三项协作本能**：系统在每个成员每轮启动时自动把 Station 规则、`<master_board>`、`<your_board>` 与三项不可变协作本能注入 `system`。成员开工首步先调用 `board_write` 写明做法，完工或需对齐时先写看板再主动发 `cue` 直接唤醒/切入同事；主控派单只需传达目标（`prompt`）、引用（`refs`）、验收条件（`done_when`）并原样转达人类亲口指令。
+- **看板每轮自动供给 + 成员内置三项协作本能**：系统在具备可信系统通道的宿主（`Pi`）上自动把 Station 规则、`<master_board>`、`<your_board:<session_id>>` 与固定协作协议送达成员。成员开工首步先调用 `board_write` 写明做法，完工或需对齐时先写会话看板再主动发 `cue`（传入显式 `session_id` 或 `[NEW:<角色>]<工作目录>`）直接唤醒/切入同事；主控派单只需在 `prompt` 中传达目标与必要可观察条件，配合引用（`refs`）并原样转达人类亲口指令（`user_mandates`）。
 - **无席位平等会话与跨轮热缓存复用**：回环返工时，主控通过 `session_send` 直接复用原有的 `planner`、`coder`、`tester` 或 `reviewer` 会话，完整保留此前上下文记忆并充分命中提示缓存（Prompt Cache）。
 
 ---

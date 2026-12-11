@@ -17,7 +17,7 @@
 ## ② JaXon 运行机制对隔离测试角色的支撑
 
 - **按版本/构建换用会话（`jaxonSessionSwitch: "eager"`）**：同一构建版本的多次测试追加（如先测基础功能、再测回归用例）可直接用 `session_send` 续用当前 `tester` 会话；一旦 `coder` 出具新提交或新候选包需要从头验收，主控即可换开干净新会话，避免旧版本的运行状态干扰新结果。
-- **同级 `cue` 直连与 `checkpoint` 提前唤醒**：`coder` 完成实现与 `tsc --noEmit` 后，在看板列出改动清单并直接调用 `cue(to=["tester"])` 唤醒 `tester`；`tester` 跑完测试更新看板并 `cue` 提醒 `reviewer` 或退回 `coder`，期间写看板、发 `cue` 与命令报错均会在 `< 1 s` 内触发主控的 `checkpoint` 唤醒。
+- **同级 `cue` 直连与 `checkpoint` 提前唤醒**：`coder` 完成实现与 `tsc --noEmit` 后，在会话看板列出改动清单并直接调用 `cue`（指向 `ses_04test` 或 `[NEW:tester]<工作目录>`）唤醒 `tester`；`tester` 跑完测试更新会话看板并 `cue`（传显式 `session_id` 或 `[NEW:...]`）提醒 `reviewer` 或退回 `coder`，期间写看板、发 `cue` 与命令报错均会在 `< 1 s` 内触发主控的 `checkpoint` 唤醒。
 
 ---
 
