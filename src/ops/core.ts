@@ -49,7 +49,7 @@ interface PromisePolicy {
   snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
-const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test"]);
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve"]);
 type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
@@ -1455,7 +1455,7 @@ export class OperationsCore {
           if (stationId) stations.add(stationId);
           return true;
         };
-        const result = await this.supervisor.resolveAborts(p.abort_ids, "master", authorize);
+        const result = await this.supervisor.resolveAborts(p.abort_ids, "master", authorize, promiseCommit);
         for (const stationId of stations) this.stationChanged(stationId);
         return result;
       }

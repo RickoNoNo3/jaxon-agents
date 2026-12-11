@@ -1404,8 +1404,9 @@ export class SessionSupervisor {
       abortItems(session.meta).some(item => item.abort_id === abortId))?.meta.session_id as string | undefined;
   }
 
-  async resolveAborts(ids: string[], actor: string, authorize: (sessionId: string) => boolean) {
+  async resolveAborts(ids: string[], actor: string, authorize: (sessionId: string) => boolean, commit?: PromiseCommit) {
     if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id.trim())) fail("INVALID_ARGUMENT");
+    if (commit) return this.resolveAuthorizedAborts([...new Set(ids)], actor, authorize, commit);
     const results = await Promise.all([...new Set(ids)].map(async abort_id => {
       const missing = { abort_id, status: "not_found" as const };
       const s = [...this.sessions.values()].find(session => abortItems(session.meta).some(item => item.abort_id === abort_id));
@@ -1423,6 +1424,41 @@ export class SessionSupervisor {
       });
     }));
     return { results };
+  }
+
+  private async resolveAuthorizedAborts(ids: string[], actor: string, authorize: (sessionId: string) => boolean, commit: PromiseCommit) {
+    const targets = new Map(ids.map(id => [id, this.sessionForAbort(id)] as const));
+    const sessions = [...new Set(targets.values())].flatMap(sid => {
+      const session = sid && this.sessions.get(sid);
+      return session ? [session] : [];
+    }).sort((a, b) => a.meta.session_id.localeCompare(b.meta.session_id, "en"));
+    const apply = async (index: number): Promise<{ results: { abort_id: string; status: string }[] }> => {
+      const locked = sessions[index];
+      if (locked) return locked.run(() => apply(index + 1));
+      const patches = new Map<ManagedSession, AbortItem[]>();
+      const at = new Date().toISOString();
+      const results = ids.map(abort_id => {
+        const sid = targets.get(abort_id);
+        const s = sid && this.sessions.get(sid);
+        if (!s || s.meta.cue_new_pending || s.archive?.objectsReadable() === false || !authorize(s.meta.session_id))
+          return { abort_id, status: "not_found" };
+        const items = patches.get(s) ?? abortItems(s.meta);
+        const item = items.find(existing => existing.abort_id === abort_id);
+        if (!item) return { abort_id, status: "not_found" };
+        if (item.resolution) return { abort_id, status: "already_resolved" };
+        patches.set(s, items.map(existing => existing !== item ? existing : { ...existing, resolution: { actor, at } }));
+        return { abort_id, status: "resolved" };
+      });
+      let authorizeFirst: PromiseCommit | undefined = commit;
+      for (const [s, items] of patches) {
+        s.set({ abort_items: items, ...(!paused({ abort_items: items }) && !s.meta.explicitly_closed ? {
+          abort_resume_queue: Boolean(s.meta.queue?.length), recovery_attempt: null,
+        } : {}) }, authorizeFirst);
+        authorizeFirst = undefined;
+      }
+      return { results };
+    };
+    return apply(0);
   }
 
   private finishMemberStop(s: ManagedSession) {

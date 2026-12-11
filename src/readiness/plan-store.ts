@@ -183,7 +183,10 @@ export class ReadinessPlanStore {
 
   private save(commit?: PromiseCommit) {
     this.state.diagnostics = this.state.diagnostics.slice(-DIAGNOSTIC_LIMIT);
-    if (commit) atomic(this.file, JSON.stringify(this.state, null, 2) + "\n", commit);
+    if (commit) {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      atomic(this.file, JSON.stringify(this.state, null, 2) + "\n", commit);
+    }
     else writeJson(this.file, this.state, 0o600);
   }
 
