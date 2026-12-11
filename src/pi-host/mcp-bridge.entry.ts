@@ -86,7 +86,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
     const state = path.resolve(path.dirname(eventFile), "../..");
     forgetSelfOnExit(state, registerChild(state, process.pid, { kind: "pi", instance_id: instanceId }));
   }
-  const activityPreview = process.env.MCP_MEMBER_TOKEN ? path.join(path.dirname(eventFile), 'activity-preview.json') : null;
+  // A session ID is also present in the JaXon admin host. Only member launches carry a member token.
+  const isStationMember = Boolean(process.env.MCP_SESSION_ID && process.env.MCP_MEMBER_TOKEN);
+  const activityPreview = isStationMember ? path.join(path.dirname(eventFile), 'activity-preview.json') : null;
 
   let seq = 0;
   let turnId: string | null = null;
@@ -164,12 +166,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const metaFile = path.join(sessionDir, "meta.json");
   let latestCtx: any = null;
   const cueSteerFile = path.join(inboxDir, 'cue-steer.json');
-  const memberId = process.env.MCP_SESSION_ID;
   const compactRatio = Number(process.env.JAXON_CONTEXT_COMPACTION_RATIO ?? '0.55');
-  const needsCompaction = (ctx: ExtensionContext) => Boolean(memberId && Number.isFinite(compactRatio) && compactRatio > 0 &&
+  const needsCompaction = (ctx: ExtensionContext) => Boolean(isStationMember && Number.isFinite(compactRatio) && compactRatio > 0 &&
     (ctx.getContextUsage()?.percent ?? 0) >= compactRatio * 100);
   let lazyMemberPrompt: string | undefined;
-  if (memberId) {
+  if (isStationMember) {
     const binding = path.join(sessionDir, 'embedded-system.json');
     const current = fs.existsSync(binding) ? JSON.parse(fs.readFileSync(binding, 'utf8')) : null;
     if (current?.embedded_prompt_version !== LAZY_CONTEXT_PROMPT_VERSION) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
