@@ -17,7 +17,7 @@ import { stationRef, type MemberCredentials } from "../stations/activity.ts";
 import type { JaXonCaller, PromiseCommit } from "../ops/promise.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
-import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, renderBlock, snapshotBlocks, xml,
+import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, MEMBER_CONTEXT_SECTION, renderBlock, snapshotBlocks, xml,
   type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
 import { renderDispatch, verifiedMandateQuestions, type HumanMediaRef, type QuestionAuthor, type RecordedQuestion, type UserMandate } from '../dispatch/envelope.ts';
 import * as store from "../agents/directory-store.ts";
@@ -2320,7 +2320,7 @@ export class SessionSupervisor {
           const header = SessionManager.open(file, dir, workspace).getHeader();
           fs.writeFileSync(file, JSON.stringify(header) + "\n", { flush: true });
         }
-        if (membership && isPiSessionSource(source))
+        if (membership)
           this.bindEmbeddedPrompt(dir, agent, id, this.readLocalPrompt?.(membership.ref, agent));
         return { ...snapshot, source };
       } catch (e) {
@@ -2657,9 +2657,14 @@ export class SessionSupervisor {
     const s = this.get(sessionId);
     if (!this.lazyMemberContext(s) || !this.readContext || typeof turnId !== 'string' ||
         turnId !== s.meta.active_turn_id || s.meta.turn_origin === 'context_update') return fail('MEMBER_CONTEXT_UNAVAILABLE');
+    return this.freezeContextSnapshot(s);
+  }
+
+  private freezeContextSnapshot(s: ManagedSession) {
+    if (!s.meta.station || !this.readContext) return fail('MEMBER_CONTEXT_UNAVAILABLE');
     // Synchronous in the same daemon that commits Station and board writes. Do not
     // wait on s.run: a submission there may be waiting for this very host.
-    const blocks = this.versionedContextBlocks(s, this.readContext(s.meta.station, s.meta.agent, sessionId));
+    const blocks = this.versionedContextBlocks(s, this.readContext(s.meta.station, s.meta.agent, s.meta.session_id));
     if (s.contextResetCheckedFor !== s.meta.instance_id) {
       this.recordCompactionReset(s, blocks);
       s.contextResetCheckedFor = s.meta.instance_id;
@@ -2672,6 +2677,17 @@ export class SessionSupervisor {
     writeJson(file, { context_generation, prompt_versions: {} }, true);
     syncDirectory(s.dir);
     return { context_generation, blocks };
+  }
+
+  private nativeMemberSystemPrompt(s: ManagedSession): string {
+    if (readJson(s.file('embedded-system.json'))?.embedded_prompt_version !== LAZY_CONTEXT_PROMPT_VERSION) {
+      const local = readJson(s.file('embedded-system.json'))?.station_local_prompt;
+      this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id, typeof local === 'string' ? local : undefined,
+        fs.existsSync(s.file('embedded-system.txt')));
+    }
+    const fixed = fs.readFileSync(s.file('embedded-system.txt'), 'utf8');
+    const { blocks, context_generation } = this.freezeContextSnapshot(s);
+    return `${fixed}\n\n<${MEMBER_CONTEXT_SECTION} context_generation="${context_generation}">\n${blocks.map(renderBlock).join('\n')}\n</${MEMBER_CONTEXT_SECTION}>`;
   }
 
   private async upgradePromptAtBoundary(s: ManagedSession) {
@@ -4096,6 +4112,7 @@ export class SessionSupervisor {
         const request: SendRequest = {
           jaxon_session_id: s.meta.session_id, turn_id: batchAttempt ?? turn, client_request_id: `${s.meta.session_id}:${batchAttempt ?? turn}`,
           input: text, working_directory: s.meta.workspace, ...(model ? { model } : {}),
+          ...(s.meta.station ? { freezeSystemPrompt: () => this.nativeMemberSystemPrompt(s) } : {}),
           ...(source.thinking ? { thinking: source.thinking } : {}),
         };
         const handle = bound?.backend_session_id ? await route.resume({ ...request, backend_session_id: bound.backend_session_id }) : await route.send(request);

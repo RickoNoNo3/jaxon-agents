@@ -48,6 +48,7 @@ export interface SendRequest {
   jaxon_session_id: string;
   turn_id: string;
   input: string;
+  freezeSystemPrompt?: () => string;
   working_directory: string;
   model?: string;
   /**

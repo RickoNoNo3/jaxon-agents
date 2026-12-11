@@ -162,9 +162,11 @@ export class StationStore {
     const originFile = path.join(dir, 'DUPLICATED_FROM');
     const duplicated_from = fs.existsSync(originFile) ? JSON.parse(read(originFile)) as DuplicatedFromStation : undefined;
     const config = parseConfig(read(this.configFile(ref, revision)));
-    const settings = revision === ref.revision ? activeCoordinationSettings.parse(config) :
-      (coordinationSettings.safeParse(config).data ??
-        activeCoordinationSettings.parse(parseConfig(read(this.configFile(ref, ref.revision)))));
+    const current = read(path.join(dir, 'CURRENT')).trim();
+    if (!revisionPattern.test(current)) invalid('Invalid Station revision pointer');
+    const settings = revision === current ? activeCoordinationSettings.parse(config) :
+      (activeCoordinationSettings.safeParse(config).data ??
+        activeCoordinationSettings.parse(parseConfig(read(this.configFile(ref, current)))));
     const context_revision = typeof config.context_revision === 'string' && revisionPattern.test(config.context_revision)
       ? config.context_revision : undefined;
     const promise_revision = typeof config.promise_revision === 'string' && revisionPattern.test(config.promise_revision)

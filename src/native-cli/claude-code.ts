@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { NativeCliAdapter, type NativeCliOptions } from "./adapter.ts";
 import { candidateFailure, searchCandidates, type CandidateIdentity, type CandidateSearch } from "./candidates.ts";
@@ -56,12 +59,39 @@ function observation(capabilities: NativeCliCapabilities, state: AuthenticationO
     account_marker_state: "unavailable", observed_at: Date.now() };
 }
 
-function launch(context: RouteContext, request: SendRequest, resumeId: string | undefined,
+async function launch(context: RouteContext, request: SendRequest, resumeId: string | undefined,
   execution: DriverExecution): Promise<DriverStart> {
+  if (request.freezeSystemPrompt && !context.capabilities.flags.includes("--system-prompt-file"))
+    return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED, phase: "dispatch", outcome: "not_executed",
+      reason_code: "native_system_context_unsupported" } };
+  let systemDir: string | undefined;
+  let systemFile: string | undefined;
+  const cleanSystemPrompt = () => {
+    if (systemDir) rmSync(systemDir, { recursive: true, force: true });
+  };
+  if (request.freezeSystemPrompt) {
+    try {
+      const systemPrompt = request.freezeSystemPrompt();
+      systemDir = mkdtempSync(join(tmpdir(), "jaxon-native-system-"));
+      systemFile = join(systemDir, "system.md");
+      writeFileSync(systemFile, systemPrompt, { mode: 0o600, flag: "wx" });
+    } catch {
+      cleanSystemPrompt();
+      return { failure: { code: "MEMBER_CONTEXT_UNAVAILABLE", phase: "dispatch", outcome: "not_executed" } };
+    }
+  }
   const args = ["-p", ...isolationArguments(context.capabilities), "--verbose", "--output-format", "stream-json",
     ...(resumeId === undefined ? [] : [`--resume=${resumeId}`]),
+    ...(systemFile === undefined ? [] : [`--system-prompt-file=${systemFile}`]),
     ...(request.model === undefined ? [] : [`--model=${request.model}`])];
-  const child = spawn(context.executable, args, { cwd: context.workingDirectory, env: context.env as NodeJS.ProcessEnv, windowsHide: true });
+  let child;
+  try {
+    child = spawn(context.executable, args, { cwd: context.workingDirectory, env: context.env as NodeJS.ProcessEnv, windowsHide: true });
+  } catch {
+    cleanSystemPrompt();
+    return { failure: { code: Codes.BACKEND_UNAVAILABLE, phase: "routing", outcome: "not_executed" } };
+  }
+  child.once("close", cleanSystemPrompt);
   const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
   let partial = "";
   let accepted = false;
