@@ -1,4 +1,8 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import * as fs from "node:fs";
+import { dirname } from "node:path";
+import { platform } from "../platform/index.ts";
+import { syncDirectory } from "../sessions/objects.ts";
 import type { StationVersion } from "../stations/station-store.ts";
 import { fail } from "./errors.ts";
 
@@ -54,13 +58,55 @@ const stamp = ({ prompt, promptRevision, permissions }: PromiseSnapshot) => dige
   prompt, typeof promptRevision === "string" ? promptRevision : Object.entries(promptRevision).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0), permissions,
 ]));
 
+class PromiseDigests {
+  private records = new Map<string, { expires: number; previous: boolean }>();
+
+  private readonly file: string;
+
+  constructor(file: string) {
+    this.file = file;
+    let stored: unknown;
+    try { stored = JSON.parse(fs.readFileSync(file, "utf8")); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+    if (!Array.isArray(stored)) throw new Error("Invalid Promise digest store");
+    for (const row of stored) {
+      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" ||
+          !/^[a-f0-9]{64}$/.test(row[0]) || !Number.isSafeInteger(row[1]) || row[1] <= 0)
+        throw new Error("Invalid Promise digest record");
+      this.records.set(row[0], { expires: row[1], previous: true });
+    }
+  }
+
+  previousExpiry(id: string) {
+    const row = this.records.get(id);
+    return row?.previous ? row.expires : undefined;
+  }
+
+  add(id: string, expires: number, now: number) {
+    const next = new Map([...this.records].filter(([, row]) => row.expires > now));
+    next.set(id, { expires, previous: false });
+    const tmp = `${this.file}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify([...next].map(([key, row]) => [key, row.expires])),
+        { flag: "wx", mode: platform.privateFileMode, flush: true });
+      fs.renameSync(tmp, this.file);
+      syncDirectory(dirname(this.file));
+      this.records = next;
+    } finally { fs.rmSync(tmp, { force: true }); }
+  }
+}
+
 export class PromiseAuthority {
   private readonly secret = randomBytes(32);
   private readonly grants = new Map<string, Grant>();
 
+  private readonly digests?: PromiseDigests;
   private readonly readSnapshot: SnapshotReader;
 
-  constructor(readSnapshot: SnapshotReader) { this.readSnapshot = readSnapshot; }
+  constructor(readSnapshot: SnapshotReader, digestFile?: string) {
+    this.readSnapshot = readSnapshot;
+    if (digestFile !== undefined) this.digests = new PromiseDigests(digestFile);
+  }
 
   private mac(body: Buffer, identity: PromiseIdentity) {
     return createHmac("sha256", this.secret).update(body).update(JSON.stringify([identity.connection, identity.principal])).digest();
@@ -80,7 +126,10 @@ export class PromiseAuthority {
     const body = randomBytes(bodyBytes);
     body.writeBigUInt64BE(BigInt(expires));
     const raw = Buffer.concat([body, this.mac(body, identity)]);
-    this.grants.set(digest(raw), { scope, snapshot: stamp(snapshot), expires });
+    const id = digest(raw);
+    const grant = { scope, snapshot: stamp(snapshot), expires };
+    this.digests?.add(id, expires, issued);
+    this.grants.set(id, grant);
     return {
       key: raw.toString("base64url"),
       receipt: { scope, prompt: snapshot.prompt, issued_at: new Date(issued).toISOString(),
@@ -92,9 +141,14 @@ export class PromiseAuthority {
     if (supplied === undefined) return fail("PROMISE_REQUIRED");
     if (typeof supplied !== "string" || supplied.length !== keyLength || !/^[A-Za-z0-9_-]+$/.test(supplied)) return fail("PROMISE_INVALID");
     const raw = Buffer.from(supplied, "base64url");
-    if (raw.length !== keyBytes || raw.toString("base64url") !== supplied ||
-        !timingSafeEqual(raw.subarray(bodyBytes), this.mac(raw.subarray(0, bodyBytes), identity))) return fail("PROMISE_INVALID");
+    if (raw.length !== keyBytes || raw.toString("base64url") !== supplied) return fail("PROMISE_INVALID");
     const id = digest(raw);
+    if (!timingSafeEqual(raw.subarray(bodyBytes), this.mac(raw.subarray(0, bodyBytes), identity))) {
+      // Prior-generation digests can only classify rejections; they cannot authorize a call.
+      const previousExpiry = this.digests?.previousExpiry(id);
+      if (previousExpiry !== undefined) return fail(Date.now() >= previousExpiry ? "PROMISE_EXPIRED" : "PROMISE_STALE");
+      return fail("PROMISE_INVALID");
+    }
     if (this.expired(Number(raw.readBigUInt64BE()), id)) return fail("PROMISE_EXPIRED");
     const grant = this.grants.get(id);
     if (!grant) return fail("PROMISE_INVALID");

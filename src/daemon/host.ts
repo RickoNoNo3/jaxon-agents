@@ -194,7 +194,7 @@ export async function main() {
             throw error;
           }
         },
-      });
+      }, path.join(STATE, "promise-digests.json"));
     };
     if (!handoff) await initializeOperations();
     const web = consoleServer = new WebConsole();

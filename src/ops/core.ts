@@ -585,10 +585,10 @@ export class OperationsCore {
     }
   }
 
-  promiseSurface(policy: PromisePolicy) {
+  promiseSurface(policy: PromisePolicy, digestFile?: string) {
     type Delegation = { callers: readonly JaXonCaller[]; current: () => boolean };
     const authority = new PromiseAuthority((identity, scope) =>
-      scope === "global" || policy.canReadStation(identity, scope) ? policy.snapshot(identity, scope) : undefined);
+      scope === "global" || policy.canReadStation(identity, scope) ? policy.snapshot(identity, scope) : undefined, digestFile);
     const execute = (identity: PromiseIdentity, name: string, args: Record<string, unknown>, front: "master" | "jaxon",
       options: OperationOptions = {}, delegation?: Delegation) =>
         withArchiveReads(async () => {
