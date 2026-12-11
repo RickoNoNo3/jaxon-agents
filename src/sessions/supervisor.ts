@@ -1361,15 +1361,19 @@ export class SessionSupervisor {
       const blocked = paused(s.meta) || resumingQueue(s.meta);
       if (options.commit && s.archive) {
         if (p.delivery === "steer" && blocked) fail("SESSION_BUSY");
-        if (s.meta.station || p.resolve_unknown_turn || s.meta.error_code === "DELIVERY_UNKNOWN" || s.meta.source?.switch?.state === "pending" ||
+        if (p.resolve_unknown_turn || s.meta.error_code === "DELIVERY_UNKNOWN" || s.meta.source?.switch?.state === "pending" ||
             p.delivery === "steer" && publicStatus(s.meta) === "running") fail("UNKNOWN_OPERATION", "session_send");
         if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
         if (reopening) this.gatePreset(s.meta.agent, "session_send", p);
-        return this.commitArchivedSend(s, p, content, blocked || publicStatus(s.meta) === "running", rec,
-          options.commit, options.master, options.accepted);
+        const queued = blocked || publicStatus(s.meta) === "running";
+        if (!queued) this.checkImmediateContext(s);
+        const release = !queued && s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
+        try {
+          return await this.commitArchivedSend(s, p, content, queued, rec, options.commit, options.master, options.accepted);
+        } finally { release?.(); }
       }
       if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
-        if (s.meta.station || (reopening && s.host) ||
+        if ((reopening && s.host) ||
             s.meta.error_code === "DELIVERY_UNKNOWN" || p.resolve_unknown_turn ||
             s.meta.source?.switch?.state === "pending" || s.nativeRun || s.steering || s.cueWaking)
           fail("UNKNOWN_OPERATION", "session_send");
@@ -1377,10 +1381,14 @@ export class SessionSupervisor {
           if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
           this.gatePreset(s.meta.agent, "session_send", p);
         }
-        this.gateSnapshot(s, "session_send", p);
-        const recovered = s.meta.status === "failed";
-        const result = this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted);
-        return recovered ? { ...result, recovered } : result;
+        this.checkImmediateContext(s);
+        const release = reopening && s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
+        try {
+          this.gateSnapshot(s, "session_send", p);
+          const recovered = s.meta.status === "failed";
+          const result = this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted);
+          return recovered ? { ...result, recovered } : result;
+        } finally { release?.(); }
       }
       if (options.commit && p.delivery === "steer") {
         if (!s.nativeRun) fail("UNKNOWN_OPERATION", "session_send");
@@ -2939,6 +2947,11 @@ export class SessionSupervisor {
     return envelope;
   }
 
+  private checkImmediateContext(s: ManagedSession) {
+    if (s.meta.station && isPiSessionSource(s.meta.source) && readJson(s.file("embedded-system.json"))?.embedded_prompt_version !== 3)
+      fail("UNKNOWN_OPERATION", "session_send");
+  }
+
   private async commitArchivedSend(s: ManagedSession, params: any, content: Content, queued: boolean, rec: Rec,
     authorize: PromiseCommit, master?: boolean, accepted?: () => void) {
     const created: string[] = [];
@@ -2982,6 +2995,10 @@ export class SessionSupervisor {
     rec({ turn_id: turnId, ...media });
     if (queued) this.scheduleDrain(s);
     else this.scheduleBatch(s);
+    if (master && s.meta.station) {
+      if (queued) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
+      else this.committedDispatchActivity(s, turnId, "session_send");
+    }
     if (master) this.noteDispatch(s, { queued, chain: !queued, follows: Boolean(params.follows) });
     accepted?.();
     return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, ...media,
@@ -3481,8 +3498,9 @@ export class SessionSupervisor {
     if (options.commit) {
       if (s.nativeRun) return this.commitNativeSteer(s, { session_id: s.meta.session_id, promote_turn_id: turnId }, undefined,
         rec, options.commit, true, options.accepted);
-      if (s.meta.status !== "idle" || s.meta.station || s.archive || s.steering || s.cueWaking || s.nativeRun)
+      if (s.meta.status !== "idle" || s.archive || s.steering || s.cueWaking || s.nativeRun)
         fail("UNKNOWN_OPERATION", "session_send");
+      this.checkImmediateContext(s);
       this.gateSnapshot(s, "session_send", { session_id: s.meta.session_id, promote_turn_id: turnId });
       const commit = this.commitBatch(s, queue, { instructionId: turnId, immediate: { seq: s.meta.turn_seq + 1 }, authorize: options.commit });
       this.scheduleBatch(s);
