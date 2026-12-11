@@ -1296,7 +1296,6 @@ export class SessionSupervisor {
     const s = this.get(p.session_id);
     if (s.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const promoteId = p.promote_turn_id ?? p.promote;
-    if (options.commit && promoteId !== undefined) fail("UNKNOWN_OPERATION", "session_send");
     if (promoteId !== undefined) {
       if (p.promote_turn_id !== undefined && p.promote !== undefined && p.promote_turn_id !== p.promote)
         fail("INVALID_ARGUMENT", "promote_turn_id and promote must identify the same turn", { reason: "conflicting_promote_targets" });
@@ -3306,15 +3305,27 @@ export class SessionSupervisor {
     } finally { this.releaseSteer(s); }
   }
 
-  private async promoteTurn(s: ManagedSession, turnId: string, rec: Rec, options: { accepted?: () => void }) {
+  private async promoteTurn(s: ManagedSession, turnId: string, rec: Rec, options: { accepted?: () => void; commit?: PromiseCommit }) {
     if (paused(s.meta) || resumingQueue(s.meta)) fail("SESSION_BUSY");
     if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) {
+      options.commit?.(() => undefined);
       rec({ turn_id: turnId });
       return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
         delivery: "started", promoted: false };
     }
     const queue = [...(s.meta.queue ?? [])];
     if (!queue.some(item => item.turn_id === turnId)) fail("INVALID_ARGUMENT", "", { turn_id: turnId, reason: "turn_not_found" });
+    if (options.commit) {
+      if (s.meta.status !== "idle" || s.meta.station || s.archive || s.steering || s.cueWaking || s.nativeRun)
+        fail("UNKNOWN_OPERATION", "session_send");
+      this.gateSnapshot(s, "session_send", { session_id: s.meta.session_id, promote_turn_id: turnId });
+      const commit = this.commitBatch(s, queue, { instructionId: turnId, immediate: { seq: s.meta.turn_seq + 1 }, authorize: options.commit });
+      this.scheduleBatch(s);
+      options.accepted?.();
+      rec({ turn_id: commit.turn_id });
+      return { session_id: s.meta.session_id, turn_id: commit.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
+        promoted: true, ...this.steerReceipt(commit, false) };
+    }
     const active = s.meta.active_turn_id;
     const { continuing, forced } = BUSY.includes(s.meta.status) ? await this.settleSteer(s, active) : { continuing: false, forced: false };
     try {
