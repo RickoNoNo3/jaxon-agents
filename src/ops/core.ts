@@ -49,7 +49,7 @@ interface PromisePolicy {
   snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
-const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close"]);
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send"]);
 type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
@@ -1211,7 +1211,7 @@ export class OperationsCore {
 
   /** Evaluate advice once at enqueue time; continuity never rejects or requires a release. */
   private async sendWithContinuity(p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
-    renderedPrompt?: string) {
+    renderedPrompt?: string, commit?: PromiseCommit) {
     const session = this.supervisor.sessions.get(p.session_id);
     if (!session) return fail("SESSION_NOT_FOUND", p.session_id);
     const meta = session.meta;
@@ -1219,7 +1219,7 @@ export class OperationsCore {
     if (p.promote_turn_id !== undefined || p.promote !== undefined || front !== "master" || meta.agent === store.JAXON) {
       const release = ref && this.supervisor.statusOf(meta.session_id) !== "closed" ? this.activity.admit(ref, meta.agent, meta.session_id) : undefined;
       const accepted = () => this.publishIntervention(meta, front === "human", previewLine(p.prompt));
-      try { return await this.supervisor.sendToSession(p, rec, release, { master: front === "master", accepted, renderedPrompt }); }
+      try { return await this.supervisor.sendToSession(p, rec, release, { master: front === "master", accepted, renderedPrompt, commit }); }
       finally { release?.(); }
     }
 
@@ -1228,9 +1228,12 @@ export class OperationsCore {
     const work = this.dispatchRefs(p, meta);
     const tier = this.supervisor.sessionTier(meta.agent);
     if (config.gate === "off") {
-      continuityLedger.record({ kind: "advice_observed", station_id: meta.station?.station_id,
+      const record = () => continuityLedger.record({ kind: "advice_observed", station_id: meta.station?.station_id,
         agent: meta.agent, session_id: meta.session_id, tier, gate: "off", via: "off", actor: front });
-      return this.finishSend(session, p, rec, ref, { via: "off" }, [], work, renderedPrompt);
+      if (!commit) record();
+      const result = await this.finishSend(session, p, rec, ref, { via: "off" }, [], work, renderedPrompt, commit);
+      if (commit) record();
+      return result;
     }
 
     const facts = this.supervisor.factsOf(session);
@@ -1255,6 +1258,7 @@ export class OperationsCore {
     };
 
     if (options.onReplace && evaluation.advice === "replace") {
+      if (commit) fail("UNKNOWN_OPERATION", "session_send");
       observe("replace");
       return this.replaceSession(session, p, options.onReplace, summary, rec, claimRevised, work, renderedPrompt);
     }
@@ -1266,19 +1270,24 @@ export class OperationsCore {
       : acknowledged.length ? "proceed"
       : options.follows !== undefined && signals.length ? "follows"
       : signals.length ? "advisory" : "clear";
-    observe(via);
-    if (["context_confirmed", "proceed", "follows"].includes(via))
-      continuityLedger.record({ kind: via as "context_confirmed" | "proceed" | "follows", ...summary, via });
-    return this.finishSend(session, p, rec, ref,
-      { advice: evaluation.advice, ...(signals.length ? { signals } : {}), via }, via === "proceed" ? acknowledged : [], work, renderedPrompt);
+    const record = () => {
+      observe(via);
+      if (["context_confirmed", "proceed", "follows"].includes(via))
+        continuityLedger.record({ kind: via as "context_confirmed" | "proceed" | "follows", ...summary, via });
+    };
+    if (!commit) record();
+    const result = await this.finishSend(session, p, rec, ref,
+      { advice: evaluation.advice, ...(signals.length ? { signals } : {}), via }, via === "proceed" ? acknowledged : [], work, renderedPrompt, commit);
+    if (commit) record();
+    return result;
   }
 
   private async finishSend(session: any, p: any, rec: Rec, ref: StationRef | undefined, continuity: any,
-    proceed: readonly string[], work: readonly { object: string; version?: string }[], renderedPrompt?: string, human = false) {
+    proceed: readonly string[], work: readonly { object: string; version?: string }[], renderedPrompt?: string, commit?: PromiseCommit) {
     const release = ref && this.supervisor.statusOf(session.meta.session_id) !== "closed" ? this.activity.admit(ref, session.meta.agent, session.meta.session_id) : undefined;
     try {
-      const accepted = () => this.publishIntervention(session.meta, human, previewLine(p.prompt));
-      const result = await this.supervisor.sendToSession(p, rec, release, { master: true, accepted, renderedPrompt });
+      const accepted = () => this.publishIntervention(session.meta, false, previewLine(p.prompt));
+      const result = await this.supervisor.sendToSession(p, rec, release, { master: true, accepted, renderedPrompt, commit });
       if (result.delivery !== "not_delivered") {
         if (proceed.length) this.supervisor.chargeProceed(session.meta.session_id, proceed);
         if (work.length) this.supervisor.noteDispatchWork(session.meta.session_id, work);
@@ -1421,7 +1430,7 @@ export class OperationsCore {
           }, { master: front === "master", renderedPrompt }));
         } finally { admission.release(); }
       }
-      case "session_send": return this.sendWithContinuity(p, rec, front, claimRevised, renderedPrompt);
+      case "session_send": return this.sendWithContinuity(p, rec, front, claimRevised, renderedPrompt, promiseCommit);
       case "session_reply": {
         const accepted = () => this.publishIntervention(this.supervisor.sessions.get(p.session_id)?.meta, front === "human", "session_reply");
         return this.supervisor.replyToSession(p, accepted);
