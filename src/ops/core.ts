@@ -37,7 +37,7 @@ import { getBlockedTerms } from "../dispatch/settings.ts";
 import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
 import { blockedTermPolicy, normalizeBlockedTerms, uniqueBlockedWarnings, warnBlockedOutput } from "../dispatch/blocked-terms.ts";
 import { ClerkRuntime } from "../clerk/runtime.ts";
-import { mandateHumanMedia, mandateSourceInvalid, renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type UserMandate } from "../dispatch/envelope.ts";
+import { mandateHumanMedia, mandateSourceInvalid, renderDispatch, verifiedMandateQuestions, type DispatchInput, type QuestionAuthor, type UserMandate } from "../dispatch/envelope.ts";
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
 import { parseRetiredDispatch } from "./retired-dispatch.ts";
@@ -1326,6 +1326,11 @@ export class OperationsCore {
     return out;
   }
 
+  private async checkConsoleReferences(input: DispatchInput, workspace: string, station: StationRef | undefined) {
+    if (!path.isAbsolute(workspace)) fail("WORKSPACE_MUST_BE_ABSOLUTE");
+    await checkReferences(input, workspace, station, this.boards, this.supervisor.sessions, false);
+  }
+
   /** Evaluate advice once at enqueue time; continuity never rejects or requires a release. */
   private async sendWithContinuity(p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
     renderedPrompt?: string, commit?: PromiseCommit) {
@@ -1333,7 +1338,10 @@ export class OperationsCore {
     if (!session) return fail("SESSION_NOT_FOUND", p.session_id);
     const meta = session.meta;
     const ref = meta.station ? this.stations.resolve(meta.station.station_id) : undefined;
-    if (p.promote_turn_id !== undefined || p.promote !== undefined || front !== "master" || meta.agent === store.JAXON) {
+    const promoting = p.promote_turn_id !== undefined || p.promote !== undefined;
+    if (front === "human" && p.refs?.length && !promoting && !meta.cue_new_pending)
+      await this.checkConsoleReferences(p, meta.workspace, ref);
+    if (promoting || front !== "master" || meta.agent === store.JAXON) {
       const release = ref && this.supervisor.statusOf(meta.session_id) !== "closed" ? this.activity.admit(ref, meta.agent, meta.session_id) : undefined;
       const accepted = () => this.publishIntervention(meta, front === "human", previewLine(p.prompt));
       try { return await this.supervisor.sendToSession(p, rec, release, { master: front === "master", accepted, renderedPrompt, commit }); }
@@ -1569,10 +1577,7 @@ export class OperationsCore {
     switch (name) {
       case "session_start": {
         const ref = p.station === undefined ? undefined : this.stations.resolve(p.station);
-        if (front === "human" && p.refs?.length) {
-          if (!path.isAbsolute(p.workspace)) fail("WORKSPACE_MUST_BE_ABSOLUTE");
-          await checkReferences(p, p.workspace, ref, this.boards, this.supervisor.sessions, false);
-        }
+        if (front === "human" && p.refs?.length) await this.checkConsoleReferences(p, p.workspace, ref);
         if (!ref) {
           const stations = this.stations.all().filter((s) => s.agents.includes(p.agent)).map(({ station_id, name }) => ({ station_id, name }));
           const result = await this.supervisor.startSession(p, rec, undefined, { master: front === "master", renderedPrompt, commit: promiseCommit });
@@ -1601,6 +1606,11 @@ export class OperationsCore {
       }
       case "session_duplicate": {
         const sourceSession = this.supervisor.sessions.get(p.source);
+        const source = sourceSession?.meta;
+        if (front === "human" && p.refs?.length && source && !source.cue_new_pending) {
+          const ref = source.station ? this.stations.resolve(source.station.station_id) : undefined;
+          await this.checkConsoleReferences(p, p.workspace ?? source.workspace, ref);
+        }
         if (sourceSession) {
           // §22.11.7: judge the bytes that are actually copied, so an earlier at_leaf can pass.
           const facts = this.supervisor.forkFacts(sourceSession, p.at_leaf);
@@ -1613,7 +1623,6 @@ export class OperationsCore {
               hint: "use an earlier at_leaf",
             });
         }
-        const source = this.supervisor.sessions.get(p.source)?.meta;
         if (!source?.station) return this.withCopyAdvice(await this.supervisor.duplicateSession(p.source, p, rec, undefined, { master: front === "master", renderedPrompt, commit: promiseCommit }));
         const ref = this.stations.resolve(source.station.station_id);
         await this.waitForPendingCueNew(ref, source.agent);
