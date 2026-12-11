@@ -416,6 +416,7 @@ class ManagedSession {
   archiveRetryAt = 0;
   meta: any;
   host?: PiTerminalHost;
+  piHistoryReturning = false;
   nativeRun?: { route: NativeCliSourceAdapter; execution: string; turn: string };
   ready = false;
   ticking = false;
@@ -3086,7 +3087,7 @@ export class SessionSupervisor {
         void result.catch(() => {});
         throw error;
       }
-      return await result;
+      return { value: await result, ready: `${file}.${nonce}.ready`, scratch: `${file}.${nonce}.previous.jsonl` };
     } finally {
       clearTimeout(timer);
       this.piHistoryHandoffs.delete(nonce);
@@ -3112,6 +3113,7 @@ export class SessionSupervisor {
     let published = false;
     let result: BatchCommit;
     let input: BatchInput | undefined;
+    let handoff: { ready: string; scratch: string } | undefined;
     try {
       const dispatchMeta = content === undefined ? undefined : this.writeBusinessEnvelope(s, instructionId, content, params, master, created);
       if (content !== undefined) {
@@ -3131,33 +3133,51 @@ export class SessionSupervisor {
           },
           afterPublication: () => {
             s.nativeRun = undefined;
+            if (!native) s.piHistoryReturning = true;
             s.cueSteer?.abort();
             this.finishExecution(s, active, "cancelled");
           },
         });
       };
-      result = native ? publish() : await this.withPiHistoryHandoff(s, instance, publish);
+      if (native) result = publish();
+      else {
+        const commit = await this.withPiHistoryHandoff(s, instance, publish);
+        result = commit.value;
+        handoff = commit;
+      }
     } catch (error) {
       if (!published) {
         if (content !== undefined) for (const file of [envelope, `${envelope}.tmp`]) fs.rmSync(file, { force: true });
         for (const file of created) discardPrivateReadOnlyFile(file);
       }
+      s.piHistoryReturning = false;
       throw error;
     }
     const media = mediaResult(input?.attachments);
     const receipt = promoteId ? result.turn_id : instructionId;
     rec({ turn_id: receipt, ...media });
     accepted?.();
+    let forced = false;
     try {
       const stopped = native ? await native.route.stop(native.execution, "steer") : undefined;
-      if (!native) await this.stopProcess(s, "close_pty");
+      if (handoff) {
+        const ready = await this.waitFor(s, () => fs.existsSync(handoff!.ready), STEER_TIMEOUT_MS);
+        // Drop old-segment events through the readiness acknowledgement before running the new batch.
+        this.pump(s);
+        if (!ready) {
+          forced = true;
+          await this.stopProcess(s, "close_pty");
+          fs.rmSync(handoff.scratch, { force: true });
+        }
+        fs.rmSync(handoff.ready, { force: true });
+      }
       if (stopped?.state === "unknown") this.settleBatch(s, "failed", stopped.failure.code, failureForRecordedOutcome("failed", stopped.failure.code), false);
       else this.scheduleBatch(s);
     } catch {
       this.settleBatch(s, "failed", "DELIVERY_UNKNOWN", failureForRecordedOutcome("failed", "DELIVERY_UNKNOWN"), false);
-    }
+    } finally { s.piHistoryReturning = false; }
     return { session_id: s.meta.session_id, turn_id: receipt, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
-      ...media, ...(promoteId ? { promoted: true } : {}), ...this.steerReceipt(result, false) };
+      ...media, ...(promoteId ? { promoted: true } : {}), ...this.steerReceipt(result, forced) };
   }
 
   private commitBatch(s: ManagedSession, queue: Array<{ turn_id: string }>, options: { active?: string; instructionId?: string;
@@ -4447,6 +4467,7 @@ export class SessionSupervisor {
     const { events, offset } = readFromByteOffset(s.file("events.jsonl"), s.meta.event_offset);
     const m = s.meta;
     if (offset === m.event_offset) return;
+    if (s.piHistoryReturning) { m.event_offset = offset; return; }
     let changed = false;
     for (const ev of events) {
       if (ev.batch_id && ev.batch_id !== m.active_batch?.batch_id) continue;

@@ -625,14 +625,36 @@ export default function mcpBridge(pi: ExtensionAPI) {
   if (process.env.MCP_INSTANCE_ID) {
     // Idle in-place switches arrive as inbox requests; the daemon only asks at turn boundaries.
     const handledHandoffs = new Set<string>();
+    let returningHistory = false;
     const cueTimer = setInterval(() => {
-      pollHistoryHandoff(sessionDir, instanceId, handledHandoffs);
-      if (latestCtx) stopForCue(latestCtx);
+      if (!latestCtx || returningHistory) return;
+      const file = latestCtx.sessionManager.getSessionFile();
+      const host = file && sessionsByFile.get(file)?.deref();
+      const handoff = host && pollHistoryHandoff(sessionDir, instanceId, handledHandoffs);
+      if (!host || !handoff) { stopForCue(latestCtx); return; }
+      returningHistory = true;
+      // Redirect the old segment before yielding so abort/settle cannot append to the
+      // canonical history after the daemon has written the merged user input.
+      try { host.sessionManager.setSessionFile(handoff.scratch); }
+      catch { process.exit(1); }
+      void (async () => {
+        try {
+          await host.abort();
+          await host.waitForIdle();
+          host.sessionManager.setSessionFile(handoff.history);
+          host.refreshContext();
+          batchRun = undefined;
+          turnId = null;
+          fs.rmSync(handoff.scratch, { force: true });
+          writeState(handoff.ready, {});
+          returningHistory = false;
+        } catch { process.exit(1); }
+      })();
     }, 100);
     cueTimer.unref();
     const timer = setInterval(() => {
       const ctx = latestCtx;
-      if (!ctx || ctx.isIdle?.() === false || !fs.existsSync(sourceRequestFile)) return;
+      if (returningHistory || !ctx || ctx.isIdle?.() === false || !fs.existsSync(sourceRequestFile)) return;
       void serialized(() => answerSourceRequest(ctx)).catch(() => {});
     }, 1_000);
     timer.unref?.();
