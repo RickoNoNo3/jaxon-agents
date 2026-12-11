@@ -3619,11 +3619,41 @@ export class SessionSupervisor {
     if (options.commit) {
       if (s.nativeRun || BUSY.includes(s.meta.status)) return this.commitAuthorizedSteer(s, { session_id: s.meta.session_id, promote_turn_id: turnId }, undefined,
         rec, options.commit, true, options.accepted);
-      if (s.meta.status !== "idle" || s.archive || s.steering || s.cueWaking || s.nativeRun)
-        fail("UNKNOWN_OPERATION", "session_send");
+      if (s.steering || s.cueWaking || !["idle", "closed", "failed"].includes(s.meta.status)) return fail("SESSION_BUSY");
+      if (s.meta.error_code === "DELIVERY_UNKNOWN") return fail("DELIVERY_UNKNOWN", "", { turn_id: s.meta.unknown_turn?.turn_id });
       this.checkImmediateContext(s);
-      this.gateSnapshot(s, "session_send", { session_id: s.meta.session_id, promote_turn_id: turnId });
-      const commit = this.commitBatch(s, queue, { instructionId: turnId, immediate: { seq: s.meta.turn_seq + 1 }, authorize: options.commit });
+      const params = { session_id: s.meta.session_id, promote_turn_id: turnId };
+      const reopening = s.meta.status !== "idle";
+      if (reopening) this.gatePreset(s.meta.agent, "session_send", params);
+      const release = reopening && s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
+      let commit!: BatchCommit;
+      const publish = (draft: ManagedSession, authorize?: PromiseCommit, handingOff = false) => {
+        this.gateSnapshot(draft, "session_send", params);
+        let seq = draft.meta.turn_seq + 1;
+        while (fs.existsSync(draft.file(`inbox/turn_${seq}.json`)) || fs.existsSync(draft.turnState(`turn_${seq}`))) seq++;
+        commit = this.commitBatch(draft, queue, { instructionId: turnId, immediate: { seq, reopensClosed: draft.meta.explicitly_closed === true }, authorize,
+          afterPublication: handingOff ? () => { s.piHistoryReturning = true; } : undefined });
+      };
+      try {
+        if (s.archive) await s.restore(undefined, { prepare: dir => {
+          const draft = new ManagedSession(dir, structuredClone(s.meta), () => {});
+          publish(draft);
+          return draft.meta;
+        }, commit: options.commit });
+        else if (reopening && s.host) {
+          const instance = s.meta.instance_id;
+          if (!instance) return fail("SESSION_BUSY");
+          const handoff = await this.withPiHistoryHandoff(s, instance, () => {
+            if (BUSY.includes(s.meta.status) || paused(s.meta) || s.meta.error_code === "DELIVERY_UNKNOWN") return fail("SESSION_BUSY");
+            publish(s, options.commit, true);
+          });
+          try {
+            if (!(await this.finishPiHistoryHandoff(s, handoff))) await this.stopProcess(s, "close_pty");
+          } catch {
+            this.settleBatch(s, "failed", "START_FAILED", failureForRecordedOutcome("failed", "START_FAILED"), false);
+          }
+        } else publish(s, options.commit);
+      } finally { s.piHistoryReturning = false; release?.(); }
       this.scheduleBatch(s);
       options.accepted?.();
       rec({ turn_id: commit.turn_id });
