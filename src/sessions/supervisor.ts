@@ -337,6 +337,7 @@ const within = (root: string, file: string) => {
 };
 
 type Rec = (patch: Record<string, unknown>) => void;
+type StagedInput = { content?: Content; params: any; master?: boolean; commit: PromiseCommit; operation: "session_start" | "session_duplicate" };
 type MemberStart = { ref: StationRef; session_id: string; validate: () => void; started: () => void };
 /** One session's outcome inside `agent_update.switch.results` (§16.14.3). */
 export interface SwitchOutcome {
@@ -1063,7 +1064,7 @@ export class SessionSupervisor {
     fs.rmSync(s.dir, { recursive: true, force: true });
   }
 
-  async startSession(p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string } = {}) {
+  async startSession(p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string; commit?: PromiseCommit } = {}) {
     const content = this.prepareStart(p, options.renderedPrompt);
     const media = this.prepareMedia(p, p.workspace);
     if (media.length) {
@@ -1071,8 +1072,10 @@ export class SessionSupervisor {
       await assertMediaSupported(readSourceLayer(preset.dir, preset.rev), preset.dir, media.map(m => m.record));
     }
     this.gatePreset(p.agent, "session_start", p);
-    const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership, false, content === undefined, media.map(m => m.record));
-    const turnId = content === undefined ? undefined : await s.run(() => this.withDispatchActivity(s, options.master, () => this.deliver(s, content, undefined, rec, "session_start",
+    const staged: StagedInput | undefined = options.commit ? { content, params: { ...p, [preparedMedia]: media }, master: options.master, commit: options.commit, operation: "session_start" } : undefined;
+    const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership, false, content === undefined, media.map(m => m.record), staged);
+    if (staged) membership?.started();
+    const turnId = staged ? s.meta.active_turn_id : content === undefined ? undefined : await s.run(() => this.withDispatchActivity(s, options.master, () => this.deliver(s, content, undefined, rec, "session_start",
       { ...p, [preparedMedia]: media }, membership?.started, membership?.validate, undefined, { master: options.master, follows: false })));
     return { session_id: s.meta.session_id, turn_id: turnId ?? null, ...mediaResult(turnId ? readJson(s.file(`inbox/${turnId}.json`))?.attachments : undefined), task_id: s.meta.task_id, workspace: s.meta.workspace,
       preset_revision: s.meta.preset_revision, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
@@ -1080,7 +1083,7 @@ export class SessionSupervisor {
   }
 
   /** Fork a byte-exact settled history prefix into an equal, independent session (§23.4). */
-  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string } = {}) {
+  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string; commit?: PromiseCommit } = {}) {
     const source = this.get(sourceId);
     if (source.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const sourceFile = source.file("session.jsonl");
@@ -1103,6 +1106,7 @@ export class SessionSupervisor {
     const media = this.prepareMedia(p, workspace);
     const content = p.prompt === undefined ? undefined : this.prepareContent(p, workspace, options.renderedPrompt);
     const root = fs.realpathSync(workspace);
+    const staged: StagedInput | undefined = options.commit ? { content, params: { ...p, [preparedMedia]: media }, master: options.master, commit: options.commit, operation: "session_duplicate" } : undefined;
     const inheritedMedia: AttachmentRecord[] = [];
     if (fork.bytes.includes(Buffer.from('"attachments"'))) {
       const records = new Map<string, AttachmentRecord>();
@@ -1127,6 +1131,8 @@ export class SessionSupervisor {
     const temp = path.join(SESSIONS, `.tmp-duplicate-${id}`);
     fs.rmSync(temp, { recursive: true, force: true });
     let s: ManagedSession | undefined;
+    const createdObjects: string[] = [];
+    const published = { value: false };
     try {
       for (const child of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(temp, child), { recursive: true });
       fs.writeFileSync(path.join(temp, "session.jsonl"), fork.bytes, { flag: "wx" });
@@ -1157,7 +1163,7 @@ export class SessionSupervisor {
         confirmed: latest ? false : source.meta.source?.confirmed ?? true,
       };
       if (content !== undefined) await assertMediaSupported(sourceRecord, snapshotDir, media.map(m => m.record));
-      const pendingMedia = content === undefined ? commitMedia(media).map(record => bindMedia(record, root, id)) : [];
+      const pendingMedia = content === undefined ? commitMedia(media, createdObjects).map(record => bindMedia(record, root, id)) : [];
       const now = Date.now();
       const meta = {
         session_id: id, agent: source.meta.agent, workspace, task_id: p.task_id ?? source.meta.task_id ?? null,
@@ -1192,16 +1198,22 @@ export class SessionSupervisor {
         meta.leaf_id = resetId;
         this.recordContextReset(path.join(temp, 'context-baseline.json'), 1, undefined, blocks);
       }
-      writeJson(path.join(temp, "meta.json"), { ...meta, ...(initial && p.prompt === undefined ? { context_deferred: this.contextFingerprint(initial) } : {}) });
-      fs.renameSync(temp, dir);
-      s = new ManagedSession(dir, meta, this.onSave);
-      this.sessions.set(id, s);
-      if (initial && p.prompt === undefined) s.meta.context_deferred = this.contextFingerprint(initial);
-      s.save();
+      const readyMeta = { ...meta, ...(initial && p.prompt === undefined ? { context_deferred: this.contextFingerprint(initial) } : {}) };
+      if (staged) {
+        s = this.publishStagedSession(temp, dir, readyMeta, staged, createdObjects, published, membership?.validate);
+        rec({ session_id: id, ...(s.meta.active_turn_id ? { turn_id: s.meta.active_turn_id } : {}) });
+        membership?.started();
+      } else {
+        writeJson(path.join(temp, "meta.json"), readyMeta);
+        fs.renameSync(temp, dir);
+        s = new ManagedSession(dir, readyMeta, this.onSave);
+        this.sessions.set(id, s);
+        s.save();
+      }
       // The copy needs its own window before any advice is computed for it.
       await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s!.meta.session_id, error));
-      let turnId: string | undefined;
-      if (content !== undefined) {
+      let turnId: string | undefined = staged ? s.meta.active_turn_id ?? undefined : undefined;
+      if (!staged && content !== undefined) {
         turnId = await s.run(() => this.deliver(s!, content, undefined, () => {}, "session_duplicate", { ...p, [preparedMedia]: media },
           membership?.started, membership?.validate, undefined, { master: options?.master, follows: false }));
       }
@@ -1212,6 +1224,8 @@ export class SessionSupervisor {
       rec(result);
       return result;
     } catch (error) {
+      if (staged && published.value) throw error;
+      if (staged) for (const file of createdObjects) discardPrivateReadOnlyFile(file);
       if (s) {
         try { await this.stopProcess(s); } catch { /* Best-effort process cleanup before removing the fork. */ }
         this.sessions.delete(id);
@@ -2146,9 +2160,10 @@ export class SessionSupervisor {
   }
 
   private async createSession(agent: string, workspace: string, taskId: string | null, rec: Rec,
-    membership?: MemberStart, cueNewPending = false, idle = false, media: AttachmentRecord[] = []) {
+    membership?: MemberStart, cueNewPending = false, idle = false, media: AttachmentRecord[] = [], staged?: StagedInput) {
     const id = membership?.session_id ?? allocateSessionId();
-    const dir = path.join(SESSIONS, id);
+    const final = path.join(SESSIONS, id);
+    const dir = staged ? path.join(SESSIONS, `.tmp-start-${id}`) : final;
     for (const d of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(dir, d), { recursive: true });
     const { presetId, rev, source } = await (async () => {
       try {
@@ -2170,7 +2185,7 @@ export class SessionSupervisor {
         throw e;
       }
     })();
-    const s = new ManagedSession(dir, {
+    const meta = {
       session_id: id, agent, workspace, task_id: taskId, preset_id: presetId, preset_revision: rev,
       source: { ...source, confirmed: true },
       status: idle ? "idle" : "closed", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: null,
@@ -2178,11 +2193,49 @@ export class SessionSupervisor {
       queue: [], turn_outcomes: {}, abort_reason: null,
       ...(cueNewPending ? { cue_new_pending: true } : {}),
       ...(membership ? { station: { ...membership.ref } } : {}),
-    }, this.onSave);
+    };
+    if (staged) {
+      const created: string[] = [];
+      const published = { value: false };
+      try {
+        const s = this.publishStagedSession(dir, final, meta, staged, created, published, membership?.validate);
+        rec({ session_id: id, ...(s.meta.active_turn_id ? { turn_id: s.meta.active_turn_id } : {}) });
+        if (s.meta.station && staged.master && s.meta.active_turn_id)
+          this.onActivityStart?.(s.meta.station, s.meta.agent, id, s.meta.active_turn_id, "session_start");
+        return s;
+      } catch (error) {
+        if (!published.value) {
+          for (const file of created) discardPrivateReadOnlyFile(file);
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+        throw error;
+      }
+    }
+    const s = new ManagedSession(dir, meta, this.onSave);
     s.save();
     this.sessions.set(id, s);
     rec({ session_id: id });
     return s;
+  }
+
+  private publishStagedSession(temp: string, final: string, meta: any, staged: StagedInput, created: string[], published: { value: boolean }, validate?: () => void) {
+    const draft = new ManagedSession(temp, meta, () => {});
+    if (staged.content !== undefined) {
+      this.gateSnapshot(draft, staged.operation, staged.params);
+      const seq = draft.meta.turn_seq + 1;
+      const turnId = `turn_${seq}`;
+      const dispatchMeta = this.writeBusinessEnvelope(draft, turnId, staged.content, staged.params, staged.master, created);
+      writeJson(draft.turnState(turnId), { state: "staged", topic_input: this.topicUserInput(staged.content, dispatchMeta), updated_at: Date.now() }, true);
+      this.commitBatch(draft, [], { instructionId: turnId, input: this.batchInput(draft, turnId), immediate: { seq, dispatchMeta } });
+    }
+    writeJson(draft.file("meta.json"), diskMeta(draft.meta), true);
+    validate?.();
+    staged.commit(() => fs.renameSync(temp, final));
+    published.value = true;
+    const session = new ManagedSession(final, draft.meta, this.onSave);
+    this.sessions.set(session.meta.session_id, session);
+    if (session.meta.active_batch) this.scheduleBatch(session);
+    return session;
   }
 
   private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean; commit?: PromiseCommit } = {}) {

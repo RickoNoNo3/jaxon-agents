@@ -49,7 +49,7 @@ interface PromisePolicy {
   snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
-const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete"]);
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete", "session_start", "session_duplicate"]);
 type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
@@ -1378,7 +1378,7 @@ export class OperationsCore {
       case "session_start": {
         if (p.station === undefined) {
           const stations = this.stations.all().filter((s) => s.agents.includes(p.agent)).map(({ station_id, name }) => ({ station_id, name }));
-          const result = await this.supervisor.startSession(p, rec, undefined, { master: front === "master", renderedPrompt });
+          const result = await this.supervisor.startSession(p, rec, undefined, { master: front === "master", renderedPrompt, commit: promiseCommit });
           return stations.length ? { ...result, station_hint: { stations, advice: "Prefer running this agent in a matching Station." } } : result;
         }
         const ref = this.stations.resolve(p.station);
@@ -1388,7 +1388,7 @@ export class OperationsCore {
         const admission = this.activity.admitStart(ref, p.agent, session_id, { reportPending: front === "master" });
         try {
           const result = await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
-            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release }, { master: front === "master", renderedPrompt });
+            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release }, { master: front === "master", renderedPrompt, commit: promiseCommit });
           const refs = this.dispatchRefs(p, { workspace: p.workspace, station: stationRef(ref), session_id }).map((item) => item.object);
           const candidates = this.supervisor.reuseCandidates(session_id, refs);
           if (candidates.length) continuityLedger.record({ kind: "reuse_missed", station_id: ref.station_id,
@@ -1418,7 +1418,7 @@ export class OperationsCore {
             });
         }
         const source = this.supervisor.sessions.get(p.source)?.meta;
-        if (!source?.station) return this.withCopyAdvice(await this.supervisor.duplicateSession(p.source, p, rec, undefined, { master: front === "master", renderedPrompt }));
+        if (!source?.station) return this.withCopyAdvice(await this.supervisor.duplicateSession(p.source, p, rec, undefined, { master: front === "master", renderedPrompt, commit: promiseCommit }));
         const ref = this.stations.resolve(source.station.station_id);
         await this.waitForPendingCueNew(ref, source.agent);
         const session_id = allocateSessionId();
@@ -1427,7 +1427,7 @@ export class OperationsCore {
           return this.withCopyAdvice(await this.supervisor.duplicateSession(p.source, p, rec, {
             ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
             validate: () => this.activity.validateAdmittedStart(ref, source.agent), started: admission.release,
-          }, { master: front === "master", renderedPrompt }));
+          }, { master: front === "master", renderedPrompt, commit: promiseCommit }));
         } finally { admission.release(); }
       }
       case "session_send": return this.sendWithContinuity(p, rec, front, claimRevised, renderedPrompt, promiseCommit);
