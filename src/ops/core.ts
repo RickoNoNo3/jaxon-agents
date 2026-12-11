@@ -14,7 +14,7 @@ import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
 import { withArchiveReads } from "../sessions/archive.ts";
-import { sameSourceFields, sourceOfRevision, type SessionSource } from "../sessions/source.ts";
+import { readSourceLayer, sameSourceFields, sourceOfRevision, type SessionSource } from "../sessions/source.ts";
 import {
   allowedProceedCodes, continuityGate, continuityLedger, evaluateContinuity, loosened,
   readContinuityConfig, windowHighFor, boardObject, fileObject, sessionObject, urlObject,
@@ -47,7 +47,15 @@ import { StationActivityGraph } from "../console/activity.ts";
 import type { ObservationOp } from "../stations/observations.ts";
 import { newObservationRequest } from "./observation-request.ts";
 
-type OperationOptions = WaitOptions & PromptFront & { dispatchClient?: DispatchClient };
+import { PromiseAuthority, promiseRequired, type JaXonCaller, type PromiseCommit, type PromiseIdentity, type PromiseSnapshot } from "./promise.ts";
+import { changesPreset, requirePromiseScope, separatePromise } from "./promise-scope.ts";
+
+interface PromisePolicy {
+  snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
+  canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
+}
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete", "session_start", "session_duplicate", "session_interrupt", "board_clear", "session_reply"]);
+type OperationOptions = WaitOptions & PromptFront & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit; promiseScope?: string; promiseConnectionSignal?: AbortSignal; jaxonCaller?: JaXonCaller };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
@@ -577,6 +585,94 @@ export class OperationsCore {
     }
   }
 
+  promiseSurface(policy: PromisePolicy) {
+    type Delegation = { callers: readonly JaXonCaller[]; current: () => boolean };
+    const authority = new PromiseAuthority((identity, scope) =>
+      scope === "global" || policy.canReadStation(identity, scope) ? policy.snapshot(identity, scope) : undefined);
+    const execute = (identity: PromiseIdentity, name: string, args: Record<string, unknown>, front: "master" | "jaxon",
+      options: OperationOptions = {}, delegation?: Delegation) =>
+        withArchiveReads(async () => {
+          const caller = { ...identity };
+          const checkConnection = () => { if (options.promiseConnectionSignal?.aborted) fail("PROMISE_STALE"); };
+          if (front === "jaxon" && (!delegation || !jaxonOps.has(name))) return fail("JAXON_OP_FORBIDDEN");
+          if (delegation && (Object.hasOwn(args, "promise_key") || Object.hasOwn(args, "source_promise_key"))) return fail("INVALID_ARGUMENT");
+          let { params, key, sourceKey } = separatePromise(name, args);
+          args = {};
+          const canRead = (scope: string) => delegation
+            ? delegation.callers.every(({ identity }) => policy.canReadStation(identity, scope))
+            : policy.canReadStation(caller, scope);
+          const stationId = (value: unknown) => {
+            if (typeof value !== "string" || !value.trim()) return fail("INVALID_ARGUMENT");
+            return this.stations.resolve(value).station_id;
+          };
+          const delegatedSnapshot = (scope: string): PromiseSnapshot | undefined => {
+            if (!delegation?.current() || !delegation.callers.length || (scope !== "global" && !canRead(scope))) return undefined;
+            const snapshots = delegation.callers.map(({ identity }) => policy.snapshot(identity, scope));
+            const first = snapshots[0];
+            if (!first || snapshots.some(snapshot => !snapshot)) return undefined;
+            return { ...first, permissions: JSON.stringify(snapshots.map(snapshot => snapshot!.permissions)) };
+          };
+          if (name === "promise") {
+            checkConnection();
+            if (Object.keys(params).some(field => field !== "station")) fail("INVALID_ARGUMENT");
+            if (params.station !== undefined && (typeof params.station !== "string" || !params.station.trim())) fail("INVALID_ARGUMENT");
+            const scope = typeof params.station === "string" ? this.stations.resolve(params.station).station_id : "global";
+            if (scope !== "global" && !policy.canReadStation(caller, scope)) fail("STATION_NOT_FOUND");
+            return authority.issue(caller, scope);
+          }
+          if (!promiseRequired.has(name)) {
+            if (!delegation) return this.executeOperation("agent", name, params, front, options);
+            const scope = name === "station_get" ? stationId(params.station) : "global";
+            if (!delegatedSnapshot(scope)) return fail("PROMISE_SCOPE_MISMATCH");
+            const result = await this.executeOperation("agent", name, params, front, options);
+            if (!delegatedSnapshot(scope)) return fail("PROMISE_STALE");
+            return name === "station_search" ? {
+              ...result, stations: result.stations.filter((row: { station_id: string }) => canRead(row.station_id)),
+            } : result;
+          }
+          if (!promisedCommitOps.has(name)) return fail("UNKNOWN_OPERATION", name);
+          const requestAuthority = delegation ? new PromiseAuthority((_identity, scope) => delegatedSnapshot(scope)) : authority;
+          if (delegation) {
+            const { scope, source } = this.promiseTarget(name, params);
+            key = requestAuthority.issueKey(caller, scope).key;
+            if (source !== undefined) sourceKey = requestAuthority.issueKey(caller, source).key;
+          }
+          checkConnection();
+          const grant = requestAuthority.check(caller, key);
+          const sourceGrant = name === "station_duplicate" ? requestAuthority.check(caller, sourceKey) : undefined;
+          key = sourceKey = undefined;
+          const validateScope = () => requirePromiseScope(name, params, grant.scope, {
+            stationId: selector => this.stations.resolve(selector).station_id,
+            sessionStation: sessionId => this.supervisor.sessions.get(sessionId)?.meta.station?.station_id,
+            abortSession: id => this.supervisor.sessionForAbort(id),
+            assertSourceReadable: selector => {
+              const source = this.stations.resolve(selector);
+              if (!canRead(source.station_id)) fail("STATION_NOT_FOUND");
+              if (sourceGrant?.scope !== source.station_id) fail("PROMISE_SCOPE_MISMATCH");
+            },
+          });
+          validateScope();
+          let committed = false;
+          const commit: PromiseCommit = effect => {
+            checkConnection();
+            const result = grant.commit(() => {
+              validateScope();
+              return effect();
+            }, sourceGrant);
+            committed = true;
+            return result;
+          };
+          const result = await this.executeOperation("agent", name, params, front, { ...options, promiseCommit: commit, promiseScope: grant.scope });
+          if (!committed) commit(() => undefined);
+          return result;
+        });
+    return {
+      execute,
+      executeJaXon: (identity: PromiseIdentity & Delegation, name: string, args: Record<string, unknown>) =>
+        execute({ connection: identity.connection, principal: identity.principal }, name, args, "jaxon", {}, identity),
+    };
+  }
+
   /** MCP also returns inline images alongside the shared structured result. */
   async readSession(p: unknown, options: WaitOptions = {}) {
     return this.poll("session_read", this.parse("session_read", p), "master", options);
@@ -740,7 +836,7 @@ export class OperationsCore {
         const result = await (target ? this.dispatchChecks.apply(params, target, name, options.dispatchClient, send, options.signal) : send());
         const sessionId = result.session_id ?? params.session_id;
         const submittedText = name === "ask_jaxon" && front === "human" ? params.text
-          : !promoting && dispatchOperation(name) ? params.prompt : undefined;
+          : !promoting && dispatchOperation(name) && !(options.promiseCommit && params.resolve_unknown_turn?.action === "retry") ? params.prompt : undefined;
         if (typeof sessionId === "string" && typeof submittedText === "string" &&
             typeof result.turn_id === "string" && result.delivery !== "not_delivered") {
           await this.supervisor.recordUserSegment(sessionId, {
@@ -761,7 +857,8 @@ export class OperationsCore {
         return result;
       };
       let result: any = requestId
-        ? await this.idempotency.execute(name, identityParams, execute, mediaRequest ? `${front}:${principal ?? "anonymous"}` : front, ref?.station_id, preflight)
+        ? await this.idempotency.execute(name, identityParams, execute, name === "ask_jaxon" && options.jaxonCaller ? `ask:${options.jaxonCaller.identity.principal}`
+          : mediaRequest ? `${front}:${principal ?? "anonymous"}` : front, ref?.station_id, preflight)
         : (preflight?.(), await execute(() => {}));
       // A replay may come from an older daemon that attached a dispatch advisory.
       if (dispatchOperation(name) && Object.hasOwn(result, "advisory")) {
@@ -1113,7 +1210,43 @@ export class OperationsCore {
       fail("INVALID_ARGUMENT", "Every session_id in apply_to_sessions must belong to this preset", { not_of_preset });
   }
 
-  private async applySourceToSessions(name: string, target: SessionSource, selection: "all" | "none" | string[]) {
+  private scopedSourceTargets(name: string, selection: "all" | "none" | string[], scope: string) {
+    if (selection === "none") return [];
+    if (selection === "all") {
+      if (scope !== "global") return fail("PROMISE_SCOPE_MISMATCH");
+      return [...this.supervisor.sessions.values()].filter(({ meta }) => meta.agent === name && !meta.station)
+        .map(({ meta }) => meta.session_id as string);
+    }
+    this.validateApplySelection(name, selection);
+    const ids = [...new Set(selection)];
+    if (ids.some(id => (this.supervisor.sessions.get(id)?.meta.station?.station_id ?? "global") !== scope))
+      fail("PROMISE_SCOPE_MISMATCH");
+    return ids;
+  }
+
+  promiseTarget(name: string, args: Record<string, unknown>) {
+    if (name === "station_duplicate" && typeof args.source === "string")
+      return { scope: "global", source: this.stations.resolve(args.source).station_id };
+    if ((name === "station_update" || name === "station_delete") && typeof args.station === "string")
+      return { scope: this.stations.resolve(args.station).station_id };
+    if (name === "agent_update" && !changesPreset(args) && Array.isArray(args.apply_to_sessions) && typeof args.name === "string") {
+      if (args.apply_to_sessions.some(id => typeof id !== "string")) return fail("INVALID_ARGUMENT");
+      this.validateApplySelection(args.name, args.apply_to_sessions);
+      const scopes = new Set(args.apply_to_sessions.map(id => this.supervisor.sessions.get(id)?.meta.station?.station_id ?? "global"));
+      if (scopes.size > 1) return fail("PROMISE_SCOPE_MISMATCH");
+      return { scope: scopes.values().next().value ?? "global" };
+    }
+    return { scope: "global" };
+  }
+
+  async recoverPublishedSourceApplications() {
+    for (const { name } of store.listPresets()) {
+      await store.withCurrentPreset(name, undefined, current => store.finishPublishedSourceApplications(current,
+        async (dir, revision, id) => { await this.supervisor.applySources([id], readSourceLayer(dir, revision)); }));
+    }
+  }
+
+  private async applySourceToSessions(name: string, target: SessionSource, selection: "all" | "none" | string[], commit?: PromiseCommit) {
     const sessions = [...this.supervisor.sessions.values()].filter((s) => s.meta.agent === name);
     let selected: typeof sessions;
     if (selection === "all") selected = sessions;
@@ -1123,7 +1256,11 @@ export class OperationsCore {
       selected = [...new Set(selection)].map((id) => byId.get(id)!);
     }
     selected.sort((a, b) => (a.meta.created_at ?? 0) - (b.meta.created_at ?? 0) || a.meta.session_id.localeCompare(b.meta.session_id, "en"));
-    const outcomes = selected.length ? await this.supervisor.applySources(selected.map((s) => s.meta.session_id), target) : [];
+    const outcomes = selected.length || commit ? await this.supervisor.applySources(selected.map((s) => s.meta.session_id), target, commit) : [];
+    return this.summarizeSourceApplication(target, outcomes);
+  }
+
+  private summarizeSourceApplication(target: SessionSource, outcomes: Awaited<ReturnType<SessionSupervisor["applySources"]>>) {
     const summary = { switched: 0, recorded: 0, pending: 0, rejected: 0, unchanged: 0 };
     for (const outcome of outcomes) summary[outcome.state]++;
     return { target: { preset_revision: target.preset_revision, provider: target.provider, model: target.model,
@@ -1186,7 +1323,7 @@ export class OperationsCore {
 
   /** Evaluate advice once at enqueue time; continuity never rejects or requires a release. */
   private async sendWithContinuity(p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
-    renderedPrompt?: string) {
+    renderedPrompt?: string, commit?: PromiseCommit) {
     const session = this.supervisor.sessions.get(p.session_id);
     if (!session) return fail("SESSION_NOT_FOUND", p.session_id);
     const meta = session.meta;
@@ -1194,7 +1331,7 @@ export class OperationsCore {
     if (p.promote_turn_id !== undefined || p.promote !== undefined || front !== "master" || meta.agent === store.JAXON) {
       const release = ref && this.supervisor.statusOf(meta.session_id) !== "closed" ? this.activity.admit(ref, meta.agent, meta.session_id) : undefined;
       const accepted = () => this.publishIntervention(meta, front === "human", previewLine(p.prompt));
-      try { return await this.supervisor.sendToSession(p, rec, release, { master: front === "master", accepted, renderedPrompt }); }
+      try { return await this.supervisor.sendToSession(p, rec, release, { master: front === "master", accepted, renderedPrompt, commit }); }
       finally { release?.(); }
     }
 
@@ -1203,9 +1340,12 @@ export class OperationsCore {
     const work = this.dispatchRefs(p, meta);
     const tier = this.supervisor.sessionTier(meta.agent);
     if (config.gate === "off") {
-      continuityLedger.record({ kind: "advice_observed", station_id: meta.station?.station_id,
+      const record = () => continuityLedger.record({ kind: "advice_observed", station_id: meta.station?.station_id,
         agent: meta.agent, session_id: meta.session_id, tier, gate: "off", via: "off", actor: front });
-      return this.finishSend(session, p, rec, ref, { via: "off" }, [], work, renderedPrompt);
+      if (!commit) record();
+      const result = await this.finishSend(session, p, rec, ref, { via: "off" }, [], work, renderedPrompt, commit);
+      if (commit) record();
+      return result;
     }
 
     const facts = this.supervisor.factsOf(session);
@@ -1230,8 +1370,10 @@ export class OperationsCore {
     };
 
     if (options.onReplace && evaluation.advice === "replace") {
-      observe("replace");
-      return this.replaceSession(session, p, options.onReplace, summary, rec, claimRevised, work, renderedPrompt);
+      if (!commit) observe("replace");
+      const result = await this.replaceSession(session, p, options.onReplace, summary, rec, claimRevised, work, renderedPrompt, commit);
+      if (commit) observe("replace");
+      return result;
     }
 
     const quotas = this.supervisor.proceedQuotas(meta.session_id);
@@ -1241,19 +1383,24 @@ export class OperationsCore {
       : acknowledged.length ? "proceed"
       : options.follows !== undefined && signals.length ? "follows"
       : signals.length ? "advisory" : "clear";
-    observe(via);
-    if (["context_confirmed", "proceed", "follows"].includes(via))
-      continuityLedger.record({ kind: via as "context_confirmed" | "proceed" | "follows", ...summary, via });
-    return this.finishSend(session, p, rec, ref,
-      { advice: evaluation.advice, ...(signals.length ? { signals } : {}), via }, via === "proceed" ? acknowledged : [], work, renderedPrompt);
+    const record = () => {
+      observe(via);
+      if (["context_confirmed", "proceed", "follows"].includes(via))
+        continuityLedger.record({ kind: via as "context_confirmed" | "proceed" | "follows", ...summary, via });
+    };
+    if (!commit) record();
+    const result = await this.finishSend(session, p, rec, ref,
+      { advice: evaluation.advice, ...(signals.length ? { signals } : {}), via }, via === "proceed" ? acknowledged : [], work, renderedPrompt, commit);
+    if (commit) record();
+    return result;
   }
 
   private async finishSend(session: any, p: any, rec: Rec, ref: StationRef | undefined, continuity: any,
-    proceed: readonly string[], work: readonly { object: string; version?: string }[], renderedPrompt?: string, human = false) {
+    proceed: readonly string[], work: readonly { object: string; version?: string }[], renderedPrompt?: string, commit?: PromiseCommit) {
     const release = ref && this.supervisor.statusOf(session.meta.session_id) !== "closed" ? this.activity.admit(ref, session.meta.agent, session.meta.session_id) : undefined;
     try {
-      const accepted = () => this.publishIntervention(session.meta, human, previewLine(p.prompt));
-      const result = await this.supervisor.sendToSession(p, rec, release, { master: true, accepted, renderedPrompt });
+      const accepted = () => this.publishIntervention(session.meta, false, previewLine(p.prompt));
+      const result = await this.supervisor.sendToSession(p, rec, release, { master: true, accepted, renderedPrompt, commit });
       if (result.delivery !== "not_delivered") {
         if (proceed.length) this.supervisor.chargeProceed(session.meta.session_id, proceed);
         if (work.length) this.supervisor.noteDispatchWork(session.meta.session_id, work);
@@ -1264,7 +1411,7 @@ export class OperationsCore {
 
   /** `on_replace` (§22.11.5): the master authorised creating a new session of the same role. */
   private async replaceSession(session: any, p: any, mode: "start_new" | "start_new_close_old", summary: any,
-    rec: Rec, claimRevised?: (ref: StationRef) => void, work: readonly { object: string; version?: string }[] = [], renderedPrompt?: string) {
+    rec: Rec, claimRevised?: (ref: StationRef) => void, work: readonly { object: string; version?: string }[] = [], renderedPrompt?: string, commit?: PromiseCommit) {
     const meta = session.meta;
     const ref = this.stations.resolve(meta.station.station_id);
     const closeOld = mode === "start_new_close_old" && ["idle", "closed"].includes(meta.status) && !(meta.queue ?? []).length;
@@ -1280,7 +1427,7 @@ export class OperationsCore {
         [forwardedHumanMedia]: p[forwardedHumanMedia], [verifiedMandateQuestions]: p[verifiedMandateQuestions], task_id: meta.task_id ?? undefined }, rec, {
         ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
         validate: () => this.activity.validateAdmittedStart(ref, meta.agent), started: admission.release,
-      }, { master: true, renderedPrompt });
+      }, { master: true, renderedPrompt, commit });
     } catch (error) {
       const partial = this.supervisor.sessions.get(session_id);
       if (partial && partial.meta.status !== "closed") {
@@ -1413,11 +1560,12 @@ export class OperationsCore {
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
     renderedPrompt?: string, promptFront: OperationOptions = {}, preflight?: () => void): Promise<any> {
+    const { promiseCommit, promiseScope, jaxonCaller } = promptFront;
     switch (name) {
       case "session_start": {
         if (p.station === undefined) {
           const stations = this.stations.all().filter((s) => s.agents.includes(p.agent)).map(({ station_id, name }) => ({ station_id, name }));
-          const result = await this.supervisor.startSession(p, rec, undefined, { master: front === "master", renderedPrompt });
+          const result = await this.supervisor.startSession(p, rec, undefined, { master: front === "master", renderedPrompt, commit: promiseCommit });
           return stations.length ? { ...result, station_hint: { stations, advice: "Prefer running this agent in a matching Station." } } : result;
         }
         const ref = this.stations.resolve(p.station);
@@ -1427,7 +1575,7 @@ export class OperationsCore {
         const admission = this.activity.admitStart(ref, p.agent, session_id, { reportPending: front === "master" });
         try {
           const result = await this.supervisor.startSession(p, rec, { ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
-            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release }, { master: front === "master", renderedPrompt });
+            validate: () => this.activity.validateAdmittedStart(ref, p.agent), started: admission.release }, { master: front === "master", renderedPrompt, commit: promiseCommit });
           const refs = this.dispatchRefs(p, { workspace: p.workspace, station: stationRef(ref), session_id }).map((item) => item.object);
           const candidates = this.supervisor.reuseCandidates(session_id, refs);
           if (candidates.length) continuityLedger.record({ kind: "reuse_missed", station_id: ref.station_id,
@@ -1457,7 +1605,7 @@ export class OperationsCore {
             });
         }
         const source = this.supervisor.sessions.get(p.source)?.meta;
-        if (!source?.station) return this.withCopyAdvice(await this.supervisor.duplicateSession(p.source, p, rec, undefined, { master: front === "master", renderedPrompt }));
+        if (!source?.station) return this.withCopyAdvice(await this.supervisor.duplicateSession(p.source, p, rec, undefined, { master: front === "master", renderedPrompt, commit: promiseCommit }));
         const ref = this.stations.resolve(source.station.station_id);
         await this.waitForPendingCueNew(ref, source.agent);
         const session_id = allocateSessionId();
@@ -1466,22 +1614,22 @@ export class OperationsCore {
           return this.withCopyAdvice(await this.supervisor.duplicateSession(p.source, p, rec, {
             ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
             validate: () => this.activity.validateAdmittedStart(ref, source.agent), started: admission.release,
-          }, { master: front === "master", renderedPrompt }));
+          }, { master: front === "master", renderedPrompt, commit: promiseCommit }));
         } finally { admission.release(); }
       }
-      case "session_send": return this.sendWithContinuity(p, rec, front, claimRevised, renderedPrompt);
+      case "session_send": return this.sendWithContinuity(p, rec, front, claimRevised, renderedPrompt, promiseCommit);
       case "session_reply": {
         const accepted = () => this.publishIntervention(this.supervisor.sessions.get(p.session_id)?.meta, front === "human", "session_reply");
-        return this.supervisor.replyToSession(p, accepted);
+        return this.supervisor.replyToSession(p, accepted, promiseCommit);
       }
       case "session_interrupt": {
         const accepted = () => this.publishIntervention(this.supervisor.sessions.get(p.session_id)?.meta, front === "human", "session_interrupt");
-        return this.supervisor.interruptSession(p, accepted);
+        return this.supervisor.interruptSession(p, accepted, promiseCommit);
       }
       case "session_close": {
         const session = this.supervisor.sessions.get(p.session_id);
         const ref = session?.meta.station;
-        const result = await this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined);
+        const result = await this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined, promiseCommit);
         this.checkpointFeeds.delete(`session:${p.session_id}`);
         const handoff = this.handoffFor(session);
         return { ...result, ...(handoff ? { handoff } : {}) };
@@ -1494,7 +1642,7 @@ export class OperationsCore {
           if (stationId) stations.add(stationId);
           return true;
         };
-        const result = await this.supervisor.resolveAborts(p.abort_ids, "master", authorize);
+        const result = await this.supervisor.resolveAborts(p.abort_ids, "master", authorize, promiseCommit);
         for (const stationId of stations) this.stationChanged(stationId);
         return result;
       }
@@ -1517,7 +1665,7 @@ export class OperationsCore {
         const snapshot = frozen && (p.revision === undefined || p.revision === frozen.revision) ? frozen : this.stations.snapshot(version);
         const roster = new Set(frozen?.agents ?? (p.revision === undefined ? version.agents : this.activity.roster(ref)));
         const members = this.activity.members(ref.station_id).map(({ session_id, agent, status }) => ({ session_id, agent, status, in_roster: roster.has(agent) }));
-        const { context_revision: _, ...publicVersion } = version;
+        const { context_revision: _, promise_revision: _promiseRevision, ...publicVersion } = version;
         return { ...publicVersion, agents: version.agents.map((agent) => {
           const policy = store.sessionSwitchFields(agent);
           try { return { name: agent, readiness: this.readiness.status(agent).readiness, ...policy }; }
@@ -1534,7 +1682,7 @@ export class OperationsCore {
         preflight?.();
         this.stations.prepareCreate(p, undefined, draft.station_id);
         enforceReview(decision);
-        const result = this.stations.create(p, allocated => rec({ ...allocated }), undefined, draft.station_id);
+        const result = this.stations.create(p, allocated => rec({ ...allocated }), undefined, promiseCommit, draft.station_id);
         this.boards.ensure(result);
         this.stationChanged(result.station_id);
         return withReviewWarning(result, decision);
@@ -1569,7 +1717,7 @@ export class OperationsCore {
         preflight?.();
         this.stations.prepareCreate(creation, source, draft.station_id);
         enforceReview(decision);
-        const created = this.stations.create(creation, undefined, source, draft.station_id);
+        const created = this.stations.create(creation, undefined, source, promiseCommit, draft.station_id);
         try {
           this.boards.ensure(created);
           for (const copy of copies) this.boards.write(created, copy.owner, copy.content, { kind: "duplicate" });
@@ -1607,7 +1755,7 @@ export class OperationsCore {
         const liveOnly = isLiveOnlyUpdate(p);
         this.activity.frozen(ref); // Materialize the old snapshot before publishing a new CURRENT.
         const previous = this.stations.version(ref).blocked_terms; // LIVE list before this update, not the from_revision base.
-        const result = this.stations.update(ref, p, (allocated) => rec({ ...allocated }));
+        const result = this.stations.update(ref, p, (allocated) => rec({ ...allocated }), promiseCommit);
         const switched = liveOnly ? "now" : this.activity.trySwitch(ref);
         const takes_effect = switched === "no_change" && (!sameBlockedTerms(previous, result.blocked_terms) || p.coordination !== undefined) ? "now" : switched;
         if (takes_effect === "switched") claimRevised?.(ref);
@@ -1620,9 +1768,10 @@ export class OperationsCore {
         const sessions = this.activity.inUse(ref.station_id).map(({ session_id, agent, status }) => ({ session_id, agent, status }));
         if (sessions.length) fail("STATION_IN_USE", ref.name, { sessions });
         const result = { deleted: true, station_id: ref.station_id };
-        rec(result);
+        if (!promiseCommit) rec(result);
+        this.stations.delete(ref, promiseCommit);
+        if (promiseCommit) rec(result);
         this.checkpointFeeds.delete(`station:${ref.station_id}`);
-        this.stations.delete(ref);
         this.activity.remove(ref);
         this.stationChanged(ref.station_id);
         return result;
@@ -1637,7 +1786,7 @@ export class OperationsCore {
           return front === "master" ? this.warnBoardRead(ref, result) : result;
         }
         if (name === "board_clear") {
-          const cleared = this.boards.clear(ref, p.owners, writer, rec);
+          const cleared = this.boards.clear(ref, p.owners, writer, rec, promiseCommit);
           this.stationChanged(ref.station_id);
           // A clear allocates a new version per board; publish each one so a waiter sees the reset.
           for (const target of cleared.cleared) this.publishBoardUpdate(ref.station_id, target, this.boards.own(ref, target).version, writer);
@@ -1660,12 +1809,12 @@ export class OperationsCore {
         const checked = review ? await review : undefined;
         preflight?.();
         const decision = checked?.();
-        const written = this.boards.write(ref, owner, p.content, writer, p.expected_version, rec);
+        const written = this.boards.write(ref, owner, p.content, writer, p.expected_version, rec, promiseCommit);
         this.stationChanged(ref.station_id);
         this.publishBoardUpdate(ref.station_id, owner, written.version, writer);
         return withReviewWarning(written, decision);
       }
-      case "ask_jaxon": return this.supervisor.askJaXon(p, rec);
+      case "ask_jaxon": return this.supervisor.askJaXon(p, rec, jaxonCaller);
       case "agent_list": return { agents: store.listPresets().map(agent => {
         const policy = store.sessionSwitchFields(agent.name);
         try { return { ...agent, ...policy, readiness: this.readiness.status(agent.name).readiness }; }
@@ -1693,18 +1842,39 @@ export class OperationsCore {
           files["settings.json"] = json(custom.settings);
           if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
         }
-        const result = await store.createPreset(p.name, files, p.description, p.session_switch);
+        const result = await store.createPreset(p.name, files, p.description, p.session_switch, promiseCommit);
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
       case "agent_duplicate": {
         this.validateNativeBinding(p.connection ?? (p.patch?.["harness.json"] ? JSON.parse(p.patch["harness.json"]).connection
           : store.harnessOf(store.current(p.source, p.from_revision).dir).connection));
-        const result = await store.duplicatePreset(p.source, p.name, p);
+        const result = await store.duplicatePreset(p.source, p.name, p, promiseCommit);
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
       case "agent_update": {
         const applyTo = p.apply_to_sessions as "all" | "none" | string[] | undefined;
         const tierBefore = p.session_switch !== undefined ? store.sessionSwitchFields(p.name).session_switch : undefined;
+        const edits = changesPreset(p);
+        if (promiseCommit && !edits) {
+          if (p.source_revision === undefined && applyTo === undefined) fail("INVALID_ARGUMENT");
+          const scope = promiseScope!;
+          const selected = this.scopedSourceTargets(p.name, applyTo ?? "all", scope);
+          return store.withCurrentPreset(p.name, p.expected_rev, async current => {
+            const target = p.source_revision === undefined ? readSourceLayer(current.dir, current.rev) : sourceOfRevision(p.name, p.source_revision);
+            const info = store.getPresetRedacted(p.name, false);
+            const commit: PromiseCommit = effect => {
+              const live = store.current(p.name);
+              if (p.expected_rev !== undefined && live.rev !== p.expected_rev)
+                fail("REVISION_CONFLICT", `current is ${live.rev}`);
+              this.scopedSourceTargets(p.name, selected, scope);
+              return promiseCommit(effect);
+            };
+            const switchResult = await this.applySourceToSessions(p.name, target, selected, commit);
+            return { name: p.name, description: info.description, preset_id: info.preset_id, revision: info.revision,
+              connection: info.connection, ...store.sessionSwitchFields(p.name), readiness: this.readiness.status(p.name).readiness,
+              switch: switchResult };
+          });
+        }
         // Applying an existing revision's source does not publish anything (16.14.3).
         if (p.source_revision !== undefined) {
           if (p.patch !== undefined || p.description !== undefined || p.instructions !== undefined || p.connection !== undefined ||
@@ -1722,7 +1892,7 @@ export class OperationsCore {
         if (Array.isArray(applyTo)) this.validateApplySelection(p.name, applyTo);
         const files: store.Patch = { ...(p.patch ?? {}) };
         if (p.instructions !== undefined) files["APPEND_SYSTEM.md"] = p.instructions + "\n";
-        if (!Object.keys(files).length && p.description === undefined && p.connection === undefined && p.from_revision === undefined && p.session_switch === undefined)
+        if (!edits)
           fail("INVALID_PARAMS", "Specify a nonempty patch, description, connection, from_revision, or session_switch");
         const before = sourceOfRevision(p.name);
         const targetBinding = p.connection !== undefined ? p.connection : files["harness.json"]
@@ -1743,22 +1913,39 @@ export class OperationsCore {
             if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
           }
         }
-        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch);
+        let publishedSwitch: Awaited<ReturnType<OperationsCore["applySourceToSessions"]>> | undefined;
+        const checkDraft = promiseCommit ? (draft: string, revision: string, base: store.RevisionInfo) => {
+          const selection = applyTo ?? (sameSourceFields(readSourceLayer(draft, revision), readSourceLayer(base.dir, base.rev)) ? "none" : "all");
+          const targets = this.scopedSourceTargets(p.name, selection, promiseScope!);
+          targets.sort((a, b) => (this.supervisor.sessions.get(a)?.meta.created_at ?? 0) -
+            (this.supervisor.sessions.get(b)?.meta.created_at ?? 0) || a.localeCompare(b, "en"));
+          store.stagePublishedSourceApplication(draft, targets);
+        } : undefined;
+        const finish = promiseCommit ? async (current: store.RevisionInfo) => {
+          const outcomes: Awaited<ReturnType<SessionSupervisor["applySources"]>> = [];
+          await store.finishPublishedSourceApplications(current, async (dir, revision, id) => {
+            const result = await this.supervisor.applySources([id], readSourceLayer(dir, revision));
+            if (revision === current.rev) outcomes.push(...result);
+          });
+          if (outcomes.length) publishedSwitch = this.summarizeSourceApplication(readSourceLayer(current.dir, current.rev), outcomes);
+        } : undefined;
+        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch,
+          promiseCommit, checkDraft, Boolean(promiseCommit), finish);
         this.recordTierChange(p.name, tierBefore, store.sessionSwitchFields(p.name).session_switch, front);
         const after = sourceOfRevision(p.name, result.revision);
         const selection = applyTo ?? (sameSourceFields(before, after) ? "none" : "all");
-        const switchResult = selection === "none" ? undefined
+        const switchResult = promiseCommit ? publishedSwitch : selection === "none" ? undefined
           : await this.applySourceToSessions(p.name, after, selection);
         return { ...result, readiness: this.readiness.status(p.name).readiness, ...(switchResult ? { switch: switchResult } : {}) };
       }
       case "agent_delete": {
-        const result = await store.deletePreset(p.name, p.expected_rev);
+        const result = await store.deletePreset(p.name, p.expected_rev, promiseCommit);
         return result;
       }
       case "agent_test": {
-        const status = await this.readiness.test(p.name, p.wait_ms);
+        const status = await this.readiness.test(p.name, p.wait_ms, promiseCommit);
         // A finished test decides awaiting_ready switches now, not on the next background tick.
-        await this.supervisor.settlePendingSourceSwitches(p.name);
+        if (!promiseCommit) await this.supervisor.settlePendingSourceSwitches(p.name);
         return status;
       }
       case "connection_list": return { connections: this.connections.list() };

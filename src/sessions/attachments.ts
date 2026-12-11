@@ -158,7 +158,7 @@ export function bindMedia(record: AttachmentRecord, workspace: string, session_i
   return { ...record, owner_binding: { ...record.owner_binding, workspace, session_id }, retain_refs: { session_id, turn_id } };
 }
 
-export function commitMedia(media: PreparedMedia[]) {
+export function commitMedia(media: PreparedMedia[], created?: string[]) {
   if (!media.length) return [];
   platform.createPrivateDirectory(objects);
   for (const { record, bytes } of media) {
@@ -169,6 +169,7 @@ export function commitMedia(media: PreparedMedia[]) {
     try {
       writePrivateReadOnlyFile(temp, bytes);
       fs.renameSync(temp, file);
+      created?.push(file);
     } finally { discardPrivateReadOnlyFile(temp); }
   }
   return media.map(({ record }) => record);

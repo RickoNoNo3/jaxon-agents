@@ -64,9 +64,9 @@ async function build() {
       version: manifest.version, upgrade: wireUpgrade(upgrade), runtime: runtimeFromLock(lock),
     }, null, 2) + "\n", { flag: "wx" });
 
-    const { publicDiscovery, SERVER_INSTRUCTIONS } = await import(new URL("../.dist-staging/api/mcp-discovery.js", import.meta.url));
-    if (Buffer.byteLength(SERVER_INSTRUCTIONS) > 4096) throw new Error("SERVER_INSTRUCTIONS exceeds 4096 bytes");
-    fs.writeFileSync(path.join(staging, "api/mcp-discovery.json"), JSON.stringify(publicDiscovery()) + "\n", { flag: "wx" });
+    const { packageDiscovery, publicPromiseContract, SERVER_INSTRUCTIONS } = await import(new URL("../.dist-staging/api/mcp-discovery.js", import.meta.url));
+    if (Buffer.byteLength(publicPromiseContract()?.instructions ?? SERVER_INSTRUCTIONS) > 4096) throw new Error("SERVER_INSTRUCTIONS exceeds 4096 bytes");
+    fs.writeFileSync(path.join(staging, "api/mcp-discovery.json"), JSON.stringify(packageDiscovery()) + "\n", { flag: "wx" });
 
     const hash = createHash("sha256");
     for (const relative of files(staging).sort()) {

@@ -14,6 +14,7 @@ import { performance } from "node:perf_hooks";
 import { waitForChange, type WaitOptions } from "../ops/wait.ts";
 import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitMode, type Wake } from "./checkpoint.ts";
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
+import type { JaXonCaller, PromiseCommit } from "../ops/promise.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
 import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, renderBlock, snapshotBlocks, xml,
@@ -27,7 +28,7 @@ import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { monotonicMs, type ExecutionDiagnostics } from "../latency/execution.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
-import { platform } from "../platform/index.ts";
+import { discardPrivateReadOnlyFile, platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import { MAX_STAGED_CUES_PER_TURN, cueContextExhausted, cueExhaustedDetail, cueWakeContent,
   type Cue, type CueCommit, type CueDelivery, type CueResult, type CueSessionFacts, type CueSkip, type PersistedCue } from "../stations/cues.ts";
@@ -335,6 +336,7 @@ const within = (root: string, file: string) => {
 };
 
 type Rec = (patch: Record<string, unknown>) => void;
+type StagedInput = { content?: Content; params: any; master?: boolean; commit: PromiseCommit; operation: "session_start" | "session_duplicate" };
 type MemberStart = { ref: StationRef; session_id: string; validate: () => void; started: () => void };
 /** One session's outcome inside `agent_update.switch.results` (§16.14.3). */
 export interface SwitchOutcome {
@@ -347,9 +349,14 @@ export interface SwitchOutcome {
   console_url?: string;
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const writeJson = (file: string, data: unknown, durable = false) => {
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2), { flush: durable });
-  fs.renameSync(`${file}.tmp`, file);
+const writeJson = (file: string, data: unknown, durable = false, commit?: PromiseCommit) => {
+  const temp = `${file}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(data, null, 2), { flush: durable || Boolean(commit) });
+    if (commit) commit(() => fs.renameSync(temp, file));
+    else fs.renameSync(temp, file);
+    if (commit) syncDirectory(path.dirname(file));
+  } finally { if (commit) fs.rmSync(temp, { force: true }); }
 };
 const readJson = (file: string) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
 
@@ -408,6 +415,7 @@ class ManagedSession {
   archiveRetryAt = 0;
   meta: any;
   host?: PiTerminalHost;
+  piHistoryReturning = false;
   nativeRun?: { route: NativeCliSourceAdapter; execution: string; turn: string };
   ready = false;
   ticking = false;
@@ -427,6 +435,8 @@ class ManagedSession {
   deadlineCleanup?: Promise<void>;
   lastScreen?: string;
   // The PTY can echo and wrap the agent's full input; expose only the projected conversation in that case.
+  jaxonCallers?: Map<string, readonly JaXonCaller[]>;
+  jaxonControl?: { instanceId: string; tokenDigest: Buffer };
   privateTerminal = false;
   watcher?: fs.FSWatcher;
   listeners = new Set<() => void>();
@@ -461,22 +471,26 @@ class ManagedSession {
   file = (name: string) => this.archive ? archivePath(this.archive, name) : path.join(this.dir, name);
   turnState = (turnId: string) => this.file(`inbox/${turnId}.state.json`);
   hasFile(name: string) { return this.archive ? this.archive.has(name) : fs.existsSync(this.file(name)); }
-  async restore(signal?: AbortSignal) {
+  async restore(signal?: AbortSignal, publication?: { prepare: (directory: string) => Record<string, unknown>; commit: PromiseCommit }) {
     const archive = this.archive;
     if (!archive) return;
     const temporary = archiveTemporary(this.dir, "restore");
     try {
       platform.createPrivateDirectory(temporary);
       await archive.restore(temporary, signal);
-      writeJson(path.join(temporary, "meta.json"), diskMeta(this.meta), true);
+      const meta = publication?.prepare(temporary) ?? this.meta;
+      writeJson(path.join(temporary, "meta.json"), diskMeta(meta), true);
+      if (publication) syncDirectory(path.join(temporary, "inbox"));
       syncDirectory(temporary);
-      fs.renameSync(temporary, this.dir);
+      if (publication) publication.commit(() => fs.renameSync(temporary, this.dir));
+      else fs.renameSync(temporary, this.dir);
       // The complete installed directory wins even if cleanup is interrupted.
+      this.meta = meta;
       this.archive = undefined;
       syncDirectory(SESSIONS);
     } catch (error) {
       signal?.throwIfAborted();
-      if (this.archive) fail("SESSION_ARCHIVE_UNAVAILABLE", this.meta.session_id,
+      if (this.archive && !(publication && error instanceof OpError)) fail("SESSION_ARCHIVE_UNAVAILABLE", this.meta.session_id,
         { retryable: ["ENOSPC", "EIO", "EBUSY", "EMFILE"].includes((error as NodeJS.ErrnoException).code ?? "") });
       throw error;
     } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
@@ -491,7 +505,7 @@ class ManagedSession {
   private activitySegments?: UserSegment[];
   assistantUsage = (start = 0) => this.assistantUsageLog.read(this.file("session.jsonl"), start);
   userSegments() { return this.activitySegments ??= readUserSegments(this.file("activity.jsonl")); }
-  save() {
+  save(commit?: PromiseCommit) {
     this.meta.updated_at = Date.now();
     const before = this.savedStatus;
     if (this.meta.status === "idle" && !this.meta.queue?.length) this.meta.idle_since ??= this.meta.updated_at;
@@ -506,18 +520,33 @@ class ManagedSession {
     }
     const durable = Boolean(this.meta.abort_items?.length || this.meta.member_abort_stop || this.meta.recovery_attempt ||
       this.meta.segment_transition || this.meta.explicitly_closed);
+    if (this.meta.reply_claim && this.meta.reply_claim.request_id !== this.meta.pending_request?.request_id) this.meta.reply_claim = undefined;
     if (this.archive) {
       platform.createPrivateDirectory(ARCHIVE_META);
-      writeJson(archiveMetaFile(this.meta.session_id), { archive: this.archive.identity, meta: diskMeta(this.meta) }, durable);
+      writeJson(archiveMetaFile(this.meta.session_id), { archive: this.archive.identity, meta: diskMeta(this.meta) }, durable, commit);
       if (durable) syncDirectory(ARCHIVE_META);
-    } else writeJson(this.file("meta.json"), diskMeta(this.meta), durable);
+    } else writeJson(this.file("meta.json"), diskMeta(this.meta), durable, commit);
     this.savedStatus = this.meta.status;
     this.onSave(this, before);
     this.notify();
   }
-  set(patch: Record<string, unknown>) {
+  set(patch: Record<string, unknown>, commit?: PromiseCommit) {
+    const previous = commit ? { ...this.meta } : undefined;
     Object.assign(this.meta, patch);
-    this.save();
+    let published = false;
+    try {
+      this.save(commit && (effect => {
+        const result = commit(effect);
+        published = true;
+        return result;
+      }));
+    } catch (error) {
+      if (previous && !published) {
+        for (const key of Object.keys(this.meta)) if (!Object.hasOwn(previous, key)) delete this.meta[key];
+        Object.assign(this.meta, previous);
+      }
+      throw error;
+    }
   }
 }
 
@@ -728,7 +757,10 @@ export class SessionSupervisor {
         if (data.cue_commit && data.merged_batch) this.recordCueCommit(s, data.cue_commit, data.merged_batch.batch_id);
         else this.recordCueWake(s, data.turn_id, readJson(s.turnState(data.turn_id)));
       }
-      if (s.meta.explicitly_closed) {
+      const batches = committed.filter(entry => entry.data?.merged_batch);
+      const lastBatch = batches.at(-1)?.data.merged_batch as BatchCommit | undefined;
+      const committedReopen = lastBatch?.reopens_closed && lastBatch.allocated_seq > s.meta.turn_seq;
+      if (s.meta.explicitly_closed && !committedReopen) {
         if (s.meta.queue?.length || s.meta.pids?.length || s.meta.status !== "closed" || s.meta.active_batch) {
           killOwned(s.meta.instance_id, children, s.meta.pids);
           this.cancelQueued(s);
@@ -736,7 +768,6 @@ export class SessionSupervisor {
         }
         continue;
       }
-      const batches = committed.filter(entry => entry.data?.merged_batch);
       if (s.meta.active_batch || batches.length) {
         killOwned(s.meta.instance_id, children, s.meta.pids);
         if (this.restoreBatches(s, batches) || this.restoreCueGroup(s, batches)) continue;
@@ -762,6 +793,17 @@ export class SessionSupervisor {
         }
         return this.recover(s, "HOST_RESTARTED");
       }).catch((error) => console.error("Recovering session", s.meta.session_id, error)).finally(done);
+    }
+    for (const s of this.sessions.values()) if (s.meta.source_apply_admission) {
+      const done = this.admission.enter(`source_apply_restore:${s.meta.session_id}`);
+      void store.withCurrentPreset(s.meta.agent, undefined, async () => {
+        const admission = s.meta.source_apply_admission;
+        if (!admission || !Array.isArray(admission.session_ids) || !admission.target) return;
+        await this.applySources(admission.session_ids, admission.target);
+        await s.run(async () => {
+          if (s.meta.source_apply_admission === admission) s.set({ source_apply_admission: undefined });
+        });
+      }).catch((error) => console.error("Recovering source application", s.meta.session_id, error)).finally(done);
     }
   }
 
@@ -1067,7 +1109,7 @@ export class SessionSupervisor {
     fs.rmSync(s.dir, { recursive: true, force: true });
   }
 
-  async startSession(p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string } = {}) {
+  async startSession(p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string; commit?: PromiseCommit } = {}) {
     const content = this.prepareStart(p, options.renderedPrompt);
     const media = this.prepareMedia(p, p.workspace);
     if (media.length) {
@@ -1075,8 +1117,10 @@ export class SessionSupervisor {
       await assertMediaSupported(readSourceLayer(preset.dir, preset.rev), preset.dir, media.map(m => m.record));
     }
     this.gatePreset(p.agent, "session_start", p);
-    const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership, false, content === undefined, media.map(m => m.record));
-    const turnId = content === undefined ? undefined : await s.run(() => this.withDispatchActivity(s, options.master, () => this.deliver(s, content, undefined, rec, "session_start",
+    const staged: StagedInput | undefined = options.commit ? { content, params: { ...p, [preparedMedia]: media }, master: options.master, commit: options.commit, operation: "session_start" } : undefined;
+    const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership, false, content === undefined, media.map(m => m.record), staged);
+    if (staged) membership?.started();
+    const turnId = staged ? s.meta.active_turn_id : content === undefined ? undefined : await s.run(() => this.withDispatchActivity(s, options.master, () => this.deliver(s, content, undefined, rec, "session_start",
       { ...p, [preparedMedia]: media }, membership?.started, membership?.validate, undefined, { master: options.master, follows: false })));
     return { session_id: s.meta.session_id, turn_id: turnId ?? null, ...mediaResult(turnId ? readJson(s.file(`inbox/${turnId}.json`))?.attachments : undefined), task_id: s.meta.task_id, workspace: s.meta.workspace,
       preset_revision: s.meta.preset_revision, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
@@ -1084,7 +1128,7 @@ export class SessionSupervisor {
   }
 
   /** Fork a byte-exact settled history prefix into an equal, independent session (§23.4). */
-  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string } = {}) {
+  async duplicateSession(sourceId: string, p: any, rec: Rec, membership?: MemberStart, options: { master?: boolean; renderedPrompt?: string; commit?: PromiseCommit } = {}) {
     const source = this.get(sourceId);
     if (source.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const sourceFile = source.file("session.jsonl");
@@ -1107,6 +1151,7 @@ export class SessionSupervisor {
     const media = this.prepareMedia(p, workspace);
     const content = p.prompt === undefined ? undefined : this.prepareContent(p, workspace, options.renderedPrompt);
     const root = fs.realpathSync(workspace);
+    const staged: StagedInput | undefined = options.commit ? { content, params: { ...p, [preparedMedia]: media }, master: options.master, commit: options.commit, operation: "session_duplicate" } : undefined;
     const inheritedMedia: AttachmentRecord[] = [];
     if (fork.bytes.includes(Buffer.from('"attachments"'))) {
       const records = new Map<string, AttachmentRecord>();
@@ -1131,6 +1176,8 @@ export class SessionSupervisor {
     const temp = path.join(SESSIONS, `.tmp-duplicate-${id}`);
     fs.rmSync(temp, { recursive: true, force: true });
     let s: ManagedSession | undefined;
+    const createdObjects: string[] = [];
+    const published = { value: false };
     try {
       for (const child of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(temp, child), { recursive: true });
       fs.writeFileSync(path.join(temp, "session.jsonl"), fork.bytes, { flag: "wx" });
@@ -1161,7 +1208,7 @@ export class SessionSupervisor {
         confirmed: latest ? false : source.meta.source?.confirmed ?? true,
       };
       if (content !== undefined) await assertMediaSupported(sourceRecord, snapshotDir, media.map(m => m.record));
-      const pendingMedia = content === undefined ? commitMedia(media).map(record => bindMedia(record, root, id)) : [];
+      const pendingMedia = content === undefined ? commitMedia(media, createdObjects).map(record => bindMedia(record, root, id)) : [];
       const now = Date.now();
       const meta = {
         session_id: id, agent: source.meta.agent, workspace, task_id: p.task_id ?? source.meta.task_id ?? null,
@@ -1196,15 +1243,22 @@ export class SessionSupervisor {
         meta.leaf_id = resetId;
         this.recordContextReset(path.join(temp, 'context-baseline.json'), 1, undefined, blocks);
       }
-      writeJson(path.join(temp, "meta.json"), meta);
-      fs.renameSync(temp, dir);
-      s = new ManagedSession(dir, meta, this.onSave);
-      this.sessions.set(id, s);
-      s.save();
+      const readyMeta = meta;
+      if (staged) {
+        s = this.publishStagedSession(temp, dir, readyMeta, staged, createdObjects, published, membership?.validate);
+        rec({ session_id: id, ...(s.meta.active_turn_id ? { turn_id: s.meta.active_turn_id } : {}) });
+        membership?.started();
+      } else {
+        writeJson(path.join(temp, "meta.json"), readyMeta);
+        fs.renameSync(temp, dir);
+        s = new ManagedSession(dir, readyMeta, this.onSave);
+        this.sessions.set(id, s);
+        s.save();
+      }
       // The copy needs its own window before any advice is computed for it.
       await this.resolveWindow(s).catch((error) => console.error("Resolving the model window", s!.meta.session_id, error));
-      let turnId: string | undefined;
-      if (content !== undefined) {
+      let turnId: string | undefined = staged ? s.meta.active_turn_id ?? undefined : undefined;
+      if (!staged && content !== undefined) {
         turnId = await s.run(() => this.deliver(s!, content, undefined, () => {}, "session_duplicate", { ...p, [preparedMedia]: media },
           membership?.started, membership?.validate, undefined, { master: options?.master, follows: false }));
       }
@@ -1215,6 +1269,8 @@ export class SessionSupervisor {
       rec(result);
       return result;
     } catch (error) {
+      if (staged && published.value) throw error;
+      if (staged) for (const file of createdObjects) discardPrivateReadOnlyFile(file);
       if (s) {
         try { await this.stopProcess(s); } catch { /* Best-effort process cleanup before removing the fork. */ }
         this.sessions.delete(id);
@@ -1243,7 +1299,7 @@ export class SessionSupervisor {
         ...(readContinuityConfig().gate === "on" ? { advice: this.adviceOf(other).advice } : {}) }));
   }
 
-  async askJaXon(p: any, rec: Rec) {
+  async askJaXon(p: any, rec: Rec, caller?: JaXonCaller) {
     if (!store.hasDefaultModel(store.settingsOf(store.current(JAXON).dir))) {
       throw new OpError("AGENT_NOT_READY",
         "JaXon is not initialized yet. Call init_jaxon once to bind a connection and model (or configure credentials in the console Connections page first), then use ask_jaxon.",
@@ -1260,16 +1316,31 @@ export class SessionSupervisor {
     }
     return s.run(async () => {
       await this.refresh(s);
+      const callers = s.jaxonCallers ??= new Map();
+      const keep = new Set([s.meta.active_turn_id, s.meta.unknown_turn?.turn_id,
+        ...(s.meta.queue ?? []).map((item: { turn_id: string }) => item.turn_id)]);
+      for (const id of callers.keys()) if (!keep.has(id)) callers.delete(id);
+      const bind = (id: string) => {
+        const previous = callers.get(id);
+        callers.set(id, caller ? [...new Set([...(previous ?? []), caller])] : []);
+      };
       if (p.delivery === "steer" && BUSY.includes(s.meta.status)) {
-        return { session_id: s.meta.session_id, ...await this.steer(s, p, content, rec, { master: false }) };
+        return { session_id: s.meta.session_id, ...await this.steer(s, p, content, rec, { master: false, jaxonBind: bind }) };
       }
       if (p.delivery === "queued" && BUSY.includes(s.meta.status)) {
         const queued = this.enqueueTurn(s, {}, content, { master: false });
+        bind(queued.turn_id);
         rec({ turn_id: queued.turn_id });
         return { session_id: s.meta.session_id, turn_id: queued.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
           delivery: "queued", queued: true, queue_position: queued.position, queue_notice: QUEUE_NOTICE };
       }
-      const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "ask_jaxon", p);
+      const turnId = await this.deliver(s, content, p.resolve_unknown_turn, patch => {
+        if (typeof patch.turn_id === "string") {
+          if (p.resolve_unknown_turn?.action === "retry" && !callers.get(patch.turn_id)?.length) callers.set(patch.turn_id, []);
+          else bind(patch.turn_id);
+        }
+        rec(patch);
+      }, "ask_jaxon", p);
       return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id };
     });
   }
@@ -1279,7 +1350,7 @@ export class SessionSupervisor {
     if (s?.meta.active_turn_id) s.checkpoints.board(s.meta.active_turn_id);
   }
 
-  async sendToSession(p: any, rec: Rec, started?: () => void, options: { master?: boolean; accepted?: () => void; renderedPrompt?: string } = {}) {
+  async sendToSession(p: any, rec: Rec, started?: () => void, options: { master?: boolean; accepted?: () => void; renderedPrompt?: string; commit?: PromiseCommit } = {}) {
     const s = this.get(p.session_id);
     if (s.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const promoteId = p.promote_turn_id ?? p.promote;
@@ -1311,9 +1382,41 @@ export class SessionSupervisor {
       if (records.length > 16 || records.reduce((sum, record) => sum + record.bytes, 0) > 64 * MB) fail("ATTACHMENT_TOO_LARGE");
       await this.checkSessionMedia(s, records);
       p = { ...p, [preparedMedia]: [...pending.map(record => ({ record })), ...media] };
-      if (p.delivery === "steer") s.cueSteer?.abort();
+      if (options.commit && (p.resolve_unknown_turn || s.meta.error_code === "DELIVERY_UNKNOWN"))
+        return this.commitUnknownResolution(s, p, content, rec, options.commit, options.master, options.accepted);
+      if (!options.commit && p.delivery === "steer") s.cueSteer?.abort();
       const reopening = ["closed", "failed"].includes(s.meta.status);
       const blocked = paused(s.meta) || resumingQueue(s.meta);
+      if (options.commit && s.archive) {
+        if (p.delivery === "steer" && blocked) fail("SESSION_BUSY");
+        if (p.delivery === "steer" && publicStatus(s.meta) === "running") fail("UNKNOWN_OPERATION", "session_send");
+        if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
+        if (reopening) this.gatePreset(s.meta.agent, "session_send", p);
+        const queued = blocked || publicStatus(s.meta) === "running";
+        if (!queued) this.checkImmediateContext(s);
+        const release = !queued && s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
+        try {
+          return await this.commitArchivedSend(s, p, content, queued, rec, options.commit, options.master, options.accepted);
+        } finally { release?.(); }
+      }
+      if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
+        if (s.nativeRun || s.steering || s.cueWaking) fail("SESSION_BUSY");
+        if (reopening) {
+          if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
+          this.gatePreset(s.meta.agent, "session_send", p);
+        }
+        this.checkImmediateContext(s);
+        const release = reopening && s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
+        try {
+          this.gateSnapshot(s, "session_send", p);
+          const recovered = s.meta.status === "failed";
+          const result = await this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted, reopening);
+          return recovered ? { ...result, recovered } : result;
+        } finally { release?.(); }
+      }
+      if (options.commit && p.delivery === "steer") {
+        return this.commitAuthorizedSteer(s, p, content, rec, options.commit, options.master, options.accepted);
+      }
       if (reopening && !s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
       let release: (() => void) | undefined;
       const attempt = reopening && !blocked && !s.meta.explicitly_closed ? this.beginRecovery(s, "host") : undefined;
@@ -1393,8 +1496,14 @@ export class SessionSupervisor {
     });
   }
 
-  async resolveAborts(ids: string[], actor: string, authorize: (sessionId: string) => boolean) {
+  sessionForAbort(abortId: string) {
+    return [...this.sessions.values()].find(session => !session.meta.cue_new_pending && session.archive?.objectsReadable() !== false &&
+      abortItems(session.meta).some(item => item.abort_id === abortId))?.meta.session_id as string | undefined;
+  }
+
+  async resolveAborts(ids: string[], actor: string, authorize: (sessionId: string) => boolean, commit?: PromiseCommit) {
     if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id.trim())) fail("INVALID_ARGUMENT");
+    if (commit) return this.resolveAuthorizedAborts([...new Set(ids)], actor, authorize, commit);
     const results = await Promise.all([...new Set(ids)].map(async abort_id => {
       const missing = { abort_id, status: "not_found" as const };
       const s = [...this.sessions.values()].find(session => abortItems(session.meta).some(item => item.abort_id === abort_id));
@@ -1414,6 +1523,41 @@ export class SessionSupervisor {
     return { results };
   }
 
+  private async resolveAuthorizedAborts(ids: string[], actor: string, authorize: (sessionId: string) => boolean, commit: PromiseCommit) {
+    const targets = new Map(ids.map(id => [id, this.sessionForAbort(id)] as const));
+    const sessions = [...new Set(targets.values())].flatMap(sid => {
+      const session = sid && this.sessions.get(sid);
+      return session ? [session] : [];
+    }).sort((a, b) => a.meta.session_id.localeCompare(b.meta.session_id, "en"));
+    const apply = async (index: number): Promise<{ results: { abort_id: string; status: string }[] }> => {
+      const locked = sessions[index];
+      if (locked) return locked.run(() => apply(index + 1));
+      const patches = new Map<ManagedSession, AbortItem[]>();
+      const at = new Date().toISOString();
+      const results = ids.map(abort_id => {
+        const sid = targets.get(abort_id);
+        const s = sid && this.sessions.get(sid);
+        if (!s || s.meta.cue_new_pending || s.archive?.objectsReadable() === false || !authorize(s.meta.session_id))
+          return { abort_id, status: "not_found" };
+        const items = patches.get(s) ?? abortItems(s.meta);
+        const item = items.find(existing => existing.abort_id === abort_id);
+        if (!item) return { abort_id, status: "not_found" };
+        if (item.resolution) return { abort_id, status: "already_resolved" };
+        patches.set(s, items.map(existing => existing !== item ? existing : { ...existing, resolution: { actor, at } }));
+        return { abort_id, status: "resolved" };
+      });
+      let authorizeFirst: PromiseCommit | undefined = commit;
+      for (const [s, items] of patches) {
+        s.set({ abort_items: items, ...(!paused({ abort_items: items }) && !s.meta.explicitly_closed ? {
+          abort_resume_queue: Boolean(s.meta.queue?.length), recovery_attempt: null,
+        } : {}) }, authorizeFirst);
+        authorizeFirst = undefined;
+      }
+      return { results };
+    };
+    return apply(0);
+  }
+
   private finishMemberStop(s: ManagedSession) {
     const turn = s.meta.member_abort_stop;
     if (!turn) return;
@@ -1428,7 +1572,7 @@ export class SessionSupervisor {
     s.set({ member_abort_stop: null });
   }
 
-  replyToSession(p: any, onAccepted?: () => void) {
+  replyToSession(p: any, onAccepted?: () => void, commit?: PromiseCommit) {
     const s = this.get(p.session_id);
     return s.run(async () => {
       await this.refresh(s);
@@ -1438,10 +1582,16 @@ export class SessionSupervisor {
       const given = ["confirm", "select_index", "text"].filter((k) => a[k] !== undefined);
       const want = ANSWER_FOR_KIND[req.kind];
       if (given.length !== 1 || (want && given[0] !== want)) fail("INVALID_ANSWER", `${req.kind} prompt expects ${want ?? "exactly one of confirm, select_index, text"}`);
+      const host = s.host;
+      if (commit) {
+        if (!host || host.closed || req.expires_at <= Date.now() || s.meta.reply_claim?.request_id === req.request_id)
+          fail("REQUEST_NOT_PENDING");
+        s.set({ reply_claim: { request_id: req.request_id, instance_id: s.meta.instance_id, accepted_at: Date.now() } }, commit);
+      }
       onAccepted?.();
-      if (a.text !== undefined) await s.host!.type(a.text);
-      else if (a.select_index !== undefined) await s.host!.keys([...Array(a.select_index).fill("down"), "enter"]);
-      else await s.host!.keys([a.confirm ? "enter" : "escape"]);
+      if (a.text !== undefined) await host!.type(a.text);
+      else if (a.select_index !== undefined) await host!.keys([...Array(a.select_index).fill("down"), "enter"]);
+      else await host!.keys([a.confirm ? "enter" : "escape"]);
       // Accepted only once Pi reports the prompt closed.
       const accepted = await this.waitFor(s, () => s.meta.pending_request?.request_id !== p.request_id, REPLY_TIMEOUT_MS);
       return { accepted, ...statusFields(s.meta) };
@@ -1449,19 +1599,19 @@ export class SessionSupervisor {
   }
 
   /** Without turn_ids, interrupt the live turn and cancel the whole queue (§16.9.4). */
-  interruptSession(p: any, accepted?: () => void) {
+  interruptSession(p: any, accepted?: () => void, commit?: PromiseCommit) {
     const s = this.get(p.session_id);
-    if (p.turn_ids === undefined) s.cueSteer?.abort();
+    if (!commit && p.turn_ids === undefined) s.cueSteer?.abort();
     return s.run(async () => {
       await this.refresh(s);
       if (p.turn_ids !== undefined) {
-        if (s.archive && s.meta.queue?.length) await s.restore();
+        if (!commit && s.archive && s.meta.queue?.length) await s.restore();
         const queue = (s.meta.queue ?? []) as any[];
         const cancelled = new Set<string>();
         const results = (p.turn_ids as string[]).map(turnId => {
           if (queue.some(item => item.turn_id === turnId) && !cancelled.has(turnId)) {
             cancelled.add(turnId);
-            this.recordOutcome(s, turnId, "cancelled", null, "interrupt");
+            if (!commit) this.recordOutcome(s, turnId, "cancelled", null, "interrupt");
             return { turn_id: turnId, result: "cancelled" };
           }
           if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) return { turn_id: turnId, result: "running" };
@@ -1471,20 +1621,30 @@ export class SessionSupervisor {
         });
         if (cancelled.size) {
           const remaining = queue.filter(item => !cancelled.has(item.turn_id));
-          s.set({ queue: remaining, ...(!remaining.length ? { segment_transition: null } : {}) });
-        }
+          if (commit) this.commitInterrupt(s, cancelled, commit);
+          else s.set({ queue: remaining, ...(!remaining.length ? { segment_transition: null } : {}) });
+        } else if (commit) commit(() => undefined);
         accepted?.();
         return { interrupted: false, results,
           queue: (s.meta.queue ?? []).map((item: any, index: number) => ({ turn_id: item.turn_id, position: index + 1 })) };
       }
       const turnId = s.meta.active_turn_id;
       if (!turnId || !BUSY.includes(s.meta.status)) {
-        if (paused(s.meta) && s.meta.queue?.length) { accepted?.(); this.cancelQueued(s, "interrupt"); }
+        if (paused(s.meta) && s.meta.queue?.length) {
+          if (commit) this.commitInterrupt(s, new Set(s.meta.queue.map((item: { turn_id: string }) => item.turn_id)), commit, undefined, true);
+          else this.cancelQueued(s, "interrupt");
+          accepted?.();
+        }
         return { interrupted: false, ...statusFields(s.meta) };
       }
+      const reason = s.meta.member_abort_stop === turnId ? MEMBER_ABORT : "interrupt";
+      if (commit) {
+        this.commitInterrupt(s, new Set((s.meta.queue ?? []).map((item: { turn_id: string }) => item.turn_id)), commit, reason);
+        s.cueSteer?.abort();
+      }
       accepted?.();
-      this.cancelQueued(s, "interrupt");
-      await this.requestInterrupt(s, turnId, s.meta.member_abort_stop === turnId ? MEMBER_ABORT : "interrupt");
+      if (!commit) this.cancelQueued(s, "interrupt");
+      await this.requestInterrupt(s, turnId, reason);
       if (!await this.waitFor(s, () => !BUSY.includes(s.meta.status) || s.meta.active_turn_id !== turnId, STOP_TIMEOUT_MS)) {
         await this.stopProcess(s, "close_pty");
         if (s.meta.member_abort_stop === turnId) this.finishMemberStop(s);
@@ -1498,6 +1658,20 @@ export class SessionSupervisor {
         ...(s.meta.turn_outcomes?.[turnId]?.outcome === "stopped" ? { stop_reason: stopReason(s.meta.abort_reason) } : {}),
         ...statusFields(s.meta), abort_reason: s.meta.abort_reason ?? null };
     });
+  }
+
+  private commitInterrupt(s: ManagedSession, cancelled: ReadonlySet<string>, commit: PromiseCommit,
+    abortReason?: "interrupt" | "member_abort", cancelledLast = false) {
+    const at = Date.now();
+    const outcomes = { ...s.meta.turn_outcomes };
+    for (const id of cancelled) outcomes[id] ??= { outcome: "cancelled", error_code: null, abort_reason: "interrupt", at, queued: true, read: false };
+    const queue = (s.meta.queue ?? []).filter((item: { turn_id: string }) => !cancelled.has(item.turn_id));
+    s.set({ queue, turn_outcomes: outcomes, ...(!queue.length ? { segment_transition: null } : {}),
+      ...(abortReason ? { abort_reason: abortReason } : {}), ...(cancelledLast ? { last_turn_outcome: "cancelled" } : {}) }, commit);
+    if (!s.archive) for (const id of cancelled) {
+      const file = s.turnState(id);
+      writeJson(file, { ...readJson(file), state: "finished", outcome: "cancelled", error_code: null, abort_reason: "interrupt", updated_at: at });
+    }
   }
 
   async recordUserSegment(sessionId: string, segment: UserSegment) {
@@ -1523,11 +1697,13 @@ export class SessionSupervisor {
     }
   }
 
-  closeSession(sessionId: string, onClosed?: () => void) {
+  closeSession(sessionId: string, onClosed?: () => void, commit?: PromiseCommit) {
     const s = this.get(sessionId);
-    s.cueSteer?.abort();
+    if (!commit) s.cueSteer?.abort();
     return s.run(async () => {
-      if (!s.meta.explicitly_closed) s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null, segment_transition: null });
+      if (!s.meta.explicitly_closed || (commit && (s.meta.status !== "closed" || s.meta.queue?.length)))
+        s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null, segment_transition: null }, commit);
+      if (commit) s.cueSteer?.abort();
       if (s.meta.status !== "closed" || s.meta.queue?.length) {
         if (s.archive) await s.restore();
         if (s.meta.member_abort_stop) this.finishMemberStop(s);
@@ -1987,6 +2163,23 @@ export class SessionSupervisor {
     });
   }
 
+  jaxonIdentity(credentials: { session_id?: string; instance_id?: string; jaxon_token?: string }) {
+    const session = typeof credentials.session_id === "string" ? this.sessions.get(credentials.session_id) : undefined;
+    const identity = session?.jaxonControl;
+    if (!session || session.meta.agent !== JAXON || session.meta.explicitly_closed || !identity ||
+        identity.instanceId !== credentials.instance_id || identity.instanceId !== session.meta.instance_id ||
+        !["starting", "running", "waiting_input"].includes(session.meta.status) ||
+        typeof credentials.jaxon_token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(credentials.jaxon_token) ||
+        !timingSafeEqual(tokenHash(credentials.jaxon_token), identity.tokenDigest)) return fail("JAXON_OP_FORBIDDEN");
+    const turnId = session.meta.active_turn_id;
+    const callers = session.jaxonCallers?.get(turnId);
+    const current = () => session.jaxonControl === identity && session.meta.instance_id === identity.instanceId &&
+      !session.meta.explicitly_closed && ["running", "waiting_input"].includes(session.meta.status) &&
+      session.meta.active_turn_id === turnId && session.jaxonCallers?.get(turnId) === callers &&
+      !session.meta.last_turn_outcome && !session.meta.abort_reason && Boolean(callers?.length && callers.every(c => c.active()));
+    return { connection: identity.instanceId, principal: session.meta.session_id as string, callers: callers ?? [], current };
+  }
+
   memberIdentity(credentials: MemberCredentials) {
     const s = typeof credentials.session_id === "string" ? this.sessions.get(credentials.session_id) : undefined;
     const m = s?.meta;
@@ -2110,9 +2303,10 @@ export class SessionSupervisor {
   }
 
   private async createSession(agent: string, workspace: string, taskId: string | null, rec: Rec,
-    membership?: MemberStart, cueNewPending = false, idle = false, media: AttachmentRecord[] = []) {
+    membership?: MemberStart, cueNewPending = false, idle = false, media: AttachmentRecord[] = [], staged?: StagedInput) {
     const id = membership?.session_id ?? allocateSessionId();
-    const dir = path.join(SESSIONS, id);
+    const final = path.join(SESSIONS, id);
+    const dir = staged ? path.join(SESSIONS, `.tmp-start-${id}`) : final;
     for (const d of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(dir, d), { recursive: true });
     const { presetId, rev, source } = await (async () => {
       try {
@@ -2134,7 +2328,7 @@ export class SessionSupervisor {
         throw e;
       }
     })();
-    const s = new ManagedSession(dir, {
+    const meta = {
       session_id: id, agent, workspace, task_id: taskId, preset_id: presetId, preset_revision: rev,
       source: { ...source, confirmed: true },
       status: idle ? "idle" : "closed", instance_id: null, active_turn_id: null, last_turn_outcome: null, leaf_id: null,
@@ -2142,31 +2336,92 @@ export class SessionSupervisor {
       queue: [], turn_outcomes: {}, abort_reason: null,
       ...(cueNewPending ? { cue_new_pending: true } : {}),
       ...(membership ? { station: { ...membership.ref } } : {}),
-    }, this.onSave);
+    };
+    if (staged) {
+      const created: string[] = [];
+      const published = { value: false };
+      try {
+        const s = this.publishStagedSession(dir, final, meta, staged, created, published, membership?.validate);
+        rec({ session_id: id, ...(s.meta.active_turn_id ? { turn_id: s.meta.active_turn_id } : {}) });
+        if (s.meta.station && staged.master && s.meta.active_turn_id)
+          this.onActivityStart?.(s.meta.station, s.meta.agent, id, s.meta.active_turn_id, "session_start");
+        return s;
+      } catch (error) {
+        if (!published.value) {
+          for (const file of created) discardPrivateReadOnlyFile(file);
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+        throw error;
+      }
+    }
+    const s = new ManagedSession(dir, meta, this.onSave);
     s.save();
     this.sessions.set(id, s);
     rec({ session_id: id });
     return s;
   }
 
-  private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean } = {}) {
+  private publishStagedSession(temp: string, final: string, meta: any, staged: StagedInput, created: string[], published: { value: boolean }, validate?: () => void) {
+    const draft = new ManagedSession(temp, meta, () => {});
+    if (staged.content !== undefined) {
+      this.gateSnapshot(draft, staged.operation, staged.params);
+      const seq = draft.meta.turn_seq + 1;
+      const turnId = `turn_${seq}`;
+      const dispatchMeta = this.writeBusinessEnvelope(draft, turnId, staged.content, staged.params, staged.master, created);
+      writeJson(draft.turnState(turnId), { state: "staged", topic_input: this.topicUserInput(staged.content, dispatchMeta), updated_at: Date.now() }, true);
+      this.commitBatch(draft, [], { instructionId: turnId, input: this.batchInput(draft, turnId), immediate: { seq, dispatchMeta } });
+    }
+    writeJson(draft.file("meta.json"), diskMeta(draft.meta), true);
+    validate?.();
+    syncDirectory(path.join(temp, "inbox"));
+    syncDirectory(temp);
+    staged.commit(() => fs.renameSync(temp, final));
+    published.value = true;
+    syncDirectory(path.dirname(final));
+    const session = new ManagedSession(final, draft.meta, this.onSave);
+    this.sessions.set(session.meta.session_id, session);
+    if (session.meta.active_batch) this.scheduleBatch(session);
+    return session;
+  }
+
+  private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean; commit?: PromiseCommit; stagedObjects?: string[] } = {}) {
     const native = this.nativeSelection(s);
     if (native) this.connections.native.assertEnabled(native.connection, native.kind);
     else this.requirePiSession(s);
     const queue = s.meta.queue ?? [];
     if (queue.length >= MAX_QUEUED_TURNS) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
-    const turnId = `turn_${++s.meta.turn_seq}`;
-    const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master);
-    const attachments = readJson(s.file(`inbox/${turnId}.json`))?.attachments as AttachmentRecord[] | undefined;
-    writeJson(s.turnState(turnId), { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() });
+    let seq = s.meta.turn_seq + 1;
+    if (options.commit || options.stagedObjects) while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
+    const turnId = `turn_${seq}`;
     const master = options.master !== false;
     const follows = Boolean(params?.follows);
     const { attachments: _input, user_mandates: _mandates, ...deliveryParams } = publicMedia(params);
     const item = { turn_id: turnId, params: deliveryParams, master, follows, mode: "queued",
       public_queue_text: this.publicQueueText(content, params, master) };
-    s.set({ queue: [...queue, item], pending_media: undefined, pending_text: undefined });
-    if (options.master && s.meta.station) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
-    if (master) this.noteDispatch(s, { queued: true, follows });
+    const created = options.stagedObjects ?? [];
+    const envelope = s.file(`inbox/${turnId}.json`);
+    const state = s.turnState(turnId);
+    let published = false;
+    let attachments: AttachmentRecord[] | undefined;
+    try {
+      const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master, created);
+      attachments = readJson(envelope)?.attachments;
+      writeJson(state, { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, Boolean(options.commit || options.stagedObjects));
+      if (options.commit) syncDirectory(path.dirname(envelope));
+      s.set({ turn_seq: seq, queue: [...queue, item], pending_media: undefined, pending_text: undefined }, options.commit && (effect => {
+        const result = options.commit!(effect);
+        published = true;
+        return result;
+      }));
+    } catch (error) {
+      if (options.commit && !published) {
+        for (const file of [envelope, state, `${envelope}.tmp`, `${state}.tmp`]) fs.rmSync(file, { force: true });
+        for (const file of created) discardPrivateReadOnlyFile(file);
+      }
+      throw error;
+    }
+    if (!options.stagedObjects && options.master && s.meta.station) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
+    if (!options.stagedObjects && master) this.noteDispatch(s, { queued: true, follows });
     return { turn_id: turnId, position: queue.length + 1, ...mediaResult(attachments) };
   }
 
@@ -2349,7 +2604,7 @@ export class SessionSupervisor {
     return text.startsWith(params.prompt) ? publicDispatchText(params.prompt) : "";
   }
 
-  private writeBusinessEnvelope(s: ManagedSession, turnId: string, content: Content, params: any, master?: boolean) {
+  private writeBusinessEnvelope(s: ManagedSession, turnId: string, content: Content, params: any, master?: boolean, created?: string[]) {
     let dispatchProjection: string | undefined;
     let dispatch_meta: DispatchMeta | undefined;
     const text = typeof content === 'string' ? content : content[0]?.type === 'text' ? content[0].text : '';
@@ -2362,7 +2617,7 @@ export class SessionSupervisor {
     }
     const fromHuman = params?.[attachmentPrincipal] === "human";
     let ordinal = 0;
-    const attachments = commitMedia(params?.[preparedMedia] ?? []).map(record => {
+    const attachments = commitMedia(params?.[preparedMedia] ?? [], created).map(record => {
       const bound = bindMedia(record, record.owner_binding.workspace, s.meta.session_id, turnId);
       // Only the trusted human entry points set this principal, so an agent cannot claim human media.
       return fromHuman ? { ...bound, human_message_id: turnId, human_ordinal: ordinal++ } : bound;
@@ -2377,7 +2632,7 @@ export class SessionSupervisor {
     const envelope = { turn_id: turnId, content, dispatchProjection, dispatch_meta,
       ...(mandates ? { user_mandates: mandates } : {}),
       ...(attachments.length ? { attachments, content_fingerprint, client_request_id: params.client_request_id } : {}) };
-    writeJson(s.file(`inbox/${turnId}.json`), envelope, Boolean(attachments.length));
+    writeJson(s.file(`inbox/${turnId}.json`), envelope, Boolean(attachments.length || created));
     return dispatch_meta;
   }
 
@@ -2615,42 +2870,402 @@ export class SessionSupervisor {
     return envelope;
   }
 
+  private checkImmediateContext(s: ManagedSession) {
+    if (s.meta.station && isPiSessionSource(s.meta.source) && s.host && !this.lazyMemberContext(s))
+      fail("UNKNOWN_OPERATION", "session_send");
+  }
+
+  private async commitUnknownResolution(s: ManagedSession, params: any, content: Content, rec: Rec,
+    authorize: PromiseCommit, master?: boolean, accepted?: () => void) {
+    const unknown = s.meta.unknown_turn?.turn_id as string | undefined;
+    const resolution = params.resolve_unknown_turn as BatchCommit["resolves_unknown"];
+    if (s.meta.error_code !== "DELIVERY_UNKNOWN" || !unknown) return fail("INVALID_ARGUMENT");
+    if (resolution?.turn_id !== unknown) return fail("DELIVERY_UNKNOWN", "", { turn_id: unknown });
+    if (paused(s.meta) || resumingQueue(s.meta) || BUSY.includes(s.meta.status) || s.nativeRun || s.steering || s.cueWaking)
+      return fail("SESSION_BUSY");
+    const host = s.host;
+    const instance = s.meta.instance_id;
+    if (host && !instance) return fail("SESSION_BUSY");
+    this.gatePreset(s.meta.agent, "session_send", params);
+    this.checkImmediateContext(s);
+    const release = s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
+    const created: string[] = [];
+    const retry = resolution.action === "retry";
+    let published = false;
+    let stagedEnvelope: string | undefined;
+    let batch!: BatchCommit;
+    let attachments: AttachmentRecord[] | undefined;
+    let handoff: { ready: string; scratch: string } | undefined;
+    const commit: PromiseCommit = effect => {
+      const result = authorize(effect);
+      published = true;
+      return result;
+    };
+    const prepare = (draft: ManagedSession, publication?: PromiseCommit) => {
+      this.gateSnapshot(draft, "session_send", params);
+      let seq = draft.meta.turn_seq;
+      let id = unknown;
+      let dispatchMeta: DispatchMeta | undefined;
+      if (!retry) {
+        do { seq++; id = `turn_${seq}`; } while (fs.existsSync(draft.file(`inbox/${id}.json`)) || fs.existsSync(draft.turnState(id)));
+        stagedEnvelope = draft.file(`inbox/${id}.json`);
+        dispatchMeta = this.writeBusinessEnvelope(draft, id, content, params, master, created);
+        syncDirectory(path.dirname(stagedEnvelope));
+      }
+      const input = this.batchInput(draft, id);
+      attachments = input.attachments;
+      batch = this.commitBatch(draft, [], { instructionId: id, input, authorize: publication, useOriginalInput: retry,
+        afterPublication: host ? () => { s.piHistoryReturning = true; } : undefined,
+        immediate: { seq, turnId: id, dispatchMeta, reopensClosed: draft.meta.explicitly_closed === true, resolvesUnknown: resolution } });
+    };
+    try {
+      if (retry) await this.checkSessionMedia(s, this.batchInput(s, unknown).attachments ?? []);
+      if (s.archive) {
+        await s.restore(undefined, { prepare: dir => {
+          const draft = new ManagedSession(dir, structuredClone(s.meta), () => {});
+          prepare(draft);
+          return draft.meta;
+        }, commit });
+      } else if (host) handoff = await this.withPiHistoryHandoff(s, instance, () => {
+        if (s.host !== host || s.meta.error_code !== "DELIVERY_UNKNOWN" || s.meta.unknown_turn?.turn_id !== unknown || paused(s.meta))
+          return fail("SESSION_BUSY");
+        prepare(s, commit);
+      });
+      else prepare(s, commit);
+    } catch (error) {
+      if (!published) {
+        if (stagedEnvelope) for (const file of [stagedEnvelope, `${stagedEnvelope}.tmp`]) fs.rmSync(file, { force: true });
+        for (const file of created) discardPrivateReadOnlyFile(file);
+      }
+      s.piHistoryReturning = false;
+      throw error;
+    } finally { release?.(); }
+    try {
+      if (handoff) await this.finishPiHistoryHandoff(s, handoff);
+      this.scheduleBatch(s);
+    } catch {
+      this.settleBatch(s, "failed", "DELIVERY_UNKNOWN", failureForRecordedOutcome("failed", "DELIVERY_UNKNOWN"), false);
+    }
+    if (master && !retry) {
+      this.committedDispatchActivity(s, batch.turn_id, "session_send");
+      this.noteDispatch(s, { queued: false, chain: true, follows: Boolean(params.follows) });
+    }
+    if (!retry) accepted?.();
+    const media = mediaResult(attachments);
+    rec({ turn_id: batch.turn_id, ...media });
+    return { session_id: s.meta.session_id, turn_id: batch.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
+      delivery: "started", recovered: true, ...media };
+  }
+
+  private async commitArchivedSend(s: ManagedSession, params: any, content: Content, queued: boolean, rec: Rec,
+    authorize: PromiseCommit, master?: boolean, accepted?: () => void) {
+    const created: string[] = [];
+    let published = false;
+    let turnId!: string;
+    let attachments: AttachmentRecord[] | undefined;
+    let position: number | undefined;
+    const recovered = s.meta.status === "failed";
+    try {
+      await s.restore(undefined, {
+        prepare: dir => {
+          const draft = new ManagedSession(dir, structuredClone(s.meta), () => {});
+          this.gateSnapshot(draft, "session_send", params);
+          if (queued) {
+            const item = this.enqueueTurn(draft, params, content, { master, stagedObjects: created });
+            turnId = item.turn_id;
+            attachments = readJson(draft.file(`inbox/${turnId}.json`))?.attachments;
+            position = item.position;
+          } else {
+            const seq = draft.meta.turn_seq + 1;
+            turnId = `turn_${seq}`;
+            const dispatchMeta = this.writeBusinessEnvelope(draft, turnId, content, params, master, created);
+            const input = this.batchInput(draft, turnId);
+            attachments = input.attachments;
+            writeJson(draft.turnState(turnId), { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
+            this.commitBatch(draft, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta, reopensClosed: draft.meta.explicitly_closed === true } });
+          }
+          return draft.meta;
+        },
+        commit: effect => {
+          const result = authorize(effect);
+          published = true;
+          return result;
+        },
+      });
+    } catch (error) {
+      if (!published) for (const file of created) discardPrivateReadOnlyFile(file);
+      throw error;
+    }
+    const media = mediaResult(attachments);
+    rec({ turn_id: turnId, ...media });
+    if (queued) this.scheduleDrain(s);
+    else this.scheduleBatch(s);
+    if (master && s.meta.station) {
+      if (queued) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
+      else this.committedDispatchActivity(s, turnId, "session_send");
+    }
+    if (master) this.noteDispatch(s, { queued, chain: !queued, follows: Boolean(params.follows) });
+    accepted?.();
+    return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, ...media,
+      ...(queued ? { delivery: "queued", queued: true, queue_position: position, queue_notice: QUEUE_NOTICE }
+        : { delivery: "started", ...(recovered ? { recovered: true } : {}) }) };
+  }
+
+  private async commitImmediateInput(s: ManagedSession, params: any, content: Content, rec: Rec,
+    authorize: PromiseCommit, master?: boolean, accepted?: () => void, reopening = false) {
+    const host = reopening ? s.host : undefined;
+    const instance = s.meta.instance_id;
+    if (host && !instance) return fail("SESSION_BUSY");
+    let handoff: { ready: string; scratch: string } | undefined;
+    let seq = s.meta.turn_seq + 1;
+    while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
+    const turnId = `turn_${seq}`;
+    const envelope = s.file(`inbox/${turnId}.json`);
+    const state = s.turnState(turnId);
+    const created: string[] = [];
+    let published = false;
+    let attachments: AttachmentRecord[] | undefined;
+    try {
+      const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, master, created);
+      const input = this.batchInput(s, turnId);
+      attachments = input.attachments;
+      writeJson(state, { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
+      syncDirectory(path.dirname(envelope));
+      const publish = () => {
+        if (host && (s.host !== host || BUSY.includes(s.meta.status) || paused(s.meta) || s.meta.error_code === "DELIVERY_UNKNOWN"))
+          return fail("SESSION_BUSY");
+        return this.commitBatch(s, [], { instructionId: turnId, input,
+          immediate: { seq, dispatchMeta, reopensClosed: s.meta.explicitly_closed === true }, masterDispatch: master,
+          afterPublication: host ? () => { s.piHistoryReturning = true; } : undefined,
+          authorize: effect => {
+            const result = authorize(effect);
+            published = true;
+            return result;
+          },
+        });
+      };
+      if (host) handoff = await this.withPiHistoryHandoff(s, instance, publish);
+      else publish();
+    } catch (error) {
+      if (!published) {
+        for (const file of [envelope, state, `${envelope}.tmp`, `${state}.tmp`]) fs.rmSync(file, { force: true });
+        for (const file of created) discardPrivateReadOnlyFile(file);
+      }
+      s.piHistoryReturning = false;
+      throw error;
+    }
+    try {
+      if (handoff && !(await this.finishPiHistoryHandoff(s, handoff))) await this.stopProcess(s, "close_pty");
+      this.scheduleBatch(s);
+    } catch {
+      this.settleBatch(s, "failed", "START_FAILED", failureForRecordedOutcome("failed", "START_FAILED"), false);
+    }
+    if (master) this.noteDispatch(s, { queued: false, chain: true, follows: Boolean(params.follows) });
+    accepted?.();
+    const media = mediaResult(attachments);
+    rec({ turn_id: turnId, ...media });
+    return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, delivery: "started", ...media };
+  }
+
+  private readonly piHistoryHandoffs = new Map<string, () => boolean>();
+
+  acceptPiHistoryHandoff(nonce: unknown) {
+    if (typeof nonce !== "string" || !/^[a-f0-9]{64}$/.test(nonce)) return false;
+    const receive = this.piHistoryHandoffs.get(nonce);
+    if (!receive) return false;
+    this.piHistoryHandoffs.delete(nonce);
+    return receive();
+  }
+
+  private async withPiHistoryHandoff<T>(s: ManagedSession, instance: string, publish: () => T) {
+    const nonce = randomBytes(32).toString("hex");
+    const file = s.file("inbox/history-handoff.json");
+    const claimed = `${file}.${nonce}.claimed`;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const result = new Promise<T>((resolve, reject) => {
+        timer = setTimeout(() => reject(new OpError("SESSION_BUSY")), 5_000);
+        this.piHistoryHandoffs.set(nonce, () => {
+          try {
+            fs.renameSync(file, claimed);
+            if (!s.host || s.meta.instance_id !== instance) return fail("SESSION_BUSY");
+            this.pump(s);
+            resolve(publish());
+            return true;
+          } catch (error) {
+            reject(error);
+            return false;
+          }
+        });
+      });
+      try {
+        writeJson(file, { instance, nonce });
+      } catch (error) {
+        void result.catch(() => {});
+        throw error;
+      }
+      return { value: await result, ready: `${file}.${nonce}.ready`, scratch: `${file}.${nonce}.previous.jsonl` };
+    } finally {
+      clearTimeout(timer);
+      this.piHistoryHandoffs.delete(nonce);
+      fs.rmSync(file, { force: true });
+    }
+  }
+
+  private async finishPiHistoryHandoff(s: ManagedSession, handoff: { ready: string; scratch: string }) {
+    try {
+      const ready = await this.waitFor(s, () => fs.existsSync(handoff.ready), STEER_TIMEOUT_MS);
+      this.pump(s);
+      if (!ready) {
+        await this.stopProcess(s, "close_pty");
+        fs.rmSync(handoff.scratch, { force: true });
+      }
+      fs.rmSync(handoff.ready, { force: true });
+      return !ready;
+    } finally { s.piHistoryReturning = false; }
+  }
+
+  private unsubmittedSteerInput(s: ManagedSession, active: string): BatchInput {
+    const batch = s.meta.active_batch as BatchCommit | undefined;
+    if (!batch || batch.turn_id !== active || batch.independent || s.execution || s.meta.segment_transition)
+      return fail("SESSION_BUSY");
+    const state = this.batchState(s, batch);
+    if (state.terminal || state.batch_retry_state !== "eligible" || state.first_dispatch_state !== "not_sent")
+      return fail("SESSION_BUSY");
+    const entries = s.entries();
+    const intent = entries.find(entry => entry.customType === "mcp_turn_intent" && entry.data?.merged_batch?.batch_id === batch.batch_id);
+    const user = intent && entries.find(entry => entry.parentId === intent.id && entry.message?.role === "user");
+    if (!user || !intent) return fail("BATCH_HISTORY_MISSING");
+    return { content: user.message.content, outbound: intent.data.batchOutboundParts, attachments: intent.data.attachments };
+  }
+
+  private async commitAuthorizedSteer(s: ManagedSession, params: any, content: Content | undefined, rec: Rec,
+    authorize: PromiseCommit, master?: boolean, accepted?: () => void, promoteId?: string) {
+    const native = s.nativeRun;
+    const active = s.meta.active_turn_id;
+    const host = s.host;
+    const instance = s.meta.instance_id;
+    if (!active || (native ? native.turn !== active : host && !instance) || !BUSY.includes(s.meta.status) || s.steering || s.cueWaking || s.meta.member_abort_stop)
+      return fail("SESSION_BUSY");
+    const prior = !native && !host ? this.unsubmittedSteerInput(s, active) : undefined;
+    if (!native) this.checkImmediateContext(s);
+    this.gateSnapshot(s, "session_send", params);
+    let seq = s.meta.turn_seq + 1;
+    while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
+    const instructionId = promoteId ?? `turn_${seq}`;
+    const envelope = s.file(`inbox/${instructionId}.json`);
+    const created: string[] = [];
+    let published = false;
+    let result: BatchCommit;
+    let input: BatchInput | undefined;
+    let handoff: { ready: string; scratch: string } | undefined;
+    try {
+      const dispatchMeta = content === undefined ? undefined : this.writeBusinessEnvelope(s, instructionId, content, params, master, created);
+      if (content !== undefined) {
+        input = this.batchInput(s, instructionId);
+        syncDirectory(path.dirname(envelope));
+      }
+      const publish = () => {
+        if (s.meta.active_turn_id !== active || !BUSY.includes(s.meta.status) || s.meta.last_turn_outcome ||
+            s.meta.member_abort_stop || s.steering || s.cueWaking || s.host !== host || s.nativeRun !== native)
+          return fail("SESSION_BUSY");
+        return this.commitBatch(s, [...(s.meta.queue ?? [])], { active, instructionId, input, prior,
+          immediate: { seq, dispatchMeta }, masterDispatch: master,
+          authorize: effect => {
+            const value = authorize(effect);
+            published = true;
+            return value;
+          },
+          afterPublication: () => {
+            s.nativeRun = undefined;
+            if (host) s.piHistoryReturning = true;
+            s.cueSteer?.abort();
+            this.finishExecution(s, active, "cancelled");
+          },
+        });
+      };
+      if (!host || native) result = publish();
+      else {
+        const commit = await this.withPiHistoryHandoff(s, instance, publish);
+        result = commit.value;
+        handoff = commit;
+      }
+    } catch (error) {
+      if (!published) {
+        if (content !== undefined) for (const file of [envelope, `${envelope}.tmp`]) fs.rmSync(file, { force: true });
+        for (const file of created) discardPrivateReadOnlyFile(file);
+      }
+      s.piHistoryReturning = false;
+      throw error;
+    }
+    const media = mediaResult(input?.attachments);
+    const receipt = promoteId ? result.turn_id : instructionId;
+    rec({ turn_id: receipt, ...media });
+    accepted?.();
+    let forced = false;
+    try {
+      const stopped = native ? await native.route.stop(native.execution, "steer") : undefined;
+      if (handoff) forced = await this.finishPiHistoryHandoff(s, handoff);
+      if (stopped?.state === "unknown") this.settleBatch(s, "failed", stopped.failure.code, failureForRecordedOutcome("failed", stopped.failure.code), false);
+      else this.scheduleBatch(s);
+    } catch {
+      this.settleBatch(s, "failed", "DELIVERY_UNKNOWN", failureForRecordedOutcome("failed", "DELIVERY_UNKNOWN"), false);
+    } finally { s.piHistoryReturning = false; }
+    return { session_id: s.meta.session_id, turn_id: receipt, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
+      ...media, ...(promoteId ? { promoted: true } : {}), ...this.steerReceipt(result, forced) };
+  }
+
   private commitBatch(s: ManagedSession, queue: Array<{ turn_id: string }>, options: { active?: string; instructionId?: string;
-    input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean } = {}) {
+    input?: BatchInput; prior?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean;
+    immediate?: { seq: number; turnId?: string; dispatchMeta?: DispatchMeta; reopensClosed?: boolean; resolvesUnknown?: BatchCommit["resolves_unknown"] };
+    authorize?: PromiseCommit; afterPublication?: () => void; useOriginalInput?: boolean } = {}) {
     const absorbed_turn_ids = queue.map(item => item.turn_id);
-    const turn_id = options.resume ? queue[0]!.turn_id : options.active ?? `turn_${++s.meta.turn_seq}`;
+    const turn_id = options.resume ? queue[0]!.turn_id : options.active ?? options.immediate?.turnId ?? (options.immediate ? `turn_${options.immediate.seq}` : `turn_${++s.meta.turn_seq}`);
     const cue = options.cue?.(turn_id);
-    const inputs = [...absorbed_turn_ids.map(id => this.batchInput(s, id)), ...(options.input ? [options.input] : [])];
+    const inputs = [...(options.prior ? [options.prior] : []), ...absorbed_turn_ids.map(id => this.batchInput(s, id)),
+      ...(options.input ? [options.input] : [])];
     if (cue) inputs.push({ content: cueWakeContent(cue.cues, turn_id, isPiSessionSource(s.meta.source)), control: true });
     const merged = mergeInputs(inputs);
     const { projection, outbound, attachments } = merged;
-    const content = options.resume ? inputs[0]!.content : merged.content;
+    const content = options.resume || options.useOriginalInput ? inputs[0]!.content : merged.content;
     const at = Date.now();
     const transition = options.active ? s.meta.segment_transition : undefined;
     const event: SteerEvent | undefined = options.active ? { event_id: randomUUID(), turn_id, type: "steer", at,
       ...(options.instructionId ? { instruction_turn_id: options.instructionId } : {}),
       ...(transition?.segment_leaf_id ? { segment_leaf_id: transition.segment_leaf_id } : {}), absorbed_turn_ids } : undefined;
-    const commit: BatchCommit = { batch_id: randomUUID(), turn_id, allocated_seq: s.meta.turn_seq, absorbed_turn_ids,
+    const commit: BatchCommit = { batch_id: randomUUID(), turn_id, allocated_seq: options.immediate?.seq ?? s.meta.turn_seq, absorbed_turn_ids,
       ...(event ? { event, transition_id: transition?.transition_id } : {}), retry_attempt_id: randomUUID(),
       ...(options.resume ? { resumed_queue: true as const } : {}),
+      ...(options.immediate ? { committed_input: true as const } : {}),
+      ...(options.immediate?.reopensClosed ? { reopens_closed: true as const } : {}),
+      ...(options.immediate?.resolvesUnknown ? { resolves_unknown: options.immediate.resolvesUnknown } : {}),
       authorization: { turn_ids: [...absorbed_turn_ids, ...(options.instructionId && options.input ? [options.instructionId] : [])], committed_at: at } };
     const media_token = attachments.length ? randomUUID() : undefined;
     this.commitHistory(s, [{ type: "custom", customType: "mcp_turn_intent", data: {
       session_id: s.meta.session_id, turn_id, content_sha256: contentSha256(content), merged_batch: commit,
       ...(attachments.length ? { attachments, media_token } : {}), dispatchProjectionParts: projection, batchOutboundParts: outbound,
       ...(cue ? { origin: "cue", cue_commit: cue } : {}),
-    } }, { type: "message", message: { role: "user", content, timestamp: at, ...(media_token ? { jaxonMediaToken: media_token } : {}) } }]);
+      ...(options.immediate?.dispatchMeta ? { dispatch_meta: options.immediate.dispatchMeta } : {}),
+    } }, { type: "message", message: { role: "user", content, timestamp: at, ...(media_token ? { jaxonMediaToken: media_token } : {}) } }], options.authorize);
+    options.afterPublication?.();
     if (options.masterDispatch && s.meta.station) {
       if (event && options.instructionId)
         this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, options.instructionId, "steered");
       else this.onActivityStart?.(s.meta.station, s.meta.agent, s.meta.session_id, turn_id, "session_send");
+    }
+    if (s.jaxonCallers) {
+      const ids = [...absorbed_turn_ids, ...(options.instructionId && options.input ? [options.instructionId] : []), ...(options.active ? [options.active] : [])];
+      const groups = ids.map(id => s.jaxonCallers!.get(id));
+      const callers = groups.every(group => group?.length) ? [...new Set(groups.flatMap(group => group ?? []))] : [];
+      for (const id of ids) s.jaxonCallers.delete(id);
+      s.jaxonCallers.set(turn_id, callers);
     }
     this.installBatch(s, commit, cue);
     if (cue) this.recordCueCommit(s, cue, commit.batch_id);
     return commit;
   }
 
-  private commitHistory(s: ManagedSession, entries: Record<string, unknown>[]) {
+  private commitHistory(s: ManagedSession, entries: Record<string, unknown>[], commit?: PromiseCommit) {
     const file = s.file("session.jsonl");
     let head = fs.existsSync(file) ? fs.readFileSync(file) : null;
     if (!head?.length) head = Buffer.from(JSON.stringify(SessionManager.open(file, s.dir, s.meta.workspace).getHeader()) + "\n");
@@ -2664,7 +3279,9 @@ export class SessionSupervisor {
     const tmp = `${file}.${randomUUID()}.tmp`;
     try {
       fs.writeFileSync(tmp, Buffer.concat([prefix, Buffer.from(rows.join("\n") + "\n")]), { mode: platform.privateFileMode, flush: true });
-      fs.renameSync(tmp, file);
+      if (commit) commit(() => fs.renameSync(tmp, file));
+      else fs.renameSync(tmp, file);
+      if (commit) syncDirectory(path.dirname(file));
     } finally { fs.rmSync(tmp, { force: true }); }
     s.meta.leaf_id = parentId;
   }
@@ -2676,6 +3293,8 @@ export class SessionSupervisor {
     const retained = events.filter(event => byTurn.has(event.turn_id) || !(s.meta.read_steer_events ?? []).includes(event.event_id));
     if (commit.event && !retained.some(event => event.event_id === commit.event!.event_id)) retained.push(commit.event);
     Object.assign(s.meta, { segment_transition: null, turn_seq: Math.max(s.meta.turn_seq, commit.allocated_seq), queue: (s.meta.queue ?? []).filter((item: any) => !absorbed.has(item.turn_id)), turn_events: retained });
+    if (commit.reopens_closed) s.meta.explicitly_closed = false;
+    if (commit.resolves_unknown && s.meta.unknown_turn?.turn_id === commit.resolves_unknown.turn_id) s.meta.unknown_turn = null;
     if (commit.resumed_queue) Object.assign(s.meta, { recovery_attempt: null, abort_resume_queue: Boolean(s.meta.queue.length) });
     s.set({ active_batch: commit, ...(!commit.independent ? { cue_group: null } : {}), batch_ack: null, active_turn_id: commit.turn_id, turn_origin: commit.independent?.origin ?? (cue ? "cue" : null), cue_hop: cue?.cue_hop ?? s.meta.cue_group?.hop ?? null,
       turn_started_at: null, turn_event_at: null, status: "running", abort_reason: null, last_turn_outcome: null,
@@ -2728,6 +3347,13 @@ export class SessionSupervisor {
     const turn = batch.turn_id;
     try {
       await s.deadlineCleanup;
+      if (batch.committed_input && !batch.event && !retry && !s.execution && !s.nativeRun && s.meta.source?.switch?.state === "pending") {
+        const target = s.meta.source.switch.target as SessionSource;
+        const nativeBoundary = !isPiSessionSource(s.meta.source) || !isPiSessionSource(target);
+        await this.runPendingSwitch(s, batch);
+        if (nativeBoundary && !sameSourceFields(s.meta.source, target))
+          fail(s.meta.source?.switch?.error_code ?? "BACKEND_UNAVAILABLE");
+      }
       const entries = s.entries();
       const intent = entries.find(entry => entry.customType === "mcp_turn_intent" && entry.data?.merged_batch?.batch_id === batch.batch_id);
       const user = entries.find(entry => entry.parentId === intent?.id && entry.message?.role === "user");
@@ -2774,7 +3400,7 @@ export class SessionSupervisor {
     retry = true, stop = stopReason(s.meta.abort_reason)) {
     const batch: BatchCommit = s.meta.active_batch;
     const state = this.batchState(s, batch);
-    if (retry && !batch.independent && !batch.resumed_queue && !state.terminal && outcome === "failed" && state.batch_retry_state === "eligible") {
+    if (retry && batch.resolves_unknown?.action !== "retry" && !batch.independent && !batch.resumed_queue && !state.terminal && outcome === "failed" && state.batch_retry_state === "eligible") {
       this.finishExecution(s, batch.turn_id, "failed");
       this.saveBatchState(s, batch, { ...state, batch_retry_state: "running", retry_dispatch_state: "not_sent" });
       s.set({ status: "running", pending_request: null, abort_reason: null, last_turn_outcome: null, error_code: null, last_error: null });
@@ -2885,7 +3511,8 @@ export class SessionSupervisor {
     if (boundary?.turn_id === batch.turn_id) {
       if (boundary.transition_id ? batch.transition_id !== boundary.transition_id :
         !batch.event || batch.event.at < boundary.at || batch.event.segment_leaf_id !== boundary.segment_leaf_id) return false;
-    } else if (!installed && (batch.allocated_seq < s.meta.turn_seq || settled)) return false;
+    } else if (!installed && (batch.allocated_seq < s.meta.turn_seq || settled) &&
+      (!batch.resolves_unknown || s.meta.unknown_turn?.turn_id !== batch.resolves_unknown.turn_id)) return false;
     const stopped = installed && stopping(s.meta.abort_reason);
     const stop = stopReason(s.meta.abort_reason);
     s.meta.instance_id = null;
@@ -2970,10 +3597,11 @@ export class SessionSupervisor {
       status: "running", pending_request: null, stop_deadline: null });
   }
 
-  private async steer(s: ManagedSession, params: any, content: Content, rec: Rec, options: { master?: boolean; accepted?: () => void } = {}) {
+  private async steer(s: ManagedSession, params: any, content: Content, rec: Rec, options: { master?: boolean; accepted?: () => void; jaxonBind?: (id: string) => void } = {}) {
     this.gateSnapshot(s, "session_send", params);
     const queue = [...(s.meta.queue ?? [])];
     const instructionId = `turn_${++s.meta.turn_seq}`;
+    options.jaxonBind?.(instructionId);
     this.writeBusinessEnvelope(s, instructionId, content, params, options.master);
     const input = this.batchInput(s, instructionId);
     const active = s.meta.active_turn_id;
@@ -2988,15 +3616,60 @@ export class SessionSupervisor {
     } finally { this.releaseSteer(s); }
   }
 
-  private async promoteTurn(s: ManagedSession, turnId: string, rec: Rec, options: { accepted?: () => void }) {
+  private async promoteTurn(s: ManagedSession, turnId: string, rec: Rec, options: { accepted?: () => void; commit?: PromiseCommit }) {
     if (paused(s.meta) || resumingQueue(s.meta)) fail("SESSION_BUSY");
     if (s.meta.active_turn_id === turnId && BUSY.includes(s.meta.status)) {
+      options.commit?.(() => undefined);
       rec({ turn_id: turnId });
       return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
         delivery: "started", promoted: false };
     }
     const queue = [...(s.meta.queue ?? [])];
     if (!queue.some(item => item.turn_id === turnId)) fail("INVALID_ARGUMENT", "", { turn_id: turnId, reason: "turn_not_found" });
+    if (options.commit) {
+      if (s.nativeRun || BUSY.includes(s.meta.status)) return this.commitAuthorizedSteer(s, { session_id: s.meta.session_id, promote_turn_id: turnId }, undefined,
+        rec, options.commit, true, options.accepted);
+      if (s.steering || s.cueWaking || !["idle", "closed", "failed"].includes(s.meta.status)) return fail("SESSION_BUSY");
+      if (s.meta.error_code === "DELIVERY_UNKNOWN") return fail("DELIVERY_UNKNOWN", "", { turn_id: s.meta.unknown_turn?.turn_id });
+      this.checkImmediateContext(s);
+      const params = { session_id: s.meta.session_id, promote_turn_id: turnId };
+      const reopening = s.meta.status !== "idle";
+      if (reopening) this.gatePreset(s.meta.agent, "session_send", params);
+      const release = reopening && s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
+      let commit!: BatchCommit;
+      const publish = (draft: ManagedSession, authorize?: PromiseCommit, handingOff = false) => {
+        this.gateSnapshot(draft, "session_send", params);
+        let seq = draft.meta.turn_seq + 1;
+        while (fs.existsSync(draft.file(`inbox/turn_${seq}.json`)) || fs.existsSync(draft.turnState(`turn_${seq}`))) seq++;
+        commit = this.commitBatch(draft, queue, { instructionId: turnId, immediate: { seq, reopensClosed: draft.meta.explicitly_closed === true }, authorize,
+          afterPublication: handingOff ? () => { s.piHistoryReturning = true; } : undefined });
+      };
+      try {
+        if (s.archive) await s.restore(undefined, { prepare: dir => {
+          const draft = new ManagedSession(dir, structuredClone(s.meta), () => {});
+          publish(draft);
+          return draft.meta;
+        }, commit: options.commit });
+        else if (reopening && s.host) {
+          const instance = s.meta.instance_id;
+          if (!instance) return fail("SESSION_BUSY");
+          const handoff = await this.withPiHistoryHandoff(s, instance, () => {
+            if (BUSY.includes(s.meta.status) || paused(s.meta) || s.meta.error_code === "DELIVERY_UNKNOWN") return fail("SESSION_BUSY");
+            publish(s, options.commit, true);
+          });
+          try {
+            if (!(await this.finishPiHistoryHandoff(s, handoff))) await this.stopProcess(s, "close_pty");
+          } catch {
+            this.settleBatch(s, "failed", "START_FAILED", failureForRecordedOutcome("failed", "START_FAILED"), false);
+          }
+        } else publish(s, options.commit);
+      } finally { s.piHistoryReturning = false; release?.(); }
+      this.scheduleBatch(s);
+      options.accepted?.();
+      rec({ turn_id: commit.turn_id });
+      return { session_id: s.meta.session_id, turn_id: commit.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
+        promoted: true, ...this.steerReceipt(commit, false) };
+    }
     const active = s.meta.active_turn_id;
     const { continuing, forced } = BUSY.includes(s.meta.status) ? await this.settleSteer(s, active) : { continuing: false, forced: false };
     try {
@@ -3715,6 +4388,12 @@ export class SessionSupervisor {
     }
     if (member) this.configureMemberCompaction(s);
     const spec = route.launchSpec(s.dir, s.meta.agent, s.meta.workspace, instanceId, member);
+    if (s.meta.agent === JAXON) {
+      const token = randomBytes(32).toString("base64url");
+      s.jaxonControl = { instanceId, tokenDigest: tokenHash(token) };
+      spec.mcpServerEnv.MCP_JAXON_ADMIN_TOKEN = token;
+      spec.mcpServerEnv.MCP_SESSION_ID = s.meta.session_id;
+    }
     truncatePartialTail(spec.eventFile);
     s.ready = false;
     s.lastScreen = undefined;
@@ -3755,6 +4434,7 @@ export class SessionSupervisor {
   }
 
   private async stopProcess(s: ManagedSession, mode: "graceful" | "close_pty" = "graceful") {
+    s.jaxonControl = undefined;
     if (s.nativeRun) {
       await s.nativeRun.route.stop(s.nativeRun.execution, s.meta.abort_reason ?? "close");
       this.pollNative(s);
@@ -3860,6 +4540,7 @@ export class SessionSupervisor {
     const { events, offset } = readFromByteOffset(s.file("events.jsonl"), s.meta.event_offset);
     const m = s.meta;
     if (offset === m.event_offset) return;
+    if (s.piHistoryReturning) { m.event_offset = offset; return; }
     let changed = false;
     for (const ev of events) {
       if (ev.batch_id && ev.batch_id !== m.active_batch?.batch_id) continue;
@@ -4427,7 +5108,23 @@ export class SessionSupervisor {
   }
 
   /** Applies one target source to several sessions, in order, one recorded outcome each. */
-  async applySources(sessionIds: string[], target: SessionSource): Promise<SwitchOutcome[]> {
+  async applySources(sessionIds: string[], target: SessionSource, commit?: PromiseCommit): Promise<SwitchOutcome[]> {
+    if (commit) {
+      const head = sessionIds[0];
+      if (!head) { commit(() => undefined); return []; }
+      const owner = this.get(head);
+      const first = await owner.run(async () => {
+        await this.refresh(owner);
+        owner.set({ source_apply_admission: { session_ids: sessionIds, target, committed_at: Date.now() } }, commit);
+        try { return await this.switchSource(owner, target); }
+        catch (error) {
+          return this.outcome(owner, { state: "rejected", reason: "relaunch_failed", error_code: (error as { code?: string }).code ?? "START_FAILED" });
+        }
+      });
+      const rest = await this.applySources(sessionIds.slice(1), target);
+      await owner.run(async () => { owner.set({ source_apply_admission: undefined }); });
+      return [first, ...rest];
+    }
     const outcomes: SwitchOutcome[] = new Array(sessionIds.length);
     let cursor = 0;
     // A few sessions switch at once; results keep the caller's order.
@@ -4482,7 +5179,7 @@ export class SessionSupervisor {
     return this.executeSwitch(s, target, from);
   }
 
-  private async switchNativeSource(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
+  private async switchNativeSource(s: ManagedSession, target: SessionSource, from: SessionSource, atCommittedBoundary = false): Promise<SwitchOutcome> {
     const kind = sessionSourceKind(target);
     if (!kind || kind === "pi" || !target.connection || !isPiSessionSource(from) &&
       (kind !== sessionSourceKind(from) || target.connection !== from.connection))
@@ -4492,7 +5189,7 @@ export class SessionSupervisor {
     catch (error) {
       return this.rejectSwitch(s, target, from, "provider_unavailable", (error as { code?: string }).code ?? "BACKEND_UNAVAILABLE");
     }
-    if (BUSY.includes(s.meta.status)) return this.markSwitchPending(s, target, from, "busy");
+    if (BUSY.includes(s.meta.status) && !atCommittedBoundary) return this.markSwitchPending(s, target, from, "busy");
     if (s.host) await this.stopProcess(s);
     return this.recordSourceSwitch(s, target, from);
   }
@@ -4661,14 +5358,15 @@ export class SessionSupervisor {
   }
 
   /** Executes a persisted pending switch once its boundary arrives (or readiness turns ready). */
-  private async runPendingSwitch(s: ManagedSession): Promise<void> {
+  private async runPendingSwitch(s: ManagedSession, batch?: BatchCommit): Promise<void> {
     const pending = s.meta.source?.switch;
     if (!pending || pending.state !== "pending") return;
     const from = sourceOfMeta(s.meta);
     if (!from) return;
-    if (BUSY.includes(s.meta.status)) return;
+    const atCommittedBoundary = Boolean(batch && batch === s.meta.active_batch && !s.execution && !s.nativeRun);
+    if (BUSY.includes(s.meta.status) && !atCommittedBoundary) return;
     if (!isPiSessionSource(from) || !isPiSessionSource(pending.target)) {
-      await this.switchNativeSource(s, pending.target, from);
+      await this.switchNativeSource(s, pending.target, from, atCommittedBoundary);
       return;
     }
     const credential = this.sourceCredentialProblem(s, pending.target);

@@ -1,3 +1,4 @@
+import { consoleJaXonCaller } from "../ops/promise.ts";
 import { getPresetRedacted, JAXON, listMcpServers, listPresets } from "../agents/directory-store.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -176,7 +177,7 @@ export class WebConsole {
     if (name === "dispatch_settings") fail("INVALID_ARGUMENT", "global_dispatch_removed", { reason: "global_dispatch_removed" });
     if (name === "blocked_terms_settings") return { blocked_terms: setBlockedTerms(params?.blocked_terms) };
     if (name === "continuity_settings") return sanitize({ continuity_gate: setContinuityGate(params?.gate, "human_console") });
-    const result = await this.ops.execute("human", name, params, "human", { signal, consoleBrowser });
+    const result = await this.ops.execute("human", name, params, "human", { signal, consoleBrowser, jaxonCaller: name === "ask_jaxon" ? consoleJaXonCaller : undefined });
     return sanitize(result, secretValues(name, params));
   }
 

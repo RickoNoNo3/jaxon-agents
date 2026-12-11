@@ -1,3 +1,4 @@
+import { pollHistoryHandoff } from "./history-handoff.ts";
 import { randomUUID } from "node:crypto";
 import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
 import { readMedia } from "../sessions/attachment-object.ts";
@@ -491,7 +492,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
       try {
         const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
         if (meta.instance_id !== instanceId || meta.active_batch?.batch_id !== id) return;
-        if (meta.active_batch.resumed_queue && !ctx.sessionManager.getBranch().some(entry => entry.type === 'custom' &&
+        if ((meta.active_batch.resumed_queue || meta.active_batch.committed_input) && !ctx.sessionManager.getBranch().some(entry => entry.type === 'custom' &&
             entry.customType === 'mcp_turn_intent' && (entry.data as any)?.merged_batch?.batch_id === id)) {
           await ctx.waitForIdle();
           const file = host.sessionFile;
@@ -613,11 +614,37 @@ export default function mcpBridge(pi: ExtensionAPI) {
   });
   if (process.env.MCP_INSTANCE_ID) {
     // Idle in-place switches arrive as inbox requests; the daemon only asks at turn boundaries.
-    const cueTimer = setInterval(() => { if (latestCtx) stopForCue(latestCtx); }, 100);
+    const handledHandoffs = new Set<string>();
+    let returningHistory = false;
+    const cueTimer = setInterval(() => {
+      if (!latestCtx || returningHistory) return;
+      const file = latestCtx.sessionManager.getSessionFile();
+      const host = file && sessionsByFile.get(file)?.deref();
+      const handoff = host && pollHistoryHandoff(sessionDir, instanceId, handledHandoffs);
+      if (!host || !handoff) { stopForCue(latestCtx); return; }
+      returningHistory = true;
+      // Redirect the old segment before yielding so abort/settle cannot append to the
+      // canonical history after the daemon has written the merged user input.
+      try { host.sessionManager.setSessionFile(handoff.scratch); }
+      catch { process.exit(1); }
+      void (async () => {
+        try {
+          await host.abort();
+          await host.waitForIdle();
+          host.sessionManager.setSessionFile(handoff.history);
+          host.refreshContext();
+          batchRun = undefined;
+          turnId = null;
+          fs.rmSync(handoff.scratch, { force: true });
+          writeState(handoff.ready, {});
+          returningHistory = false;
+        } catch { process.exit(1); }
+      })();
+    }, 100);
     cueTimer.unref();
     const timer = setInterval(() => {
       const ctx = latestCtx;
-      if (!ctx || ctx.isIdle?.() === false || !fs.existsSync(sourceRequestFile)) return;
+      if (returningHistory || !ctx || ctx.isIdle?.() === false || !fs.existsSync(sourceRequestFile)) return;
       void serialized(() => answerSourceRequest(ctx)).catch(() => {});
     }, 1_000);
     timer.unref?.();

@@ -1,3 +1,4 @@
+import type { JaXonCaller } from "./promise.ts";
 import { performance } from 'node:perf_hooks';
 import type { BlockedWarningObserver } from '../dispatch/blocked-observation.ts';
 
@@ -26,6 +27,7 @@ export interface WaitOptions {
   /** Identifies the MCP connection for per-caller activity watermarks and dispatch provenance. */
   callerId?: string;
   trustedMaster?: boolean;
+  jaxonCaller?: JaXonCaller;
   attachmentPrincipal?: string;
   observationRequestId?: string;
   blockedWarningObserver?: BlockedWarningObserver;

@@ -13,8 +13,12 @@ import {
 } from "../agents/directory-store.ts";
 import { OperationsCore } from "../ops/core.ts";
 import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
-import { errorData, fail } from "../ops/errors.ts";
+import { errorData, fail, OpError } from "../ops/errors.ts";
 import { createMcpServer } from "../api/mcp-tools.ts";
+import { jaxonControl } from "./jaxon-control.ts";
+import { publicPromiseContract } from "../api/mcp-discovery.ts";
+import { promiseGlobalPrompt, promiseStationPrompt } from "../api/promise-copy.ts";
+import { promiseSnapshot } from "../ops/promise.ts";
 import { WebConsole } from "../console/server.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
@@ -35,6 +39,7 @@ interface ConnectionHeader extends MemberCredentials {
   bridge_instance?: string;
   attachment_key?: string;
   ipc_token?: string;
+  jaxon_token?: string;
   nonce?: string;
   offer?: { node?: string };
 }
@@ -147,13 +152,32 @@ export async function main() {
       ensureStateSchema();
       if (!RELEASE) await migrateLegacyCredentials();
       await ensureJaXonPreset();
-      return new OperationsCore();
+      const core = new OperationsCore();
+      await core.recoverPublishedSourceApplications();
+      return core;
     };
 
     const version = APP_VERSION;
     const mode = RELEASE ? "npm" : "source";
     let ops: OperationsCore;
-    if (!handoff) ops = await initialize();
+    let authorizationSurface: ReturnType<OperationsCore["promiseSurface"]>;
+    const initializeOperations = async () => {
+      ops = await initialize();
+      authorizationSurface = ops.promiseSurface({
+        canReadStation: () => true,
+        snapshot: ({ principal }, scope) => {
+          if (scope === "global") return promiseSnapshot(promiseGlobalPrompt, principal);
+          try {
+            const version = ops.stations.version(ops.stations.resolve(scope));
+            return promiseSnapshot(promiseGlobalPrompt, principal, version, promiseStationPrompt);
+          } catch (error) {
+            if (error instanceof OpError && error.code === "STATION_NOT_FOUND") return undefined;
+            throw error;
+          }
+        },
+      });
+    };
+    if (!handoff) await initializeOperations();
     const web = consoleServer = new WebConsole();
     const activeMcp = new Set<ReturnType<typeof createMcpServer>>();
     let updater: UpdateService | undefined;
@@ -236,13 +260,17 @@ export async function main() {
       const execute = async (line: string) => {
         let id: unknown = null;
         try {
-          const request = JSON.parse(line) as { id: unknown; op: string; params?: unknown };
+          let request: { id: unknown; op: string; params?: unknown };
+          try { request = JSON.parse(line); }
+          catch { return fail("INVALID_ARGUMENT"); }
+          if (!request || typeof request.op !== "string") return fail("INVALID_ARGUMENT");
           id = request.id;
           // `agent` is the CLI's service-status probe, not an MCP master.
           if (header.identity === "agent" && request.op !== "service_status" && (request.op !== "upgrade" || !updater)) fail("CONTROL_OP_FORBIDDEN", request.op);
           const result = header.identity === "agent" && request.op === "upgrade" ? await updater!.command(request.params, header.offer?.node)
             : header.identity === "member" ? await ops.executeMember(header, request.op, request.params ?? {})
-            : await ops.execute("agent", request.op, request.params ?? {}, header.identity === "jaxon" ? "jaxon" : "master");
+            : header.identity === "jaxon" ? await jaxonControl(ops, authorizationSurface, header, request.op, request.params)
+            : await ops.execute("agent", request.op, request.params ?? {}, "master");
           // The human CLI guide needs one bit, not the connection list or a new public tool.
           const guide = (request.params as { include_connections_configured?: boolean } | null | undefined)?.include_connections_configured === true;
           const payload = header.identity === "agent" && request.op === "service_status" && guide
@@ -269,6 +297,8 @@ export async function main() {
     };
 
     const handleMcp = async (socket: net.Socket, header: ConnectionHeader) => {
+      const contract = publicPromiseContract();
+      const authorization = contract ? { ...contract, surface: authorizationSurface } : undefined;
       // An older relay or Pi extension may still report the previous fingerprint.
       // Only a complete on-disk release can confirm an upgrade.
       if (!RELEASE && checkDiskFingerprint(header.fingerprint === fingerprint)) scheduleRestartCheck();
@@ -288,7 +318,7 @@ export async function main() {
           stopObserving?.();
           stopObserving = ops.admission.observeGate(sendGate);
           if (ops.admission.closed) sendGate(ops.admission.phase);
-        } } : undefined);
+        } } : undefined, authorization);
       activeMcp.add(server);
       socket.once("close", () => {
         stopObserving?.();
@@ -337,6 +367,7 @@ export async function main() {
           await handleMcp(socket, header);
         }
         else if (header.type === "control") handleControl(socket, header);
+        else if (header.type === "pi_history_handoff") socket.end(ops.supervisor.acceptPiHistoryHandoff(header.nonce) ? "1\n" : "0\n");
         else socket.destroy();
       }).catch(() => socket.destroy());
     });
@@ -349,7 +380,7 @@ export async function main() {
       await checkCandidate(socketPath, handoff);
       await commitHandoff(DATA_ROOT, handoff);
       clearTimeout(candidateTimer);
-      ops = await initialize();
+      await initializeOperations();
     }
     if (RELEASE) {
       updater = new UpdateService(DATA_ROOT, RELEASE, PACKAGE.name, ops!, () => {

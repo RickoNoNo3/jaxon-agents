@@ -8,15 +8,20 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
 import { isPiSessionSource, sessionSourceKind } from "../sessions/source-kind.ts";
+import type { PromiseCommit } from "../ops/promise.ts";
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
 import { LOOPBACK_SDK_PLACEHOLDER } from "../environment/local-model-endpoint.ts";
+import { syncDirectory } from "../sessions/objects.ts";
 import { BAILIAN } from "../connections/bailian.ts";
 
 export { STATE };
 export const AGENTS = path.join(DATA_ROOT, "agents");
 export const JAXON = "JaXon";
 const PROTECTED = "extensions/mcp-bridge.entry.ts";
+const SOURCE_APPLICATION = ".source-application.json";
+const SOURCE_APPLICATION_CURSOR = ".source-application.cursor";
+const internalRevisionFiles = new Set([SOURCE_APPLICATION, SOURCE_APPLICATION_CURSOR, `${SOURCE_APPLICATION_CURSOR}.tmp`]);
 const INITIALIZATION = ".jaxon-initialization.json";
 const SESSIONS = path.join(STATE, "sessions");
 
@@ -50,10 +55,14 @@ export const writeJson = (file: string, data: unknown, mode?: number) => {
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2) + "\n", { mode });
   fs.renameSync(`${file}.tmp`, file);
 };
-const writeAtomic = (file: string, data: string, mode?: number) => {
+const writeAtomic = (file: string, data: string, mode?: number, commit?: PromiseCommit) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(`${file}.tmp`, data, { mode });
-  fs.renameSync(`${file}.tmp`, file);
+  const tmp = `${file}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data, { mode, flush: Boolean(commit) });
+    if (commit) commit(() => fs.renameSync(tmp, file));
+    else fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
 };
 
 /** Kernel-held mutex: no stale lock files and no PID to trust. */
@@ -69,6 +78,14 @@ export async function acquireLock(name: string, timeoutMs = 10_000): Promise<() 
 async function withPresetLock<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
   const release = await acquireLock(`preset:${name}`);
   try { return await fn(); } finally { release(); }
+}
+
+export function withCurrentPreset<T>(name: string, expected: string | undefined, action: (current: RevisionInfo) => T | Promise<T>) {
+  return withPresetLock(name, () => {
+    const selected = current(name);
+    if (expected !== undefined && expected !== selected.rev) fail("REVISION_CONFLICT", `current is ${selected.rev}`);
+    return action(selected);
+  });
 }
 
 const presetDir = (name: string) => {
@@ -221,7 +238,7 @@ export function getPresetRedacted(name: string, includeFiles = true) {
   const revisionFiles = includeFiles ? walk(dir).filter(f => !hasWork || !f.startsWith("skills/")) : [];
   const skillFiles = hasWork ? walk(live).map(f => "skills/" + f) : [];
   for (const f of [...revisionFiles, ...skillFiles]) {
-    if (f === INITIALIZATION) continue;
+    if (f === INITIALIZATION || internalRevisionFiles.has(f)) continue;
     const file = hasWork && f.startsWith("skills/") ? path.join(live, f.slice(7)) : path.join(dir, f);
     if (f.startsWith("skills/") && !fs.lstatSync(file).isFile()) continue;
     const text = fs.readFileSync(file, "utf8");
@@ -243,7 +260,7 @@ function applyPatch(revDir: string, patch: Patch) {
     const norm = path.normalize(rel).replaceAll("\\", "/");
     if (path.isAbsolute(norm) || norm.startsWith("..")) fail("INVALID_PATCH_PATH", rel);
     const rootEntry = norm.split("/", 1)[0]!.toLowerCase().replace(/[. ]+$/, "");
-    if (norm === PROTECTED || rootEntry === INITIALIZATION) fail("PROTECTED_FILE", rel);
+    if (norm === PROTECTED || (rootEntry === INITIALIZATION || internalRevisionFiles.has(rootEntry))) fail("PROTECTED_FILE", rel);
     if (norm.startsWith("credentials") || path.basename(norm) === "auth.json" || path.basename(norm) === "mcp-auth.json")
       fail("CREDENTIALS_NOT_VIA_AGENT", rel);
     const target = path.join(revDir, norm);
@@ -298,7 +315,7 @@ function validateRevision(name: string, dir: string) {
 }
 
 /** Builds a complete revision off to the side, validates it, then atomically switches CURRENT. */
-function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void, sessionSwitch?: SessionSwitch | null) {
+function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit, checkDraft?: (draft: string, revision: string) => void) {
   const dir = presetDir(name);
   const rev = `rev_${String(revNo).padStart(4, "0")}`;
   const tmp = path.join(dir, `.tmp_${rev}_${process.pid}`);
@@ -317,20 +334,25 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
     }
     else fs.mkdirSync(tmp, { recursive: true });
     fs.rmSync(path.join(tmp, INITIALIZATION), { recursive: true, force: true });
+    for (const name of internalRevisionFiles) fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
     applyPatch(tmp, patch);
     populate?.(tmp);
     if (initialization) writeJson(path.join(tmp, INITIALIZATION), initialization, platform.privateFileMode);
     applySessionSwitch(name, tmp, sessionSwitch);
     validateRevision(name, tmp);
+    checkDraft?.(tmp, rev);
   } catch (e) {
     fs.rmSync(tmp, { recursive: true, force: true });
     throw e;
   }
   fs.mkdirSync(path.join(dir, "revisions"), { recursive: true });
+  if (readJson(path.join(next, SOURCE_APPLICATION)) && fs.existsSync(pointer) && read(pointer) !== rev)
+    fs.rmSync(next, { recursive: true, force: true });
   fs.renameSync(tmp, next);
   try {
     if (fs.existsSync(path.join(dir, ".skill-work"))) skillsLocation(next);
-    writeAtomic(pointer, rev + "\n");
+    if (commit) syncDirectory(path.dirname(next));
+    writeAtomic(pointer, rev + "\n", undefined, commit);
   } catch (error) {
     const previous = path.join(dir, "CURRENT");
     if (fs.existsSync(previous) && fs.existsSync(workingSkills(next))) {
@@ -340,24 +362,26 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
     fs.rmSync(next, { recursive: true, force: true });
     throw error;
   }
+  if (commit) syncDirectory(dir);
   return rev;
 }
 
 function createFrom(name: string, fromDir: string | null, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null,
-  duplicated_from?: { name: string; revision: string }) {
+  duplicated_from?: { name: string; revision: string }, commit?: PromiseCommit) {
   return withPresetLock(name, () => {
     const dir = presetDir(name);
     if (fs.existsSync(path.join(dir, "CURRENT"))) fail("PRESET_EXISTS", name);
     const presetId = `pst_${randomUUID().replace(/-/g, "")}`;
     fs.mkdirSync(dir, { recursive: true });
     try {
-      const rev = publish(name, fromDir, patch, 1, undefined, sessionSwitch);
+      const staged = commit ? undefined : publish(name, fromDir, patch, 1, undefined, sessionSwitch);
       fs.writeFileSync(path.join(dir, "PRESET_ID"), presetId + "\n");
       if (duplicated_from) writeAtomic(path.join(dir, "DUPLICATED_FROM"), JSON.stringify(duplicated_from, null, 2) + "\n");
       fs.writeFileSync(descriptionFile(name), desc.trim() + "\n");
       const cred = path.join(dir, "credentials");
       platform.createPrivateDirectory(cred);
       if (!fs.existsSync(path.join(cred, "mcp-auth.json"))) fs.writeFileSync(path.join(cred, "mcp-auth.json"), "{}", { mode: platform.privateFileMode });
+      const rev = staged ?? publish(name, fromDir, patch, 1, undefined, sessionSwitch, commit);
       return { name, preset_id: presetId, revision: rev, ...sessionSwitchFields(name, path.join(dir, "revisions", rev)),
         ...(duplicated_from ? { duplicated_from } : {}) };
     } catch (e) {
@@ -367,8 +391,8 @@ function createFrom(name: string, fromDir: string | null, patch: Patch, desc: st
   });
 }
 
-export function createPreset(name: string, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null) {
-  return createFrom(name, null, patch, desc, sessionSwitch);
+export function createPreset(name: string, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit) {
+  return createFrom(name, null, patch, desc, sessionSwitch, undefined, commit);
 }
 
 export interface DuplicateOverrides {
@@ -383,7 +407,7 @@ export interface DuplicateOverrides {
   patch?: Patch;
 }
 
-export async function duplicatePreset(source: string, name: string, o: DuplicateOverrides) {
+export async function duplicatePreset(source: string, name: string, o: DuplicateOverrides, commit?: PromiseCommit) {
   const src = current(source, o.from_revision);
   if (source === JAXON && !o.instructions) fail("JAXON_DUPLICATE_NEEDS_INSTRUCTIONS");
   const settings = settingsOf(src.dir);
@@ -399,20 +423,56 @@ export async function duplicatePreset(source: string, name: string, o: Duplicate
     if (custom.modelsJson && !patch["models.json"]) patch["models.json"] = custom.modelsJson;
   }
   const result = await createFrom(name, src.dir, patch, o.description ?? description(source), o.session_switch,
-    { name: source, revision: src.rev });
+    { name: source, revision: src.rev }, commit);
   let mcpAuth: string[] = [];
   try { mcpAuth = Object.keys(readJson(path.join(mcpCredentialSource(source, src.presetId), "mcp-auth.json"), {})); } catch {}
   return { ...result, not_copied: { mcp_auth: mcpAuth } };
 }
 
-export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null) {
-  return withPresetLock(name, () => {
+export function stagePublishedSourceApplication(draft: string, sessionIds: string[]) {
+  if (!sessionIds.length) return;
+  fs.writeFileSync(path.join(draft, SOURCE_APPLICATION), JSON.stringify(sessionIds), { mode: platform.privateFileMode, flush: true });
+  syncDirectory(draft);
+}
+
+// Called with the preset mutex held. A revision above CURRENT was not admitted.
+export async function finishPublishedSourceApplications(cur: RevisionInfo, apply: (dir: string, revision: string, id: string) => Promise<void>) {
+  const revisions = path.dirname(cur.dir);
+  const number = (revision: string) => Number(revision.slice(4));
+  for (const revision of fs.readdirSync(revisions).filter(r => /^rev_\d+$/.test(r) && number(r) <= number(cur.rev))
+      .sort((a, b) => number(a) - number(b))) {
+    const dir = path.join(revisions, revision);
+    const record = path.join(dir, SOURCE_APPLICATION);
+    if (!fs.existsSync(record)) continue;
+    const ids: unknown = JSON.parse(fs.readFileSync(record, "utf8"));
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) return fail("INVALID_ARGUMENT");
+    const cursor = path.join(dir, SOURCE_APPLICATION_CURSOR);
+    let next = fs.existsSync(cursor) ? Number(read(cursor)) : 0;
+    if (!Number.isSafeInteger(next) || next < 0 || next > ids.length) return fail("INVALID_ARGUMENT");
+    while (next < ids.length) {
+      await apply(dir, revision, ids[next]!);
+      fs.writeFileSync(`${cursor}.tmp`, `${++next}\n`, { mode: platform.privateFileMode, flush: true });
+      fs.renameSync(`${cursor}.tmp`, cursor);
+      syncDirectory(dir);
+    }
+    fs.rmSync(record);
+    syncDirectory(dir);
+    fs.rmSync(cursor, { force: true });
+  }
+}
+
+export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit, checkDraft?: (draft: string, revision: string, base: RevisionInfo) => void, forceRevision = false, afterPublication?: (current: RevisionInfo) => Promise<void>) {
+  return withPresetLock(name, async () => {
     const cur = current(name);
-    if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
+    if (expectedRev !== undefined && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
     const base = fromRevision ? current(name, fromRevision) : cur;
-    const rev = Object.keys(patch).length || fromRevision || sessionSwitch !== undefined
-      ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1, undefined, sessionSwitch) : cur.rev;
-    if (desc !== undefined) writeAtomic(descriptionFile(name), desc.trim() + "\n");
+    const publishesRevision = forceRevision || Object.keys(patch).length || fromRevision !== undefined || sessionSwitch !== undefined;
+    if (!publishesRevision) checkDraft?.(cur.dir, cur.rev, cur);
+    const rev = publishesRevision
+      ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1, undefined, sessionSwitch, commit,
+          checkDraft && ((draft, revision) => checkDraft(draft, revision, cur))) : cur.rev;
+    if (desc !== undefined) writeAtomic(descriptionFile(name), desc.trim() + "\n", undefined, publishesRevision ? undefined : commit);
+    if (afterPublication) await afterPublication(current(name));
     return { name, preset_id: cur.presetId, revision: rev, description: description(name), ...sessionSwitchFields(name) };
   });
 }
@@ -513,11 +573,34 @@ export function cloneResource(name: string, source: string, kind: string, item: 
   });
 }
 
-export function deletePreset(name: string, expectedRev?: string) {
+export function deletePreset(name: string, expectedRev?: string, commit?: PromiseCommit) {
   if (name === JAXON) fail("CANNOT_DELETE_JAXON");
   return withPresetLock(name, () => {
     const cur = current(name);
     if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
+    if (commit) {
+      const dir = presetDir(name);
+      const live = path.join(dir, "credentials");
+      const tomb = path.join(AGENTS, `.deleted-${cur.presetId}-${randomUUID()}`);
+      const orphan = orphanDir(cur.presetId);
+      const staged = `${orphan}.tmp-${randomUUID()}`;
+      let publishedOrphan = false;
+      try {
+        if (presetInUse(cur.presetId) && fs.existsSync(live)) {
+          platform.createPrivateDirectory(path.dirname(orphan));
+          fs.cpSync(live, staged, { recursive: true, verbatimSymlinks: true });
+          fs.rmSync(orphan, { recursive: true, force: true });
+          fs.renameSync(staged, orphan);
+          publishedOrphan = true;
+        }
+        commit(() => fs.renameSync(dir, tomb));
+      } catch (error) {
+        if (publishedOrphan) fs.rmSync(orphan, { recursive: true, force: true });
+        throw error;
+      } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+      fs.rmSync(tomb, { recursive: true, force: true });
+      return { deleted: name, preset_id: cur.presetId };
+    }
     const live = path.join(presetDir(name), "credentials");
     if (presetInUse(cur.presetId) && fs.existsSync(live)) {
       fs.mkdirSync(path.dirname(orphanDir(cur.presetId)), { recursive: true });
@@ -543,6 +626,7 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     fs.rmSync(targetDir, { recursive: true, force: true });
     fs.cpSync(cur.dir, targetDir, { recursive: true, verbatimSymlinks: true });
     fs.rmSync(path.join(targetDir, INITIALIZATION), { force: true });
+    for (const name of internalRevisionFiles) fs.rmSync(path.join(targetDir, name), { force: true });
     if (candidatePatch) applySnapshotPatch(targetDir, candidatePatch);
     // Only JaXon uses this key. Keep it out of Pi's runtime settings, including probe snapshots.
     const settings = settingsOf(targetDir);

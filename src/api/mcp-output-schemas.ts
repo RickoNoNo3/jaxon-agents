@@ -328,3 +328,10 @@ export function operationOutputSchema(name: PublicOperationName): OutputSchema {
     anyOf: [success, jsonSchema(errorResult), ...(recovered ? [jsonSchema(recovered)] : [])],
   };
 }
+
+export function promiseOutputSchema(): OutputSchema {
+  return { type: "object", anyOf: [jsonSchema(object({
+    scope: str, prompt: str, promise_block: str, issued_at: str, expires_at: str,
+    prompt_revision: z.union([str, z.record(str, str)]),
+  })), jsonSchema(errorResult)] };
+}

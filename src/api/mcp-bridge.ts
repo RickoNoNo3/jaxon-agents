@@ -12,12 +12,31 @@ import { APP_VERSION, CODE_ROOT, DATA_ROOT, RELEASE } from "../root.ts";
 import { readCurrent } from "../launcher.ts";
 import { probeMcpDaemon } from "../daemon/client.ts";
 import { pending } from "../release/store.ts";
-import { MCP_CAPABILITIES, MCP_SERVER_NAME, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
+import { MCP_CAPABILITIES, MCP_SERVER_NAME, publicPromiseContract, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
 import { BackendRpcError, BackendWire, snapshot, type Discovery, type RpcId, type WireNotification, type WireResponse } from "./mcp-bridge-wire.ts";
 import { lostRequest, unavailable, type Outage } from "./mcp-bridge-errors.ts";
 import { mcpBackendUrl } from "./mcp-backend-url.ts";
 import { SupervisionGuard, type SupervisionAdmission } from "./supervision-guard.ts";
 import { OBSERVATION_TRANSPORT_KEY, observationTransportRequests } from "../ops/observation-request.ts";
+
+import { promiseRequired } from "../ops/promise.ts";
+import { operationDefs } from "../ops/catalog.ts";
+
+function promiseContract(discovery: Discovery): "legacy" | "required" | "invalid" {
+  const tools = discovery.tools as { name: string; promise_requirement?: string; inputSchema?: { required?: string[]; properties?: Record<string, { type?: string }> } }[];
+  if (!tools.some(tool => tool.name === "promise" || tool.promise_requirement !== undefined)) return "legacy";
+  const expected = new Set([...operationDefs.map(def => def.name), "promise"]);
+  if (tools.length !== expected.size || !tools.every(tool => expected.delete(tool.name))) return "invalid";
+  return tools.every(tool => {
+    const required = promiseRequired.has(tool.name);
+    const sourceKey = tool.name === "station_duplicate";
+    if ((tool.inputSchema?.required?.includes("source_promise_key") === true) !== sourceKey ||
+        (sourceKey && tool.inputSchema?.properties?.source_promise_key?.type !== "string")) return false;
+    return tool.promise_requirement === (required ? "required" : "exempt") &&
+      (tool.inputSchema?.required?.includes("promise_key") === true) === required &&
+      (required ? tool.inputSchema?.properties?.promise_key?.type === "string" : tool.inputSchema?.properties?.promise_key === undefined);
+  }) ? "required" : "invalid";
+}
 
 const consoleUri = "jaxon://console";
 const reconnectDelays = [1_000, 5_000, 10_000, 30_000, 60_000] as const;
@@ -95,6 +114,7 @@ async function consoleAddress(wire: BackendWire, signal: AbortSignal) {
 
 class Bridge {
   private discovery = snapshot(JSON.parse(readFileSync(join(CODE_ROOT, "dist/api/mcp-discovery.json"), "utf8")));
+  private readonly promisedProtocol = promiseContract(this.discovery);
   private readonly instance = randomUUID();
   private readonly attachmentKey = randomBytes(32).toString("hex");
   private readonly supervision = new SupervisionGuard();
@@ -260,6 +280,13 @@ class Bridge {
       if (httpBackend) await wire.notify("notifications/initialized");
       else wire.notify("notifications/initialized");
       const discovery = await wire.discover(signal);
+      const protocol = promiseContract(discovery);
+      if (protocol === "invalid" || protocol !== this.promisedProtocol ||
+          (protocol === "required" && (typeof init.instructions !== "string" || Buffer.byteLength(init.instructions) > 4096))) {
+        failed = "BACKEND_PROTOCOL_INCOMPATIBLE";
+        if (httpBackend) candidateStatus = httpBlocked(failed);
+        return;
+      }
       if (httpBackend && (!init.capabilities.tools ||
           !discovery.tools.some(tool => (tool as { name: string }).name === "service_status"))) {
         candidateStatus = httpBlocked("BACKEND_REQUIRED_TOOL_MISSING");
@@ -416,6 +443,11 @@ class Bridge {
     void (async () => {
       try {
         const discovery = await generation.wire.discover(cycle.signal);
+        const protocol = promiseContract(discovery);
+        if (protocol === "invalid" || protocol !== this.promisedProtocol) {
+          this.drop(generation, httpBackend ? httpBlocked("BACKEND_PROTOCOL_INCOMPATIBLE") : this.ordinary("BACKEND_PROTOCOL_INCOMPATIBLE"));
+          return;
+        }
         let address = generation.address;
         if (dirty.has("notifications/resources/list_changed")) address = await consoleAddress(generation.wire, cycle.signal);
         if (this.generation !== generation) return;
@@ -492,7 +524,7 @@ class Bridge {
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(proposed.protocolVersion) ? proposed.protocolVersion : LATEST_PROTOCOL_VERSION;
       this.initializing = { ...proposed, protocolVersion };
       this.write({ id, result: { protocolVersion, serverInfo: { name: MCP_SERVER_NAME, version: APP_VERSION },
-        capabilities: MCP_CAPABILITIES, instructions: SERVER_INSTRUCTIONS } });
+        capabilities: MCP_CAPABILITIES, instructions: publicPromiseContract()?.instructions ?? SERVER_INSTRUCTIONS } });
       this.awaitInitialize?.();
       this.awaitInitialize = undefined;
       return;
@@ -505,6 +537,20 @@ class Bridge {
     const request: Business = { id, method, params };
     if (method === "tools/call") {
       const call = CallToolRequestSchema.parse(parsed.data);
+      if (this.promisedProtocol === "required" && this.discovery.tools.some(tool => (tool as { name: string }).name === call.params.name)) {
+        const required = promiseRequired.has(call.params.name);
+        const supplied = call.params.arguments && Object.hasOwn(call.params.arguments, "promise_key");
+        const suppliedSource = call.params.arguments && Object.hasOwn(call.params.arguments, "source_promise_key");
+        const code = call.params.name === "station_duplicate" && !suppliedSource ? "PROMISE_REQUIRED"
+          : call.params.name === "station_duplicate" && typeof call.params.arguments?.source_promise_key !== "string" ? "PROMISE_INVALID"
+          : suppliedSource && call.params.name !== "station_duplicate" ? "INVALID_ARGUMENT" : required ? !supplied ? "PROMISE_REQUIRED" : typeof call.params.arguments?.promise_key !== "string" ? "PROMISE_INVALID" : undefined
+          : supplied ? "INVALID_ARGUMENT" : undefined;
+        if (code) {
+          const error = { code, message: code };
+          this.write({ id, result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error }) }], structuredContent: { error } } });
+          return;
+        }
+      }
       const decision = this.supervision.admit(call.params.name, call.params.arguments);
       if (decision.rejection) { this.write({ id, result: decision.rejection }); return; }
       request.admission = decision.admission;
@@ -516,16 +562,22 @@ class Bridge {
   }
 
   private route(request: Business) {
-    const { id, method, params } = request;
+    const { id, method } = request;
+    const args = request.params?.arguments as Record<string, unknown> | undefined;
+    const hasPromise = method === "tools/call" && Boolean(args && (Object.hasOwn(args, "promise_key") || Object.hasOwn(args, "source_promise_key")));
     const generation = this.generation;
-    const backendId = generation?.wire.send(method, params, response => this.complete(request, generation, response), () => {
+    const backendId = generation?.wire.send(method, request.params, response => this.complete(request, generation, response), () => {
       this.forwarded.delete(id);
-      this.reject(request, lostRequest(method, request.admission?.name, params?.arguments as Record<string, unknown> | undefined), generation);
+      this.reject(request, lostRequest(method, request.admission?.name, request.params?.arguments as Record<string, unknown> | undefined), generation);
     });
+    if (hasPromise && args) {
+      const { promise_key: _, source_promise_key: _source, ...clean } = args;
+      request.params = { ...request.params, arguments: clean };
+    }
     if (generation && backendId !== undefined) this.forwarded.set(id, { generation, backendId });
     else {
       if (generation) this.drop(generation);
-      if (this.ordinaryOutage()) {
+      if (this.ordinaryOutage() && !hasPromise) {
         this.waiting.set(id, { request, failures: 0, due: performance.now() });
         this.scheduleProbe();
       } else this.reject(request, unavailable(this.outage));
