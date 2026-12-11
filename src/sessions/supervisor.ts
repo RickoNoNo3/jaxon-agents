@@ -1382,7 +1382,10 @@ export class SessionSupervisor {
         const result = this.commitImmediateInput(s, p, content, rec, options.commit, options.master, options.accepted);
         return recovered ? { ...result, recovered } : result;
       }
-      if (options.commit && p.delivery === "steer") fail("UNKNOWN_OPERATION", "session_send");
+      if (options.commit && p.delivery === "steer") {
+        if (!s.nativeRun) fail("UNKNOWN_OPERATION", "session_send");
+        return this.commitNativeSteer(s, p, content, rec, options.commit, options.master, options.accepted);
+      }
       if (reopening && !s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
       let release: (() => void) | undefined;
       const attempt = reopening && !blocked && !s.meta.explicitly_closed ? this.beginRecovery(s, "host") : undefined;
@@ -3023,11 +3026,64 @@ export class SessionSupervisor {
     return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id, delivery: "started", ...media };
   }
 
+  private async commitNativeSteer(s: ManagedSession, params: any, content: Content | undefined, rec: Rec,
+    authorize: PromiseCommit, master?: boolean, accepted?: () => void, promoteId?: string) {
+    const native = s.nativeRun;
+    const active = s.meta.active_turn_id;
+    if (!native || native.turn !== active || !BUSY.includes(s.meta.status) || s.steering || s.cueWaking || s.meta.member_abort_stop)
+      return fail("SESSION_BUSY");
+    this.gateSnapshot(s, "session_send", params);
+    let seq = s.meta.turn_seq + 1;
+    while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
+    const instructionId = promoteId ?? `turn_${seq}`;
+    const envelope = s.file(`inbox/${instructionId}.json`);
+    const created: string[] = [];
+    let published = false;
+    let result: BatchCommit;
+    let input: BatchInput | undefined;
+    try {
+      const dispatchMeta = content === undefined ? undefined : this.writeBusinessEnvelope(s, instructionId, content, params, master, created);
+      if (content !== undefined) input = this.batchInput(s, instructionId);
+      result = this.commitBatch(s, [...(s.meta.queue ?? [])], { active, instructionId, input,
+        immediate: { seq, dispatchMeta }, masterDispatch: master,
+        authorize: effect => {
+          const value = authorize(effect);
+          published = true;
+          return value;
+        },
+        afterPublication: () => {
+          s.nativeRun = undefined;
+          s.cueSteer?.abort();
+          this.finishExecution(s, active, "cancelled");
+        },
+      });
+    } catch (error) {
+      if (!published) {
+        if (content !== undefined) for (const file of [envelope, `${envelope}.tmp`]) fs.rmSync(file, { force: true });
+        for (const file of created) discardPrivateReadOnlyFile(file);
+      }
+      throw error;
+    }
+    const media = mediaResult(input?.attachments);
+    const receipt = promoteId ? result.turn_id : instructionId;
+    rec({ turn_id: receipt, ...media });
+    accepted?.();
+    try {
+      const stopped = await native.route.stop(native.execution, "steer");
+      if (stopped.state === "unknown") this.settleBatch(s, "failed", stopped.failure.code, failureForRecordedOutcome("failed", stopped.failure.code), false);
+      else this.scheduleBatch(s);
+    } catch {
+      this.settleBatch(s, "failed", "DELIVERY_UNKNOWN", failureForRecordedOutcome("failed", "DELIVERY_UNKNOWN"), false);
+    }
+    return { session_id: s.meta.session_id, turn_id: receipt, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
+      ...media, ...(promoteId ? { promoted: true } : {}), ...this.steerReceipt(result, false) };
+  }
+
   private commitBatch(s: ManagedSession, queue: Array<{ turn_id: string }>, options: { active?: string; instructionId?: string;
     input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean;
-    immediate?: { seq: number; dispatchMeta?: DispatchMeta; reopensClosed?: boolean }; authorize?: PromiseCommit } = {}) {
+    immediate?: { seq: number; dispatchMeta?: DispatchMeta; reopensClosed?: boolean }; authorize?: PromiseCommit; afterPublication?: () => void } = {}) {
     const absorbed_turn_ids = queue.map(item => item.turn_id);
-    const turn_id = options.resume ? queue[0]!.turn_id : options.immediate ? `turn_${options.immediate.seq}` : options.active ?? `turn_${++s.meta.turn_seq}`;
+    const turn_id = options.resume ? queue[0]!.turn_id : options.active ?? (options.immediate ? `turn_${options.immediate.seq}` : `turn_${++s.meta.turn_seq}`);
     const cue = options.cue?.(turn_id);
     const inputs = [...absorbed_turn_ids.map(id => this.batchInput(s, id)), ...(options.input ? [options.input] : [])];
     if (cue) inputs.push({ content: cueWakeContent(cue.cues, turn_id, isPiSessionSource(s.meta.source)), control: true });
@@ -3052,6 +3108,7 @@ export class SessionSupervisor {
       ...(cue ? { origin: "cue", cue_commit: cue } : {}),
       ...(options.immediate?.dispatchMeta ? { dispatch_meta: options.immediate.dispatchMeta } : {}),
     } }, { type: "message", message: { role: "user", content, timestamp: at, ...(media_token ? { jaxonMediaToken: media_token } : {}) } }], options.authorize);
+    options.afterPublication?.();
     if (options.masterDispatch && s.meta.station) {
       if (event && options.instructionId)
         this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, options.instructionId, "steered");
@@ -3422,6 +3479,8 @@ export class SessionSupervisor {
     const queue = [...(s.meta.queue ?? [])];
     if (!queue.some(item => item.turn_id === turnId)) fail("INVALID_ARGUMENT", "", { turn_id: turnId, reason: "turn_not_found" });
     if (options.commit) {
+      if (s.nativeRun) return this.commitNativeSteer(s, { session_id: s.meta.session_id, promote_turn_id: turnId }, undefined,
+        rec, options.commit, true, options.accepted);
       if (s.meta.status !== "idle" || s.meta.station || s.archive || s.steering || s.cueWaking || s.nativeRun)
         fail("UNKNOWN_OPERATION", "session_send");
       this.gateSnapshot(s, "session_send", { session_id: s.meta.session_id, promote_turn_id: turnId });
