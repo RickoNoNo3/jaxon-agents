@@ -38,7 +38,7 @@ export type BatchState = {
   terminal?: { outcome: "completed" | "failed" | "stopped"; error_code?: string; stop_reason?: "interrupt" | "member_abort"; failure?: import("./turn-failure.ts").TurnFailure };
 };
 
-export type BatchInput = { content: Content; attachments?: AttachmentRecord[]; dispatchProjection?: string; control?: boolean };
+export type BatchInput = { content: Content; attachments?: AttachmentRecord[]; dispatchProjection?: string; outbound?: Exclude<Content, string>; control?: boolean };
 
 export function mergeInputs(inputs: BatchInput[]) {
   const content: Exclude<Content, string> = [];
@@ -50,8 +50,8 @@ export function mergeInputs(inputs: BatchInput[]) {
     const safe = input.dispatchProjection;
     content.push(...parts);
     projection.push(...parts.map(part => part.type === "text" ? { ...part, text: publicDispatchText(part.text) } : part));
-    outbound.push(...(safe === undefined ? parts.map(part => part.type === "text" && !input.control ? { ...part, text: displayText(part.text) } : part)
-      : [{ type: "text" as const, text: safe }, ...parts.filter(part => part.type !== "text")]));
+    outbound.push(...(input.outbound ?? (safe === undefined ? parts.map(part => part.type === "text" && !input.control ? { ...part, text: displayText(part.text) } : part)
+      : [{ type: "text" as const, text: safe }, ...parts.filter(part => part.type !== "text")])));
     attachments.push(...(input.attachments ?? []));
   }
   return { content, projection, outbound, attachments };

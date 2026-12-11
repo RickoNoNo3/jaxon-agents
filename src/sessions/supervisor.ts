@@ -3115,14 +3115,29 @@ export class SessionSupervisor {
     } finally { s.piHistoryReturning = false; }
   }
 
+  private unsubmittedSteerInput(s: ManagedSession, active: string): BatchInput {
+    const batch = s.meta.active_batch as BatchCommit | undefined;
+    if (!batch || batch.turn_id !== active || batch.independent || s.execution || s.meta.segment_transition)
+      return fail("SESSION_BUSY");
+    const state = this.batchState(s, batch);
+    if (state.terminal || state.batch_retry_state !== "eligible" || state.first_dispatch_state !== "not_sent")
+      return fail("SESSION_BUSY");
+    const entries = s.entries();
+    const intent = entries.find(entry => entry.customType === "mcp_turn_intent" && entry.data?.merged_batch?.batch_id === batch.batch_id);
+    const user = intent && entries.find(entry => entry.parentId === intent.id && entry.message?.role === "user");
+    if (!user || !intent) return fail("BATCH_HISTORY_MISSING");
+    return { content: user.message.content, outbound: intent.data.batchOutboundParts, attachments: intent.data.attachments };
+  }
+
   private async commitAuthorizedSteer(s: ManagedSession, params: any, content: Content | undefined, rec: Rec,
     authorize: PromiseCommit, master?: boolean, accepted?: () => void, promoteId?: string) {
     const native = s.nativeRun;
     const active = s.meta.active_turn_id;
     const host = s.host;
     const instance = s.meta.instance_id;
-    if (!active || (native ? native.turn !== active : !host || !instance) || !BUSY.includes(s.meta.status) || s.steering || s.cueWaking || s.meta.member_abort_stop)
+    if (!active || (native ? native.turn !== active : host && !instance) || !BUSY.includes(s.meta.status) || s.steering || s.cueWaking || s.meta.member_abort_stop)
       return fail("SESSION_BUSY");
+    const prior = !native && !host ? this.unsubmittedSteerInput(s, active) : undefined;
     if (!native) this.checkImmediateContext(s);
     this.gateSnapshot(s, "session_send", params);
     let seq = s.meta.turn_seq + 1;
@@ -3144,7 +3159,7 @@ export class SessionSupervisor {
         if (s.meta.active_turn_id !== active || !BUSY.includes(s.meta.status) || s.meta.last_turn_outcome ||
             s.meta.member_abort_stop || s.steering || s.cueWaking || s.host !== host || s.nativeRun !== native)
           return fail("SESSION_BUSY");
-        return this.commitBatch(s, [...(s.meta.queue ?? [])], { active, instructionId, input,
+        return this.commitBatch(s, [...(s.meta.queue ?? [])], { active, instructionId, input, prior,
           immediate: { seq, dispatchMeta }, masterDispatch: master,
           authorize: effect => {
             const value = authorize(effect);
@@ -3153,13 +3168,13 @@ export class SessionSupervisor {
           },
           afterPublication: () => {
             s.nativeRun = undefined;
-            if (!native) s.piHistoryReturning = true;
+            if (host) s.piHistoryReturning = true;
             s.cueSteer?.abort();
             this.finishExecution(s, active, "cancelled");
           },
         });
       };
-      if (native) result = publish();
+      if (!host || native) result = publish();
       else {
         const commit = await this.withPiHistoryHandoff(s, instance, publish);
         result = commit.value;
@@ -3191,13 +3206,14 @@ export class SessionSupervisor {
   }
 
   private commitBatch(s: ManagedSession, queue: Array<{ turn_id: string }>, options: { active?: string; instructionId?: string;
-    input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean;
+    input?: BatchInput; prior?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean;
     immediate?: { seq: number; turnId?: string; dispatchMeta?: DispatchMeta; reopensClosed?: boolean; resolvesUnknown?: BatchCommit["resolves_unknown"] };
     authorize?: PromiseCommit; afterPublication?: () => void; useOriginalInput?: boolean } = {}) {
     const absorbed_turn_ids = queue.map(item => item.turn_id);
     const turn_id = options.resume ? queue[0]!.turn_id : options.active ?? options.immediate?.turnId ?? (options.immediate ? `turn_${options.immediate.seq}` : `turn_${++s.meta.turn_seq}`);
     const cue = options.cue?.(turn_id);
-    const inputs = [...absorbed_turn_ids.map(id => this.batchInput(s, id)), ...(options.input ? [options.input] : [])];
+    const inputs = [...(options.prior ? [options.prior] : []), ...absorbed_turn_ids.map(id => this.batchInput(s, id)),
+      ...(options.input ? [options.input] : [])];
     if (cue) inputs.push({ content: cueWakeContent(cue.cues, turn_id, isPiSessionSource(s.meta.source)), control: true });
     const merged = mergeInputs(inputs);
     const { projection, outbound, attachments } = merged;
@@ -3601,7 +3617,7 @@ export class SessionSupervisor {
     const queue = [...(s.meta.queue ?? [])];
     if (!queue.some(item => item.turn_id === turnId)) fail("INVALID_ARGUMENT", "", { turn_id: turnId, reason: "turn_not_found" });
     if (options.commit) {
-      if (s.nativeRun || (s.host && BUSY.includes(s.meta.status))) return this.commitAuthorizedSteer(s, { session_id: s.meta.session_id, promote_turn_id: turnId }, undefined,
+      if (s.nativeRun || BUSY.includes(s.meta.status)) return this.commitAuthorizedSteer(s, { session_id: s.meta.session_id, promote_turn_id: turnId }, undefined,
         rec, options.commit, true, options.accepted);
       if (s.meta.status !== "idle" || s.archive || s.steering || s.cueWaking || s.nativeRun)
         fail("UNKNOWN_OPERATION", "session_send");
