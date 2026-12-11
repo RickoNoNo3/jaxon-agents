@@ -1210,6 +1210,13 @@ export class OperationsCore {
     return { scope: "global" };
   }
 
+  async recoverPublishedSourceApplications() {
+    for (const { name } of store.listPresets()) {
+      await store.withCurrentPreset(name, undefined, current => store.finishPublishedSourceApplications(current,
+        async (dir, revision, ids) => { await this.supervisor.applySources(ids, readSourceLayer(dir, revision)); }));
+    }
+  }
+
   private async applySourceToSessions(name: string, target: SessionSource, selection: "all" | "none" | string[], commit?: PromiseCommit) {
     const sessions = [...this.supervisor.sessions.values()].filter((s) => s.meta.agent === name);
     let selected: typeof sessions;
@@ -1221,6 +1228,10 @@ export class OperationsCore {
     }
     selected.sort((a, b) => (a.meta.created_at ?? 0) - (b.meta.created_at ?? 0) || a.meta.session_id.localeCompare(b.meta.session_id, "en"));
     const outcomes = selected.length || commit ? await this.supervisor.applySources(selected.map((s) => s.meta.session_id), target, commit) : [];
+    return this.summarizeSourceApplication(target, outcomes);
+  }
+
+  private summarizeSourceApplication(target: SessionSource, outcomes: Awaited<ReturnType<SessionSupervisor["applySources"]>>) {
     const summary = { switched: 0, recorded: 0, pending: 0, rejected: 0, unchanged: 0 };
     for (const outcome of outcomes) summary[outcome.state]++;
     return { target: { preset_revision: target.preset_revision, provider: target.provider, model: target.model,
@@ -1753,17 +1764,25 @@ export class OperationsCore {
             if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
           }
         }
-        let authorizedSelection: "none" | string[] | undefined;
+        let publishedSwitch: Awaited<ReturnType<OperationsCore["applySourceToSessions"]>> | undefined;
         const checkDraft = promiseCommit ? (draft: string, revision: string, base: store.RevisionInfo) => {
           const selection = applyTo ?? (sameSourceFields(readSourceLayer(draft, revision), readSourceLayer(base.dir, base.rev)) ? "none" : "all");
           const targets = this.scopedSourceTargets(p.name, selection, promiseScope!);
-          authorizedSelection = targets.length ? targets : "none";
+          targets.sort((a, b) => (this.supervisor.sessions.get(a)?.meta.created_at ?? 0) -
+            (this.supervisor.sessions.get(b)?.meta.created_at ?? 0) || a.localeCompare(b, "en"));
+          store.stagePublishedSourceApplication(draft, targets);
         } : undefined;
-        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch, promiseCommit, checkDraft, Boolean(promiseCommit));
+        const finish = promiseCommit ? (current: store.RevisionInfo) => store.finishPublishedSourceApplications(current, async (dir, revision, ids) => {
+          const target = readSourceLayer(dir, revision);
+          if (revision === current.rev) publishedSwitch = this.summarizeSourceApplication(target, await this.supervisor.applySources(ids, target));
+          else await this.supervisor.applySources(ids, target);
+        }) : undefined;
+        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch,
+          promiseCommit, checkDraft, Boolean(promiseCommit), finish);
         this.recordTierChange(p.name, tierBefore, store.sessionSwitchFields(p.name).session_switch, front);
         const after = sourceOfRevision(p.name, result.revision);
-        const selection = authorizedSelection ?? applyTo ?? (sameSourceFields(before, after) ? "none" : "all");
-        const switchResult = selection === "none" ? undefined
+        const selection = applyTo ?? (sameSourceFields(before, after) ? "none" : "all");
+        const switchResult = promiseCommit ? publishedSwitch : selection === "none" ? undefined
           : await this.applySourceToSessions(p.name, after, selection);
         return { ...result, readiness: this.readiness.status(p.name).readiness, ...(switchResult ? { switch: switchResult } : {}) };
       }

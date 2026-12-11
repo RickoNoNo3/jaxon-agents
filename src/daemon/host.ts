@@ -151,7 +151,9 @@ export async function main() {
       ensureStateSchema();
       if (!RELEASE) await migrateLegacyCredentials();
       await ensureJaXonPreset();
-      return new OperationsCore();
+      const core = new OperationsCore();
+      await core.recoverPublishedSourceApplications();
+      return core;
     };
 
     const version = APP_VERSION;
