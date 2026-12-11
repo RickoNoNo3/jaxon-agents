@@ -582,7 +582,8 @@ export class OperationsCore {
 
   promiseSurface(policy: PromisePolicy) {
     type Delegation = { callers: readonly JaXonCaller[]; current: () => boolean };
-    const authority = new PromiseAuthority((identity, scope) => policy.snapshot(identity, scope));
+    const authority = new PromiseAuthority((identity, scope) =>
+      scope === "global" || policy.canReadStation(identity, scope) ? policy.snapshot(identity, scope) : undefined);
     const execute = (identity: PromiseIdentity, name: string, args: Record<string, unknown>, front: "master" | "jaxon",
       options: OperationOptions = {}, delegation?: Delegation) =>
         withArchiveReads(async () => {
@@ -649,8 +650,10 @@ export class OperationsCore {
           let committed = false;
           const commit: PromiseCommit = effect => {
             checkConnection();
-            validateScope();
-            const result = grant.commit(effect, sourceGrant);
+            const result = grant.commit(() => {
+              validateScope();
+              return effect();
+            }, sourceGrant);
             committed = true;
             return result;
           };
