@@ -8,6 +8,7 @@ import { JAXON, current, listPresets } from '../agents/directory-store.ts';
 import { DATA_ROOT } from '../root.ts';
 import { isDeepStrictEqual } from 'node:util';
 import type { PromiseCommit } from '../ops/promise.ts';
+import { syncDirectory } from '../sessions/objects.ts';
 import { fail, OpError } from '../ops/errors.ts';
 import { normalizeBlockedTerms, readBlockedTerms } from '../dispatch/blocked-terms.ts';
 
@@ -91,6 +92,9 @@ function parseConfig(text: string): Record<string, unknown> {
 }
 
 /** Called only under the daemon host lock. Publication is synchronous (no interleaving writers). */
+const coordinationSettings = z.object(coordinationFields);
+const activeCoordinationSettings = coordinationSettings.extend({ coordination_source: z.literal('explicit') });
+
 export class StationStore {
   readonly root: string;
   constructor(root = path.join(DATA_ROOT, 'stations')) { this.root = root; }
@@ -115,6 +119,38 @@ export class StationStore {
     return { station_id, name, revision };
   }
 
+  private configFile(ref: StationRef, revision: string) {
+    return path.join(this.dir(ref.name), 'revisions', revision, 'station.json');
+  }
+
+  normalizeLiveCoordination() {
+    const names = this.names();
+    for (const name of names) {
+      const ref = this.resolve(name);
+      const file = this.configFile(ref, ref.revision);
+      const config = parseConfig(read(file));
+      parseRoster(config);
+      if (activeCoordinationSettings.safeParse(config).success) continue;
+      // Only legacy omissions are migratable. Malformed supplied values fail startup.
+      const partial = coordinationSettings.partial().extend({ coordination: coordinationFields.coordination.partial().optional() });
+      partial.parse(config);
+      const normalized = {
+        ...config,
+        coordination: modeDefaults.supervision,
+        creation_mode: 'supervision',
+        coordination_version: typeof config.coordination_version === 'number' ? config.coordination_version : 1,
+        coordination_source: 'explicit',
+      };
+      activeCoordinationSettings.parse(normalized);
+      atomic(file, json(normalized));
+      syncDirectory(path.dirname(file));
+    }
+    for (const name of names) {
+      const ref = this.resolve(name);
+      activeCoordinationSettings.parse(parseConfig(read(this.configFile(ref, ref.revision))));
+    }
+  }
+
   version(ref: StationRef, revision = ref.revision): StationVersion {
     if (!revisionPattern.test(revision)) fail('INVALID_REVISION', revision);
     const dir = this.dir(ref.name);
@@ -125,10 +161,10 @@ export class StationStore {
     const description = path.join(rev, 'DESCRIPTION');
     const originFile = path.join(dir, 'DUPLICATED_FROM');
     const duplicated_from = fs.existsSync(originFile) ? JSON.parse(read(originFile)) as DuplicatedFromStation : undefined;
-    const config = parseConfig(read(path.join(rev, 'station.json')));
-    const settings: CoordinationSettings = config.coordination === undefined
-      ? { coordination: { ...modeDefaults.supervision }, creation_mode: 'supervision', coordination_version: 1, coordination_source: 'migrated_default' }
-      : z.object(coordinationFields).parse(config);
+    const config = parseConfig(read(this.configFile(ref, revision)));
+    const settings = revision === ref.revision ? activeCoordinationSettings.parse(config) :
+      (coordinationSettings.safeParse(config).data ??
+        activeCoordinationSettings.parse(parseConfig(read(this.configFile(ref, ref.revision)))));
     const context_revision = typeof config.context_revision === 'string' && revisionPattern.test(config.context_revision)
       ? config.context_revision : undefined;
     const promise_revision = typeof config.promise_revision === 'string' && revisionPattern.test(config.promise_revision)

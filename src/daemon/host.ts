@@ -1,3 +1,4 @@
+import { StationStore } from '../stations/station-store.ts';
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
@@ -150,6 +151,7 @@ export async function main() {
       platform.createPrivateDirectory(STATE);
       platform.createPrivateDirectory(path.join(STATE, "logs"));
       ensureStateSchema();
+      new StationStore().normalizeLiveCoordination();
       if (!RELEASE) await migrateLegacyCredentials();
       await ensureJaXonPreset();
       const core = new OperationsCore();
