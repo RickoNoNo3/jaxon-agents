@@ -2050,13 +2050,13 @@ export class SessionSupervisor {
       const bytes = Buffer.from(encoded, "base64url");
       if (!consoleHistory && bytes.toString("base64url") !== encoded) return invalidCursor();
       try { return JSON.parse(bytes.toString()); }
-      catch { return fail(consoleHistory ? "INVALID_PARAMS" : "INVALID_ARGUMENT"); }
+      catch { return invalidCursor(); }
     };
     let cur: any = null;
     if (consoleHistory ? p.after : p.after !== undefined) {
       cur = decodeCursor(p.after);
       if (!cur || !(cur.last_entry_id === null || typeof cur.last_entry_id === "string") || !Number.isSafeInteger(cur.last_event_seq))
-        fail(consoleHistory ? "INVALID_PARAMS" : "INVALID_ARGUMENT");
+        invalidCursor();
       if (!consoleHistory && (cur.checkpoint_session !== p.session_id || cur.view_leaf_id !== cur.last_entry_id || cur.last_event_seq < 0))
         invalidCursor();
     }

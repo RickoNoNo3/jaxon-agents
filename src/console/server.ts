@@ -412,7 +412,7 @@ export class WebConsole {
         if (thinkingMatch[2]) {
           const ids = [...new Set([id, ...url.searchParams.getAll("also")])];
           if (ids.length > 8 || ids.some(id => !/^ses_[a-f0-9]{12}$/.test(id))) {
-            sendJson(response, 400, { error: { code: "INVALID_PARAMS" } });
+            sendJson(response, 400, { error: { code: "INVALID_ARGUMENT" } });
             return;
           }
           this.thinkingEvents(response, ids);
@@ -429,7 +429,7 @@ export class WebConsole {
         if (view === "history") {
           const before = url.searchParams.get("before");
           if (!before) {
-            sendJson(response, 400, { error: { code: "INVALID_PARAMS", message: "A history anchor is required." } });
+            sendJson(response, 400, { error: { code: "INVALID_ARGUMENT", message: "A history anchor is required." } });
             return;
           }
           const { history, history_before, history_reset } = sanitize(this.ops.consoleSessionHistoryBefore(id, before, atLeaf));
@@ -506,7 +506,7 @@ export class WebConsole {
       operation = envelope.name;
       params = envelope.params ?? {};
       if (!params || typeof params !== "object" || Array.isArray(params)) {
-        sendJson(response, 400, { ok: false, error: { code: "INVALID_PARAMS", message: "params must be a JSON object." } });
+        sendJson(response, 400, { ok: false, error: { code: "INVALID_ARGUMENT", message: "params must be a JSON object." } });
         return;
       }
       const limit = attachmentOperations.has(operation) && Array.isArray(params.attachments) ? SESSION_JSON_LIMIT

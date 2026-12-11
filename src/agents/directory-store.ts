@@ -513,7 +513,7 @@ export function listMcpServers(name: string, revision: string) {
 
 export async function updateMcpServer(params: unknown) {
   const parsed = serverChange.safeParse(params);
-  if (!parsed.success) return fail("INVALID_PARAMS", parsed.error.issues.map(i => i.path.join(".") + ": " + i.message).join("; "));
+  if (!parsed.success) return fail("INVALID_ARGUMENT", parsed.error.issues.map(i => i.path.join(".") + ": " + i.message).join("; "));
   const change = parsed.data;
   const cur = current(change.name);
   if (cur.rev !== change.expected_rev) return fail("REVISION_CONFLICT", "Reload the page to edit the current revision.");
@@ -551,7 +551,7 @@ export function resourceInventory(name: string, source?: string) {
 }
 
 export function cloneResource(name: string, source: string, kind: string, item: string, sourceRevision: string, expected: string) {
-  if (typeof item !== "string" || !item || !["mcp", "skill"].includes(kind)) return fail("INVALID_PARAMS");
+  if (typeof item !== "string" || !item || !["mcp", "skill"].includes(kind)) return fail("INVALID_ARGUMENT");
   if (name === source) return fail("SAME_PRESET");
   return withPresetLock(name, () => {
     const target = current(name);
