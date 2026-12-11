@@ -39,7 +39,7 @@ function objectDirectory(id: string) {
 
 /** Only known frozen resources. Harness configuration and caches remain private files. */
 export function snapshotObjectKind(name: string): ObjectRef["kind"] | undefined {
-  if (/^preset-snapshot\/(?:SYSTEM|APPEND_SYSTEM)\.md$/.test(name)) return "preset_prompt";
+  if (name === "embedded-system.txt" || /^preset-snapshot\/(?:SYSTEM|APPEND_SYSTEM)\.md$/.test(name)) return "preset_prompt";
   if (/^preset-snapshot\/bin\/(?:fd|rg)(?:\.exe)?$/.test(name)) return "preset_executable";
 }
 
