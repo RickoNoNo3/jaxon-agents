@@ -42,7 +42,7 @@ import { StationActivityGraph } from "../console/activity.ts";
 import type { ObservationOp } from "../stations/observations.ts";
 import { newObservationRequest } from "./observation-request.ts";
 
-import { PromiseAuthority, promiseRequired, type PromiseCommit, type PromiseIdentity, type PromiseSnapshot } from "./promise.ts";
+import { PromiseAuthority, promiseRequired, type JaXonCaller, type PromiseCommit, type PromiseIdentity, type PromiseSnapshot } from "./promise.ts";
 import { changesPreset, requirePromiseScope, separatePromise } from "./promise-scope.ts";
 
 interface PromisePolicy {
@@ -581,13 +581,30 @@ export class OperationsCore {
   }
 
   promiseSurface(policy: PromisePolicy) {
+    type Delegation = { callers: readonly JaXonCaller[]; current: () => boolean };
     const authority = new PromiseAuthority((identity, scope) => policy.snapshot(identity, scope));
-    return {
-      execute: (identity: PromiseIdentity, name: string, args: Record<string, unknown>, front: "master" | "jaxon", options: OperationOptions = {}) =>
+    const execute = (identity: PromiseIdentity, name: string, args: Record<string, unknown>, front: "master" | "jaxon",
+      options: OperationOptions = {}, delegation?: Delegation) =>
         withArchiveReads(async () => {
           const caller = { ...identity };
+          if (front === "jaxon" && (!delegation || !jaxonOps.has(name))) return fail("JAXON_OP_FORBIDDEN");
+          if (delegation && (Object.hasOwn(args, "promise_key") || Object.hasOwn(args, "source_promise_key"))) return fail("INVALID_ARGUMENT");
           let { params, key, sourceKey } = separatePromise(name, args);
           args = {};
+          const canRead = (scope: string) => delegation
+            ? delegation.callers.every(({ identity }) => policy.canReadStation(identity, scope))
+            : policy.canReadStation(caller, scope);
+          const stationId = (value: unknown) => {
+            if (typeof value !== "string" || !value.trim()) return fail("INVALID_ARGUMENT");
+            return this.stations.resolve(value).station_id;
+          };
+          const delegatedSnapshot = (scope: string): PromiseSnapshot | undefined => {
+            if (!delegation?.current() || !delegation.callers.length || (scope !== "global" && !canRead(scope))) return undefined;
+            const snapshots = delegation.callers.map(({ identity }) => policy.snapshot(identity, scope));
+            const first = snapshots[0];
+            if (!first || snapshots.some(snapshot => !snapshot)) return undefined;
+            return { ...first, permissions: JSON.stringify(snapshots.map(snapshot => snapshot!.permissions)) };
+          };
           if (name === "promise") {
             if (Object.keys(params).some(field => field !== "station")) fail("INVALID_ARGUMENT");
             if (params.station !== undefined && (typeof params.station !== "string" || !params.station.trim())) fail("INVALID_ARGUMENT");
@@ -595,18 +612,33 @@ export class OperationsCore {
             if (scope !== "global" && !policy.canReadStation(caller, scope)) fail("STATION_NOT_FOUND");
             return authority.issue(caller, scope);
           }
-          if (!promiseRequired.has(name)) return this.executeOperation("agent", name, params, front, options);
-          const grant = authority.check(caller, key);
-          const sourceGrant = name === "station_duplicate" ? authority.check(caller, sourceKey) : undefined;
+          if (!promiseRequired.has(name)) {
+            if (!delegation) return this.executeOperation("agent", name, params, front, options);
+            const scope = name === "station_get" ? stationId(params.station) : "global";
+            if (!delegatedSnapshot(scope)) return fail("PROMISE_SCOPE_MISMATCH");
+            const result = await this.executeOperation("agent", name, params, front, options);
+            if (!delegatedSnapshot(scope)) return fail("PROMISE_STALE");
+            return name === "station_search" ? {
+              ...result, stations: result.stations.filter((row: { station_id: string }) => canRead(row.station_id)),
+            } : result;
+          }
+          if (!promisedCommitOps.has(name)) return fail("UNKNOWN_OPERATION", name);
+          const requestAuthority = delegation ? new PromiseAuthority((_identity, scope) => delegatedSnapshot(scope)) : authority;
+          if (delegation) {
+            const scope = this.jaxonPromiseScope(name, params, stationId);
+            key = requestAuthority.issueKey(caller, scope).key;
+            if (name === "station_duplicate") sourceKey = requestAuthority.issueKey(caller, stationId(params.source)).key;
+          }
+          const grant = requestAuthority.check(caller, key);
+          const sourceGrant = name === "station_duplicate" ? requestAuthority.check(caller, sourceKey) : undefined;
           key = sourceKey = undefined;
-          if (!promisedCommitOps.has(name)) fail("UNKNOWN_OPERATION", name);
           const validateScope = () => requirePromiseScope(name, params, grant.scope, {
             stationId: selector => this.stations.resolve(selector).station_id,
             sessionStation: sessionId => this.supervisor.sessions.get(sessionId)?.meta.station?.station_id,
             abortSession: id => this.supervisor.sessionForAbort(id),
             assertSourceReadable: selector => {
               const source = this.stations.resolve(selector);
-              if (!policy.canReadStation(caller, source.station_id)) fail("STATION_NOT_FOUND");
+              if (!canRead(source.station_id)) fail("STATION_NOT_FOUND");
               if (sourceGrant?.scope !== source.station_id) fail("PROMISE_SCOPE_MISMATCH");
             },
           });
@@ -621,8 +653,30 @@ export class OperationsCore {
           const result = await this.executeOperation("agent", name, params, front, { ...options, promiseCommit: commit, promiseScope: grant.scope });
           if (!committed) commit(() => undefined);
           return result;
-        }),
+        });
+    return {
+      execute,
+      executeJaXon: (identity: PromiseIdentity & Delegation, name: string, args: Record<string, unknown>) =>
+        execute({ connection: identity.connection, principal: identity.principal }, name, args, "jaxon", {}, identity),
     };
+  }
+
+  private jaxonPromiseScope(name: string, params: Record<string, unknown>, stationId: (value: unknown) => string) {
+    switch (name) {
+      case "station_update": case "station_delete": return stationId(params.station);
+      case "agent_update": {
+        const selection = params.apply_to_sessions;
+        if (changesPreset(params) || !Array.isArray(selection) || !selection.length) return "global";
+        const scopes = new Set(selection.map(id => {
+          if (typeof id !== "string") return fail("INVALID_ARGUMENT");
+          const session = this.supervisor.sessions.get(id);
+          return session?.meta.station?.station_id ?? "global";
+        }));
+        if (scopes.size !== 1) return fail("PROMISE_SCOPE_MISMATCH");
+        return scopes.values().next().value!;
+      }
+      default: return "global";
+    }
   }
 
   /** MCP also returns inline images alongside the shared structured result. */
@@ -738,7 +792,7 @@ export class OperationsCore {
         if (canDeliverCold) cold = this.activity.cold(ref);
         const send = (rendered?: string) => {
           if (validateQuestions && rendered !== undefined) validateQuestions();
-          return this.dispatch(name, params, rec, front, claim, rendered, options.promiseCommit, options.promiseScope);
+          return this.dispatch(name, params, rec, front, claim, rendered, options.promiseCommit, options.promiseScope, options.jaxonCaller);
         };
         let target: DispatchTarget | undefined;
         const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
@@ -794,7 +848,8 @@ export class OperationsCore {
         return result;
       };
       let result: any = requestId
-        ? await this.idempotency.execute(name, identityParams, execute, mediaRequest ? `${front}:${principal ?? "anonymous"}` : front, ref?.station_id, preflight)
+        ? await this.idempotency.execute(name, identityParams, execute, name === "ask_jaxon" && options.jaxonCaller ? `ask:${options.jaxonCaller.identity.principal}`
+          : mediaRequest ? `${front}:${principal ?? "anonymous"}` : front, ref?.station_id, preflight)
         : (preflight?.(), await execute(() => {}));
       // A replay may come from an older daemon that attached a dispatch advisory.
       if (dispatchOperation(name) && Object.hasOwn(result, "advisory")) {
@@ -1403,7 +1458,7 @@ export class OperationsCore {
   }
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
-    renderedPrompt?: string, promiseCommit?: PromiseCommit, promiseScope?: string): Promise<any> {
+    renderedPrompt?: string, promiseCommit?: PromiseCommit, promiseScope?: string, jaxonCaller?: JaXonCaller): Promise<any> {
     switch (name) {
       case "session_start": {
         if (p.station === undefined) {
@@ -1612,7 +1667,7 @@ export class OperationsCore {
         this.publishBoardUpdate(ref.station_id, owner, written.version, writer);
         return written;
       }
-      case "ask_jaxon": return this.supervisor.askJaXon(p, rec);
+      case "ask_jaxon": return this.supervisor.askJaXon(p, rec, jaxonCaller);
       case "agent_list": return { agents: store.listPresets().map(agent => {
         const policy = store.sessionSwitchFields(agent.name);
         try { return { ...agent, ...policy, readiness: this.readiness.status(agent.name).readiness }; }

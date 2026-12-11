@@ -14,7 +14,7 @@ import { performance } from "node:perf_hooks";
 import { waitForChange, type WaitOptions } from "../ops/wait.ts";
 import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitMode, type Wake } from "./checkpoint.ts";
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
-import type { PromiseCommit } from "../ops/promise.ts";
+import type { JaXonCaller, PromiseCommit } from "../ops/promise.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
 import { ackBlock, displayText, needsBlock, renderBlock, snapshotBlocks, verifiedTurn, xml,
@@ -438,6 +438,7 @@ class ManagedSession {
   deadlineCleanup?: Promise<void>;
   lastScreen?: string;
   // The PTY can echo and wrap the agent's full input; expose only the projected conversation in that case.
+  jaxonCallers?: Map<string, readonly JaXonCaller[]>;
   jaxonControl?: { instanceId: string; tokenDigest: Buffer };
   privateTerminal = false;
   watcher?: fs.FSWatcher;
@@ -1258,7 +1259,7 @@ export class SessionSupervisor {
         ...(readContinuityConfig().gate === "on" ? { advice: this.adviceOf(other).advice } : {}) }));
   }
 
-  async askJaXon(p: any, rec: Rec) {
+  async askJaXon(p: any, rec: Rec, caller?: JaXonCaller) {
     if (!store.hasDefaultModel(store.settingsOf(store.current(JAXON).dir))) {
       throw new OpError("AGENT_NOT_READY",
         "JaXon is not initialized yet. Call init_jaxon once to bind a connection and model (or configure credentials in the console Connections page first), then use ask_jaxon.",
@@ -1275,16 +1276,31 @@ export class SessionSupervisor {
     }
     return s.run(async () => {
       await this.refresh(s);
+      const callers = s.jaxonCallers ??= new Map();
+      const keep = new Set([s.meta.active_turn_id, s.meta.unknown_turn?.turn_id,
+        ...(s.meta.queue ?? []).map((item: { turn_id: string }) => item.turn_id)]);
+      for (const id of callers.keys()) if (!keep.has(id)) callers.delete(id);
+      const bind = (id: string) => {
+        const previous = callers.get(id);
+        callers.set(id, caller ? [...new Set([...(previous ?? []), caller])] : []);
+      };
       if (p.delivery === "steer" && BUSY.includes(s.meta.status)) {
-        return { session_id: s.meta.session_id, ...await this.steer(s, p, content, rec, { master: false }) };
+        return { session_id: s.meta.session_id, ...await this.steer(s, p, content, rec, { master: false, jaxonBind: bind }) };
       }
       if (p.delivery === "queued" && BUSY.includes(s.meta.status)) {
         const queued = this.enqueueTurn(s, {}, content, { master: false });
+        bind(queued.turn_id);
         rec({ turn_id: queued.turn_id });
         return { session_id: s.meta.session_id, turn_id: queued.turn_id, ...statusFields(s.meta), leaf_id: s.meta.leaf_id,
           delivery: "queued", queued: true, queue_position: queued.position, queue_notice: QUEUE_NOTICE };
       }
-      const turnId = await this.deliver(s, content, p.resolve_unknown_turn, rec, "ask_jaxon", p);
+      const turnId = await this.deliver(s, content, p.resolve_unknown_turn, patch => {
+        if (typeof patch.turn_id === "string") {
+          if (p.resolve_unknown_turn?.action === "retry" && !callers.get(patch.turn_id)?.length) callers.set(patch.turn_id, []);
+          else bind(patch.turn_id);
+        }
+        rec(patch);
+      }, "ask_jaxon", p);
       return { session_id: s.meta.session_id, turn_id: turnId, ...statusFields(s.meta), leaf_id: s.meta.leaf_id };
     });
   }
@@ -2086,7 +2102,13 @@ export class SessionSupervisor {
         !["starting", "running", "waiting_input"].includes(session.meta.status) ||
         typeof credentials.jaxon_token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(credentials.jaxon_token) ||
         !timingSafeEqual(tokenHash(credentials.jaxon_token), identity.tokenDigest)) return fail("JAXON_OP_FORBIDDEN");
-    return { connection: identity.instanceId, principal: session.meta.session_id as string };
+    const turnId = session.meta.active_turn_id;
+    const callers = session.jaxonCallers?.get(turnId);
+    const current = () => session.jaxonControl === identity && session.meta.instance_id === identity.instanceId &&
+      !session.meta.explicitly_closed && ["running", "waiting_input"].includes(session.meta.status) &&
+      session.meta.active_turn_id === turnId && session.jaxonCallers?.get(turnId) === callers &&
+      !session.meta.last_turn_outcome && !session.meta.abort_reason && Boolean(callers?.length && callers.every(c => c.active()));
+    return { connection: identity.instanceId, principal: session.meta.session_id as string, callers: callers ?? [], current };
   }
 
   memberIdentity(credentials: MemberCredentials) {
@@ -2963,6 +2985,13 @@ export class SessionSupervisor {
         this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, options.instructionId, "steered");
       else this.onActivityStart?.(s.meta.station, s.meta.agent, s.meta.session_id, turn_id, "session_send");
     }
+    if (s.jaxonCallers) {
+      const ids = [...absorbed_turn_ids, ...(options.instructionId && options.input ? [options.instructionId] : []), ...(options.active ? [options.active] : [])];
+      const groups = ids.map(id => s.jaxonCallers!.get(id));
+      const callers = groups.every(group => group?.length) ? [...new Set(groups.flatMap(group => group ?? []))] : [];
+      for (const id of ids) s.jaxonCallers.delete(id);
+      s.jaxonCallers.set(turn_id, callers);
+    }
     this.installBatch(s, commit, cue);
     if (cue) this.recordCueCommit(s, cue, commit.batch_id);
     return commit;
@@ -3291,10 +3320,11 @@ export class SessionSupervisor {
       status: "running", pending_request: null, stop_deadline: null });
   }
 
-  private async steer(s: ManagedSession, params: any, content: Content, rec: Rec, options: { master?: boolean; accepted?: () => void } = {}) {
+  private async steer(s: ManagedSession, params: any, content: Content, rec: Rec, options: { master?: boolean; accepted?: () => void; jaxonBind?: (id: string) => void } = {}) {
     this.gateSnapshot(s, "session_send", params);
     const queue = [...(s.meta.queue ?? [])];
     const instructionId = `turn_${++s.meta.turn_seq}`;
+    options.jaxonBind?.(instructionId);
     this.writeBusinessEnvelope(s, instructionId, content, params, options.master);
     const input = this.batchInput(s, instructionId);
     const active = s.meta.active_turn_id;

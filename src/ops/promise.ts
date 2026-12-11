@@ -17,6 +17,13 @@ export const promiseRequired = new Set<string>([
 ]);
 
 export interface PromiseIdentity { connection: string; principal: string }
+export interface JaXonCaller {
+  identity: PromiseIdentity;
+  active: () => boolean;
+}
+export const consoleJaXonCaller: JaXonCaller = {
+  identity: { connection: "console", principal: "owner" }, active: () => true,
+};
 export interface PromiseSnapshot {
   prompt: string;
   promptRevision: string | Record<string, string>;
@@ -60,6 +67,11 @@ export class PromiseAuthority {
   }
 
   issue(identity: PromiseIdentity, scope: string) {
+    const { key, receipt } = this.issueKey(identity, scope);
+    return { ...receipt, promise_block: [boundary, `promise_key: ${key}`, instruction, boundary].join("\n") };
+  }
+
+  issueKey(identity: PromiseIdentity, scope: string) {
     const snapshot = this.readSnapshot(identity, scope);
     if (!snapshot) return fail("PROMISE_SCOPE_MISMATCH");
     const issued = Date.now();
@@ -70,11 +82,9 @@ export class PromiseAuthority {
     const raw = Buffer.concat([body, this.mac(body, identity)]);
     this.grants.set(digest(raw), { scope, snapshot: stamp(snapshot), expires });
     return {
-      scope,
-      prompt: snapshot.prompt,
-      promise_block: [boundary, `promise_key: ${raw.toString("base64url")}`, instruction, boundary].join("\n"),
-      issued_at: new Date(issued).toISOString(), expires_at: new Date(expires).toISOString(),
-      prompt_revision: snapshot.promptRevision,
+      key: raw.toString("base64url"),
+      receipt: { scope, prompt: snapshot.prompt, issued_at: new Date(issued).toISOString(),
+        expires_at: new Date(expires).toISOString(), prompt_revision: snapshot.promptRevision },
     };
   }
 

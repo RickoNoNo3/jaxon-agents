@@ -14,7 +14,8 @@ import {
 import { OperationsCore } from "../ops/core.ts";
 import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { errorData, fail } from "../ops/errors.ts";
-import { createMcpServer } from "../api/mcp-tools.ts";
+import { createMcpServer, type McpPromiseSurface } from "../api/mcp-tools.ts";
+import { jaxonControl } from "./jaxon-control.ts";
 import { WebConsole } from "../console/server.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
@@ -229,7 +230,7 @@ export async function main() {
       });
     };
 
-    const handleControl = (socket: net.Socket, header: ConnectionHeader) => {
+    const handleControl = (socket: net.Socket, header: ConnectionHeader, authorization?: McpPromiseSurface) => {
       if (header.identity !== "jaxon" && header.identity !== "member" && header.identity !== "agent") { socket.destroy(); return; }
       if (!RELEASE && header.fingerprint && header.fingerprint !== fingerprint && checkDiskFingerprint(false)) scheduleRestartCheck();
       let input = "";
@@ -237,13 +238,18 @@ export async function main() {
       const execute = async (line: string) => {
         let id: unknown = null;
         try {
-          const request = JSON.parse(line) as { id: unknown; op: string; params?: unknown };
+          let request: { id: unknown; op: string; params?: unknown };
+          try { request = JSON.parse(line); }
+          catch { return fail("INVALID_ARGUMENT"); }
+          if (!request || typeof request.op !== "string") return fail("INVALID_ARGUMENT");
           id = request.id;
-          const jaxon = header.identity === "jaxon" ? ops.supervisor.jaxonIdentity(header) : undefined;
+          const isJaXon = header.identity === "jaxon";
+          const jaxon = isJaXon && !authorization ? ops.supervisor.jaxonIdentity(header) : undefined;
           // `agent` is the CLI's service-status probe, not an MCP master.
           if (header.identity === "agent" && request.op !== "service_status" && (request.op !== "upgrade" || !updater)) fail("CONTROL_OP_FORBIDDEN", request.op);
           const result = header.identity === "agent" && request.op === "upgrade" ? await updater!.command(request.params, header.offer?.node)
             : header.identity === "member" ? await ops.executeMember(header, request.op, request.params ?? {})
+            : isJaXon && authorization ? await jaxonControl(ops, authorization.surface, header, request.op, request.params)
             : await ops.execute("agent", request.op, request.params ?? {}, jaxon ? "jaxon" : "master", jaxon ? { callerId: jaxon.principal } : undefined);
           // The human CLI guide needs one bit, not the connection list or a new public tool.
           const guide = (request.params as { include_connections_configured?: boolean } | null | undefined)?.include_connections_configured === true;
@@ -270,7 +276,7 @@ export async function main() {
       socket.resume();
     };
 
-    const handleMcp = async (socket: net.Socket, header: ConnectionHeader) => {
+    const handleMcp = async (socket: net.Socket, header: ConnectionHeader, authorization?: McpPromiseSurface) => {
       // An older relay or Pi extension may still report the previous fingerprint.
       // Only a complete on-disk release can confirm an upgrade.
       if (!RELEASE && checkDiskFingerprint(header.fingerprint === fingerprint)) scheduleRestartCheck();
@@ -290,7 +296,7 @@ export async function main() {
           stopObserving?.();
           stopObserving = ops.admission.observeGate(sendGate);
           if (ops.admission.closed) sendGate(ops.admission.phase);
-        } } : undefined);
+        } } : undefined, authorization);
       activeMcp.add(server);
       socket.once("close", () => {
         stopObserving?.();
