@@ -1,3 +1,4 @@
+import { pollHistoryHandoff } from "./history-handoff.ts";
 import { randomUUID } from "node:crypto";
 import type { UserMessage } from "@earendil-works/pi-ai";
 import { readMedia } from "../sessions/attachment-object.ts";
@@ -623,7 +624,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
   });
   if (process.env.MCP_INSTANCE_ID) {
     // Idle in-place switches arrive as inbox requests; the daemon only asks at turn boundaries.
-    const cueTimer = setInterval(() => { if (latestCtx) stopForCue(latestCtx); }, 100);
+    const handledHandoffs = new Set<string>();
+    const cueTimer = setInterval(() => {
+      pollHistoryHandoff(sessionDir, instanceId, handledHandoffs);
+      if (latestCtx) stopForCue(latestCtx);
+    }, 100);
     cueTimer.unref();
     const timer = setInterval(() => {
       const ctx = latestCtx;

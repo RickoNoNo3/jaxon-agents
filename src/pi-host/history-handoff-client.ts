@@ -1,0 +1,22 @@
+import { platform } from "../platform/index.ts";
+import { ipcHeader } from "../platform/ipc.ts";
+
+const [endpoint, state, nonce] = process.argv.slice(2);
+if (!endpoint || !state || !nonce || !/^[a-f0-9]{64}$/.test(nonce)) process.exit(2);
+const socket = platform.connectIpc(endpoint);
+let input = "";
+let sent = false;
+socket.on("error", () => { process.exitCode = 2; socket.destroy(); });
+socket.on("end", () => { process.exitCode = Number(input !== "1\n"); });
+socket.once("connect", async () => {
+  try {
+    const header = await ipcHeader(socket, state, { type: "pi_history_handoff", nonce });
+    sent = true;
+    socket.write(JSON.stringify(header) + "\n");
+  } catch { process.exitCode = 2; socket.destroy(); }
+});
+socket.on("data", chunk => {
+  if (!sent) return;
+  input += chunk.toString();
+  if (input.length > 2) { process.exitCode = 2; socket.destroy(); }
+});
