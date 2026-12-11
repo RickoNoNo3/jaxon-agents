@@ -117,17 +117,26 @@ function logSkippedCandidate(root: string, id: string, pid: number, reason: stri
   } catch (error) { console.warn("Could not append handoff cleanup diagnostic:", row, error); }
 }
 
+function markAborting(root: string, p: Pending) {
+  if (p.state !== "aborting") {
+    p.state = "aborting";
+    writeAtomic(file(root, "pending.json"), p);
+  }
+  return p;
+}
+
 export async function abortHandoff(root: string, id: string, reason: string) {
   const abandoned = await storeLock(root, () => {
     if (readCurrent(root)?.current.handoff_id === id) return null;
     const p = pending(root);
-    if (p?.handoff_id !== id) return null;
-    if (isAlive(p.from_daemon)) return null;
-    p.state = "aborting";
-    writeAtomic(file(root, "pending.json"), p);
-    return p;
+    if (p?.handoff_id !== id || isAlive(p.from_daemon)) return null;
+    return markAborting(root, p);
   });
-  if (!abandoned) return;
+  if (abandoned) await recoverAbortedHandoff(root, abandoned, reason);
+}
+
+async function recoverAbortedHandoff(root: string, abandoned: Pending, reason: string) {
+  const id = abandoned.handoff_id;
   const warned = new Set<string>();
   const warn = (pid: number, reason: string) => {
     const key = `${pid}:${reason}`;
@@ -186,18 +195,25 @@ export async function abortHandoff(root: string, id: string, reason: string) {
 }
 
 export async function settleOutstandingHandoff(root: string, initialCall: boolean) {
-  const p = await storeLock(root, () => {
+  const decision = await storeLock(root, () => {
     const p = pending(root);
-    if (p && readCurrent(root)?.current.handoff_id === p.handoff_id) { forgetPending(root); return null; }
-    return p;
+    if (!p) return { pending: false };
+    if (readCurrent(root)?.current.handoff_id === p.handoff_id) {
+      forgetPending(root);
+      return { pending: false };
+    }
+    const now = Date.now(), deadline = transitionDeadline(p);
+    // Keep the liveness decision and claim in the same store-lock section as
+    // watchdog registration. An earlier snapshot can predate arming even
+    // though the old daemon has since retired normally.
+    if (!isAlive(p.from_daemon) && ((!isAlive(p.watchdog) &&
+        (initialCall || now >= deadline || (!!p.candidate && !isAlive(p.candidate)))) || now >= deadline + 45_000))
+      return { pending: true, abandoned: markAborting(root, p) };
+    if (now >= deadline + 90_000) throw new Error("HANDOFF_STUCK: handoff did not release the old daemon");
+    return { pending: true };
   });
-  if (!p) return false;
-  const now = Date.now(), deadline = transitionDeadline(p);
-  const watchdogAlive = isAlive(p.watchdog);
-  if (!isAlive(p.from_daemon) && ((!watchdogAlive && (initialCall || now >= deadline || (!!p.candidate && !isAlive(p.candidate)))) || now >= deadline + 45_000))
-    await abortHandoff(root, p.handoff_id, "orphaned");
-  else if (now >= deadline + 90_000) throw new Error("HANDOFF_STUCK: handoff did not release the old daemon");
-  return true;
+  if (decision.abandoned) await recoverAbortedHandoff(root, decision.abandoned, "orphaned");
+  return decision.pending;
 }
 
 export async function watchdog(root: string, id: string) {
