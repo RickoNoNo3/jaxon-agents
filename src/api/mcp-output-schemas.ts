@@ -113,6 +113,7 @@ const wakeDetail = object({ trigger: str, summary: str, tool_name: str.optional(
 const history = z.array(object({ id: str, type: str, timestamp: str.optional(), role: str.optional(),
   content: data.optional(), summary: nullableText.optional(), kind: z.literal("source_change").optional(),
   source_ref: object({ type: z.literal("message"), id: str }).optional(),
+  human_media: z.array(object({ human_message_id: str, attachment_id: str, sha256: str, media_type: str, ordinal: count })).optional(),
   provider: nullableText.optional(), model: nullableText.optional(), at: nullableText.optional(),
   origin: z.enum(['cue', 'context_update']).optional(), thinking_omitted: count.optional(), tool_name: nullableText.optional(),
   tool_call_id: nullableText.optional(), is_error: bool.optional(), stop_reason: nullableText.optional(),

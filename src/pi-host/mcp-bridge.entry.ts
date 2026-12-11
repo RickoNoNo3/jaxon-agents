@@ -97,7 +97,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let lastCheckpointPreview = 0;
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
-  type MediaDescriptor = Pick<AttachmentRecord, "attachment_id" | "media_type" | "bytes" | "sha256" | "display_name">;
+  type MediaDescriptor = Pick<AttachmentRecord, "attachment_id" | "media_type" | "bytes" | "sha256" | "display_name" | "human_message_id" | "human_ordinal">;
   let activeMediaToken: string | undefined;
   let acceptedMedia = false;
   let mediaFailed = false;
@@ -559,7 +559,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       batchRun = undefined;
       stoppedForCue = null;
       const attachments: MediaDescriptor[] | undefined = envelope.attachments?.map(
-        ({ attachment_id, media_type, bytes, sha256, display_name }: AttachmentRecord) => ({ attachment_id, media_type, bytes, sha256, display_name }));
+        ({ attachment_id, media_type, bytes, sha256, display_name, human_message_id, human_ordinal }: AttachmentRecord) =>
+          ({ attachment_id, media_type, bytes, sha256, display_name, human_message_id, human_ordinal }));
       activeMediaToken = attachments?.length ? randomUUID() : undefined;
       acceptedMedia = false;
       mediaFailed = false;

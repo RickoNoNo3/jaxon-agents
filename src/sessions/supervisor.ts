@@ -809,12 +809,12 @@ export class SessionSupervisor {
       return { author: "master", text: segment.text };
   }
 
-  resolveMandateQuestion(ref: RecordedQuestion, question: string): QuestionAuthor | undefined {
+  resolveMandateQuestion(ref: RecordedQuestion, question: string, stationId?: string): QuestionAuthor | undefined {
     const match = /^(ses_[A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(ref.id);
     if (!match) return;
     const [, sessionId, id] = match;
     const s = this.sessions.get(sessionId);
-    if (!s || s.meta.cue_new_pending) return;
+    if (!s || s.meta.cue_new_pending || s.meta.station?.station_id !== stationId) return;
     try {
       if (ref.type === "system_event") {
         const { events } = readFromByteOffset(s.file("events.jsonl"), 0);
@@ -990,7 +990,7 @@ export class SessionSupervisor {
    * daemon itself recorded as human-authored qualifies, so an agent cannot promote its own file
    * into human media, and the reference is checked against the stored object byte for byte.
    */
-  resolveMandateHumanMedia(refs: readonly HumanMediaRef[]): AttachmentRecord[] {
+  resolveMandateHumanMedia(refs: readonly HumanMediaRef[], stationId?: string): AttachmentRecord[] {
     return refs.map(ref => {
       const unavailable = () => fail("MANDATE_MEDIA_NOT_DELIVERED", "The human media could not be delivered.",
         { reason: "mandate_media_unavailable" });
@@ -998,18 +998,17 @@ export class SessionSupervisor {
       if (!match) return unavailable();
       const [, sessionId, turnId] = match;
       const session = this.sessions.get(sessionId);
-      if (!session || session.meta.cue_new_pending) return unavailable();
-      if (session.userSegments().find(segment => segment.turn_id === turnId)?.source !== "human") return unavailable();
-      let attachments: AttachmentRecord[] | undefined;
-      try { attachments = readJson(session.file(`inbox/${turnId}.json`))?.attachments; }
-      catch { return unavailable(); }
-      const record = attachments?.[ref.ordinal];
-      if (!record || record.owner_binding.principal !== "human" || record.attachment_id !== ref.attachment_id ||
-          record.sha256 !== ref.sha256.toLowerCase() || record.media_type !== ref.media_type) return unavailable();
-      const object = path.join(STATE, "attachment-objects", record.sha256);
-      const stat = fs.statSync(object, { throwIfNoEntry: false });
-      if (!stat?.isFile() || stat.size !== record.bytes) return unavailable();
-      return record;
+      if (!session || session.meta.cue_new_pending || (session.meta.station && session.meta.station.station_id !== stationId))
+        return unavailable();
+      try {
+        const attachments = readJson(session.file(`inbox/${turnId}.json`))?.attachments as AttachmentRecord[] | undefined;
+        const record = attachments?.[ref.ordinal];
+        if (!record || record.owner_binding.principal !== "human" || record.human_message_id !== turnId ||
+            record.human_ordinal !== ref.ordinal || record.attachment_id !== ref.attachment_id ||
+            record.sha256 !== ref.sha256.toLowerCase() || record.media_type !== ref.media_type) return unavailable();
+        readMedia(path.join(STATE, "attachment-objects"), record);
+        return record;
+      } catch { return unavailable(); }
     });
   }
 
@@ -2308,8 +2307,9 @@ export class SessionSupervisor {
     const old = readJson(file);
     const hash = createHash('sha256').update(prompt).digest('hex');
     const text = path.join(dir, 'embedded-system.txt');
-    if (!fs.existsSync(text)) atomic(text, prompt);
-    const prevHash = old?.system_prefix_hash ?? createHash('sha256').update(fs.readFileSync(text)).digest('hex');
+    const previous = fs.existsSync(text) ? fs.readFileSync(text) : undefined;
+    const prevHash = old?.system_prefix_hash ?? (previous ? createHash('sha256').update(previous).digest('hex') : hash);
+    if (!previous?.equals(Buffer.from(prompt))) atomic(text, prompt);
     atomic(file, JSON.stringify({ embedded_prompt_version: LAZY_CONTEXT_PROMPT_VERSION, system_prefix_hash: hash, system_prompt: prompt,
       system_prefix_events: [...(old?.system_prefix_events ?? []), ...(upgrade ? [{ reason: 'embedded_prompt_upgrade',
         prev_version: old?.embedded_prompt_version ?? 1, new_version: LAZY_CONTEXT_PROMPT_VERSION, prev_prefix_hash: prevHash, new_prefix_hash: hash,
@@ -2729,8 +2729,9 @@ export class SessionSupervisor {
       if (s.meta.active_batch?.batch_id !== batch.batch_id) return;
       const current = this.batchState(s, batch);
       if (!retry && current.batch_retry_state !== "eligible") return;
-      const code = (error as { code?: string })?.code ?? "START_FAILED";
-      const failure = code === "ATTACHMENT_UNSUPPORTED" ? failureForReason("attachment_delivery_failed", this.currentRetries(s))
+      const reason = (error as { code?: string })?.code ?? "START_FAILED";
+      const code = reason === "ATTACHMENT_UNSUPPORTED" ? "ATTACHMENT_DELIVERY_FAILED" : reason;
+      const failure = code === "ATTACHMENT_DELIVERY_FAILED" ? failureForReason("attachment_delivery_failed", this.currentRetries(s))
         : failureForRecordedOutcome("failed", code, this.currentRetries(s))!;
       this.settleBatch(s, "failed", code, failure);
     }
@@ -3948,7 +3949,7 @@ export class SessionSupervisor {
         this.finishExecution(s, m.active_turn_id, "failed");
         const code = "ATTACHMENT_DELIVERY_FAILED";
         const failure = failureForReason("attachment_delivery_failed", this.currentRetries(s), { message: code });
-        this.recordOutcome(s, m.active_turn_id, "model_error", code, null, failure);
+        this.recordOutcome(s, m.active_turn_id, "failed", code, null, failure);
         Object.assign(m, { last_turn_outcome: "failed", error_code: code, last_error: code, turn_failure: failure });
       } else if (ev.type === "submit_error") {
         Object.assign(m, { status: "failed", error_code: "SUBMIT_ERROR", last_error: ev.error, last_turn_outcome: "not_delivered" });

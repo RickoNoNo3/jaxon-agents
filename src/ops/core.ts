@@ -348,13 +348,13 @@ export class OperationsCore {
     return this.stations.version(ref, revision).blocked_terms;
   }
 
-  private checkMandateQuestions(mandates: UserMandate[], trustedMaster: boolean) {
+  private checkMandateQuestions(mandates: UserMandate[], trustedMaster: boolean, stationId?: string) {
     const invalid = () => fail("INVALID_ARGUMENT", "The question source could not be established",
       { reason: "mandate_question_source_invalid" });
     return mandates.map((item): QuestionAuthor | null => {
       if (typeof item === "string" || "text" in item) return null;
       if (item.source_ref.type === "caller_asserted") return trustedMaster ? null : invalid();
-      return this.supervisor.resolveMandateQuestion(item.source_ref, item.question) ?? invalid();
+      return this.supervisor.resolveMandateQuestion(item.source_ref, item.question, stationId) ?? invalid();
     });
   }
 
@@ -620,7 +620,8 @@ export class OperationsCore {
     if (name === "session_abort_resolve") params = { ...params, abort_ids: [...new Set<string>(params.abort_ids)] };
     const fields = front === "master" ? blockedInputFields(name, params) : [];
     // Keep supplied aliases in the request identity; dispatch uses only the canonical value.
-    const mediaRequest = dispatchOperation(name) && params.attachments?.some((a: any) => a.type !== "text_file");
+    const mediaRequest = dispatchOperation(name) && (params.attachments?.some((a: any) => a.type !== "text_file") ||
+      mandateHumanMedia(params).length > 0);
     const principal = front === "master" ? options.attachmentPrincipal : front === "human" ? "human" : undefined;
     const identityParams = dispatchOperation(name) && params.attachments
       ? { ...params, attachments: attachmentRequestIdentity(params.attachments) } : params;
@@ -665,17 +666,11 @@ export class OperationsCore {
       const ref = this.stationFor(name, params);
       const mandates = dispatchOperation(name) ? params.user_mandates as UserMandate[] | undefined : undefined;
       const validateQuestions = mandates?.some(item => typeof item !== "string") ? () => {
-        params[verifiedMandateQuestions] = this.checkMandateQuestions(mandates, options.trustedMaster === true);
+        params[verifiedMandateQuestions] = this.checkMandateQuestions(mandates, options.trustedMaster === true, ref?.station_id);
       } : undefined;
       // Recorded question provenance must also hold when the delivery key has already succeeded.
       validateQuestions?.();
       const humanMedia = mandates ? mandateHumanMedia({ prompt: params.prompt ?? params.text ?? "", user_mandates: mandates }) : [];
-      const validateMedia = humanMedia.length ? () => {
-        params[forwardedHumanMedia] = this.supervisor.resolveMandateHumanMedia(humanMedia);
-      } : undefined;
-      // Human media is resolved before the request is accepted, so a missing or foreign object never
-      // occupies a turn id or interrupts a running one.
-      validateMedia?.();
       const hasTextAttachments = dispatchOperation(name) &&
         params.attachments?.some((a: any) => a.type === "text_file");
       const preflight = front === "master" && (fields.length || hasTextAttachments)
@@ -687,6 +682,7 @@ export class OperationsCore {
         if (canDeliverCold) cold = this.activity.cold(ref);
         const send = (rendered?: string) => {
           if (validateQuestions && rendered !== undefined) validateQuestions();
+          if (humanMedia.length) params[forwardedHumanMedia] = this.supervisor.resolveMandateHumanMedia(humanMedia, ref?.station_id);
           return this.dispatch(name, params, rec, front, claim, rendered);
         };
         let target: DispatchTarget | undefined;
@@ -1251,7 +1247,9 @@ export class OperationsCore {
     let created: any;
     try {
       created = await this.supervisor.startSession({ agent: meta.agent, workspace: meta.workspace, prompt: p.prompt,
-        attachments: p.attachments, [attachmentPrincipal]: p[attachmentPrincipal], [checkedTextAttachments]: p[checkedTextAttachments], task_id: meta.task_id ?? undefined }, rec, {
+        refs: p.refs, limits: p.limits, user_mandates: p.user_mandates, attachments: p.attachments,
+        [attachmentPrincipal]: p[attachmentPrincipal], [checkedTextAttachments]: p[checkedTextAttachments],
+        [forwardedHumanMedia]: p[forwardedHumanMedia], [verifiedMandateQuestions]: p[verifiedMandateQuestions], task_id: meta.task_id ?? undefined }, rec, {
         ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
         validate: () => this.activity.validateAdmittedStart(ref, meta.agent), started: admission.release,
       }, { master: true, renderedPrompt });

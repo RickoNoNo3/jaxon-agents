@@ -66,6 +66,7 @@ export function mandateSourceInvalid(raw: unknown) {
     if ("text" in value) return false;
     if (!["question", "answer", "source_ref"].some(key => key in value)) return false;
     if (Object.keys(value).some(key => !["question", "answer", "source_ref", "human_media"].includes(key))) return true;
+    if (!originalText.safeParse(value.question).success || !originalText.safeParse(value.answer).success) return true;
     const ref = value.source_ref;
     if (!ref || typeof ref !== "object" || Array.isArray(ref)) return true;
     const { type, id } = ref as Record<string, unknown>;

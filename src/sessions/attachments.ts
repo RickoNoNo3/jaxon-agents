@@ -122,7 +122,7 @@ export function prepareMedia(inputs: AttachmentInput[], workspace: string, princ
   // The same human object may be cited more than once; it still arrives once per target turn.
   const cited = [...new Map(forwarded.map(record => [record.attachment_id, record])).values()];
   if (!media.length && !cited.length) return [];
-  if (media.length + cited.length > MAX_MEDIA_ITEMS) return fail("ATTACHMENT_TOO_LARGE");
+  if (inputs.length + cited.length > MAX_MEDIA_ITEMS) return fail("ATTACHMENT_TOO_LARGE");
   let root: string;
   try { root = fs.realpathSync(workspace); }
   catch { return fail("ATTACHMENT_NOT_AVAILABLE"); }
