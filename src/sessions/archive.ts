@@ -8,7 +8,7 @@ import { zstdCompress, zstdDecompressSync } from "node:zlib";
 import { platform, restoreSessionMode } from "../platform/index.ts";
 import { DATA_ROOT, STATE } from "../root.ts";
 import { fail } from "../ops/errors.ts";
-import { readSnapshotObject, sha256, snapshotObjectKind, storeSnapshotObject, syncDirectory, type ObjectRef } from "./objects.ts";
+import { embeddedPromptRef, readSnapshotObject, sha256, snapshotObjectKind, storeSnapshotObject, syncDirectory, type ObjectRef } from "./objects.ts";
 
 const blockSize = 1024 * 1024;
 const compress = promisify(zstdCompress);
@@ -198,6 +198,7 @@ export class SessionArchive {
   readonly summary: unknown;
   readonly identity: string;
   readonly filename: string;
+  private readonly embeddedRef?: ObjectRef;
 
   constructor(filename: string, id: string) {
     this.filename = filename;
@@ -261,6 +262,12 @@ export class SessionArchive {
       const parts: Buffer[] = [];
       for (const piece of this.fileBlocks(fd, metaEntry)) parts.push(piece);
       this.meta = JSON.parse(Buffer.concat(parts).toString("utf8"));
+      const binding = this.entries.get("embedded-system.json");
+      if (binding) {
+        if (binding.type !== "file") throw new Error("Invalid embedded prompt binding");
+        const snapshot = JSON.parse(Buffer.concat([...this.fileBlocks(fd, binding)]).toString("utf8"));
+        if (snapshot && Object.hasOwn(snapshot, "system_prompt_ref")) this.embeddedRef = embeddedPromptRef(snapshot);
+      }
       if (this.meta.session_id !== id || this.meta.status !== "closed")
         throw new Error("Only closed sessions can be archived");
     } finally { fs.closeSync(fd); }
@@ -285,14 +292,15 @@ export class SessionArchive {
   has(name: string) { return this.entries.has(name); }
 
   objectsReadable(checked = new Map<string, boolean>()) {
-    for (const entry of this.entries.values()) {
-      if (entry.type !== "object") continue;
+    const refs = [...this.entries.values()].flatMap(entry => entry.type === "object" ? [entry.ref] : []);
+    if (this.embeddedRef) refs.push(this.embeddedRef);
+    for (const ref of refs) {
       // The manifest already binds the logical name and kind. Identical references in
       // a collective snapshot can share the payload check; each new read rechecks disk.
-      const key = `${entry.ref.object_id}:${entry.ref.bytes}`;
+      const key = `${ref.object_id}:${ref.bytes}`;
       let readable = checked.get(key);
       if (readable === undefined) {
-        try { readSnapshotObject(entry.ref); readable = true; }
+        try { readSnapshotObject(ref); readable = true; }
         catch { readable = false; }
         checked.set(key, readable);
       }
@@ -302,6 +310,7 @@ export class SessionArchive {
   }
 
   private *unpack(root: string, name?: string) {
+    if (this.embeddedRef) readSnapshotObject(this.embeddedRef);
     const fd = fs.openSync(this.filename, "r");
     const directories: { to: string; mode: number }[] = [];
     const missing: CredentialRef[] = [];
@@ -355,6 +364,7 @@ export class SessionArchive {
   }
 
   async verify() {
+    if (this.embeddedRef) readSnapshotObject(this.embeddedRef);
     const fd = fs.openSync(this.filename, "r");
     try {
       for (const entry of this.entries.values()) {

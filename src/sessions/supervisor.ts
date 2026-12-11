@@ -69,7 +69,7 @@ import { QUEUE_NOTICE } from "./queue-notice.ts";
 import {
   archivePath, archiveTemporary, cleanInterruptedArchiveReads, SessionArchive, withArchiveReads, writeArchive,
 } from "./archive.ts";
-import { syncDirectory } from "./objects.ts";
+import { embeddedPromptRef, readSnapshotObject, storeSnapshotObject, syncDirectory } from "./objects.ts";
 
 const preparedMedia = Symbol("preparedMedia");
 const recordsFor = (p: any): AttachmentRecord[] => (p?.[preparedMedia] ?? []).map((item: PreparedMedia) => item.record);
@@ -2586,12 +2586,15 @@ export class SessionSupervisor {
     const text = path.join(dir, 'embedded-system.txt');
     const previous = fs.existsSync(text) ? fs.readFileSync(text) : undefined;
     const prevHash = old?.system_prefix_hash ?? (previous ? createHash('sha256').update(previous).digest('hex') : hash);
-    if (!previous?.equals(Buffer.from(prompt))) atomic(text, prompt);
+    const ref = storeSnapshotObject('embedded-system.txt', 'preset_prompt', Buffer.from(prompt));
     atomic(file, JSON.stringify({ embedded_prompt_version: LAZY_CONTEXT_PROMPT_VERSION, system_prefix_hash: hash,
-      system_prompt: prompt, station_local_prompt: local,
+      system_prompt_ref: ref, station_local_prompt: local,
       system_prefix_events: [...(old?.system_prefix_events ?? []), ...(upgrade ? [{ reason: 'embedded_prompt_upgrade',
         prev_version: old?.embedded_prompt_version ?? 1, new_version: LAZY_CONTEXT_PROMPT_VERSION, prev_prefix_hash: prevHash, new_prefix_hash: hash,
         cache_write_est: Math.ceil(Buffer.byteLength(prompt) / 4) }] : [])] }));
+    syncDirectory(dir);
+    fs.rmSync(text, { force: true });
+    if (previous) syncDirectory(dir);
   }
 
   private publicQueueText(content: Content | undefined, params: any, master?: boolean) {
@@ -2685,7 +2688,7 @@ export class SessionSupervisor {
       this.bindEmbeddedPrompt(s.dir, s.meta.agent, s.meta.session_id, typeof local === 'string' ? local : undefined,
         fs.existsSync(s.file('embedded-system.txt')));
     }
-    const fixed = fs.readFileSync(s.file('embedded-system.txt'), 'utf8');
+    const fixed = readSnapshotObject(embeddedPromptRef(readJson(s.file('embedded-system.json')))).toString('utf8');
     const { blocks, context_generation } = this.freezeContextSnapshot(s);
     return `${fixed}\n\n<${MEMBER_CONTEXT_SECTION} context_generation="${context_generation}">\n${blocks.map(renderBlock).join('\n')}\n</${MEMBER_CONTEXT_SECTION}>`;
   }

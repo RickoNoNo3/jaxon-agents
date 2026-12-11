@@ -2,7 +2,7 @@ import type { CoordinationReservation } from './coordination.ts';
 import { coordinationInstructions } from './member-instructions.ts';
 import { contentSha256 } from '../pi-host/history-reader.ts';
 
-export const LAZY_CONTEXT_PROMPT_VERSION = 3;
+export const LAZY_CONTEXT_PROMPT_VERSION = 4;
 export const FREEZE_MEMBER_CONTEXT = '_freeze_member_context';
 export const MEMBER_CONTEXT_SECTION = 'jaxon_station_context';
 

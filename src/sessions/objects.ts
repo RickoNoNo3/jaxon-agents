@@ -31,10 +31,10 @@ function objectParent(dir: string) {
   }
 }
 
-function objectDirectory(id: string) {
+function objectDirectory(id: string, dataRoot = DATA_ROOT) {
   if (!/^sha256:[0-9a-f]{64}$/.test(id)) throw new Error("Invalid snapshot object ID");
   const digest = id.slice(7);
-  return path.join(root, digest.slice(0, 2), digest);
+  return path.join(dataRoot, "objects", "sha256", digest.slice(0, 2), digest);
 }
 
 /** Only known frozen resources. Harness configuration and caches remain private files. */
@@ -43,10 +43,10 @@ export function snapshotObjectKind(name: string): ObjectRef["kind"] | undefined 
   if (/^preset-snapshot\/bin\/(?:fd|rg)(?:\.exe)?$/.test(name)) return "preset_executable";
 }
 
-export function readSnapshotObject(ref: ObjectRef) {
+export function readSnapshotObject(ref: ObjectRef, dataRoot = DATA_ROOT) {
   if (snapshotObjectKind(ref.logical_name) !== ref.kind || !ref.kind)
     throw new Error("Invalid snapshot object kind");
-  const dir = objectDirectory(ref.object_id);
+  const dir = objectDirectory(ref.object_id, dataRoot);
   const metadata = path.join(dir, "meta.json");
   const payload = path.join(dir, "payload");
   const real = fs.realpathSync(dir);
@@ -61,6 +61,14 @@ export function readSnapshotObject(ref: ObjectRef) {
       info.bytes !== ref.bytes || bytes.length !== ref.bytes || sha256(bytes) !== digest)
     throw new Error("Snapshot object failed verification");
   return bytes;
+}
+
+export function embeddedPromptRef(binding: { system_prompt_ref?: unknown; system_prefix_hash?: unknown } | null): ObjectRef {
+  const ref = binding?.system_prompt_ref as ObjectRef | undefined;
+  if (!ref || ref.kind !== "preset_prompt" || ref.logical_name !== "embedded-system.txt" ||
+      !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || ref.object_id !== `sha256:${binding?.system_prefix_hash}`)
+    throw new Error("Invalid embedded prompt object reference");
+  return ref;
 }
 
 export function storeSnapshotObject(logical_name: string, kind: ObjectRef["kind"], bytes: Buffer): ObjectRef {

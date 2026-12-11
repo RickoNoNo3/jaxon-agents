@@ -1,6 +1,7 @@
 import { pollHistoryHandoff } from "./history-handoff.ts";
 import { randomUUID } from "node:crypto";
 import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
+import { embeddedPromptRef, readSnapshotObject } from "../sessions/objects.ts";
 import { readMedia } from "../sessions/attachment-object.ts";
 import type { AttachmentRecord } from "../sessions/attachments.ts";
 import * as fs from "node:fs";
@@ -171,9 +172,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
   if (memberId) {
     const binding = path.join(sessionDir, 'embedded-system.json');
     const current = fs.existsSync(binding) ? JSON.parse(fs.readFileSync(binding, 'utf8')) : null;
-    if (current?.embedded_prompt_version !== LAZY_CONTEXT_PROMPT_VERSION ||
-        typeof current.system_prompt !== 'string' || !current.system_prompt) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
-    lazyMemberPrompt = current.system_prompt;
+    if (current?.embedded_prompt_version !== LAZY_CONTEXT_PROMPT_VERSION) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
+    lazyMemberPrompt = readSnapshotObject(embeddedPromptRef(current), path.resolve(sessionDir, '../../..')).toString('utf8');
     pi.on('cache_warming_decision', () => ({ action: 'stop' }));
     pi.on('before_agent_start', ({ systemPromptOptions }) => {
       // The forced-prompt projection would discard the request-local managed section.
