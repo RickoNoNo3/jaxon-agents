@@ -66,3 +66,12 @@ export function promisedDiscovery(description: string) {
     outputSchema: promiseOutputSchema(),
   }] };
 }
+
+export function publicPromiseContract(): { description: string; instructions: string } | undefined {
+  return undefined;
+}
+
+export function packageDiscovery() {
+  const contract = publicPromiseContract();
+  return contract ? promisedDiscovery(contract.description) : publicDiscovery();
+}

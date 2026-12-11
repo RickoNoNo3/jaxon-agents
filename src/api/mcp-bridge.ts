@@ -12,7 +12,7 @@ import { APP_VERSION, CODE_ROOT, DATA_ROOT, RELEASE } from "../root.ts";
 import { readCurrent } from "../launcher.ts";
 import { probeMcpDaemon } from "../daemon/client.ts";
 import { pending } from "../release/store.ts";
-import { MCP_CAPABILITIES, MCP_SERVER_NAME, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
+import { MCP_CAPABILITIES, MCP_SERVER_NAME, publicPromiseContract, SERVER_INSTRUCTIONS } from "./mcp-discovery.ts";
 import { BackendRpcError, BackendWire, snapshot, type Discovery, type RpcId, type WireNotification, type WireResponse } from "./mcp-bridge-wire.ts";
 import { lostRequest, unavailable, type Outage } from "./mcp-bridge-errors.ts";
 import { mcpBackendUrl } from "./mcp-backend-url.ts";
@@ -524,7 +524,7 @@ class Bridge {
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(proposed.protocolVersion) ? proposed.protocolVersion : LATEST_PROTOCOL_VERSION;
       this.initializing = { ...proposed, protocolVersion };
       this.write({ id, result: { protocolVersion, serverInfo: { name: MCP_SERVER_NAME, version: APP_VERSION },
-        capabilities: MCP_CAPABILITIES, instructions: SERVER_INSTRUCTIONS } });
+        capabilities: MCP_CAPABILITIES, instructions: publicPromiseContract()?.instructions ?? SERVER_INSTRUCTIONS } });
       this.awaitInitialize?.();
       this.awaitInitialize = undefined;
       return;

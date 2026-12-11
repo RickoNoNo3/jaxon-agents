@@ -50,7 +50,7 @@ interface PromisePolicy {
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
 const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete", "session_start", "session_duplicate", "session_interrupt", "board_clear", "session_reply"]);
-type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit; promiseScope?: string };
+type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit; promiseScope?: string; promiseConnectionSignal?: AbortSignal };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
@@ -587,6 +587,7 @@ export class OperationsCore {
       options: OperationOptions = {}, delegation?: Delegation) =>
         withArchiveReads(async () => {
           const caller = { ...identity };
+          const checkConnection = () => { if (options.promiseConnectionSignal?.aborted) fail("PROMISE_STALE"); };
           if (front === "jaxon" && (!delegation || !jaxonOps.has(name))) return fail("JAXON_OP_FORBIDDEN");
           if (delegation && (Object.hasOwn(args, "promise_key") || Object.hasOwn(args, "source_promise_key"))) return fail("INVALID_ARGUMENT");
           let { params, key, sourceKey } = separatePromise(name, args);
@@ -606,6 +607,7 @@ export class OperationsCore {
             return { ...first, permissions: JSON.stringify(snapshots.map(snapshot => snapshot!.permissions)) };
           };
           if (name === "promise") {
+            checkConnection();
             if (Object.keys(params).some(field => field !== "station")) fail("INVALID_ARGUMENT");
             if (params.station !== undefined && (typeof params.station !== "string" || !params.station.trim())) fail("INVALID_ARGUMENT");
             const scope = typeof params.station === "string" ? this.stations.resolve(params.station).station_id : "global";
@@ -625,10 +627,11 @@ export class OperationsCore {
           if (!promisedCommitOps.has(name)) return fail("UNKNOWN_OPERATION", name);
           const requestAuthority = delegation ? new PromiseAuthority((_identity, scope) => delegatedSnapshot(scope)) : authority;
           if (delegation) {
-            const scope = this.jaxonPromiseScope(name, params, stationId);
+            const { scope, source } = this.promiseTarget(name, params);
             key = requestAuthority.issueKey(caller, scope).key;
-            if (name === "station_duplicate") sourceKey = requestAuthority.issueKey(caller, stationId(params.source)).key;
+            if (source !== undefined) sourceKey = requestAuthority.issueKey(caller, source).key;
           }
+          checkConnection();
           const grant = requestAuthority.check(caller, key);
           const sourceGrant = name === "station_duplicate" ? requestAuthority.check(caller, sourceKey) : undefined;
           key = sourceKey = undefined;
@@ -645,6 +648,7 @@ export class OperationsCore {
           validateScope();
           let committed = false;
           const commit: PromiseCommit = effect => {
+            checkConnection();
             validateScope();
             const result = grant.commit(effect, sourceGrant);
             committed = true;
@@ -659,24 +663,6 @@ export class OperationsCore {
       executeJaXon: (identity: PromiseIdentity & Delegation, name: string, args: Record<string, unknown>) =>
         execute({ connection: identity.connection, principal: identity.principal }, name, args, "jaxon", {}, identity),
     };
-  }
-
-  private jaxonPromiseScope(name: string, params: Record<string, unknown>, stationId: (value: unknown) => string) {
-    switch (name) {
-      case "station_update": case "station_delete": return stationId(params.station);
-      case "agent_update": {
-        const selection = params.apply_to_sessions;
-        if (changesPreset(params) || !Array.isArray(selection) || !selection.length) return "global";
-        const scopes = new Set(selection.map(id => {
-          if (typeof id !== "string") return fail("INVALID_ARGUMENT");
-          const session = this.supervisor.sessions.get(id);
-          return session?.meta.station?.station_id ?? "global";
-        }));
-        if (scopes.size !== 1) return fail("PROMISE_SCOPE_MISMATCH");
-        return scopes.values().next().value!;
-      }
-      default: return "global";
-    }
   }
 
   /** MCP also returns inline images alongside the shared structured result. */
@@ -1215,6 +1201,7 @@ export class OperationsCore {
     if ((name === "station_update" || name === "station_delete") && typeof args.station === "string")
       return { scope: this.stations.resolve(args.station).station_id };
     if (name === "agent_update" && !changesPreset(args) && Array.isArray(args.apply_to_sessions) && typeof args.name === "string") {
+      if (args.apply_to_sessions.some(id => typeof id !== "string")) return fail("INVALID_ARGUMENT");
       this.validateApplySelection(args.name, args.apply_to_sessions);
       const scopes = new Set(args.apply_to_sessions.map(id => this.supervisor.sessions.get(id)?.meta.station?.station_id ?? "global"));
       if (scopes.size > 1) return fail("PROMISE_SCOPE_MISMATCH");

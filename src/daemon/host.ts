@@ -14,9 +14,9 @@ import {
 import { OperationsCore } from "../ops/core.ts";
 import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { errorData, fail, OpError } from "../ops/errors.ts";
-import { createMcpServer, type McpPromiseSurface } from "../api/mcp-tools.ts";
+import { createMcpServer } from "../api/mcp-tools.ts";
 import { jaxonControl } from "./jaxon-control.ts";
-import { MASTER_PRODUCT_PROMPT, STATION_PRODUCT_PROMPT } from "../api/mcp-discovery.ts";
+import { MASTER_PRODUCT_PROMPT, publicPromiseContract, STATION_PRODUCT_PROMPT } from "../api/mcp-discovery.ts";
 import { promiseSnapshot } from "../ops/promise.ts";
 import { WebConsole } from "../console/server.ts";
 import { computeFingerprint } from "./fingerprint.ts";
@@ -293,7 +293,9 @@ export async function main() {
       socket.resume();
     };
 
-    const handleMcp = async (socket: net.Socket, header: ConnectionHeader, authorization?: McpPromiseSurface) => {
+    const handleMcp = async (socket: net.Socket, header: ConnectionHeader) => {
+      const contract = publicPromiseContract();
+      const authorization = contract ? { ...contract, surface: authorizationSurface } : undefined;
       // An older relay or Pi extension may still report the previous fingerprint.
       // Only a complete on-disk release can confirm an upgrade.
       if (!RELEASE && checkDiskFingerprint(header.fingerprint === fingerprint)) scheduleRestartCheck();
