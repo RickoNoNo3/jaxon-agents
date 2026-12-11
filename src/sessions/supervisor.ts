@@ -2874,8 +2874,9 @@ export class SessionSupervisor {
     if (resolution?.turn_id !== unknown) return fail("DELIVERY_UNKNOWN", "", { turn_id: unknown });
     if (paused(s.meta) || resumingQueue(s.meta) || BUSY.includes(s.meta.status) || s.nativeRun || s.steering || s.cueWaking)
       return fail("SESSION_BUSY");
-    // The active Pi session would need the same exclusive publication path as a live steer.
-    if (s.host) return fail("SESSION_BUSY");
+    const host = s.host;
+    const instance = s.meta.instance_id;
+    if (host && !instance) return fail("SESSION_BUSY");
     this.gatePreset(s.meta.agent, "session_send", params);
     this.checkImmediateContext(s);
     const release = s.meta.station ? await this.admitCueWake?.(s.meta.station, s.meta.agent, s.meta.session_id, true) : undefined;
@@ -2885,6 +2886,7 @@ export class SessionSupervisor {
     let stagedEnvelope: string | undefined;
     let batch!: BatchCommit;
     let attachments: AttachmentRecord[] | undefined;
+    let handoff: { ready: string; scratch: string } | undefined;
     const commit: PromiseCommit = effect => {
       const result = authorize(effect);
       published = true;
@@ -2904,6 +2906,7 @@ export class SessionSupervisor {
       const input = this.batchInput(draft, id);
       attachments = input.attachments;
       batch = this.commitBatch(draft, [], { instructionId: id, input, authorize: publication, useOriginalInput: retry,
+        afterPublication: host ? () => { s.piHistoryReturning = true; } : undefined,
         immediate: { seq, turnId: id, dispatchMeta, reopensClosed: draft.meta.explicitly_closed === true, resolvesUnknown: resolution } });
     };
     try {
@@ -2914,15 +2917,26 @@ export class SessionSupervisor {
           prepare(draft);
           return draft.meta;
         }, commit });
-      } else prepare(s, commit);
+      } else if (host) handoff = await this.withPiHistoryHandoff(s, instance, () => {
+        if (s.host !== host || s.meta.error_code !== "DELIVERY_UNKNOWN" || s.meta.unknown_turn?.turn_id !== unknown || paused(s.meta))
+          return fail("SESSION_BUSY");
+        prepare(s, commit);
+      });
+      else prepare(s, commit);
     } catch (error) {
       if (!published) {
         if (stagedEnvelope) for (const file of [stagedEnvelope, `${stagedEnvelope}.tmp`]) fs.rmSync(file, { force: true });
         for (const file of created) discardPrivateReadOnlyFile(file);
       }
+      s.piHistoryReturning = false;
       throw error;
     } finally { release?.(); }
-    this.scheduleBatch(s);
+    try {
+      if (handoff) await this.finishPiHistoryHandoff(s, handoff);
+      this.scheduleBatch(s);
+    } catch {
+      this.settleBatch(s, "failed", "DELIVERY_UNKNOWN", failureForRecordedOutcome("failed", "DELIVERY_UNKNOWN"), false);
+    }
     if (master && !retry) {
       this.committedDispatchActivity(s, batch.turn_id, "session_send");
       this.noteDispatch(s, { queued: false, chain: true, follows: Boolean(params.follows) });
@@ -3071,6 +3085,19 @@ export class SessionSupervisor {
     }
   }
 
+  private async finishPiHistoryHandoff(s: ManagedSession, handoff: { ready: string; scratch: string }) {
+    try {
+      const ready = await this.waitFor(s, () => fs.existsSync(handoff.ready), STEER_TIMEOUT_MS);
+      this.pump(s);
+      if (!ready) {
+        await this.stopProcess(s, "close_pty");
+        fs.rmSync(handoff.scratch, { force: true });
+      }
+      fs.rmSync(handoff.ready, { force: true });
+      return !ready;
+    } finally { s.piHistoryReturning = false; }
+  }
+
   private async commitAuthorizedSteer(s: ManagedSession, params: any, content: Content | undefined, rec: Rec,
     authorize: PromiseCommit, master?: boolean, accepted?: () => void, promoteId?: string) {
     const native = s.nativeRun;
@@ -3136,17 +3163,7 @@ export class SessionSupervisor {
     let forced = false;
     try {
       const stopped = native ? await native.route.stop(native.execution, "steer") : undefined;
-      if (handoff) {
-        const ready = await this.waitFor(s, () => fs.existsSync(handoff!.ready), STEER_TIMEOUT_MS);
-        // Drop old-segment events through the readiness acknowledgement before running the new batch.
-        this.pump(s);
-        if (!ready) {
-          forced = true;
-          await this.stopProcess(s, "close_pty");
-          fs.rmSync(handoff.scratch, { force: true });
-        }
-        fs.rmSync(handoff.ready, { force: true });
-      }
+      if (handoff) forced = await this.finishPiHistoryHandoff(s, handoff);
       if (stopped?.state === "unknown") this.settleBatch(s, "failed", stopped.failure.code, failureForRecordedOutcome("failed", stopped.failure.code), false);
       else this.scheduleBatch(s);
     } catch {
