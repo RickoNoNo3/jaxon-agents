@@ -49,7 +49,7 @@ interface PromisePolicy {
   snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
-const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send"]);
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test"]);
 type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
@@ -1674,9 +1674,9 @@ export class OperationsCore {
         return result;
       }
       case "agent_test": {
-        const status = await this.readiness.test(p.name, p.wait_ms);
+        const status = await this.readiness.test(p.name, p.wait_ms, promiseCommit);
         // A finished test decides awaiting_ready switches now, not on the next background tick.
-        await this.supervisor.settlePendingSourceSwitches(p.name);
+        if (!promiseCommit) await this.supervisor.settlePendingSourceSwitches(p.name);
         return status;
       }
       case "connection_list": return { connections: this.connections.list() };

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { PromiseCommit } from "../ops/promise.ts";
+import { atomic } from "../stations/station-store.ts";
 import { writeJson } from "../agents/directory-store.ts";
 import type { PiRunResult } from "../connections/health.ts";
 
@@ -179,9 +181,10 @@ export class ReadinessPlanStore {
     return state;
   }
 
-  private save() {
+  private save(commit?: PromiseCommit) {
     this.state.diagnostics = this.state.diagnostics.slice(-DIAGNOSTIC_LIMIT);
-    writeJson(this.file, this.state, 0o600);
+    if (commit) atomic(this.file, JSON.stringify(this.state, null, 2) + "\n", commit);
+    else writeJson(this.file, this.state, 0o600);
   }
 
   private diagnose(entry: DiagnosticEntry) {
@@ -273,7 +276,7 @@ export class ReadinessPlanStore {
   }
 
   /** Persist the claim before any physical launch; a claim already in flight is a caller bug. */
-  claim(key: string, target: { agent: string; revision: string }, preserveReady: boolean, now = Date.now()): ProbeClaim {
+  claim(key: string, target: { agent: string; revision: string }, preserveReady: boolean, now = Date.now(), commit?: PromiseCommit): ProbeClaim {
     const existing = this.state.keys[key];
     if (existing?.phase === "in_flight" && existing.claim)
       throw new Error(`readiness key ${key} already holds an in-flight probe ${existing.claim.seq}`);
@@ -298,6 +301,7 @@ export class ReadinessPlanStore {
       preserve_ready: preserveReady,
     };
     // The due time stays visible until the probe physically starts (§26.3 projection).
+    const diagnostics = commit ? this.state.diagnostics.slice() : undefined;
     this.state.keys[key] = { ...plan, phase: "in_flight", seq: claim.seq, preserve_ready: preserveReady, claim };
     this.diagnose({
       at: now, key, outcome: "claimed", agent: target.agent, revision: target.revision,
@@ -305,7 +309,15 @@ export class ReadinessPlanStore {
       consecutive_failures: plan.consecutive_failures, window_failures: plan.window_failures,
       ...(plan.next_attempt_at !== null ? { next_attempt_at: plan.next_attempt_at } : {}),
     });
-    this.save();
+    try { this.save(commit); }
+    catch (error) {
+      if (commit) {
+        this.state.diagnostics = diagnostics!;
+        if (existing) this.state.keys[key] = existing;
+        else delete this.state.keys[key];
+      }
+      throw error;
+    }
     return claim;
   }
 

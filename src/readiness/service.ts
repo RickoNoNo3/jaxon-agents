@@ -26,6 +26,7 @@ import type { ActivityRegistry } from "../daemon/activity.ts";
 import { HARNESS_EXTENSION } from "../environment/pi-launch-spec.ts";
 import { piExec } from "../environment/runtime-binaries.ts";
 import { hasLocalModelEndpoint } from "../environment/local-model-endpoint.ts";
+import type { PromiseCommit } from "../ops/promise.ts";
 import { fail } from "../ops/errors.ts";
 import { deadline } from "../ops/wait.ts";
 import {
@@ -273,7 +274,7 @@ export class ReadinessService {
     return { readiness: "testing", reason: "Readiness test scheduled" };
   }
 
-  async test(name: string, waitMs = 30_000): Promise<ReadinessStatus> {
+  async test(name: string, waitMs = 30_000, commit?: PromiseCommit): Promise<ReadinessStatus> {
     const config = this.configuration(name);
     if (sessionSourceKind(config.settings) !== "pi") return this.nativeStatus(config.settings, config.connection);
     if (!hasDefaultModel(config.settings))
@@ -288,7 +289,7 @@ export class ReadinessService {
       return this.status(name);
     }
     const probe = this.probes.get(config.key)?.promise
-      ?? this.startProbe({ agent: name, revision: config.cur.rev }, config.key, false);
+      ?? this.startProbe({ agent: name, revision: config.cur.rev }, config.key, false, commit);
     if (waitMs === 0) return this.status(name);
     await waitAtMost(probe, waitMs);
     return this.status(name);
@@ -309,16 +310,22 @@ export class ReadinessService {
   }
 
   /** Starts one probe per detection key; concurrent callers share the running probe. */
-  private startProbe(target: ReadyTarget, key: string, preserveReady: boolean): Promise<void> {
+  private startProbe(target: ReadyTarget, key: string, preserveReady: boolean, commit?: PromiseCommit): Promise<void> {
     const existing = this.probes.get(key);
     if (existing) return existing.promise;
-    this.plans.ensureScheduled(key, preserveReady);
-    if (preserveReady) this.plans.markPreserve(key, true);
+    if (!commit) {
+      this.plans.ensureScheduled(key, preserveReady);
+      if (preserveReady) this.plans.markPreserve(key, true);
+    }
     const leave = this.admission.tryEnter(`readiness:${key}`);
-    if (!leave) { this.noteBlocked(key, "admission"); this.armDue(); return Promise.resolve(); }
+    if (!leave) {
+      if (commit) { this.admission.assertOpen(); return Promise.resolve(); }
+      this.noteBlocked(key, "admission"); this.armDue(); return Promise.resolve();
+    }
     let claim: ProbeClaim;
-    try { claim = this.plans.claim(key, target, preserveReady); }
+    try { claim = this.plans.claim(key, target, preserveReady, Date.now(), commit); }
     catch (error) {
+      if (commit) { leave(); throw error; }
       // An orphaned persisted claim has no live probe behind it: discard it, never launch twice.
       const orphan = this.plans.plan(key)?.claim;
       if (orphan) this.plans.commit(key, orphan.id, { kind: "discard", reason: "orphan_claim" });
