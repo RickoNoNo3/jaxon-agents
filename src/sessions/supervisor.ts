@@ -1363,7 +1363,7 @@ export class SessionSupervisor {
       const blocked = paused(s.meta) || resumingQueue(s.meta);
       if (options.commit && s.archive) {
         if (p.delivery === "steer" && blocked) fail("SESSION_BUSY");
-        if (p.resolve_unknown_turn || s.meta.error_code === "DELIVERY_UNKNOWN" || s.meta.source?.switch?.state === "pending" ||
+        if (p.resolve_unknown_turn || s.meta.error_code === "DELIVERY_UNKNOWN" ||
             p.delivery === "steer" && publicStatus(s.meta) === "running") fail("UNKNOWN_OPERATION", "session_send");
         if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
         if (reopening) this.gatePreset(s.meta.agent, "session_send", p);
@@ -1377,7 +1377,7 @@ export class SessionSupervisor {
       if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
         if ((reopening && s.host) ||
             s.meta.error_code === "DELIVERY_UNKNOWN" || p.resolve_unknown_turn ||
-            s.meta.source?.switch?.state === "pending" || s.nativeRun || s.steering || s.cueWaking)
+            (s.host && s.meta.source?.switch?.state === "pending") || s.nativeRun || s.steering || s.cueWaking)
           fail("UNKNOWN_OPERATION", "session_send");
         if (reopening) {
           if (!s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
@@ -3234,6 +3234,13 @@ export class SessionSupervisor {
     const turn = batch.turn_id;
     try {
       await s.deadlineCleanup;
+      if (batch.committed_input && !batch.event && !retry && !s.host && s.meta.source?.switch?.state === "pending") {
+        const target = s.meta.source.switch.target as SessionSource;
+        const nativeBoundary = !isPiSessionSource(s.meta.source) || !isPiSessionSource(target);
+        await this.runPendingSwitch(s, batch);
+        if (nativeBoundary && !sameSourceFields(s.meta.source, target))
+          fail(s.meta.source?.switch?.error_code ?? "BACKEND_UNAVAILABLE");
+      }
       const entries = s.entries();
       const intent = entries.find(entry => entry.customType === "mcp_turn_intent" && entry.data?.merged_batch?.batch_id === batch.batch_id);
       const user = entries.find(entry => entry.parentId === intent?.id && entry.message?.role === "user");
@@ -5025,7 +5032,7 @@ export class SessionSupervisor {
     return this.executeSwitch(s, target, from);
   }
 
-  private async switchNativeSource(s: ManagedSession, target: SessionSource, from: SessionSource): Promise<SwitchOutcome> {
+  private async switchNativeSource(s: ManagedSession, target: SessionSource, from: SessionSource, atCommittedBoundary = false): Promise<SwitchOutcome> {
     const kind = sessionSourceKind(target);
     if (!kind || kind === "pi" || !target.connection || !isPiSessionSource(from) &&
       (kind !== sessionSourceKind(from) || target.connection !== from.connection))
@@ -5035,7 +5042,7 @@ export class SessionSupervisor {
     catch (error) {
       return this.rejectSwitch(s, target, from, "provider_unavailable", (error as { code?: string }).code ?? "BACKEND_UNAVAILABLE");
     }
-    if (BUSY.includes(s.meta.status)) return this.markSwitchPending(s, target, from, "busy");
+    if (BUSY.includes(s.meta.status) && !atCommittedBoundary) return this.markSwitchPending(s, target, from, "busy");
     if (s.host) await this.stopProcess(s);
     return this.recordSourceSwitch(s, target, from);
   }
@@ -5204,14 +5211,15 @@ export class SessionSupervisor {
   }
 
   /** Executes a persisted pending switch once its boundary arrives (or readiness turns ready). */
-  private async runPendingSwitch(s: ManagedSession): Promise<void> {
+  private async runPendingSwitch(s: ManagedSession, batch?: BatchCommit): Promise<void> {
     const pending = s.meta.source?.switch;
     if (!pending || pending.state !== "pending") return;
     const from = sourceOfMeta(s.meta);
     if (!from) return;
-    if (BUSY.includes(s.meta.status)) return;
+    const atCommittedBoundary = Boolean(batch && batch === s.meta.active_batch && !s.host && !s.nativeRun);
+    if (BUSY.includes(s.meta.status) && !atCommittedBoundary) return;
     if (!isPiSessionSource(from) || !isPiSessionSource(pending.target)) {
-      await this.switchNativeSource(s, pending.target, from);
+      await this.switchNativeSource(s, pending.target, from, atCommittedBoundary);
       return;
     }
     const credential = this.sourceCredentialProblem(s, pending.target);
