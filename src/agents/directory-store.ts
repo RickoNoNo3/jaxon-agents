@@ -20,6 +20,8 @@ export const AGENTS = path.join(DATA_ROOT, "agents");
 export const JAXON = "JaXon";
 const PROTECTED = "extensions/mcp-bridge.entry.ts";
 const SOURCE_APPLICATION = ".source-application.json";
+const SOURCE_APPLICATION_CURSOR = ".source-application.cursor";
+const internalRevisionFiles = new Set([SOURCE_APPLICATION, SOURCE_APPLICATION_CURSOR, `${SOURCE_APPLICATION_CURSOR}.tmp`]);
 const INITIALIZATION = ".jaxon-initialization.json";
 const SESSIONS = path.join(STATE, "sessions");
 
@@ -236,7 +238,7 @@ export function getPresetRedacted(name: string, includeFiles = true) {
   const revisionFiles = includeFiles ? walk(dir).filter(f => !hasWork || !f.startsWith("skills/")) : [];
   const skillFiles = hasWork ? walk(live).map(f => "skills/" + f) : [];
   for (const f of [...revisionFiles, ...skillFiles]) {
-    if (f === INITIALIZATION || f === SOURCE_APPLICATION) continue;
+    if (f === INITIALIZATION || internalRevisionFiles.has(f)) continue;
     const file = hasWork && f.startsWith("skills/") ? path.join(live, f.slice(7)) : path.join(dir, f);
     if (f.startsWith("skills/") && !fs.lstatSync(file).isFile()) continue;
     const text = fs.readFileSync(file, "utf8");
@@ -258,7 +260,7 @@ function applyPatch(revDir: string, patch: Patch) {
     const norm = path.normalize(rel).replaceAll("\\", "/");
     if (path.isAbsolute(norm) || norm.startsWith("..")) fail("INVALID_PATCH_PATH", rel);
     const rootEntry = norm.split("/", 1)[0]!.toLowerCase().replace(/[. ]+$/, "");
-    if (norm === PROTECTED || [INITIALIZATION, SOURCE_APPLICATION].includes(rootEntry)) fail("PROTECTED_FILE", rel);
+    if (norm === PROTECTED || (rootEntry === INITIALIZATION || internalRevisionFiles.has(rootEntry))) fail("PROTECTED_FILE", rel);
     if (norm.startsWith("credentials") || path.basename(norm) === "auth.json" || path.basename(norm) === "mcp-auth.json")
       fail("CREDENTIALS_NOT_VIA_AGENT", rel);
     const target = path.join(revDir, norm);
@@ -332,7 +334,7 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
     }
     else fs.mkdirSync(tmp, { recursive: true });
     fs.rmSync(path.join(tmp, INITIALIZATION), { recursive: true, force: true });
-    fs.rmSync(path.join(tmp, SOURCE_APPLICATION), { recursive: true, force: true });
+    for (const name of internalRevisionFiles) fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
     applyPatch(tmp, patch);
     populate?.(tmp);
     if (initialization) writeJson(path.join(tmp, INITIALIZATION), initialization, platform.privateFileMode);
@@ -434,7 +436,7 @@ export function stagePublishedSourceApplication(draft: string, sessionIds: strin
 }
 
 // Called with the preset mutex held. A revision above CURRENT was not admitted.
-export async function finishPublishedSourceApplications(cur: RevisionInfo, apply: (dir: string, revision: string, ids: string[]) => Promise<void>) {
+export async function finishPublishedSourceApplications(cur: RevisionInfo, apply: (dir: string, revision: string, id: string) => Promise<void>) {
   const revisions = path.dirname(cur.dir);
   const number = (revision: string) => Number(revision.slice(4));
   for (const revision of fs.readdirSync(revisions).filter(r => /^rev_\d+$/.test(r) && number(r) <= number(cur.rev))
@@ -444,9 +446,18 @@ export async function finishPublishedSourceApplications(cur: RevisionInfo, apply
     if (!fs.existsSync(record)) continue;
     const ids: unknown = JSON.parse(fs.readFileSync(record, "utf8"));
     if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) return fail("INVALID_ARGUMENT");
-    await apply(dir, revision, ids);
+    const cursor = path.join(dir, SOURCE_APPLICATION_CURSOR);
+    let next = fs.existsSync(cursor) ? Number(read(cursor)) : 0;
+    if (!Number.isSafeInteger(next) || next < 0 || next > ids.length) return fail("INVALID_ARGUMENT");
+    while (next < ids.length) {
+      await apply(dir, revision, ids[next]!);
+      fs.writeFileSync(`${cursor}.tmp`, `${++next}\n`, { mode: platform.privateFileMode, flush: true });
+      fs.renameSync(`${cursor}.tmp`, cursor);
+      syncDirectory(dir);
+    }
     fs.rmSync(record);
     syncDirectory(dir);
+    fs.rmSync(cursor, { force: true });
   }
 }
 
@@ -615,7 +626,7 @@ export function snapshotRevision(name: string, targetDir: string, revision?: str
     fs.rmSync(targetDir, { recursive: true, force: true });
     fs.cpSync(cur.dir, targetDir, { recursive: true, verbatimSymlinks: true });
     fs.rmSync(path.join(targetDir, INITIALIZATION), { force: true });
-    fs.rmSync(path.join(targetDir, SOURCE_APPLICATION), { force: true });
+    for (const name of internalRevisionFiles) fs.rmSync(path.join(targetDir, name), { force: true });
     if (candidatePatch) applySnapshotPatch(targetDir, candidatePatch);
     // Only JaXon uses this key. Keep it out of Pi's runtime settings, including probe snapshots.
     const settings = settingsOf(targetDir);

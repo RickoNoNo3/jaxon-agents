@@ -1216,7 +1216,7 @@ export class OperationsCore {
   async recoverPublishedSourceApplications() {
     for (const { name } of store.listPresets()) {
       await store.withCurrentPreset(name, undefined, current => store.finishPublishedSourceApplications(current,
-        async (dir, revision, ids) => { await this.supervisor.applySources(ids, readSourceLayer(dir, revision)); }));
+        async (dir, revision, id) => { await this.supervisor.applySources([id], readSourceLayer(dir, revision)); }));
     }
   }
 
@@ -1776,11 +1776,14 @@ export class OperationsCore {
             (this.supervisor.sessions.get(b)?.meta.created_at ?? 0) || a.localeCompare(b, "en"));
           store.stagePublishedSourceApplication(draft, targets);
         } : undefined;
-        const finish = promiseCommit ? (current: store.RevisionInfo) => store.finishPublishedSourceApplications(current, async (dir, revision, ids) => {
-          const target = readSourceLayer(dir, revision);
-          if (revision === current.rev) publishedSwitch = this.summarizeSourceApplication(target, await this.supervisor.applySources(ids, target));
-          else await this.supervisor.applySources(ids, target);
-        }) : undefined;
+        const finish = promiseCommit ? async (current: store.RevisionInfo) => {
+          const outcomes: Awaited<ReturnType<SessionSupervisor["applySources"]>> = [];
+          await store.finishPublishedSourceApplications(current, async (dir, revision, id) => {
+            const result = await this.supervisor.applySources([id], readSourceLayer(dir, revision));
+            if (revision === current.rev) outcomes.push(...result);
+          });
+          if (outcomes.length) publishedSwitch = this.summarizeSourceApplication(readSourceLayer(current.dir, current.rev), outcomes);
+        } : undefined;
         const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch,
           promiseCommit, checkDraft, Boolean(promiseCommit), finish);
         this.recordTierChange(p.name, tierBefore, store.sessionSwitchFields(p.name).session_switch, front);
