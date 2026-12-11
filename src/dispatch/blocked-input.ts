@@ -17,7 +17,8 @@ export function blockedInputFields(tool: string, p: Record<string, unknown>): Fi
       add("prompt", p.prompt);
       add("text", p.text);
       for (const [index, item] of ((p.user_mandates as UserMandate[] | undefined) ?? []).entries()) {
-        if (typeof item !== "string") add(`user_mandates[${index}].question`, item.question);
+        // Only the recorded question is ordinary context; the human's own wording is exempt.
+        if (typeof item !== "string" && "question" in item) add(`user_mandates[${index}].question`, item.question);
       }
       break;
     case "session_reply":

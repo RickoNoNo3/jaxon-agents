@@ -2,7 +2,7 @@ import type { CoordinationReservation } from "../stations/coordination.ts";
 import { thinkingBlockId, thinkingPrefix, type ThinkingFinal, type ThinkingSnapshot } from "../pi-host/thinking-stream.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { nativeMediaQualification } from "../native-cli/capabilities.ts";
-import { attachmentPrincipal, attachmentProjection, bindMedia, commitMedia, prepareMedia, readMedia,
+import { attachmentPrincipal, attachmentProjection, bindMedia, commitMedia, forwardedHumanMedia, prepareMedia, readMedia,
   type AttachmentRecord, type PreparedMedia } from "./attachments.ts";
 import { createConnectionAdapter } from "../native-cli/registry.ts";
 import type { NativeCliKind, NativeCliSourceAdapter, SendRequest } from "../native-cli/contract.ts";
@@ -18,7 +18,7 @@ import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
 import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, renderBlock, snapshotBlocks, xml,
   type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
-import { renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type RecordedQuestion, type UserMandate } from '../dispatch/envelope.ts';
+import { renderDispatch, verifiedMandateQuestions, type HumanMediaRef, type QuestionAuthor, type RecordedQuestion, type UserMandate } from '../dispatch/envelope.ts';
 import * as store from "../agents/directory-store.ts";
 import { JAXON, STATE } from "../agents/directory-store.ts";
 import { ConnectionManager } from "../connections/manager.ts";
@@ -980,7 +980,37 @@ export class SessionSupervisor {
   }
 
   private prepareMedia(p: any, workspace: string) {
-    return prepareMedia(p.attachments ?? [], workspace, p[attachmentPrincipal], (id, root, principal) => this.resolveMedia(id, root, principal));
+    const forwarded = (p[forwardedHumanMedia] as AttachmentRecord[] | undefined) ?? [];
+    return prepareMedia(p.attachments ?? [], workspace, p[attachmentPrincipal],
+      (id, root, principal) => this.resolveMedia(id, root, principal), forwarded);
+  }
+
+  /**
+   * Resolve human media the master cites by the message the human wrote it on. Only a turn the
+   * daemon itself recorded as human-authored qualifies, so an agent cannot promote its own file
+   * into human media, and the reference is checked against the stored object byte for byte.
+   */
+  resolveMandateHumanMedia(refs: readonly HumanMediaRef[]): AttachmentRecord[] {
+    return refs.map(ref => {
+      const unavailable = () => fail("MANDATE_MEDIA_NOT_DELIVERED", "The human media could not be delivered.",
+        { reason: "mandate_media_unavailable" });
+      const match = /^(ses_[A-Za-z0-9_-]+):(turn_\d+)$/.exec(ref.human_message_id);
+      if (!match) return unavailable();
+      const [, sessionId, turnId] = match;
+      const session = this.sessions.get(sessionId);
+      if (!session || session.meta.cue_new_pending) return unavailable();
+      if (session.userSegments().find(segment => segment.turn_id === turnId)?.source !== "human") return unavailable();
+      let attachments: AttachmentRecord[] | undefined;
+      try { attachments = readJson(session.file(`inbox/${turnId}.json`))?.attachments; }
+      catch { return unavailable(); }
+      const record = attachments?.[ref.ordinal];
+      if (!record || record.owner_binding.principal !== "human" || record.attachment_id !== ref.attachment_id ||
+          record.sha256 !== ref.sha256.toLowerCase() || record.media_type !== ref.media_type) return unavailable();
+      const object = path.join(STATE, "attachment-objects", record.sha256);
+      const stat = fs.statSync(object, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size !== record.bytes) return unavailable();
+      return record;
+    });
   }
 
   private prepareContent(p: any, workspace: string, renderedPrompt?: string) {
@@ -1854,10 +1884,18 @@ export class SessionSupervisor {
       const batchPublicByParent = new Map(v.entries.filter(e => e.data?.merged_batch).map(e => [e.id, e.data.dispatchProjectionParts]));
       const mediaByParent = new Map(v.entries.filter(e => e.customType === "mcp_turn_intent" && e.data?.attachments?.length)
         .map(e => [e.id, (e.data.attachments as AttachmentRecord[]).map(attachmentProjection)]));
+      // Media the human attached stays addressable by the message that carries it, so the master can hand the
+      // original object to a member instead of describing it by path.
+      const humanByParent = new Map(v.entries.filter(e => e.customType === "mcp_turn_intent" && e.data?.attachments?.length)
+        .map(e => [e.id, e.data.attachments as AttachmentRecord[]]));
+      const humanMediaOf = (parentId: string) => (humanByParent.get(parentId) ?? []).flatMap(record =>
+        record.human_message_id === undefined || record.human_ordinal === undefined ? [] :
+          [{ human_message_id: `${s.meta.session_id}:${record.human_message_id}`, attachment_id: record.attachment_id,
+             sha256: record.sha256, media_type: record.media_type, ordinal: record.human_ordinal }]);
       const decorate = consoleHistory ? this.consoleThinkingHistory(s, v.br) : undefined;
       const questionRef = this.questionMessageRefs(s, v.entries);
       const history = window.filter(e => e.customType !== BATCH_TRIGGER).map(e => {
-        let entry = { ...this.toHistory(s, e, p.include_inline_images === true, images, thinking), ...questionRef(e) };
+        let entry: any = { ...this.toHistory(s, e, p.include_inline_images === true, images, thinking), ...questionRef(e) };
         if (decorate) entry = decorate(entry, e);
         if (e.message?.role !== "user") return entry;
         const projection = batchPublicByParent.get(e.parentId) as Content | undefined;
@@ -1875,6 +1913,10 @@ export class SessionSupervisor {
               } catch { /* The metadata remains readable even if the preview cannot be produced. */ }
             }
           }
+        }
+        if (!consoleHistory) {
+          const human = humanMediaOf(e.parentId);
+          if (human.length) entry = { ...entry, human_media: human };
         }
         if (consoleIntents?.has(e.parentId)) return { ...entry, ...consoleIntents.get(e.parentId) };
         const origin = controlIntents.get(e.parentId)?.origin;
@@ -2295,12 +2337,19 @@ export class SessionSupervisor {
         dispatch_meta = { format: "goal_refs_v2", goal: params.prompt };
       }
     }
-    const attachments = commitMedia(params?.[preparedMedia] ?? []).map(record => bindMedia(record, record.owner_binding.workspace, s.meta.session_id, turnId));
+    const fromHuman = params?.[attachmentPrincipal] === "human";
+    let ordinal = 0;
+    const attachments = commitMedia(params?.[preparedMedia] ?? []).map(record => {
+      const bound = bindMedia(record, record.owner_binding.workspace, s.meta.session_id, turnId);
+      // Only the trusted human entry points set this principal, so an agent cannot claim human media.
+      return fromHuman ? { ...bound, human_message_id: turnId, human_ordinal: ordinal++ } : bound;
+    });
     const content_fingerprint = attachments.length ? createHash("sha256").update(JSON.stringify(
       [contentSha256(content), attachments.map(({ source, media_type, sha256 }) => [source, media_type, sha256])])).digest("hex") : undefined;
     const questions = params?.[verifiedMandateQuestions] as Array<QuestionAuthor | null> | undefined;
     const mandates = questions && (params.user_mandates as UserMandate[]).map((item, index) =>
       typeof item === "string" ? { type: "verbatim", text: item } :
+        "text" in item ? { type: "text_media", text: item.text, human_media: item.human_media } :
         { type: "question_answer", ...item, ...(questions[index] ? { question_source: questions[index] } : {}) });
     const envelope = { turn_id: turnId, content, dispatchProjection, dispatch_meta,
       ...(mandates ? { user_mandates: mandates } : {}),

@@ -1,6 +1,6 @@
 import { FREEZE_MEMBER_CONTEXT } from "../stations/context-blocks.ts";
 import type { CoordinationReservation } from "../stations/coordination.ts";
-import { attachmentPrincipal, attachmentRequestIdentity } from "../sessions/attachments.ts";
+import { attachmentPrincipal, attachmentRequestIdentity, forwardedHumanMedia } from "../sessions/attachments.ts";
 import * as store from "../agents/directory-store.ts";
 import { ExecutionDiagnostics } from "../latency/execution.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -32,7 +32,7 @@ import { getBlockedTerms } from "../dispatch/settings.ts";
 import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
 import { blockedTermPolicy, normalizeBlockedTerms, uniqueBlockedWarnings, warnBlockedOutput } from "../dispatch/blocked-terms.ts";
 import { ClerkRuntime } from "../clerk/runtime.ts";
-import { renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type UserMandate } from "../dispatch/envelope.ts";
+import { mandateHumanMedia, mandateSourceInvalid, renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type UserMandate } from "../dispatch/envelope.ts";
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
 import { parseRetiredDispatch } from "./retired-dispatch.ts";
@@ -352,7 +352,7 @@ export class OperationsCore {
     const invalid = () => fail("INVALID_ARGUMENT", "The question source could not be established",
       { reason: "mandate_question_source_invalid" });
     return mandates.map((item): QuestionAuthor | null => {
-      if (typeof item === "string") return null;
+      if (typeof item === "string" || "text" in item) return null;
       if (item.source_ref.type === "caller_asserted") return trustedMaster ? null : invalid();
       return this.supervisor.resolveMandateQuestion(item.source_ref, item.question) ?? invalid();
     });
@@ -612,6 +612,8 @@ export class OperationsCore {
         if (params && Object.hasOwn(params, forbidden)) fail("INVALID_ARGUMENT", `${forbidden} is not a dispatch parameter`, { field: forbidden });
     if (name === "session_send" && params && Object.hasOwn(params, "retry"))
       fail("TURN_RESUBMIT_UNAVAILABLE", "", { reason: "not_eligible" });
+    if (dispatchOperation(name) && mandateSourceInvalid(params?.user_mandates))
+      fail("INVALID_ARGUMENT", "The question source could not be established", { reason: "mandate_question_source_invalid" });
     params = this.parse(name, params);
     if (name === "session_start" && params.station !== undefined && params.agent.toLowerCase() === store.JAXON.toLowerCase())
       fail("INVALID_ARGUMENT", "jaxon_station_membership_forbidden", { reason: "jaxon_station_membership_forbidden" });
@@ -667,6 +669,13 @@ export class OperationsCore {
       } : undefined;
       // Recorded question provenance must also hold when the delivery key has already succeeded.
       validateQuestions?.();
+      const humanMedia = mandates ? mandateHumanMedia({ prompt: params.prompt ?? params.text ?? "", user_mandates: mandates }) : [];
+      const validateMedia = humanMedia.length ? () => {
+        params[forwardedHumanMedia] = this.supervisor.resolveMandateHumanMedia(humanMedia);
+      } : undefined;
+      // Human media is resolved before the request is accepted, so a missing or foreign object never
+      // occupies a turn id or interrupts a running one.
+      validateMedia?.();
       const hasTextAttachments = dispatchOperation(name) &&
         params.attachments?.some((a: any) => a.type === "text_file");
       const preflight = front === "master" && (fields.length || hasTextAttachments)
