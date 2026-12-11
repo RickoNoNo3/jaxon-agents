@@ -44,7 +44,8 @@ function parseRoster(value: unknown, publishing = false) {
   const result = roster.safeParse(value);
   if (!result.success) return fail('STATION_INVALID', 'Invalid station.json', { issues: result.error.issues });
   for (const agent of result.data.agents) {
-    if (agent === JAXON) fail('STATION_AGENT_NOT_FOUND', agent, { agent });
+    if (agent.toLowerCase() === JAXON.toLowerCase())
+      fail("INVALID_ARGUMENT", "jaxon_station_membership_forbidden", { reason: "jaxon_station_membership_forbidden", agent });
     if (!publishing) continue;
     try { current(agent); }
     catch (e) {

@@ -27,7 +27,7 @@ import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation, memberAbortSchema } from "./catalog.ts";
 import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
-import { dispatchGate, getBlockedTerms } from "../dispatch/settings.ts";
+import { getBlockedTerms } from "../dispatch/settings.ts";
 import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
 import { blockedTermPolicy, normalizeBlockedTerms, uniqueBlockedWarnings, warnBlockedOutput } from "../dispatch/blocked-terms.ts";
 import { ClerkRuntime } from "../clerk/runtime.ts";
@@ -85,8 +85,7 @@ export class OperationsCore {
   activity = new StationActivity(this.stations, () => this.supervisor.allMetadata(), undefined, this.admission);
   boards = new BoardStore(this.activity);
   readonly clerk = new ClerkRuntime(this.executions);
-  private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions, this.clerk,
-    reason => `${this.connections.consoleUrl}${reason === "auth_required" ? "/connections" : "/settings"}`);
+  private readonly dispatchChecks = new DispatchGateService(this.boards, this.supervisor.sessions, this.clerk);
   cues = new StationCueStore(this.activity.root);
   private stationListeners = new Set<(stationId: string) => void>();
   activityGraph = new StationActivityGraph(this);
@@ -615,6 +614,8 @@ export class OperationsCore {
     if (name === "session_send" && params && Object.hasOwn(params, "retry"))
       fail("TURN_RESUBMIT_UNAVAILABLE", "", { reason: "not_eligible" });
     params = this.parse(name, params);
+    if (name === "session_start" && params.station !== undefined && params.agent.toLowerCase() === store.JAXON.toLowerCase())
+      fail("INVALID_ARGUMENT", "jaxon_station_membership_forbidden", { reason: "jaxon_station_membership_forbidden" });
     if (name === "session_abort_resolve") params = { ...params, abort_ids: [...new Set<string>(params.abort_ids)] };
     const fields = front === "master" ? blockedInputFields(name, params) : [];
     // Keep supplied aliases in the request identity; dispatch uses only the canonical value.
@@ -1610,7 +1611,7 @@ export class OperationsCore {
       }
       case "connection_list": return { connections: this.connections.list() };
       case "service_status": return { ...(this.serviceInfo?.() ?? { console_url: this.connections.consoleUrl, sessions: this.supervisor.sessionCounts() }),
-        dispatch_gate: dispatchGate(), dispatch_gate_clerk: this.clerk.status(), continuity_gate: continuityGate(), blocked_terms: getBlockedTerms(),
+        dispatch_gate_clerk: this.clerk.status(), continuity_gate: continuityGate(), blocked_terms: getBlockedTerms(),
         native_model_catalog: nativeModelCatalog.status() };
       case "connection_create": return p && Object.hasOwn(p, "kind") ? this.connections.createNative(p) : this.connections.startCreate(p);
       case "connection_detect": return this.connections.detectNative(p);

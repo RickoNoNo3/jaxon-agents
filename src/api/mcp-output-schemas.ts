@@ -60,7 +60,6 @@ const stationFields = {
   station_pending: stationPending.optional(),
 };
 
-const gate = z.enum(["enforce", "off"]);
 const advice = z.enum(["continue", "check", "replace"]);
 const signal = object({ code: str, fact: str });
 const signals = z.array(signal);
@@ -197,7 +196,7 @@ const update = object({ state: str, target: nullableText, latest: nullableText, 
   hold: bool, last_error: nullableText, last_check_at: num.nullable(), mode: z.enum(["auto", "notify", "off"]), channel: str,
   details: data.optional(), plan: data.optional() });
 const stationTerms = z.array(str);
-const serviceFields = { console_url: str, sessions: counts, dispatch_gate: gate, dispatch_gate_clerk: z.enum(["ready", "degraded"]),
+const serviceFields = { console_url: str, sessions: counts, dispatch_gate_clerk: z.enum(["ready", "degraded"]),
   continuity_gate: z.enum(["on", "off"]), blocked_terms: stationTerms,
   native_model_catalog: object({ source: z.enum(["remote_cache", "bundled"]), revision: str, fetched_at: num.nullable(), last_error: nullableText }) };
 const daemonFields = { version: str, fingerprint: str, port: count, bind: str, daemon_instance: str };

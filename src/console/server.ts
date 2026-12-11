@@ -5,7 +5,7 @@ import * as http from "node:http";
 import { pipeline } from "node:stream/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { OperationsCore } from "../ops/core.ts";
-import { errorData } from "../ops/errors.ts";
+import { errorData, fail } from "../ops/errors.ts";
 import { APP_JS, JAXON_LOGO_URL, STYLE_CSS } from "./assets.ts";
 import { CHAT_JS } from "./chat-library.ts";
 import {
@@ -20,7 +20,7 @@ import {
   type StationSummary,
 } from "./station-pages.ts";
 import { PAGE_SIZE, PageQuery } from "./pagination.ts";
-import { dispatchGate, setBlockedTerms, setDispatchGate } from "../dispatch/settings.ts";
+import { setBlockedTerms } from "../dispatch/settings.ts";
 import { dispatchSettingsPage, setActivitySettings } from "./dispatch-settings.ts";
 import { clerkSettingsCard } from "./clerk-settings.ts";
 import { setClerkConfig } from "../clerk/runtime.ts";
@@ -173,7 +173,7 @@ export class WebConsole {
       await nativeModelCatalog.refresh();
       return { harnesses: nativeModelCatalog.models(), status: nativeModelCatalog.status() };
     }
-    if (name === "dispatch_settings") return sanitize({ dispatch_gate: setDispatchGate(params?.gate) });
+    if (name === "dispatch_settings") fail("INVALID_ARGUMENT", "global_dispatch_removed", { reason: "global_dispatch_removed" });
     if (name === "blocked_terms_settings") return { blocked_terms: setBlockedTerms(params?.blocked_terms) };
     if (name === "continuity_settings") return sanitize({ continuity_gate: setContinuityGate(params?.gate, "human_console") });
     const result = await this.ops.execute("human", name, params, "human", { signal });
@@ -289,7 +289,7 @@ export class WebConsole {
 
     try {
       if (pathname === "/settings") {
-        sendHtml(response, 200, dispatchSettingsPage(dispatchGate(), pages, {
+        sendHtml(response, 200, dispatchSettingsPage(pages, {
           gate: continuityGate(),
         }, clerkSettingsCard(this.ops.connections.listPi(), "Model")));
         return;

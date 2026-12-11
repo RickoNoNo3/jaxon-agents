@@ -14,6 +14,7 @@ import { OBSERVATION_TRANSPORT_KEY, bridgedObservationRequest, observationTransp
 
 const ok = (data: any, images: any[] = []) => ({
   content: [{ type: "text" as const, text: [JSON.stringify(data, null, 2),
+    ...(data.warning === "Process not completed." ? [`warning: ${data.warning}`] : []),
     ...(data.blocked_term_warnings ?? []).map((warning: BlockedTermWarning) => blockedWarningLine(warning))].join("\n") },
     ...(typeof data.queue_notice === "string" ? [{ type: "text" as const, text: data.queue_notice }] : []), ...images],
   structuredContent: data,

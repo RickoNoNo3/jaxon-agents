@@ -9,6 +9,7 @@ import type { StationRef } from "../stations/station-store.ts";
 import type { DispatchInput, DispatchReference } from "./envelope.ts";
 import { referenceLabel } from "./envelope.ts";
 import type { DispatchFinding } from "./rules.ts";
+import { fail } from "../ops/errors.ts";
 
 export type SessionSources = ReadonlyMap<string, {
   meta: { agent: string; station?: { station_id: string }; status?: string; cue_new_pending?: boolean; active_turn_id?: string | null; queue?: { turn_id: string }[] };
@@ -116,18 +117,22 @@ export async function checkReferences(input: DispatchInput, workspace: string, r
   const add = (span: string, reason: string) => findings.push({ rule: "S4", span, reason });
   for (const item of input.refs ?? []) {
     const problem = await reason(item, false);
-    if (problem) add(referenceLabel(item), problem);
+    if (!problem) continue;
+    const details = { ref: item, reason: problem };
+    if ("board" in item) {
+      const [owner, version] = item.board.split("@");
+      if (version !== undefined && owner !== "master" && !/^([A-Za-z0-9_-]+\/)?ses_[A-Za-z0-9_-]+$/.test(owner!))
+        fail("INVALID_ARGUMENT", problem, details);
+      fail("BOARD_NOT_FOUND", problem, details);
+    }
+    fail(problem === "sha256_mismatch" ? "INVALID_ARGUMENT" : "NOT_FOUND", problem, details);
   }
   const size = input.limits?.size;
-  if (size?.source && !findings.length) {
-    const problem = await reason(size.source, false);
-    if (problem) add(referenceLabel(size.source), problem);
-  }
-  if (checkForm && !findings.length && size) {
+  if (checkForm && size) {
     if (!size.source) add("limits.size.source", "size_source_not_independent");
     else {
       const problem = await reason(size.source, true);
-      if (problem) add(referenceLabel(size.source), problem);
+      if (problem) add(referenceLabel(size.source), "size_source_not_independent");
     }
   }
   return findings;

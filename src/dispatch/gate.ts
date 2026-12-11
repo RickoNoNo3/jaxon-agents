@@ -10,7 +10,7 @@ import { fail } from "../ops/errors.ts";
 import { platform } from "../platform/index.ts";
 import type { BoardStore } from "../stations/boards.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
-import { dispatchDirectory, dispatchGate } from "./settings.ts";
+import { dispatchDirectory } from "./settings.ts";
 import { dispatchEnvelopeSize, dispatchText, renderDispatch, type DispatchInput } from "./envelope.ts";
 import { DISPATCH_RULESET_VERSION, inspectStructure, inspectCopies, normalizeDispatchText, type DispatchFinding, type ClerkClass } from "./rules.ts";
 import { checkReferences, DispatchOutputIndex, type SessionSources } from "./references.ts";
@@ -93,15 +93,11 @@ export class DispatchGateService {
   private readonly boards: BoardStore;
   private readonly sessions: SessionSources;
   private readonly clerk: ClerkRuntime;
-  private readonly recoveryUrl: (reason: "auth_required" | "not_ready") => string;
 
-  constructor(boards: BoardStore, sessions: SessionSources, clerk: ClerkRuntime,
-    recoveryUrl: (reason: "auth_required" | "not_ready") => string =
-      reason => reason === "auth_required" ? "/connections" : "/settings") {
+  constructor(boards: BoardStore, sessions: SessionSources, clerk: ClerkRuntime) {
     this.boards = boards;
     this.sessions = sessions;
     this.clerk = clerk;
-    this.recoveryUrl = recoveryUrl;
     const timer = setInterval(() => {
       try { this.sweep(Date.now()); }
       catch (error) { console.error("Unable to prune dispatch records:", error); }
@@ -195,8 +191,7 @@ export class DispatchGateService {
     op: string, client: DispatchClient | undefined, call: (rendered?: string) => Promise<any>, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const started = performance.now(), now = Date.now();
-    const global = dispatchGate();
-    const mode = global === "off" ? global : target.boundary?.() ?? global;
+    const mode = target.station ? (target.boundary?.() ?? "enforce") : "off";
     const rendered = renderDispatch(input);
     const original = { text: input.prompt, refs: input.refs, limits: input.limits };
     const base = { at: now, decision_id: randomUUID(), source: "master", ...(client ? { client } : {}), op,
@@ -219,14 +214,10 @@ export class DispatchGateService {
       ...this.boards.dispatchBoardTexts(target.station, target.sessionId, now - DAY),
       ...this.outputs.otherRoleTexts(target.station, target.agent, this.sessions),
     ] : [] };
-    const hard = inspectCopies(structure);
+    const hard = target.station ? inspectCopies(structure) : [];
     if (hard.length === 0 && (input.refs?.length || input.limits?.size)) {
       const references = await checkReferences(input, target.workspace, target.station, this.boards, this.sessions, mode !== "off");
-      for (const finding of references) {
-        if (finding.reason === "size_source_not_independent") {
-          if (mode !== "off") findings.push(finding);
-        } else hard.push(finding);
-      }
+      findings.push(...references);
     }
     if (hard.length) {
       const code = "DISPATCH_PRESCRIPTIVE";
@@ -254,19 +245,10 @@ export class DispatchGateService {
         }
       }
     }
-    if (clerkFailure && mode === "warn") findings.push({ rule: "gate_unavailable", span: "", reason: clerkFailure });
     const auditedFindings = findings.map(item => mandates.length && (item.rule === "S2" ||
       item.span.startsWith("user_mandates ")) ? { class: item.class, rule: item.rule, span: "" } : item);
     const checked = { ...summary(), clerk_cached: clerkCached, clerk_fingerprint: clerkFingerprint };
     const audit = { ...checked, original, active_turn_prior_texts: priorTexts, user_mandates_count: mandates.length };
-    if (clerkFailure && mode === "enforce") {
-      const code = "DISPATCH_GATE_UNAVAILABLE";
-      const reason = clerkFailure;
-      const needsHuman = reason === "auth_required" || reason === "not_ready";
-      append(files.rejected, { ...audit, code, clerk_degraded: true, reason, retries: clerkRetries });
-      fail(code, `semantic dispatch check failed because JaXon's clerk is unavailable (${reason}); the dispatch was not delivered.`,
-        { reason, retries: clerkRetries, retryable: !needsHuman, ...(needsHuman ? { console_url: this.recoveryUrl(reason) } : {}) });
-    }
     if (mode === "enforce" && (clerkRejected || findings.length)) {
       const code = "DISPATCH_PRESCRIPTIVE";
       append(files.rejected, { ...audit, code, findings: auditedFindings });
@@ -281,6 +263,7 @@ export class DispatchGateService {
         text_chars: Array.from(text).length, ref_count: input.refs?.length ?? 0,
         limit_count: Object.keys(input.limits ?? {}).length,
         user_mandates_count: mandates.length, clerk_degraded: Boolean(clerkFailure),
+        ...(clerkFailure ? { reason: clerkFailure, retries: clerkRetries } : {}),
         ...(mode === "warn" ? { findings: auditedFindings } : {}) });
       if (sessionId && result.turn_id) {
         const at = Date.now();
@@ -291,7 +274,14 @@ export class DispatchGateService {
       }
       this.sweep(Date.now());
     } catch (error) { console.error("Unable to persist dispatch acceptance:", error); }
-    return mode === "warn" ? { ...result, findings: auditedFindings } : result;
+    return {
+      ...result,
+      ...(mode === "warn" ? { findings: auditedFindings } : {}),
+      ...(clerkFailure ? {
+        warning: "Process not completed.",
+        warnings: [...(result.warnings ?? []), { code: "PROCESS_NOT_COMPLETED", source: "dispatch_check", message: "Process not completed." }],
+      } : {}),
+    };
   }
 
   usage() {

@@ -12,7 +12,6 @@ import { PAGE_SIZE, PageQuery } from "./pagination.ts";
 import { activityPanel } from "./activity-page.ts";
 import { isSessionSwitch, sessionSwitchKey, sessionSwitchValues } from "../agents/session-switch.ts";
 import { duplicateDialog, duplicatedFromTag } from "./duplicate-forms.ts";
-import { dispatchGate } from "../dispatch/settings.ts";
 import { continuityGate } from "../sessions/continuity.ts";
 import { CLERK_COPY } from "./clerk-copy.ts";
 
@@ -27,7 +26,6 @@ export function viewNav(label: string, items: [string, string][], active: string
 }
 
 export function layout(title: string, body: string, page = "") {
-  const gate = dispatchGate();
   const sessionContinuityGate = continuityGate();
   const nav = [
     ["/", "Overview", ["dashboard"]],
@@ -51,7 +49,7 @@ export function layout(title: string, body: string, page = "") {
 <header class="rail"><a class="brand" href="/"><img class="brand-mark" src="${LOGO_SRC}" width="32" height="32" alt="">JaXon Agents</a>
 <nav aria-label="Console">${links}</nav></header>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-<main id="main" tabindex="-1">${gate === "enforce" ? "" : `<section class="banner warning dispatch-gate-banner" role="status"><strong>Dispatch checks are off.</strong> ${esc(CLERK_COPY.dispatch.banner)} <a href="/settings">Change in Settings</a></section>`}${sessionContinuityGate === "on" ? "" : `<section class="banner warning continuity-gate-banner" role="status"><strong>Continuity is off.</strong> ${esc(CLERK_COPY.continuity.banner)} <a href="/settings">Change in Settings</a></section>`}${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
+<main id="main" tabindex="-1">${sessionContinuityGate === "on" ? "" : `<section class="banner warning continuity-gate-banner" role="status"><strong>Continuity is off.</strong> ${esc(CLERK_COPY.continuity.banner)} <a href="/settings">Change in Settings</a></section>`}${body}</main><aside class="jaxon-dock" aria-label="Ask JaXon">
 <button id="jaxon-launch" type="button" aria-expanded="false" aria-controls="jaxon-panel">${consoleIcon("spark")} Ask JaXon</button>
 <section id="jaxon-panel" class="jaxon-conversation" role="dialog" aria-label="Ask JaXon" hidden>
 </section></aside></body></html>`;

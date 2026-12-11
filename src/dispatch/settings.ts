@@ -1,16 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DATA_ROOT, STATE } from "../root.ts";
-import { fail } from "../ops/errors.ts";
 import { platform } from "../platform/index.ts";
 import { atomic, json } from "../stations/station-store.ts";
 import { normalizeBlockedTerms, readBlockedTerms } from "./blocked-terms.ts";
 
-export type DispatchGate = "enforce" | "off";
-const DEFAULT_GATE: DispatchGate = "enforce";
 export const configFile = path.join(DATA_ROOT, "config.json");
 export const dispatchDirectory = path.join(STATE, "dispatch");
-const policyLog = path.join(dispatchDirectory, "policy.jsonl");
 const termsLog = path.join(dispatchDirectory, "blocked-terms-policy.jsonl");
 const sameTerms = (a: readonly unknown[], b: readonly string[]) =>
   a.length === b.length && a.every((term, i) => term === b[i]);
@@ -48,39 +44,6 @@ export function readConfig() {
   }
 }
 
-function mode(value: unknown): DispatchGate {
-  if (value === undefined) return DEFAULT_GATE;
-  return value === "off" ? "off" : "enforce";
-}
-
-function lastObservedGate(): DispatchGate {
-  try {
-    const rows = fs.readFileSync(policyLog, "utf8").trimEnd().split("\n");
-    const last = rows.at(-1);
-    if (last) return mode(JSON.parse(last).gate);
-  } catch { /* No usable prior policy record. */ }
-  return DEFAULT_GATE;
-}
-
-// Initial reads are observations, not policy changes. Resume from the last recorded
-// mode so dispatchGate() does not invent a local_config entry on first use.
-let observed: DispatchGate | undefined = lastObservedGate();
-function record(previous: DispatchGate | undefined, gate: DispatchGate, origin: "local_config" | "console") {
-  platform.createPrivateDirectory(dispatchDirectory);
-  fs.appendFileSync(policyLog, JSON.stringify({ at: Date.now(), previous: previous ?? null, gate, origin }) + "\n",
-    { mode: platform.privateFileMode });
-  observed = gate;
-}
-
-/** Read on use so edits to the local file do not require a daemon restart. */
-export function dispatchGate(): DispatchGate {
-  let next: DispatchGate = "enforce";
-  try { next = mode(readConfig().dispatch?.gate); }
-  catch { /* Invalid or temporarily unavailable configuration must not disable the gate. */ }
-  if (next !== observed) record(observed, next, "local_config");
-  return next;
-}
-
 /**
  * Global blocked terms (`config.blocked_terms`). Read on use so a console or
  * config-file edit applies to live sessions and later tool calls without a restart.
@@ -112,16 +75,4 @@ export function setBlockedTerms(value: unknown): string[] {
   recordTerms(readBlockedTerms(stored), blocked_terms, "console");
   observedTerms = blocked_terms;
   return blocked_terms;
-}
-
-/** Human console only; deliberately not an operation exposed by any tool registry. */
-export function setDispatchGate(next: DispatchGate): DispatchGate {
-  if (next !== "enforce" && next !== "off") fail("INVALID_ARGUMENT", "Unknown dispatch gate mode");
-  const config = readConfig();
-  const previous = mode(config.dispatch?.gate);
-  if (next !== previous) {
-    atomic(configFile, json({ ...config, dispatch: { ...config.dispatch, gate: next } }));
-    record(previous, next, "console");
-  }
-  return next;
 }

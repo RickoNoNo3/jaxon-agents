@@ -1,4 +1,3 @@
-import type { DispatchGate } from "../dispatch/settings.ts";
 import type { ContinuityGate } from "../sessions/continuity.ts";
 import { attrJson, esc } from "./util.ts";
 import { layout } from "./pages.ts";
@@ -25,17 +24,11 @@ const binary = (on: string, off: string): Choice[] => [
   { value: "off", label: "Off", description: off },
 ];
 
-export function dispatchSettingsPage(current: DispatchGate, pages: PageQuery,
+export function dispatchSettingsPage(pages: PageQuery,
   continuity: { gate: ContinuityGate }, clerkCard: string) {
   const config = readConfig();
   const topicsOn = config.activity?.topics !== "off";
   const backgroundOn = config.activity?.background !== "off";
-  const dispatch = `<section class="card editor"><div class="section-heading"><h2>Dispatch checks</h2><span class="badge">${current === "enforce" ? "On" : "Off"}</span></div>
-    <form method="post" action="/api/op" data-op="dispatch_settings" data-success="reload" class="settings-row">
-    ${settingChoice("gate", "Mode", current, [
-      { value: "enforce", label: "On", description: CLERK_COPY.dispatch.on },
-      { value: "off", label: "Off", description: CLERK_COPY.dispatch.off },
-    ])}<button type="submit">Save</button></form></section>`;
   const continuityCard = `<section class="card editor"><div class="section-heading"><h2>Continuity</h2><span class="badge">${continuity.gate === "on" ? "On" : "Off"}</span></div>
     <form method="post" action="/api/op" data-op="continuity_settings" data-success="reload" class="settings-row">
     ${settingChoice("gate", "Mode", continuity.gate, binary(CLERK_COPY.continuity.on, CLERK_COPY.continuity.off))}<button type="submit">Save</button></form></section>`;
@@ -50,7 +43,7 @@ export function dispatchSettingsPage(current: DispatchGate, pages: PageQuery,
     <button type="submit">Save blocked terms</button></form></section>`;
   return layout("Settings", `<header class="page-heading"><div><h1>Settings</h1><p>${esc(CLERK_COPY.intro)}</p></div></header>
     <nav class="view-nav" aria-label="Settings sections"><a href="/settings" aria-current="page">Clerk</a></nav>
-    <div class="settings-page">${clerkCard}${dispatch}${continuityCard}${activity}${blockedTerms}</div>`, "settings");
+    <div class="settings-page">${clerkCard}${continuityCard}${activity}${blockedTerms}</div>`, "settings");
 }
 
 export function setActivitySettings(params: any) {
