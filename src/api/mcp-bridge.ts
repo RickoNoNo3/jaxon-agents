@@ -29,6 +29,9 @@ function promiseContract(discovery: Discovery): "legacy" | "required" | "invalid
   if (tools.length !== expected.size || !tools.every(tool => expected.delete(tool.name))) return "invalid";
   return tools.every(tool => {
     const required = promiseRequired.has(tool.name);
+    const sourceKey = tool.name === "station_duplicate";
+    if ((tool.inputSchema?.required?.includes("source_promise_key") === true) !== sourceKey ||
+        (sourceKey && tool.inputSchema?.properties?.source_promise_key?.type !== "string")) return false;
     return tool.promise_requirement === (required ? "required" : "exempt") &&
       (tool.inputSchema?.required?.includes("promise_key") === true) === required &&
       (required ? tool.inputSchema?.properties?.promise_key?.type === "string" : tool.inputSchema?.properties?.promise_key === undefined);
@@ -537,7 +540,10 @@ class Bridge {
       if (this.promisedProtocol === "required" && this.discovery.tools.some(tool => (tool as { name: string }).name === call.params.name)) {
         const required = promiseRequired.has(call.params.name);
         const supplied = call.params.arguments && Object.hasOwn(call.params.arguments, "promise_key");
-        const code = required ? !supplied ? "PROMISE_REQUIRED" : typeof call.params.arguments?.promise_key !== "string" ? "PROMISE_INVALID" : undefined
+        const suppliedSource = call.params.arguments && Object.hasOwn(call.params.arguments, "source_promise_key");
+        const code = call.params.name === "station_duplicate" && !suppliedSource ? "PROMISE_REQUIRED"
+          : call.params.name === "station_duplicate" && typeof call.params.arguments?.source_promise_key !== "string" ? "PROMISE_INVALID"
+          : suppliedSource && call.params.name !== "station_duplicate" ? "INVALID_ARGUMENT" : required ? !supplied ? "PROMISE_REQUIRED" : typeof call.params.arguments?.promise_key !== "string" ? "PROMISE_INVALID" : undefined
           : supplied ? "INVALID_ARGUMENT" : undefined;
         if (code) {
           const error = { code, message: code };
@@ -558,14 +564,14 @@ class Bridge {
   private route(request: Business) {
     const { id, method } = request;
     const args = request.params?.arguments as Record<string, unknown> | undefined;
-    const hasPromise = method === "tools/call" && Boolean(args && Object.hasOwn(args, "promise_key"));
+    const hasPromise = method === "tools/call" && Boolean(args && (Object.hasOwn(args, "promise_key") || Object.hasOwn(args, "source_promise_key")));
     const generation = this.generation;
     const backendId = generation?.wire.send(method, request.params, response => this.complete(request, generation, response), () => {
       this.forwarded.delete(id);
       this.reject(request, lostRequest(method, request.admission?.name, request.params?.arguments as Record<string, unknown> | undefined), generation);
     });
     if (hasPromise && args) {
-      const { promise_key: _, ...clean } = args;
+      const { promise_key: _, source_promise_key: _source, ...clean } = args;
       request.params = { ...request.params, arguments: clean };
     }
     if (generation && backendId !== undefined) this.forwarded.set(id, { generation, backendId });

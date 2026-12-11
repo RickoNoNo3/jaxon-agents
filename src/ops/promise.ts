@@ -107,26 +107,35 @@ export class PromiseAuthority {
     }
   }
 
-  check(identity: PromiseIdentity, supplied: unknown) {
+  check(identity: PromiseIdentity, supplied: unknown): PromiseGrant {
     const caller = { ...identity };
     const { id, grant } = this.lookup(caller, supplied);
     this.validate(caller, id, grant);
-    return {
+    const handle: PromiseGrant = {
       scope: grant.scope,
-      verify: () => this.validate(caller, id, grant),
-      requireScope: (target: string) => { if (grant.scope !== target) fail("PROMISE_SCOPE_MISMATCH"); },
-      commit: <T>(effect: () => T extends PromiseLike<unknown> ? never : T) => {
-        this.validate(caller, id, grant);
-        if (Date.now() >= grant.expires) {
-          this.grants.delete(id);
-          return fail("PROMISE_EXPIRED");
-        }
+      commit: (effect, companion) => {
+        const own = { caller, id, grant };
+        const other = companion && this.handles.get(companion);
+        if (companion && (!other || other.id === id || other.caller.connection !== caller.connection || other.caller.principal !== caller.principal))
+          return fail("PROMISE_INVALID");
+        const grants = other ? [own, other] : [own];
+        for (const item of grants) this.validate(item.caller, item.id, item.grant);
+        const now = Date.now();
+        if (grants.some(item => now >= item.grant.expires)) return fail("PROMISE_EXPIRED");
         const result = effect();
-        this.grants.delete(id);
+        for (const item of grants) this.grants.delete(item.id);
         return result;
       },
     };
+    this.handles.set(handle, { caller, id, grant });
+    return handle;
   }
+
+  private readonly handles = new WeakMap<PromiseGrant, { caller: PromiseIdentity; id: string; grant: Grant }>();
 }
 
-export type PromiseCommit = ReturnType<PromiseAuthority["check"]>["commit"];
+export type PromiseCommit = <T>(effect: () => T extends PromiseLike<unknown> ? never : T) => T extends PromiseLike<unknown> ? never : T;
+interface PromiseGrant {
+  scope: string;
+  commit: <T>(effect: () => T extends PromiseLike<unknown> ? never : T, companion?: PromiseGrant) => T extends PromiseLike<unknown> ? never : T;
+}

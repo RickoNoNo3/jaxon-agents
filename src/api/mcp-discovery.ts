@@ -53,8 +53,9 @@ export function promisedDiscovery(description: string) {
   const tools = current.tools.map(tool => {
     const required = promiseRequired.has(tool.name);
     const schema: z.core.JSONSchema.JSONSchema = tool.inputSchema;
+    const sourceKey = tool.name === "station_duplicate";
     const inputSchema = required
-      ? { ...schema, type: "object" as const, properties: { ...schema.properties, promise_key: { type: "string" } }, required: [...(schema.required ?? []), "promise_key"] }
+      ? { ...schema, type: "object" as const, properties: { ...schema.properties, promise_key: { type: "string" }, ...(sourceKey ? { source_promise_key: { type: "string" } } : {}) }, required: [...(schema.required ?? []), "promise_key", ...(sourceKey ? ["source_promise_key"] : [])] }
       : { ...schema, type: "object" as const, not: { required: ["promise_key"] } };
     return { ...tool, inputSchema, promise_requirement: required ? "required" as const : "exempt" as const };
   });

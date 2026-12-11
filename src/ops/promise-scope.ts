@@ -9,10 +9,12 @@ interface ScopeLookups {
 }
 
 export function separatePromise(name: string, args: Record<string, unknown>) {
-  if (!Object.hasOwn(args, "promise_key")) return { params: args, key: undefined };
-  if (!promiseRequired.has(name)) return fail("INVALID_ARGUMENT", "", { field: "promise_key" });
-  const { promise_key: key, ...params } = args;
-  return { params, key };
+  const hasKey = Object.hasOwn(args, "promise_key");
+  const hasSourceKey = Object.hasOwn(args, "source_promise_key");
+  if (hasSourceKey && name !== "station_duplicate") return fail("INVALID_ARGUMENT", "", { field: "source_promise_key" });
+  if (hasKey && !promiseRequired.has(name)) return fail("INVALID_ARGUMENT", "", { field: "promise_key" });
+  const { promise_key: key, source_promise_key: sourceKey, ...params } = args;
+  return { params, key, sourceKey };
 }
 
 export function requirePromiseScope(name: string, params: Record<string, unknown>, scope: string, lookups: ScopeLookups) {

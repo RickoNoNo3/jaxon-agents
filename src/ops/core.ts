@@ -586,7 +586,7 @@ export class OperationsCore {
       execute: (identity: PromiseIdentity, name: string, args: Record<string, unknown>, front: "master" | "jaxon", options: OperationOptions = {}) =>
         withArchiveReads(async () => {
           const caller = { ...identity };
-          let { params, key } = separatePromise(name, args);
+          let { params, key, sourceKey } = separatePromise(name, args);
           args = {};
           if (name === "promise") {
             if (Object.keys(params).some(field => field !== "station")) fail("INVALID_ARGUMENT");
@@ -597,7 +597,8 @@ export class OperationsCore {
           }
           if (!promiseRequired.has(name)) return this.executeOperation("agent", name, params, front, options);
           const grant = authority.check(caller, key);
-          key = undefined;
+          const sourceGrant = name === "station_duplicate" ? authority.check(caller, sourceKey) : undefined;
+          key = sourceKey = undefined;
           if (!promisedCommitOps.has(name)) fail("UNKNOWN_OPERATION", name);
           const validateScope = () => requirePromiseScope(name, params, grant.scope, {
             stationId: selector => this.stations.resolve(selector).station_id,
@@ -606,13 +607,14 @@ export class OperationsCore {
             assertSourceReadable: selector => {
               const source = this.stations.resolve(selector);
               if (!policy.canReadStation(caller, source.station_id)) fail("STATION_NOT_FOUND");
+              if (sourceGrant?.scope !== source.station_id) fail("PROMISE_SCOPE_MISMATCH");
             },
           });
           validateScope();
           let committed = false;
           const commit: PromiseCommit = effect => {
             validateScope();
-            const result = grant.commit(effect);
+            const result = grant.commit(effect, sourceGrant);
             committed = true;
             return result;
           };
