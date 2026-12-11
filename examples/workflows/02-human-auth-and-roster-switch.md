@@ -18,7 +18,7 @@
 2. **激活期排队切换（`station_pending`）+ 原子“一波切入”（`revised`）**：当 Station 正有成员处于 `running` 状态时，直接修改名单若立即生效会导致上下文撕裂。JaXon 的 `station_update` 会将新版本放入排队区（`takes_effect: "queued"`），并在后续响应中持续附带 `station_pending` 清晰列出 `blocked_by` 卡点（如正在运行的 `busy_turn` 和待离职未关闭的 `must_close_to_leave`）。一旦在途轮次收尾且离职者会话关闭，守护进程当场原子切换快照并送达 `station_context(reason="revised")`。
 
 ### ③ 角色预设与克隆继承配置细节
-- **`coder-alt`（触发凭据门禁的编码角色）**：预设本身只声明模型与提供商需求，不包含任何密钥；人类在 Web 控制台完成连接绑定后自动通过真实 `Pi` 探针转为 `ready`（若需将已有运行中会话原地切换到新连接，也可调用 `agent_update(apply_to_sessions="all")`）。
+- **`coder-alt`（触发凭据门禁的编码角色）**：预设本身只声明模型与提供商需求，不包含任何密钥；人类在 Web 控制台完成连接绑定后自动通过真实 `Pi` 探针转为 `ready`（若需将站内已有会话切换到新连接，可通过对应 Station Promise 调用 `agent_update(apply_to_sessions=["ses_..."])` 显式指定目标会话）。
 - **`docs-specialist`（中途克隆入阵的专职角色）**：主控无需从头手写全套配置文件，只需调用 `agent_duplicate(source="coder-alt", name="docs-specialist", instructions="...")` 覆盖系统指令。由于复用了 `coder-alt` 已就绪的 `openrouter` 连接且未改模型，**新预设自动继承 `session_switch` 与 `readiness: "ready"`**，切入名单后立即可用。
 
 ### ④ 编排与实战注意事项

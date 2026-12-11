@@ -82,7 +82,7 @@ const defs = [
     at_leaf: z.string().optional(), include_inline_images: z.boolean().optional(),
     include_thinking: z.boolean().optional().describe("Provides thinking when true (default false). Thinking greatly enlarges the context, so prefer actions, boards and results."),
   } },
-  { name: "session_send", description: "Continue a session; it adapts to the session state. idle/dormant start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed session recovers first (recovered: true).", write: true, schema: {
+  { name: "session_send", description: "Continue a session; it adapts to the session state. idle or normal closed sessions start a new turn, busy turns queue by default, delivery=steer interrupts the current turn and runs this instruction next, and a failed closed session recovers first (recovered: true).", write: true, schema: {
     session_id: z.string(), prompt: followupGoal.optional().describe(followupGoal.description!), text: followupGoal.optional().describe(followupGoal.description!), ...dispatchFields, attachments, delivery: z.enum(["queued", "steer"]).optional(),
     promote_turn_id: z.string().min(1).optional(), promote: z.string().min(1).optional(),
     resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
@@ -91,7 +91,7 @@ const defs = [
     proceed: z.array(z.string()).optional()
       .describe("Continuity signal codes you accept for this session. Two acknowledged uses per signal per session."),
     on_replace: z.enum(replacementModes).optional()
-      .describe("Takes effect only when this dispatch receives replace advice: deliver to a new session of the same role. Otherwise the dispatch continues to the original session. Pass it only when you mean to move this goal to a new session, with the handoff refs; do not combine it with follows, proceed or context_confirmed."),
+      .describe("Takes effect only when Continuity is on and this dispatch receives replace advice: deliver to a new session of the same role (start_new closes the old session; start_new_keep_old keeps it open). Otherwise the replacement intent is ignored and the dispatch delivers to the original target session. Pass it only when you mean to move this goal to a new session, with the handoff refs; do not combine it with follows, proceed or context_confirmed."),
     context_confirmed: z.boolean().optional()
       .describe("Set true after confirming that this dispatch should continue in this session despite its continuity signals; all independent delivery gates still apply."),
   } },
@@ -110,7 +110,7 @@ const defs = [
     abort_ids: z.array(z.string().min(1)).min(1),
   } },
   { name: "init_jaxon", description: "Initialize built-in JaXon once on cold start by binding a registered connection (by ID, label, or sole usable connection) or a credential-free loopback base_url (127.0.0.1/localhost/[::1]) with a required model, then verify readiness synchronously. Never pass credentials. Permanently locked once ready; use ask_jaxon thereafter.", write: true, schema: initJaxonSchema },
-  { name: "ask_jaxon", description: "Manage presets in natural language via JaXon. Creation, duplication and auth requests use the same operations core.", write: true, schema: {
+  { name: "ask_jaxon", description: "Manage presets and Stations in natural language via JaXon. Creation, duplication and management requests use the same operations core.", write: true, schema: {
     text: z.string(), attachments: legacyAttachments, session_id: z.string().optional(), delivery: z.enum(["queued", "steer"]).optional(), resolve_unknown_turn: resolveUnknown, client_request_id: requestId,
   } },
   { name: "agent_list", description: "List presets with descriptions, connections and derived readiness.", write: false, schema: {} },
@@ -123,13 +123,13 @@ const defs = [
     source: z.string(), name: presetName, description: z.string().optional(), from_revision: z.string().optional(), instructions: z.string().optional(),
     tools, thinking: thinkingLevel.optional(), model: z.string().optional(), connection: z.string().nullable().optional(), patch, session_switch, client_request_id: requestId,
   } },
-  { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision. apply_to_sessions pushes the revision's source (provider, model, thinking, connection) to the preset's live sessions; source_revision applies an existing revision's source without publishing.", write: true, schema: agentUpdateShape },
+  { name: "agent_update", description: "Publish a patched revision, change description/connection, or roll back from an older revision. apply_to_sessions pushes the revision's source (provider, model, thinking, connection) to the selected sessions; source_revision applies an existing revision's source without publishing.", write: true, schema: agentUpdateShape },
   { name: "agent_delete", description: "Delete a non-JaXon preset. Existing session snapshots keep working.", write: true, schema: {
     name: z.string(), expected_rev: z.string().optional(), client_request_id: requestId,
   } },
   { name: "agent_test", description: "Run or await a real one-shot Pi readiness test for a preset.", write: false, schema: { name: z.string(), wait_ms: wait } },
   { name: "connection_list", description: "List sanitized provider connections and their users; never returns secrets.", write: false, schema: {} },
-  { name: "service_status", description: "Show daemon version, fingerprint, update state, console URL and session/request counts.", write: false, schema: {} },
+  { name: "service_status", description: "Show daemon mode, version, fingerprint, console URL, session counts, service gates/catalog status, and (in npm mode) runtime/update status.", write: false, schema: {} },
   { name: "station_search", description: "Find Stations by name, ID, description or rules.", write: false, schema: { query: z.string().optional() } },
   { name: "station_get", description: "Read Station rules, roster, activation, revisions and any pending changes.", write: false, schema: { station, revision: z.string().optional() } },
   { name: "station_create", description: "Publish a Station with shared Markdown rules and a member roster, not a workflow graph. Optional blocked_terms apply to the master's tool calls and member output inside this Station.", write: true, schema: {
@@ -147,7 +147,7 @@ const defs = [
   } },
   { name: "station_delete", description: "Delete a Station and its boards if it has no unclosed member sessions.", write: true, schema: { station, expected_rev, client_request_id: requestId } },
   { name: "board_read", description: "Read one Station board in full or list all board metadata.", write: false, schema: { station, owner, session_id: z.string().optional() } },
-  { name: "board_write", description: "Replace a Station board with Markdown (up to 16 KiB). The MCP caller can only write master.", write: true, schema: boardWriteShape },
+  { name: "board_write", description: "Replace the Station's master board with Markdown (up to 16 KiB).", write: true, schema: boardWriteShape },
   { name: "board_clear", description: "Reset Station boards. MCP callers skip members with active sessions.", write: true, schema: {
     station, owners: z.array(z.string()).optional(), client_request_id: requestId,
   } },

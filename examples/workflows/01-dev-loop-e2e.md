@@ -14,7 +14,7 @@
 - 拆分为 **`master`（主控裁决）+ `planner`（定接口与改方案）+ `coder`（按定稿写代码）+ `tester`（隔离环境跑验收）+ `reviewer`（只读审边界）** 后，方案变更归 `planner`、代码落地归 `coder`、隔离验证归 `tester`、独立挑刺归 `reviewer`，职责清晰且形成闭环制约。
 
 ### ② JaXon 核心机制支撑零上下文搬运与事件级等待
-1. **结构化目标派单（`prompt / refs / user_mandates`）+ `promise` 作用域授权**：主控先调用 `promise(station="dev-loop")` 读取当前站规与提示快照并取得一次性 `promise_key`（仅在受管工具 `promise_key` 参数回传，不复制或落盘）；整个轨迹中从不在 `prompt` 里粘贴 `PLAN.md` 全文或评审意见，而是在 `prompt` 中陈述期望达成的结果与必要可观察条件，通过 `refs` 指向看板或文件，并将人类用户亲口指定的约束原样放入 `user_mandates`。
+1. **结构化目标派单（`prompt / refs / user_mandates`）+ `promise` 作用域授权**：主控先调用 `promise(station="dev-loop")` 读取当前站规与提示快照并取得短时 `promise_key`（仅在受管工具 `promise_key` 参数回传，不复制或落盘）；整个轨迹中从不在 `prompt` 里粘贴 `PLAN.md` 全文或评审意见，而是在 `prompt` 中陈述期望达成的结果与必要可观察条件，通过 `refs` 指向看板或文件，并将人类用户亲口指定的约束原样放入 `user_mandates`。
 2. **成员内置三项协作本能（首步 `board_write` + 显式目标 `cue` 直连）**：每个 `Pi` 成员收到任务后第一步先调用 `board_write` 更新自己的会话看板（确保 `JaXon's clerk` 生成活动图 `topic` 时读到最新看板）；`coder` 完工后直接调用 `cue(to=["ses_04test"])`（或按策略许可传 `[NEW:tester]<工作目录>`）唤醒测试，`tester` 跑完隔离测试后 `cue(to=["ses_03rev"])` 唤醒评审，无需主控居中传话。
 3. **事件级 `checkpoint` 检查点等待与按阶段拉长（首探 `20–30s` 如 `25s` → `60s → 120s → 240s`）**：`session_read` 默认 `wait_until="checkpoint"`（单次上限 `MAX_WAIT_MS = 240000` ms），在成员写看板、发 `cue`、首次写文件、每 3 步工具、报错偏航或同站异动时 `< 1 s` 即时提前返回，并附带监控区间活动摘要 `activity_summary`；长思考或长编码期间，流式输出与 `thinking` 流式增量实时刷新 `turn_progress.last_output_age_ms`，主控确认方向后按阶段拉长 `wait_ms`。
 4. **持久会话复用与 `thinking` 默认剥离**：回环时通过 `session_send` 直接复用原有的 `ses_01plan` 和 `ses_example_coder` 会话（命中热缓存）；`session_read` 默认剔除庞大的 `thinking` 正文（计入 `thinking_omitted`），保护主控上下文。
@@ -34,7 +34,7 @@
 
 ## Step 1：查找 Station、获取 `promise_key` 并初始化 `master` 看板（触发冷启动描述送达）
 
-主控首先通过 `station_search` 确认目标 Station，调用 `promise(station="dev-loop")` 读取当前站规与提示快照取得一次性 `promise_key`（以下以 `"<promise_key>"` 占位，实际仅在匹配受管调用参数中使用），随后清理旧看板并写入本任务的 `master` 看板。由于此时 `dev-loop` 尚未激活，第一次成功调用会自动附带完整 `station_context`。
+主控首先通过 `station_search` 确认目标 Station，调用 `promise(station="dev-loop")` 读取当前站规与提示快照取得短时 `promise_key`（以下以 `"<promise_key>"` 占位，实际仅在匹配受管调用参数中使用），随后清理旧看板并写入本任务的 `master` 看板。由于此时 `dev-loop` 尚未激活，第一次成功调用会自动附带完整 `station_context`。
 
 ### 1.1 `station_search` + `promise`
 ```json
