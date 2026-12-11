@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { MANDATE_HEADER, MANDATE_QA_HEADER } from "./presentation.ts";
+import { MANDATE_HEADER } from "./presentation.ts";
 
 const printable = (max: number) => z.string().min(1).max(max).regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u);
 export const dispatchReferenceSchema = (board: RegExp) => z.union([
@@ -27,6 +27,15 @@ export const followupGoal = z.string().describe("State the desired outcome and a
 const recordedQuestion = z.strictObject({ type: z.enum(["message", "system_event"]), id: printable(200) });
 const originalText = z.string().min(1).refine(value => Boolean(folded(value)) && Buffer.from(value).toString() === value,
   "Expected nonempty losslessly encoded text");
+/** A media object the human attached to one of their own messages; it is addressed by that message, not by a path. */
+const humanMedia = z.strictObject({
+  human_message_id: printable(200),
+  attachment_id: z.string().regex(/^att_[\da-f-]{36}$/),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  media_type: printable(255),
+  ordinal: z.number().int().nonnegative().max(15),
+});
+export type HumanMediaRef = z.infer<typeof humanMedia>;
 const mandate = z.union([
   z.string().min(1).superRefine((value, context) => {
     if (value && !folded(value)) context.addIssue({ code: "too_small", origin: "string", minimum: 1, inclusive: true });
@@ -35,15 +44,43 @@ const mandate = z.union([
     question: originalText,
     answer: originalText,
     source_ref: z.union([recordedQuestion, z.strictObject({ type: z.literal("caller_asserted") })]),
+    human_media: z.array(humanMedia).min(1).max(16).optional(),
+  }),
+  z.strictObject({
+    text: originalText,
+    human_media: z.array(humanMedia).min(1).max(16),
   }),
 ]);
 export type UserMandate = z.infer<typeof mandate>;
+
+/**
+ * A Q/A item is only usable when it names one recorded question. Schema failures here would
+ * otherwise surface as anonymous field errors, so this check reports the one reason the master
+ * can act on: the provenance of the question was not established.
+ */
+export function mandateSourceInvalid(raw: unknown) {
+  if (!Array.isArray(raw)) return false;
+  return raw.some(item => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const value = item as Record<string, unknown>;
+    if ("text" in value) return false;
+    if (!["question", "answer", "source_ref"].some(key => key in value)) return false;
+    if (Object.keys(value).some(key => !["question", "answer", "source_ref", "human_media"].includes(key))) return true;
+    if (!originalText.safeParse(value.question).success || !originalText.safeParse(value.answer).success) return true;
+    const ref = value.source_ref;
+    if (!ref || typeof ref !== "object" || Array.isArray(ref)) return true;
+    const { type, id } = ref as Record<string, unknown>;
+    if (type === "caller_asserted") return Object.keys(ref).some(key => key !== "type");
+    if (type !== "message" && type !== "system_event") return true;
+    return Object.keys(ref).some(key => !["type", "id"].includes(key)) || typeof id !== "string" || !id.trim();
+  });
+}
 export type RecordedQuestion = z.infer<typeof recordedQuestion>;
 export type QuestionAuthor = "master" | "member" | "system" | "human";
 export const verifiedMandateQuestions = Symbol("verifiedMandateQuestions");
 export const dispatchFields = {
   user_mandates: z.array(mandate).min(1).max(6).optional().describe(
-    "Copy only the human user's exact instructions. A Q/A item pairs the original question with the exact human answer and a source_ref from session_read or caller_asserted. Question context is checked as ordinary dispatch text. Never add your own instructions."),
+    "Copy only the human user's exact instructions. A Q/A item pairs the original question with the exact human answer and a source_ref from session_read or caller_asserted. A text item carries human_media as listed on that human message in session_read history. Question context is checked as ordinary dispatch text. Never add your own instructions."),
   refs: z.array(ref).max(12).optional().describe("Structured pointers to boards, files, sessions, or URLs. Reference the source; do not paste its contents."),
   limits: dispatchLimitsSchema(ref).optional().describe("Time, budget and size limits. A size limit needs a source: a file or a non-master board that states it."),
 };
@@ -63,9 +100,23 @@ export function folded(value: string) {
   return value.normalize("NFKC").replace(/[\p{Cf}\s]+/gu, " ").trim();
 }
 
+/** Human-authored wording that must reach the member verbatim. */
+export function mandateOrigin(item: UserMandate): string {
+  if (typeof item === "string") return item;
+  return "text" in item ? item.text : item.answer;
+}
+
+/** The question of a Q/A mandate is ordinary context, not a human instruction. */
+export function mandateQuestions(input: DispatchInput) {
+  return (input.user_mandates ?? []).flatMap(item => typeof item === "string" || "text" in item ? [] : [item.question]);
+}
+
+export function mandateHumanMedia(input: DispatchInput): HumanMediaRef[] {
+  return (input.user_mandates ?? []).flatMap(item => typeof item === "string" ? [] : item.human_media ?? []);
+}
+
 export function dispatchText(input: DispatchInput) {
-  return [input.prompt, ...(input.user_mandates ?? []).flatMap(item =>
-    typeof item === "string" ? [] : [`Question context:\n${item.question}`])].join("\n");
+  return [input.prompt, ...mandateQuestions(input).map(question => `Question context:\n${question}`)].join("\n");
 }
 
 export function renderDispatch(input: DispatchInput, project: (text: string) => string = text => text) {
@@ -79,20 +130,14 @@ export function renderDispatch(input: DispatchInput, project: (text: string) => 
     lines.push(`- ${project(location)}`);
   }
   const mandates = input.user_mandates ?? [];
-  if (mandates.length) {
-    if (mandates.some(item => typeof item !== "string")) lines.push(MANDATE_QA_HEADER);
-    let strings = false;
-    for (const item of mandates) {
-      if (typeof item === "string") {
-        if (!strings) lines.push(MANDATE_HEADER);
-        lines.push(`- ${item}`);
-        strings = true;
-      } else {
-        lines.push(`Question context: ${[...item.question].length}`, item.question,
-          `Human answer: ${[...item.answer].length}`, item.answer);
-        strings = false;
-      }
-    }
+  if (mandates.length) lines.push(MANDATE_HEADER);
+  for (const item of mandates) {
+    // The human's own wording keeps its literal tags; it carries no control authority, and the
+    // presentation projection never rewrites words the human is responsible for.
+    if (typeof item === "string" || "text" in item) { lines.push(`- ${typeof item === "string" ? item : item.text}`); continue; }
+    // Strict code-point blocks: a line break or a label inside the wording never closes the private section.
+    lines.push(`Question context: ${[...item.question].length}`, project(item.question),
+      `Human answer: ${[...item.answer].length}`, item.answer);
   }
   const values: string[] = [];
   const { time_ms, budget, size } = input.limits ?? {};

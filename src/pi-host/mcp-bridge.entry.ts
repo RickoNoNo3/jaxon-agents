@@ -1,6 +1,6 @@
 import { pollHistoryHandoff } from "./history-handoff.ts";
 import { randomUUID } from "node:crypto";
-import type { UserMessage } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
 import { readMedia } from "../sessions/attachment-object.ts";
 import type { AttachmentRecord } from "../sessions/attachments.ts";
 import * as fs from "node:fs";
@@ -12,7 +12,8 @@ import { AgentSession, type ContextEventResult, type ContextWithSystemEvent, typ
 import { BATCH_TRIGGER, type BatchState } from "../sessions/merged-batch.ts";
 import { ThinkingStream } from "./thinking-stream.ts";
 import { assistantText, contentSha256, findPersistedUser } from "./history-reader.ts";
-import { displayText, verifiedTurn, type ContextAck } from '../stations/context-blocks.ts';
+import { displayText, FREEZE_MEMBER_CONTEXT, LAZY_CONTEXT_PROMPT_VERSION, MEMBER_CONTEXT_SECTION, renderBlock, verifiedTurn, type ContextBlock } from '../stations/context-blocks.ts';
+import { operation } from '../stations/member-control.ts';
 import { getBlockedTerms } from "../dispatch/settings.ts";
 import { StationStore } from "../stations/station-store.ts";
 import { blockedAssistantText, blockedTermPolicy, blockedToolText, blockedWarningLine,
@@ -97,16 +98,12 @@ export default function mcpBridge(pi: ExtensionAPI) {
   let lastCheckpointPreview = 0;
   const checkpointPreview = path.join(path.dirname(eventFile), 'checkpoint-preview.json');
   const clearCheckpointPreview = () => { try { fs.rmSync(checkpointPreview, { force: true }); } catch {} };
-  type MediaDescriptor = Pick<AttachmentRecord, "attachment_id" | "media_type" | "bytes" | "sha256" | "display_name">;
+  type MediaDescriptor = Pick<AttachmentRecord, "attachment_id" | "media_type" | "bytes" | "sha256" | "display_name" | "human_message_id" | "human_ordinal">;
   let activeMediaToken: string | undefined;
   let acceptedMedia = false;
   let mediaFailed = false;
-  let pending: { attachments?: MediaDescriptor[]; media_token?: string; turnId: string; matchKey: string; origin?: 'cue' | 'context_update'; context_baseline_ack?: ContextAck;
-    baseline_epoch?: number; dispatchProjection?: string; dispatch_meta?: DispatchMeta; cueCommit?: Record<string, unknown> } | null = null;
+  let pending: { attachments?: MediaDescriptor[]; media_token?: string; turnId: string; matchKey: string; origin?: 'cue'; dispatchProjection?: string; dispatch_meta?: DispatchMeta; cueCommit?: Record<string, unknown> } | null = null;
   let batchRun: { id: string; attempt: string; seenSettled: boolean } | undefined;
-  let syncTurn = false;
-  let syncToolBlocked = false;
-  let flushedSyncTurn: string | null = null;
   let pendingCueFlush = false;
   const emit = (type: string, data: Record<string, unknown> = {}, ctx?: any) => {
     try {
@@ -166,16 +163,27 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const metaFile = path.join(sessionDir, "meta.json");
   let latestCtx: any = null;
   const cueSteerFile = path.join(inboxDir, 'cue-steer.json');
-  const contextSteerFile = path.join(inboxDir, 'context-steer.json');
   const memberId = process.env.MCP_SESSION_ID;
   const compactRatio = Number(process.env.JAXON_CONTEXT_COMPACTION_RATIO ?? '0.55');
   const needsCompaction = (ctx: ExtensionContext) => Boolean(memberId && Number.isFinite(compactRatio) && compactRatio > 0 &&
     (ctx.getContextUsage()?.percent ?? 0) >= compactRatio * 100);
+  let lazyMemberPrompt: string | undefined;
   if (memberId) {
     const binding = path.join(sessionDir, 'embedded-system.json');
     const current = fs.existsSync(binding) ? JSON.parse(fs.readFileSync(binding, 'utf8')) : null;
-    const systemPrompt = current?.embedded_prompt_version === 2 ? current.system_prompt : fs.readFileSync(path.join(sessionDir, 'embedded-system.txt'), 'utf8');
-    pi.on('before_agent_start', () => ({ systemPrompt }));
+    if (current?.embedded_prompt_version !== LAZY_CONTEXT_PROMPT_VERSION ||
+        typeof current.system_prompt !== 'string' || !current.system_prompt) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
+    lazyMemberPrompt = current.system_prompt;
+    pi.on('cache_warming_decision', () => ({ action: 'stop' }));
+    pi.on('before_agent_start', ({ systemPromptOptions }) => {
+      // The forced-prompt projection would discard the request-local managed section.
+      systemPromptOptions.forceSystemPrompt = undefined;
+      systemPromptOptions.customPrompt = lazyMemberPrompt;
+      systemPromptOptions.appendSystemPrompt = '';
+      systemPromptOptions.contextFiles = [];
+      systemPromptOptions.skills = [];
+      systemPromptOptions.sections = {};
+    });
     let manual = false;
     pi.on('session_before_compact', () => manual ? undefined : { cancel: true });
     pi.registerCommand('jaxon-compact', {
@@ -246,8 +254,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
         const current = batch && batch.batch_id === batchRun?.id;
         let output: UserMessage;
         if (record?.visible && current && record.data.batchOutboundParts) output = { ...message, content: record.data.batchOutboundParts };
-        else if (record?.visible && (record.data.origin === 'context_update' ||
-            (record.data.origin === 'cue' && (current || !batch && record.data.turn_id === turnId)))) output = message;
+        else if (record?.visible && record.data.origin === 'cue' && (current || !batch && record.data.turn_id === turnId)) output = message;
         else if (record?.data.batchOutboundParts) output = { ...message, content: mapText(record.data.batchOutboundParts, displayText) };
         else output = { ...message, content: mapText(message.content, record?.data.dispatchProjection !== undefined
           ? () => record.data.dispatchProjection : displayText) };
@@ -278,13 +285,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
   const stopForCue = (ctx: ExtensionContext) => {
     if (!turnId || waitingForInput || runningTools.size || stoppedForCue === turnId || ctx.isIdle()) return false;
     try {
-      const matches = [contextSteerFile, cueSteerFile].some(file => {
-        try {
-          const request = JSON.parse(fs.readFileSync(file, 'utf8'));
-          return request.instance_id === instanceId && request.turn_id === turnId;
-        } catch { return false; }
-      });
-      if (!matches) return false;
+      const request = JSON.parse(fs.readFileSync(cueSteerFile, 'utf8'));
+      if (request.instance_id !== instanceId || request.turn_id !== turnId) return false;
       ctx.abort();
       stoppedForCue = turnId;
       return true;
@@ -457,6 +459,27 @@ export default function mcpBridge(pi: ExtensionAPI) {
     }
   };
   pi.on("context_with_system", hydrateMedia);
+  const fixedMemberPrompt = lazyMemberPrompt;
+  if (fixedMemberPrompt) pi.on('context_with_system', async (event, ctx) => {
+    try {
+      const head = getCurrentSystemMessage(event.messages);
+      if (!turnId || !head) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
+      const snapshot = await operation<{ context_generation: number; blocks: ContextBlock[] }>(FREEZE_MEMBER_CONTEXT, { turn_id: turnId });
+      const rendered = snapshot.blocks.map(renderBlock).join('\n');
+      emit('member_context_frozen', { context_generation: snapshot.context_generation,
+        blocks: snapshot.blocks.map(({ id, version, payload }) => ({ id, version, op: payload === null ? 'delete' : 'upsert' })) }, ctx);
+      // A distinct generation also prevents an opaque provider continuation from
+      // eliding this snapshot when the authoritative versions happen to match.
+      const managed = `<${MEMBER_CONTEXT_SECTION} context_generation="${snapshot.context_generation}">\n${rendered}\n</${MEMBER_CONTEXT_SECTION}>`;
+      return { messages: [{ ...head, content: fixedMemberPrompt, sections: { [MEMBER_CONTEXT_SECTION]: managed } },
+        ...event.messages.filter(message => message.role !== 'system')] };
+    } catch {
+      emit('member_context_unavailable', {}, ctx);
+      // Pi catches extension exceptions. A fatal host exit prevents an incomplete
+      // request from escaping, and leaves turn settlement to the normal host-loss path.
+      process.exit(1);
+    }
+  });
 
   const usedBatchAttempts = new Set<string>();
   pi.registerCommand("jaxon-execute-batch", {
@@ -504,42 +527,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
         mediaFailed = false;
         retryWaiting = null;
         stoppedForCue = null;
-        syncTurn = data.origin === 'context_update';
-        syncToolBlocked = false;
         emit('batch_started', {}, ctx);
         const run = batchRun;
         void host.sendCustomMessage({ customType: BATCH_TRIGGER, content: [], display: false, details: { batch_id: id, attempt_id: attempt } }, { triggerTurn: true })
           .catch(() => { if (batchRun === run && !run.seenSettled) emit('batch_error', {}, ctx); });
       } catch { emit('batch_error', { batch_id: id, attempt_id: attempt, turn_id: data.turn_id }, ctx); }
-    },
-  });
-
-  const resumedContext = new Set<string>();
-  pi.registerCommand('jaxon-resume-context', {
-    description: 'Internal',
-    async handler(args, ctx) {
-      const id = args.trim();
-      if (!memberId || !/^turn_\d+$/.test(id) || resumedContext.has(id)) return;
-      const entries = ctx.sessionManager.getBranch();
-      const i = entries.findIndex((entry, index) => verifiedTurn(entry, entries[index - 1], memberId) &&
-        (entries[index - 1] as { data?: any })?.data?.origin === 'context_update' &&
-        (entries[index - 1] as { data?: any })?.data?.turn_id === id);
-      if (i < 1) return;
-      try {
-        const m = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
-        const record = JSON.parse(fs.readFileSync(path.join(sessionDir, 'context-pending.json'), 'utf8'));
-        if (record.turn_id !== id || m.instance_id !== instanceId || m.active_turn_id !== id || m.turn_origin !== 'context_update') return;
-        const host = sessionsByFile.get(ctx.sessionManager.getSessionFile() ?? '')?.deref();
-        if (!host) return;
-        await ctx.waitForIdle();
-        await serialized(() => syncSource(ctx));
-        resumedContext.add(id);
-        turnId = id;
-        syncTurn = true;
-        syncToolBlocked = false;
-        void host.sendCustomMessage({ customType: BATCH_TRIGGER, content: [], display: false, details: {} }, { triggerTurn: true })
-          .catch(error => emit('submit_error', { error: String(error) }, ctx));
-      } catch (error) { emit('submit_error', { error: String(error) }, ctx); }
     },
   });
 
@@ -569,7 +561,8 @@ export default function mcpBridge(pi: ExtensionAPI) {
       batchRun = undefined;
       stoppedForCue = null;
       const attachments: MediaDescriptor[] | undefined = envelope.attachments?.map(
-        ({ attachment_id, media_type, bytes, sha256, display_name }: AttachmentRecord) => ({ attachment_id, media_type, bytes, sha256, display_name }));
+        ({ attachment_id, media_type, bytes, sha256, display_name, human_message_id, human_ordinal }: AttachmentRecord) =>
+          ({ attachment_id, media_type, bytes, sha256, display_name, human_message_id, human_ordinal }));
       activeMediaToken = attachments?.length ? randomUUID() : undefined;
       acceptedMedia = false;
       mediaFailed = false;
@@ -577,13 +570,10 @@ export default function mcpBridge(pi: ExtensionAPI) {
       lastStreamActivity = 0;
       lastPreviewBucket = -1;
       lastPreviewWrite = 0;
-      syncTurn = envelope.origin === 'context_update';
       pendingCueFlush = envelope.origin === 'cue';
-      syncToolBlocked = false;
       pending = { turnId: id, matchKey: contentSha256(envelope.content, false),
         ...(activeMediaToken ? { attachments, media_token: activeMediaToken } : {}),
-        ...(envelope.origin === 'cue' || syncTurn ? { origin: envelope.origin } : {}),
-        ...(syncTurn ? { context_baseline_ack: envelope.context_baseline_ack, baseline_epoch: envelope.baseline_epoch } : {}),
+        ...(envelope.origin === 'cue' ? { origin: envelope.origin } : {}),
         ...(envelope.dispatch_meta !== undefined ? { dispatch_meta: envelope.dispatch_meta } : {}),
         ...(envelope.dispatchProjection !== undefined ? { dispatchProjection: envelope.dispatchProjection } : {}),
         ...(envelope.origin === 'cue' && envelope.cue_commit ? { cueCommit: envelope.cue_commit } : {}) };
@@ -678,13 +668,11 @@ export default function mcpBridge(pi: ExtensionAPI) {
       retryWaiting = null;
       emit("retry_attempt_start", { attempt }, ctx);
     }
-    if ((!syncTurn && !pendingCueFlush) || !turnId || flushedSyncTurn === turnId) return;
+    if (!pendingCueFlush || !turnId) return;
     try {
       const user_entry_id = findPersistedUser(ctx.sessionManager.getEntries(), turnId);
-      if (!user_entry_id) throw new Error('CONTEXT_UPDATE_NOT_PERSISTED');
+      if (!user_entry_id) throw new Error('CUE_NOT_PERSISTED');
       flushHistory();
-      flushedSyncTurn = turnId;
-      if (syncTurn) emit('context_update_flushed', { user_entry_id }, ctx);
       pendingCueFlush = false;
     } catch (error) {
       ctx.abort();
@@ -692,11 +680,6 @@ export default function mcpBridge(pi: ExtensionAPI) {
     }
   });
   pi.on('tool_call', (_event, ctx) => {
-    if (syncTurn) {
-      syncToolBlocked = true;
-      ctx.abort();
-      return { block: true };
-    }
     if ((turnId !== null && stoppedForCue === turnId) || stopForCue(ctx)) return { block: true };
   });
   pi.on("agent_settled", async (e: any, ctx: any) => {
@@ -707,11 +690,9 @@ export default function mcpBridge(pi: ExtensionAPI) {
     runningTools.clear();
     if (activeMediaToken && !acceptedMedia && !e.aborted) failMedia(ctx);
     if (batchRun) batchRun.seenSettled = true;
-    emit("settled", { aborted: Boolean(e.aborted) && !syncToolBlocked,
-      compaction_due: !syncTurn && needsCompaction(ctx) }, ctx);
+    emit("settled", { aborted: Boolean(e.aborted), compaction_due: needsCompaction(ctx) }, ctx);
     activeMediaToken = undefined;
     batchRun = undefined;
-    syncTurn = syncToolBlocked = false;
   });
   pi.on("tool_execution_start", (e, ctx) => {
     runningTools.add(e.toolCallId);
@@ -859,7 +840,6 @@ export default function mcpBridge(pi: ExtensionAPI) {
     const { matchKey: _, turnId: turn_id, cueCommit, ...attributes } = pending;
     pi.appendEntry("mcp_turn_intent", { ...attributes, turn_id, session_id: path.basename(sessionDir),
       instance_id: instanceId, content_sha256: contentSha256(m.content), ...(cueCommit ? { cue_commit: cueCommit } : {}) });
-    if (attributes.origin === 'context_update') emit('context_update_before_append', { turn_id }, ctx);
     pending = null;
     emit("user_message_appended", {}, ctx);
     if (attributes.media_token) return { message: { ...m, jaxonMediaToken: attributes.media_token } };

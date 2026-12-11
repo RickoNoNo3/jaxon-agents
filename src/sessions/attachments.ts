@@ -3,9 +3,12 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { STATE } from "../agents/directory-store.ts";
 import { fail } from "../ops/errors.ts";
+import { readMedia } from "./attachment-object.ts";
 import { discardPrivateReadOnlyFile, platform, writePrivateReadOnlyFile } from "../platform/index.ts";
 
 export const attachmentPrincipal = Symbol("attachmentPrincipal");
+/** Human media the master forwards verbatim; resolved before any dispatch is accepted. */
+export const forwardedHumanMedia = Symbol("forwardedHumanMedia");
 export const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_TOTAL = 64 * 1024 * 1024;
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
@@ -16,10 +19,15 @@ export type MediaInput =
   | { type: "media_file"; media_type: string; path: string; display_name?: string }
   | { type: "attachment_ref"; attachment_id: string };
 export type AttachmentInput = MediaInput | { type: "text_file"; path: string };
+/** An attachment object keeps its origin: media the human attached is never re-labelled as agent-made. */
+export type AttachmentSource = MediaInput["type"] | "human_media";
+export const MAX_MEDIA_ITEMS = 16;
 export type AttachmentRecord = {
   attachment_id: string; media_type: string; bytes: number; sha256: string;
-  source: MediaInput["type"]; display_name?: string;
+  source: AttachmentSource; display_name?: string;
   owner_binding: { principal: string; workspace: string; session_id?: string };
+  /** Set only on media the human attached: which human turn carries it and its position there. */
+  human_message_id?: string; human_ordinal?: number;
   retain_refs?: { session_id: string; turn_id?: string };
 };
 export type PreparedMedia = { record: AttachmentRecord; bytes?: Buffer };
@@ -103,18 +111,24 @@ function decode(data: string) {
 }
 
 export function prepareMedia(inputs: AttachmentInput[], workspace: string, principal: string | undefined,
-  resolve: (id: string, workspace: string, principal: string) => AttachmentRecord | undefined) {
-  if (!inputs.some(a => a.type !== "text_file")) return [];
+  resolve: (id: string, workspace: string, principal: string) => AttachmentRecord | undefined,
+  forwarded: AttachmentRecord[] = []) {
+  const media = inputs.filter(input => input.type !== "text_file");
+  // The same human object may be cited more than once; it still arrives once per target turn.
+  const cited = [...new Map(forwarded.map(record => [record.attachment_id, record])).values()];
+  if (!media.length && !cited.length) return [];
+  if (inputs.length + cited.length > MAX_MEDIA_ITEMS) return fail("ATTACHMENT_TOO_LARGE");
   let root: string;
   try { root = fs.realpathSync(workspace); }
   catch { return fail("ATTACHMENT_NOT_AVAILABLE"); }
   if (!principal) return fail("ATTACHMENT_NOT_AVAILABLE");
   const prepared: PreparedMedia[] = [];
   let total = 0;
-  for (const input of inputs) {
-    if (input.type === "text_file") continue;
+  for (const input of media) {
     if (input.type === "attachment_ref") {
       const record = resolve(input.attachment_id, root, principal) ?? fail("ATTACHMENT_NOT_AVAILABLE");
+      try { readMedia(objects, record); }
+      catch { fail("ATTACHMENT_NOT_AVAILABLE"); }
       prepared.push({ record });
       total += record.bytes;
     } else {
@@ -129,6 +143,14 @@ export function prepareMedia(inputs: AttachmentInput[], workspace: string, princ
     }
     if (total > MAX_TOTAL) fail("ATTACHMENT_TOO_LARGE");
   }
+  for (const record of cited) {
+    // The human keeps authorship; the target receives the same immutable object under its own grant,
+    // and the forwarding grant itself is not a fresh human message.
+    const { human_message_id: _message, human_ordinal: _ordinal, ...plain } = record;
+    prepared.push({ record: { ...plain, source: "human_media", owner_binding: { principal, workspace: root } } });
+    total += record.bytes;
+  }
+  if (total > MAX_TOTAL) fail("ATTACHMENT_TOO_LARGE");
   return prepared;
 }
 
@@ -153,4 +175,4 @@ export function commitMedia(media: PreparedMedia[], created?: string[]) {
   return media.map(({ record }) => record);
 }
 
-export { readMedia } from "./attachment-object.ts";
+export { readMedia };

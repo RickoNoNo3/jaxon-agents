@@ -1,5 +1,6 @@
+import { FREEZE_MEMBER_CONTEXT } from "../stations/context-blocks.ts";
 import type { CoordinationReservation } from "../stations/coordination.ts";
-import { attachmentPrincipal, attachmentRequestIdentity } from "../sessions/attachments.ts";
+import { attachmentPrincipal, attachmentRequestIdentity, forwardedHumanMedia } from "../sessions/attachments.ts";
 import * as store from "../agents/directory-store.ts";
 import { ExecutionDiagnostics } from "../latency/execution.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -31,7 +32,7 @@ import { getBlockedTerms } from "../dispatch/settings.ts";
 import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
 import { blockedTermPolicy, normalizeBlockedTerms, uniqueBlockedWarnings, warnBlockedOutput } from "../dispatch/blocked-terms.ts";
 import { ClerkRuntime } from "../clerk/runtime.ts";
-import { renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type UserMandate } from "../dispatch/envelope.ts";
+import { mandateHumanMedia, mandateSourceInvalid, renderDispatch, verifiedMandateQuestions, type QuestionAuthor, type UserMandate } from "../dispatch/envelope.ts";
 import { fail, OpError } from "./errors.ts";
 import { IdempotencyStore } from "./idempotency.ts";
 import { parseRetiredDispatch } from "./retired-dispatch.ts";
@@ -104,7 +105,6 @@ export class OperationsCore {
     return () => { this.stationListeners.delete(listener); };
   }
   private stationChanged(id: string) {
-    this.supervisor.contextChanged(id);
     for (const listener of this.stationListeners) listener(id);
   }
 
@@ -202,7 +202,7 @@ export class OperationsCore {
           if (this.stations.version(ref, revision).station_md !== description) break;
           descriptionVersion = Number(revision.slice(4));
         }
-        previous = { current: selected.revision, revision: version.context_revision ?? selected.revision, description, descriptionVersion,
+        previous = { current: selected.revision, revision: selected.revision, description, descriptionVersion,
           coordination: { version: version.coordination_version, settings: version.coordination } };
         descriptions.set(ref.station_id, previous);
       }
@@ -213,7 +213,6 @@ export class OperationsCore {
       const prompts = this.stations.version(this.stations.resolve(ref.station_id)).local_prompts;
       return Object.hasOwn(prompts, agent) ? prompts[agent]?.content : undefined;
     };
-    this.supervisor.readContextAck = (...args) => this.boards.selfWriteAck(...args);
     this.supervisor.recoverOnStartup();
     // Every finished turn and every blocking/failed transition is reported by the supervisor itself.
     this.supervisor.onCheckpointTurnEnd = (ref, sessionId, agent, status, outcome) =>
@@ -363,13 +362,13 @@ export class OperationsCore {
     return this.stations.version(ref, revision).blocked_terms;
   }
 
-  private checkMandateQuestions(mandates: UserMandate[], trustedMaster: boolean) {
+  private checkMandateQuestions(mandates: UserMandate[], trustedMaster: boolean, stationId?: string) {
     const invalid = () => fail("INVALID_ARGUMENT", "The question source could not be established",
       { reason: "mandate_question_source_invalid" });
     return mandates.map((item): QuestionAuthor | null => {
-      if (typeof item === "string") return null;
+      if (typeof item === "string" || "text" in item) return null;
       if (item.source_ref.type === "caller_asserted") return trustedMaster ? null : invalid();
-      return this.supervisor.resolveMandateQuestion(item.source_ref, item.question) ?? invalid();
+      return this.supervisor.resolveMandateQuestion(item.source_ref, item.question, stationId) ?? invalid();
     });
   }
 
@@ -715,13 +714,16 @@ export class OperationsCore {
         if (params && Object.hasOwn(params, forbidden)) fail("INVALID_ARGUMENT", `${forbidden} is not a dispatch parameter`, { field: forbidden });
     if (name === "session_send" && params && Object.hasOwn(params, "retry"))
       fail("TURN_RESUBMIT_UNAVAILABLE", "", { reason: "not_eligible" });
+    if (dispatchOperation(name) && mandateSourceInvalid(params?.user_mandates))
+      fail("INVALID_ARGUMENT", "The question source could not be established", { reason: "mandate_question_source_invalid" });
     params = this.parse(name, params);
     if (name === "session_start" && params.station !== undefined && params.agent.toLowerCase() === store.JAXON.toLowerCase())
       fail("INVALID_ARGUMENT", "jaxon_station_membership_forbidden", { reason: "jaxon_station_membership_forbidden" });
     if (name === "session_abort_resolve") params = { ...params, abort_ids: [...new Set<string>(params.abort_ids)] };
     const fields = front === "master" ? blockedInputFields(name, params) : [];
     // Keep supplied aliases in the request identity; dispatch uses only the canonical value.
-    const mediaRequest = dispatchOperation(name) && params.attachments?.some((a: any) => a.type !== "text_file");
+    const mediaRequest = dispatchOperation(name) && (params.attachments?.some((a: any) => a.type !== "text_file") ||
+      mandateHumanMedia(params).length > 0);
     const principal = front === "master" ? options.attachmentPrincipal : front === "human" ? "human" : undefined;
     const identityParams = dispatchOperation(name) && params.attachments
       ? { ...params, attachments: attachmentRequestIdentity(params.attachments) } : params;
@@ -766,10 +768,11 @@ export class OperationsCore {
       const ref = this.stationFor(name, params);
       const mandates = dispatchOperation(name) ? params.user_mandates as UserMandate[] | undefined : undefined;
       const validateQuestions = mandates?.some(item => typeof item !== "string") ? () => {
-        params[verifiedMandateQuestions] = this.checkMandateQuestions(mandates, options.trustedMaster === true);
+        params[verifiedMandateQuestions] = this.checkMandateQuestions(mandates, options.trustedMaster === true, ref?.station_id);
       } : undefined;
       // Recorded question provenance must also hold when the delivery key has already succeeded.
       validateQuestions?.();
+      const humanMedia = mandates ? mandateHumanMedia({ prompt: params.prompt ?? params.text ?? "", user_mandates: mandates }) : [];
       const hasTextAttachments = dispatchOperation(name) &&
         params.attachments?.some((a: any) => a.type === "text_file");
       const preflight = front === "master" && (fields.length || hasTextAttachments)
@@ -781,6 +784,7 @@ export class OperationsCore {
         if (canDeliverCold) cold = this.activity.cold(ref);
         const send = (rendered?: string) => {
           if (validateQuestions && rendered !== undefined) validateQuestions();
+          if (humanMedia.length) params[forwardedHumanMedia] = this.supervisor.resolveMandateHumanMedia(humanMedia, ref?.station_id);
           return this.dispatch(name, params, rec, front, claim, rendered, options.promiseCommit, options.promiseScope, options.jaxonCaller);
         };
         let target: DispatchTarget | undefined;
@@ -868,6 +872,7 @@ export class OperationsCore {
     const done = this.begin(name);
     try {
       const member = this.supervisor.memberIdentity(credentials);
+      if (name === FREEZE_MEMBER_CONTEXT) return this.supervisor.freezeMemberContext(member.session_id, params?.turn_id);
       if (!memberOps.has(name)) fail("MEMBER_OP_FORBIDDEN", name, { op: name });
       const ref = member.station;
       if (params?.station !== undefined || (name === "board_write" &&
@@ -883,7 +888,7 @@ export class OperationsCore {
         this.stationChanged(ref.station_id);
         return result;
       }
-      const { tool_call_id, ...publicParams } = params;
+      const { tool_call_id: _, ...publicParams } = params;
       const parsed: any = this.parse(name, { ...publicParams, station: ref.station_id });
       if (name === "board_read") {
         const result = this.boards.read(ref, parsed.owner, parsed.session_id);
@@ -894,8 +899,7 @@ export class OperationsCore {
       }
       const run = async (rec?: Rec) => {
         const writer = { kind: "member" as const, session_id: member.session_id };
-        const self = this.supervisor.contextSelfWrite(member.session_id, tool_call_id);
-        const result = this.boards.writeSession(ref, member.agent, parsed.content, writer, parsed.expected_version, rec, self);
+        const result = this.boards.writeSession(ref, member.agent, parsed.content, writer, parsed.expected_version, rec);
         this.stationChanged(ref.station_id);
         this.supervisor.checkpointBoardWritten(member.session_id);
         this.publishBoardUpdate(ref.station_id, member.agent, result.version, writer, { session_id: member.session_id, agent: member.agent });
@@ -1396,7 +1400,9 @@ export class OperationsCore {
     let created: any;
     try {
       created = await this.supervisor.startSession({ agent: meta.agent, workspace: meta.workspace, prompt: p.prompt,
-        attachments: p.attachments, [attachmentPrincipal]: p[attachmentPrincipal], [checkedTextAttachments]: p[checkedTextAttachments], task_id: meta.task_id ?? undefined }, rec, {
+        refs: p.refs, limits: p.limits, user_mandates: p.user_mandates, attachments: p.attachments,
+        [attachmentPrincipal]: p[attachmentPrincipal], [checkedTextAttachments]: p[checkedTextAttachments],
+        [forwardedHumanMedia]: p[forwardedHumanMedia], [verifiedMandateQuestions]: p[verifiedMandateQuestions], task_id: meta.task_id ?? undefined }, rec, {
         ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
         validate: () => this.activity.validateAdmittedStart(ref, meta.agent), started: admission.release,
       }, { master: true, renderedPrompt, commit });
