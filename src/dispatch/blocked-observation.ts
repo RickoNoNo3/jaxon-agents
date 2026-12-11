@@ -29,9 +29,8 @@ export class BlockedWarningObserver {
     history: { id: string; role?: string; content?: unknown }[];
     turn_id: string | null; turn_progress?: { current_text_preview?: string } | null;
     leaf_id: string | null; view_leaf_id: string | null;
-  }, running: boolean, policy: Policy, thinking: boolean) {
+  }, running: boolean, policy: Policy, thinking: boolean, historicalPage = false) {
     const byId = new Map(result.history.map(entry => [entry.id, entry]));
-    const state = this.state(author);
     const warnings: BlockedTermWarning[] = [];
     let turn: string | null = null;
     let completed: Entry | undefined;
@@ -45,10 +44,11 @@ export class BlockedWarningObserver {
       if (row?.role === "assistant" && policy.length) warnings.push(...scan(author, turn, row.content, policy, thinking));
     }
     const live = result.turn_progress?.current_text_preview;
-    if (running && live && result.turn_id) warnings.push(...warnBlockedOutput(
+    if (!historicalPage && running && live && result.turn_id) warnings.push(...warnBlockedOutput(
       { ...author, turn_id: result.turn_id }, "assistant_text", live, policy));
     // An explicit historical leaf must not advance the live list watermark.
-    if (result.view_leaf_id === result.leaf_id) {
+    if (!historicalPage && result.view_leaf_id === result.leaf_id) {
+      const state = this.state(author);
       if (completed) this.complete(state, completed);
       if (running && result.turn_id) uniqueBlockedWarnings(warnings.filter(w => w.turn_id === result.turn_id), this.active(state, result.turn_id));
     }

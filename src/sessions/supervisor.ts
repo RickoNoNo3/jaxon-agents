@@ -121,7 +121,9 @@ const ACK_TIMEOUT_MS = 10_000;
 const TURN_DEADLINE_EXCEEDED = "TURN_DEADLINE_EXCEEDED";
 const REPLY_TIMEOUT_MS = 3_000;
 const STOP_TIMEOUT_MS = 20_000;
-const CONSOLE_HISTORY_SIZE = 30;
+const DEFAULT_HISTORY_PAGE_LIMIT = 30;
+const MAX_HISTORY_PAGE_LIMIT = 200;
+const CONSOLE_HISTORY_SIZE = DEFAULT_HISTORY_PAGE_LIMIT;
 const STEER_TIMEOUT_MS = 15_000;
 const SOURCE_TIMEOUT_MS = 20_000;
 const ENDPOINT_PROBE_TIMEOUT_MS = 2_000;
@@ -188,9 +190,10 @@ const emptySystemMessage = (message: any) => {
 };
 // Pi writes a model_change with parentId null when a session starts; that is the initial model,
 // not a source switch, so only later entries are projected as source_change (§16.14.7).
-const historyEntries = (entries: any[]) => entries.filter((e) =>
+const isHistoryEntry = (e: any) =>
   (["message", "compaction", "branch_summary"].includes(e.type) || (e.type === "model_change" && e.parentId !== null))
-  && !emptySystemMessage(e.message));
+  && !emptySystemMessage(e.message);
+const historyEntries = (entries: any[]) => entries.filter(isHistoryEntry);
 function questionText(content: unknown) {
   const text = typeof content === "string" ? content : Array.isArray(content)
     ? content.filter(part => part?.type === "text" && typeof part.text === "string").map(part => part.text).join("") : "";
@@ -2001,15 +2004,34 @@ export class SessionSupervisor {
       const viewLeaf = p.at_leaf ?? leaf;
       return { entries, leaf, viewLeaf, br: branch(entries, viewLeaf) };
     };
+    const invalidCursor = () => fail("INVALID_ARGUMENT");
+    const backward = p.before !== undefined;
+    if (backward && p.after !== undefined) invalidCursor();
+    const decodeCursor = (encoded: string) => {
+      const bytes = Buffer.from(encoded, "base64url");
+      if (!consoleHistory && bytes.toString("base64url") !== encoded) return invalidCursor();
+      try { return JSON.parse(bytes.toString()); }
+      catch { return fail(consoleHistory ? "INVALID_PARAMS" : "INVALID_ARGUMENT"); }
+    };
     let cur: any = null;
-    if (p.after) {
-      try {
-        cur = JSON.parse(Buffer.from(p.after, "base64url").toString());
-        if (!cur || !(cur.last_entry_id === null || typeof cur.last_entry_id === "string") || !Number.isSafeInteger(cur.last_event_seq)) throw new Error();
-      } catch { fail("INVALID_PARAMS", "Invalid session cursor"); }
+    if (consoleHistory ? p.after : p.after !== undefined) {
+      cur = decodeCursor(p.after);
+      if (!cur || !(cur.last_entry_id === null || typeof cur.last_entry_id === "string") || !Number.isSafeInteger(cur.last_event_seq))
+        fail(consoleHistory ? "INVALID_PARAMS" : "INVALID_ARGUMENT");
+      if (!consoleHistory && (cur.checkpoint_session !== p.session_id || cur.view_leaf_id !== cur.last_entry_id || cur.last_event_seq < 0))
+        invalidCursor();
     }
+    const earlier = backward ? decodeCursor(p.before) : null;
+    if (backward && (!earlier || earlier.kind !== "history_before" || earlier.session_id !== p.session_id ||
+        !(earlier.entry_id === null || typeof earlier.entry_id === "string"))) invalidCursor();
+    const readView = () => {
+      const v = view();
+      if (!consoleHistory && p.at_leaf !== undefined && v.br.at(-1)?.id !== p.at_leaf) invalidCursor();
+      if (!consoleHistory && cur?.last_entry_id != null && !v.br.some(e => e.id === cur.last_entry_id)) invalidCursor();
+      return v;
+    };
     const mode: WaitMode = p.wait_until ?? "checkpoint";
-    const wait_ms = p.wait_ms ?? 0;
+    const wait_ms = backward ? 0 : p.wait_ms ?? 0;
     const effective_wait_ms = Math.min(wait_ms, MAX_WAIT_MS);
     const wait_clamped = wait_ms > effective_wait_ms;
     const feed = options.checkpointFeed;
@@ -2028,7 +2050,8 @@ export class SessionSupervisor {
         if (wake) return wake;
       }
     };
-    const initialLeaf = cur ? cur.last_entry_id : counted(() => view().br.at(-1)?.id ?? null);
+    const initialView = !backward && (!cur || !consoleHistory) ? counted(readView) : undefined;
+    const initialLeaf = cur ? cur.last_entry_id : initialView?.br.at(-1)?.id ?? null;
     const initialEvent = cur?.last_event_seq ?? s.meta.event_seq ?? 0;
     const check = (inspectJournal = false): Wake | undefined => {
       const observed = s.checkpoints.after(localBase, mode);
@@ -2049,7 +2072,7 @@ export class SessionSupervisor {
         return { reason: s.meta.status === "failed" || s.meta.last_turn_outcome === "failed" ? "failed" : status };
     };
     options.signal?.throwIfAborted();
-    let wake = counted(() => check(effective_wait_ms > 0));
+    let wake = backward ? undefined : counted(() => check(effective_wait_ms > 0));
     let waited_ms = 0;
     if (!wake && effective_wait_ms > 0) {
       wake = await waitForChange(effective_wait_ms, notify => {
@@ -2065,14 +2088,26 @@ export class SessionSupervisor {
       const pendingStation = stationTrigger()?.stationSeq;
       const deliveredStation = wake?.stationSeq ?? (pendingStation === undefined ? visibleStationHead : pendingStation - 1);
       const digest = s.meta.station && feed ? stationDigest(feed.since(digestBase).filter(event => watch || event.sessionId === p.session_id)) : undefined;
-      const v = view();
+      const v = readView();
       const idx = cur ? v.br.findIndex((e) => e.id === cur.last_entry_id) : -1;
       const historyReset = Boolean(cur?.last_entry_id) && idx < 0;
-      const start = idx >= 0 ? idx + 1 : !cur && !consoleHistory ? -20 : 0;
-      const entries = historyEntries(v.br.slice(start));
-      // Limit snapshots, not deltas: a cursor for an empty branch is still a valid baseline.
+      let end = v.br.length;
+      if (backward) {
+        if (earlier.view_leaf_id !== v.viewLeaf) invalidCursor();
+        if (earlier.entry_id !== null) {
+          end = v.br.findIndex(e => e.id === earlier.entry_id);
+          if (end < 0) invalidCursor();
+        }
+      }
+      const rawStart = idx >= 0 ? idx + 1 : !cur && !consoleHistory && !backward && p.limit === undefined ? Math.max(0, end - 20) : 0;
+      const entries = historyEntries(v.br.slice(rawStart, end));
       const bounded = consoleHistory && (!cur || historyReset);
-      const window = bounded ? entries.slice(-CONSOLE_HISTORY_SIZE) : entries;
+      const pageLimit = bounded ? CONSOLE_HISTORY_SIZE : !consoleHistory && !cur && (backward || p.limit !== undefined)
+        ? Math.min(p.limit ?? DEFAULT_HISTORY_PAGE_LIMIT, MAX_HISTORY_PAGE_LIMIT) : undefined;
+      const window = pageLimit === undefined ? entries : entries.slice(-pageLimit);
+      const has_more_earlier = !consoleHistory && (entries.length > window.length || v.br.slice(0, rawStart).some(isHistoryEntry));
+      const earliest_cursor = has_more_earlier ? Buffer.from(JSON.stringify({ kind: "history_before", session_id: p.session_id,
+        view_leaf_id: v.viewLeaf, entry_id: window[0]?.id ?? v.br[rawStart]?.id ?? null })).toString("base64url") : undefined;
       const images: any[] = [];
       const thinking = p.include_thinking === true ? "include" : "omit";
       const controlIntents = this.consoleTurnIntents(v.entries);
@@ -2146,6 +2181,7 @@ export class SessionSupervisor {
         unknown_turn: s.meta.unknown_turn ?? null, leaf_id: v.leaf, view_leaf_id: v.viewLeaf, pending_request: s.meta.pending_request ?? null,
         ...(s.meta.duplicated_from ? { duplicated_from: s.meta.duplicated_from } : {}), preset_revision: s.meta.preset_revision,
         history, ...(consoleHistory ? { history_before: bounded && entries.length > window.length ? window[0].id : null } : {}),
+        ...(!consoleHistory ? { has_more_earlier, ...(earliest_cursor ? { earliest_cursor } : {}) } : {}),
         history_reset: historyReset,
         return_reason, waited_ms, effective_wait_ms, wait_clamped, turn_progress,
         last_activity_at: this.lastActivityAt(s.meta, turn_progress?.started_at),

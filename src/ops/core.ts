@@ -290,7 +290,7 @@ export class OperationsCore {
     const def = operationDefs.find((d) => d.name === name);
     if (!def) return params;
     const parsed = operationSchema(def).safeParse(params);
-    if (!parsed.success) fail(name === "agent_create" || name === "agent_duplicate" || dispatchOperation(name) || parsed.error.issues.some(issue => ["session_switch", "turn_ids", "blocked_terms"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
+    if (!parsed.success) fail(name === "agent_create" || name === "agent_duplicate" || dispatchOperation(name) || name === "session_read" || parsed.error.issues.some(issue => ["session_switch", "turn_ids", "blocked_terms"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
       : stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
       parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
     return parsed.data;
@@ -555,7 +555,7 @@ export class OperationsCore {
           }
           const author = { session_id: meta.session_id, agent: meta.agent, station_id };
           const window = this.supervisor.blockedOutputWindow(meta.session_id, name === "session_read" ? outcome.view_leaf_id : undefined);
-          return name === "session_read" ? observer.read(author, window.branch, outcome, window.running, policy, params.include_thinking === true)
+          return name === "session_read" ? observer.read(author, window.branch, outcome, window.running, policy, params.include_thinking === true, params.before !== undefined)
             : observer.list(author, window.branch, window.active, window.running, window.preview, policy);
         });
         return warnings.length ? { ...result, blocked_term_warnings: warnings } : result;

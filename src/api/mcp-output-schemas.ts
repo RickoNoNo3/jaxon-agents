@@ -151,6 +151,7 @@ const sessionRead = object({
   pending_request: object({ request_id: str, kind: str, title: str, expires_at: num, options: names.optional(),
     source_ref: object({ type: z.literal("system_event"), id: str }).optional() }).nullable(),
   duplicated_from: sessionOrigin.optional(), preset_revision: str, history, history_reset: bool,
+  has_more_earlier: bool, earliest_cursor: str.optional(),
   return_reason: z.enum(["idle", "failed", "closed", "not_busy", "waiting_input", "turn_end", "checkpoint", "drift_signal",
     "external_intervention", "station_event", "change", "timeout"]),
   waited_ms: num, effective_wait_ms: num, wait_clamped: bool, turn_progress: turnProgress, last_activity_at: num.nullable(),
