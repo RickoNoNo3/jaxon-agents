@@ -14,6 +14,7 @@ import { performance } from "node:perf_hooks";
 import { waitForChange, type WaitOptions } from "../ops/wait.ts";
 import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitMode, type Wake } from "./checkpoint.ts";
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
+import type { PromiseCommit } from "../ops/promise.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
 import { stationMemberInstructions } from '../stations/member-instructions.ts';
 import { ackBlock, displayText, needsBlock, renderBlock, snapshotBlocks, verifiedTurn, xml,
@@ -28,7 +29,7 @@ import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { monotonicMs, type ExecutionDiagnostics } from "../latency/execution.ts";
 import { DATA_ROOT, RELEASE } from "../root.ts";
-import { platform } from "../platform/index.ts";
+import { discardPrivateReadOnlyFile, platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import { MAX_STAGED_CUES_PER_TURN, cueContextExhausted, cueExhaustedDetail, cueWakeContent,
   type Cue, type CueCommit, type CueDelivery, type CueResult, type CueSessionFacts, type CueSkip, type PersistedCue } from "../stations/cues.ts";
@@ -348,9 +349,13 @@ export interface SwitchOutcome {
   console_url?: string;
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const writeJson = (file: string, data: unknown, durable = false) => {
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2), { flush: durable });
-  fs.renameSync(`${file}.tmp`, file);
+const writeJson = (file: string, data: unknown, durable = false, commit?: PromiseCommit) => {
+  const temp = `${file}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(data, null, 2), { flush: durable || Boolean(commit) });
+    if (commit) commit(() => fs.renameSync(temp, file));
+    else fs.renameSync(temp, file);
+  } finally { if (commit) fs.rmSync(temp, { force: true }); }
 };
 const readJson = (file: string) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
 
@@ -496,7 +501,7 @@ class ManagedSession {
   private activitySegments?: UserSegment[];
   assistantUsage = (start = 0) => this.assistantUsageLog.read(this.file("session.jsonl"), start);
   userSegments() { return this.activitySegments ??= readUserSegments(this.file("activity.jsonl")); }
-  save() {
+  save(commit?: PromiseCommit) {
     this.meta.updated_at = Date.now();
     const before = this.savedStatus;
     if (this.meta.status === "idle" && !this.meta.queue?.length) this.meta.idle_since ??= this.meta.updated_at;
@@ -513,16 +518,30 @@ class ManagedSession {
       this.meta.segment_transition || this.meta.explicitly_closed);
     if (this.archive) {
       platform.createPrivateDirectory(ARCHIVE_META);
-      writeJson(archiveMetaFile(this.meta.session_id), { archive: this.archive.identity, meta: diskMeta(this.meta) }, durable);
+      writeJson(archiveMetaFile(this.meta.session_id), { archive: this.archive.identity, meta: diskMeta(this.meta) }, durable, commit);
       if (durable) syncDirectory(ARCHIVE_META);
-    } else writeJson(this.file("meta.json"), diskMeta(this.meta), durable);
+    } else writeJson(this.file("meta.json"), diskMeta(this.meta), durable, commit);
     this.savedStatus = this.meta.status;
     this.onSave(this, before);
     this.notify();
   }
-  set(patch: Record<string, unknown>) {
+  set(patch: Record<string, unknown>, commit?: PromiseCommit) {
+    const previous = commit ? { ...this.meta } : undefined;
     Object.assign(this.meta, patch);
-    this.save();
+    let published = false;
+    try {
+      this.save(commit && (effect => {
+        const result = commit(effect);
+        published = true;
+        return result;
+      }));
+    } catch (error) {
+      if (previous && !published) {
+        for (const key of Object.keys(this.meta)) if (!Object.hasOwn(previous, key)) delete this.meta[key];
+        Object.assign(this.meta, previous);
+      }
+      throw error;
+    }
   }
 }
 
@@ -1257,10 +1276,11 @@ export class SessionSupervisor {
     if (s?.meta.active_turn_id) s.checkpoints.board(s.meta.active_turn_id);
   }
 
-  async sendToSession(p: any, rec: Rec, started?: () => void, options: { master?: boolean; accepted?: () => void; renderedPrompt?: string } = {}) {
+  async sendToSession(p: any, rec: Rec, started?: () => void, options: { master?: boolean; accepted?: () => void; renderedPrompt?: string; commit?: PromiseCommit } = {}) {
     const s = this.get(p.session_id);
     if (s.meta.agent === JAXON) fail("JAXON_USE_ASK_JAXON");
     const promoteId = p.promote_turn_id ?? p.promote;
+    if (options.commit && (p.delivery === "steer" || promoteId !== undefined)) fail("UNKNOWN_OPERATION", "session_send");
     if (promoteId !== undefined) {
       if (p.promote_turn_id !== undefined && p.promote !== undefined && p.promote_turn_id !== p.promote)
         fail("INVALID_ARGUMENT", "promote_turn_id and promote must identify the same turn", { reason: "conflicting_promote_targets" });
@@ -1292,6 +1312,7 @@ export class SessionSupervisor {
       if (p.delivery === "steer") s.cueSteer?.abort();
       const reopening = ["closed", "failed"].includes(s.meta.status);
       const blocked = paused(s.meta) || resumingQueue(s.meta);
+      if (options.commit && (s.archive || (!blocked && publicStatus(s.meta) !== "running"))) fail("UNKNOWN_OPERATION", "session_send");
       if (reopening && !s.hasFile("session.jsonl")) fail("SESSION_NOT_FOUND", s.meta.session_id);
       let release: (() => void) | undefined;
       const attempt = reopening && !blocked && !s.meta.explicitly_closed ? this.beginRecovery(s, "host") : undefined;
@@ -1369,6 +1390,11 @@ export class SessionSupervisor {
       }).catch(console.error));
       return { turn_id: turn, stopping: true };
     });
+  }
+
+  sessionForAbort(abortId: string) {
+    return [...this.sessions.values()].find(session => !session.meta.cue_new_pending && session.archive?.objectsReadable() !== false &&
+      abortItems(session.meta).some(item => item.abort_id === abortId))?.meta.session_id as string | undefined;
   }
 
   async resolveAborts(ids: string[], actor: string, authorize: (sessionId: string) => boolean) {
@@ -1501,11 +1527,13 @@ export class SessionSupervisor {
     }
   }
 
-  closeSession(sessionId: string, onClosed?: () => void) {
+  closeSession(sessionId: string, onClosed?: () => void, commit?: PromiseCommit) {
     const s = this.get(sessionId);
-    s.cueSteer?.abort();
+    if (!commit) s.cueSteer?.abort();
     return s.run(async () => {
-      if (!s.meta.explicitly_closed) s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null, segment_transition: null });
+      if (!s.meta.explicitly_closed || (commit && (s.meta.status !== "closed" || s.meta.queue?.length)))
+        s.set({ explicitly_closed: true, abort_resume_queue: false, recovery_attempt: null, segment_transition: null }, commit);
+      if (commit) s.cueSteer?.abort();
       if (s.meta.status !== "closed" || s.meta.queue?.length) {
         if (s.archive) await s.restore();
         if (s.meta.member_abort_stop) this.finishMemberStop(s);
@@ -2114,22 +2142,41 @@ export class SessionSupervisor {
     return s;
   }
 
-  private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean } = {}) {
+  private enqueueTurn(s: ManagedSession, params: any, content: Content, options: { master?: boolean; commit?: PromiseCommit } = {}) {
     const native = this.nativeSelection(s);
     if (native) this.connections.native.assertEnabled(native.connection, native.kind);
     else this.requirePiSession(s);
     const queue = s.meta.queue ?? [];
     if (queue.length >= MAX_QUEUED_TURNS) fail("SESSION_BUSY", "The session queue is full", { queue_length: queue.length, limit: MAX_QUEUED_TURNS });
-    const turnId = `turn_${++s.meta.turn_seq}`;
-    const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master);
-    const attachments = readJson(s.file(`inbox/${turnId}.json`))?.attachments as AttachmentRecord[] | undefined;
-    writeJson(s.turnState(turnId), { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() });
+    let seq = s.meta.turn_seq + 1;
+    if (options.commit) while (fs.existsSync(s.file(`inbox/turn_${seq}.json`)) || fs.existsSync(s.turnState(`turn_${seq}`))) seq++;
+    const turnId = `turn_${seq}`;
     const master = options.master !== false;
     const follows = Boolean(params?.follows);
     const { attachments: _input, ...deliveryParams } = publicMedia(params);
     const item = { turn_id: turnId, params: deliveryParams, master, follows, mode: "queued",
       public_queue_text: this.publicQueueText(content, params, master) };
-    s.set({ queue: [...queue, item], pending_media: undefined, pending_text: undefined });
+    const created: string[] = [];
+    const envelope = s.file(`inbox/${turnId}.json`);
+    const state = s.turnState(turnId);
+    let published = false;
+    let attachments: AttachmentRecord[] | undefined;
+    try {
+      const dispatchMeta = this.writeBusinessEnvelope(s, turnId, content, params, options.master, created);
+      attachments = readJson(envelope)?.attachments;
+      writeJson(state, { state: "queued", queued: true, topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, Boolean(options.commit));
+      s.set({ turn_seq: seq, queue: [...queue, item], pending_media: undefined, pending_text: undefined }, options.commit && (effect => {
+        const result = options.commit!(effect);
+        published = true;
+        return result;
+      }));
+    } catch (error) {
+      if (options.commit && !published) {
+        for (const file of [envelope, state, `${envelope}.tmp`, `${state}.tmp`]) fs.rmSync(file, { force: true });
+        for (const file of created) discardPrivateReadOnlyFile(file);
+      }
+      throw error;
+    }
     if (options.master && s.meta.station) this.onActivityDispatch?.(s.meta.station, s.meta.agent, s.meta.session_id, turnId, "queued");
     if (master) this.noteDispatch(s, { queued: true, follows });
     return { turn_id: turnId, position: queue.length + 1, ...mediaResult(attachments) };
@@ -2312,7 +2359,7 @@ export class SessionSupervisor {
     return text.startsWith(params.prompt) ? publicDispatchText(params.prompt) : "";
   }
 
-  private writeBusinessEnvelope(s: ManagedSession, turnId: string, content: Content, params: any, master?: boolean) {
+  private writeBusinessEnvelope(s: ManagedSession, turnId: string, content: Content, params: any, master?: boolean, created?: string[]) {
     let dispatchProjection: string | undefined;
     let dispatch_meta: DispatchMeta | undefined;
     const text = typeof content === 'string' ? content : content[0]?.type === 'text' ? content[0].text : '';
@@ -2323,7 +2370,7 @@ export class SessionSupervisor {
         dispatch_meta = { format: "goal_refs_v2", goal: params.prompt };
       }
     }
-    const attachments = commitMedia(params?.[preparedMedia] ?? []).map(record => bindMedia(record, record.owner_binding.workspace, s.meta.session_id, turnId));
+    const attachments = commitMedia(params?.[preparedMedia] ?? [], created).map(record => bindMedia(record, record.owner_binding.workspace, s.meta.session_id, turnId));
     const content_fingerprint = attachments.length ? createHash("sha256").update(JSON.stringify(
       [contentSha256(content), attachments.map(({ source, media_type, sha256 }) => [source, media_type, sha256])])).digest("hex") : undefined;
     const questions = params?.[verifiedMandateQuestions] as Array<QuestionAuthor | null> | undefined;
@@ -2732,7 +2779,7 @@ export class SessionSupervisor {
     return commit;
   }
 
-  private commitHistory(s: ManagedSession, entries: Record<string, unknown>[]) {
+  private commitHistory(s: ManagedSession, entries: Record<string, unknown>[], commit?: PromiseCommit) {
     const file = s.file("session.jsonl");
     let head = fs.existsSync(file) ? fs.readFileSync(file) : null;
     if (!head?.length) head = Buffer.from(JSON.stringify(SessionManager.open(file, s.dir, s.meta.workspace).getHeader()) + "\n");
@@ -2746,7 +2793,8 @@ export class SessionSupervisor {
     const tmp = `${file}.${randomUUID()}.tmp`;
     try {
       fs.writeFileSync(tmp, Buffer.concat([prefix, Buffer.from(rows.join("\n") + "\n")]), { mode: platform.privateFileMode, flush: true });
-      fs.renameSync(tmp, file);
+      if (commit) commit(() => fs.renameSync(tmp, file));
+      else fs.renameSync(tmp, file);
     } finally { fs.rmSync(tmp, { force: true }); }
     s.meta.leaf_id = parentId;
   }

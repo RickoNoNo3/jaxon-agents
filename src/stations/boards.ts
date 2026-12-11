@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import { platform } from "../platform/index.ts";
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import type { PromiseCommit } from '../ops/promise.ts';
 import { fail } from '../ops/errors.ts';
 import { atomic, json, TEXT_LIMIT, type StationRef } from './station-store.ts';
 import { type MemberSession, type StationActivity } from './activity.ts';
@@ -284,31 +285,41 @@ export class BoardStore {
   }
 
   private replace(ref: StationRef, owner: string, content: string, writer: Writer, expected?: number,
-    record?: (result: { owner: string; version: number }) => void) {
+    record?: (result: { owner: string; version: number }) => void, commit?: PromiseCommit) {
     const bytes = this.checkSize(content);
     const current = this.stored(ref, owner);
     if (expected !== undefined && expected !== current.version)
       fail('BOARD_VERSION_CONFLICT', owner, { owner, current_version: current.version, current_content: current.content });
     const version = current.version + 1;
     const result = { owner, version, ...this.sizeWarning(bytes) };
-    record?.(result);
+    if (!commit) record?.(result);
     const file = this.file(ref, owner);
     platform.createPrivateDirectory(path.dirname(file));
     const versions = this.versions(ref, owner);
     platform.createPrivateDirectory(versions);
     const archived = path.join(versions, `${current.version}.json`);
-    if (!fs.existsSync(archived)) atomic(archived, json(current));
+    const newArchive = !fs.existsSync(archived);
+    if (newArchive) atomic(archived, json(current));
     atomic(`${file}.prev`, current.content);
-    atomic(`${file}.md`, content);
-    atomic(`${file}.meta.json`, json({ version, updated_at: Date.now(), updated_by: writer, sha256: hash(content) }));
+    try {
+      atomic(`${file}.md`, content);
+      atomic(`${file}.meta.json`, json({ version, updated_at: Date.now(), updated_by: writer, sha256: hash(content) }), commit);
+    } catch (error) {
+      if (commit) {
+        this.stored(ref, owner);
+        if (newArchive) fs.rmSync(archived, { force: true });
+      }
+      throw error;
+    }
+    if (commit) record?.(result);
     fs.rmSync(`${file}.prev`);
     return result;
   }
 
   write(ref: StationRef, owner: string, content: string, writer: Exclude<Writer, { kind: 'member' }>, expected?: number,
-    record?: (result: { owner: string; version: number }) => void) {
+    record?: (result: { owner: string; version: number }) => void, commit?: PromiseCommit) {
     this.check(ref, this.roster(ref), owner);
-    return this.replace(ref, owner, content, writer, expected, record);
+    return this.replace(ref, owner, content, writer, expected, record, commit);
   }
 
   clear(ref: StationRef, owners: string[] | undefined, writer: { kind: 'master' | 'human' },

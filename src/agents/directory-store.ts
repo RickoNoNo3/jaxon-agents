@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { CODE_ROOT, DATA_ROOT, STATE } from "../root.ts";
 import { isPiSessionSource, sessionSourceKind } from "../sessions/source-kind.ts";
+import type { PromiseCommit } from "../ops/promise.ts";
 import { fail } from "../ops/errors.ts";
 import type { ConnectionMeta } from "../connections/types.ts";
 import { LOOPBACK_SDK_PLACEHOLDER } from "../environment/local-model-endpoint.ts";
@@ -50,10 +51,14 @@ export const writeJson = (file: string, data: unknown, mode?: number) => {
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2) + "\n", { mode });
   fs.renameSync(`${file}.tmp`, file);
 };
-const writeAtomic = (file: string, data: string, mode?: number) => {
+const writeAtomic = (file: string, data: string, mode?: number, commit?: PromiseCommit) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(`${file}.tmp`, data, { mode });
-  fs.renameSync(`${file}.tmp`, file);
+  const tmp = `${file}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data, { mode, flush: Boolean(commit) });
+    if (commit) commit(() => fs.renameSync(tmp, file));
+    else fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
 };
 
 /** Kernel-held mutex: no stale lock files and no PID to trust. */
@@ -298,7 +303,7 @@ function validateRevision(name: string, dir: string) {
 }
 
 /** Builds a complete revision off to the side, validates it, then atomically switches CURRENT. */
-function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void, sessionSwitch?: SessionSwitch | null) {
+function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit) {
   const dir = presetDir(name);
   const rev = `rev_${String(revNo).padStart(4, "0")}`;
   const tmp = path.join(dir, `.tmp_${rev}_${process.pid}`);
@@ -330,7 +335,7 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
   fs.renameSync(tmp, next);
   try {
     if (fs.existsSync(path.join(dir, ".skill-work"))) skillsLocation(next);
-    writeAtomic(pointer, rev + "\n");
+    writeAtomic(pointer, rev + "\n", undefined, commit);
   } catch (error) {
     const previous = path.join(dir, "CURRENT");
     if (fs.existsSync(previous) && fs.existsSync(workingSkills(next))) {
@@ -344,20 +349,21 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
 }
 
 function createFrom(name: string, fromDir: string | null, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null,
-  duplicated_from?: { name: string; revision: string }) {
+  duplicated_from?: { name: string; revision: string }, commit?: PromiseCommit) {
   return withPresetLock(name, () => {
     const dir = presetDir(name);
     if (fs.existsSync(path.join(dir, "CURRENT"))) fail("PRESET_EXISTS", name);
     const presetId = `pst_${randomUUID().replace(/-/g, "")}`;
     fs.mkdirSync(dir, { recursive: true });
     try {
-      const rev = publish(name, fromDir, patch, 1, undefined, sessionSwitch);
+      const staged = commit ? undefined : publish(name, fromDir, patch, 1, undefined, sessionSwitch);
       fs.writeFileSync(path.join(dir, "PRESET_ID"), presetId + "\n");
       if (duplicated_from) writeAtomic(path.join(dir, "DUPLICATED_FROM"), JSON.stringify(duplicated_from, null, 2) + "\n");
       fs.writeFileSync(descriptionFile(name), desc.trim() + "\n");
       const cred = path.join(dir, "credentials");
       platform.createPrivateDirectory(cred);
       if (!fs.existsSync(path.join(cred, "mcp-auth.json"))) fs.writeFileSync(path.join(cred, "mcp-auth.json"), "{}", { mode: platform.privateFileMode });
+      const rev = staged ?? publish(name, fromDir, patch, 1, undefined, sessionSwitch, commit);
       return { name, preset_id: presetId, revision: rev, ...sessionSwitchFields(name, path.join(dir, "revisions", rev)),
         ...(duplicated_from ? { duplicated_from } : {}) };
     } catch (e) {
@@ -367,8 +373,8 @@ function createFrom(name: string, fromDir: string | null, patch: Patch, desc: st
   });
 }
 
-export function createPreset(name: string, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null) {
-  return createFrom(name, null, patch, desc, sessionSwitch);
+export function createPreset(name: string, patch: Patch, desc: string, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit) {
+  return createFrom(name, null, patch, desc, sessionSwitch, undefined, commit);
 }
 
 export interface DuplicateOverrides {
@@ -383,7 +389,7 @@ export interface DuplicateOverrides {
   patch?: Patch;
 }
 
-export async function duplicatePreset(source: string, name: string, o: DuplicateOverrides) {
+export async function duplicatePreset(source: string, name: string, o: DuplicateOverrides, commit?: PromiseCommit) {
   const src = current(source, o.from_revision);
   if (source === JAXON && !o.instructions) fail("JAXON_DUPLICATE_NEEDS_INSTRUCTIONS");
   const settings = settingsOf(src.dir);
@@ -399,20 +405,21 @@ export async function duplicatePreset(source: string, name: string, o: Duplicate
     if (custom.modelsJson && !patch["models.json"]) patch["models.json"] = custom.modelsJson;
   }
   const result = await createFrom(name, src.dir, patch, o.description ?? description(source), o.session_switch,
-    { name: source, revision: src.rev });
+    { name: source, revision: src.rev }, commit);
   let mcpAuth: string[] = [];
   try { mcpAuth = Object.keys(readJson(path.join(mcpCredentialSource(source, src.presetId), "mcp-auth.json"), {})); } catch {}
   return { ...result, not_copied: { mcp_auth: mcpAuth } };
 }
 
-export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null) {
+export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit) {
   return withPresetLock(name, () => {
     const cur = current(name);
     if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
     const base = fromRevision ? current(name, fromRevision) : cur;
-    const rev = Object.keys(patch).length || fromRevision || sessionSwitch !== undefined
-      ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1, undefined, sessionSwitch) : cur.rev;
-    if (desc !== undefined) writeAtomic(descriptionFile(name), desc.trim() + "\n");
+    const publishesRevision = Object.keys(patch).length || fromRevision !== undefined || sessionSwitch !== undefined;
+    const rev = publishesRevision
+      ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1, undefined, sessionSwitch, commit) : cur.rev;
+    if (desc !== undefined) writeAtomic(descriptionFile(name), desc.trim() + "\n", undefined, publishesRevision ? undefined : commit);
     return { name, preset_id: cur.presetId, revision: rev, description: description(name), ...sessionSwitchFields(name) };
   });
 }

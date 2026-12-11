@@ -42,6 +42,16 @@ import { StationActivityGraph } from "../console/activity.ts";
 import type { ObservationOp } from "../stations/observations.ts";
 import { newObservationRequest } from "./observation-request.ts";
 
+import { PromiseAuthority, promiseRequired, type PromiseCommit, type PromiseIdentity, type PromiseSnapshot } from "./promise.ts";
+import { requirePromiseScope, separatePromise } from "./promise-scope.ts";
+
+interface PromisePolicy {
+  snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
+  canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
+}
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close"]);
+type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
+
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
 const isLiveOnlyUpdate = (p: Record<string, unknown>) => (p.blocked_terms !== undefined || p.coordination !== undefined) && p.description === undefined &&
@@ -570,6 +580,49 @@ export class OperationsCore {
     }
   }
 
+  promiseSurface(policy: PromisePolicy) {
+    const authority = new PromiseAuthority((identity, scope) => policy.snapshot(identity, scope));
+    return {
+      execute: (identity: PromiseIdentity, name: string, args: Record<string, unknown>, front: "master" | "jaxon", options: OperationOptions = {}) =>
+        withArchiveReads(async () => {
+          const caller = { ...identity };
+          let { params, key } = separatePromise(name, args);
+          args = {};
+          if (name === "promise") {
+            if (Object.keys(params).some(field => field !== "station")) fail("INVALID_ARGUMENT");
+            if (params.station !== undefined && (typeof params.station !== "string" || !params.station.trim())) fail("INVALID_ARGUMENT");
+            const scope = typeof params.station === "string" ? this.stations.resolve(params.station).station_id : "global";
+            if (scope !== "global" && !policy.canReadStation(caller, scope)) fail("STATION_NOT_FOUND");
+            return authority.issue(caller, scope);
+          }
+          if (!promiseRequired.has(name)) return this.executeOperation("agent", name, params, front, options);
+          const grant = authority.check(caller, key);
+          key = undefined;
+          if (!promisedCommitOps.has(name)) fail("UNKNOWN_OPERATION", name);
+          const validateScope = () => requirePromiseScope(name, params, grant.scope, {
+            stationId: selector => this.stations.resolve(selector).station_id,
+            sessionStation: sessionId => this.supervisor.sessions.get(sessionId)?.meta.station?.station_id,
+            abortSession: id => this.supervisor.sessionForAbort(id),
+            assertSourceReadable: selector => {
+              const source = this.stations.resolve(selector);
+              if (!policy.canReadStation(caller, source.station_id)) fail("STATION_NOT_FOUND");
+            },
+          });
+          validateScope();
+          let committed = false;
+          const commit: PromiseCommit = effect => {
+            validateScope();
+            const result = grant.commit(effect);
+            committed = true;
+            return result;
+          };
+          const result = await this.executeOperation("agent", name, params, front, { ...options, promiseCommit: commit });
+          if (!committed) commit(() => undefined);
+          return result;
+        }),
+    };
+  }
+
   /** MCP also returns inline images alongside the shared structured result. */
   async readSession(p: unknown, options: WaitOptions = {}) {
     return this.poll("session_read", this.parse("session_read", p), "master", options);
@@ -581,7 +634,7 @@ export class OperationsCore {
   }
 
   private async executeOperation(actor: Actor, name: string, params: any, front: Front,
-    options: WaitOptions & { dispatchClient?: DispatchClient }): Promise<any> {
+    options: OperationOptions): Promise<any> {
     if (front === "human" && actor !== "human") fail("HUMAN_ONLY", name);
     if (front === "jaxon" && name.startsWith("board_")) fail("BOARD_FORBIDDEN", "JaXon cannot access boards", { owner: params?.owner });
     if (front === "jaxon" && !jaxonOps.has(name)) fail("JAXON_OP_FORBIDDEN", name);
@@ -683,7 +736,7 @@ export class OperationsCore {
         if (canDeliverCold) cold = this.activity.cold(ref);
         const send = (rendered?: string) => {
           if (validateQuestions && rendered !== undefined) validateQuestions();
-          return this.dispatch(name, params, rec, front, claim, rendered);
+          return this.dispatch(name, params, rec, front, claim, rendered, options.promiseCommit);
         };
         let target: DispatchTarget | undefined;
         const promoting = name === "session_send" && (params.promote_turn_id !== undefined || params.promote !== undefined);
@@ -1311,7 +1364,7 @@ export class OperationsCore {
   }
 
   private async dispatch(name: string, p: any, rec: Rec, front: Front, claimRevised?: (ref: StationRef) => void,
-    renderedPrompt?: string): Promise<any> {
+    renderedPrompt?: string, promiseCommit?: PromiseCommit): Promise<any> {
     switch (name) {
       case "session_start": {
         if (p.station === undefined) {
@@ -1380,7 +1433,7 @@ export class OperationsCore {
       case "session_close": {
         const session = this.supervisor.sessions.get(p.session_id);
         const ref = session?.meta.station;
-        const result = await this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined);
+        const result = await this.supervisor.closeSession(p.session_id, ref && claimRevised ? () => claimRevised(ref) : undefined, promiseCommit);
         this.checkpointFeeds.delete(`session:${p.session_id}`);
         const handoff = this.handoffFor(session);
         return { ...result, ...(handoff ? { handoff } : {}) };
@@ -1425,7 +1478,7 @@ export class OperationsCore {
         lint: lint(version.station_md), ...(front === "human" ? { cue_log: this.cues.list(ref) } : {}) };
       }
       case "station_create": {
-        const result = this.stations.create(p, (allocated) => rec({ ...allocated }));
+        const result = this.stations.create(p, (allocated) => rec({ ...allocated }), undefined, promiseCommit);
         this.boards.ensure(result);
         this.stationChanged(result.station_id);
         return result;
@@ -1444,7 +1497,7 @@ export class OperationsCore {
         const created = this.stations.create({ name: p.name, description: p.description ?? source.description,
           station_md: p.station_md ?? source.station_md, agents, local_prompts,
           blocked_terms: p.blocked_terms ?? source.blocked_terms, mode: p.mode, coordination: p.coordination,
-          duplicated_from: { station_id: source.station_id, revision: source.revision } }, undefined, source);
+          duplicated_from: { station_id: source.station_id, revision: source.revision } }, undefined, source, promiseCommit);
         try {
           this.boards.ensure(created);
           for (const copy of copies) this.boards.write(created, copy.owner, copy.content, { kind: "duplicate" });
@@ -1469,7 +1522,7 @@ export class OperationsCore {
         const liveOnly = isLiveOnlyUpdate(p);
         this.activity.frozen(ref); // Materialize the old snapshot before publishing a new CURRENT.
         const previous = this.stations.version(ref).blocked_terms; // LIVE list before this update, not the from_revision base.
-        const result = this.stations.update(ref, p, (allocated) => rec({ ...allocated }));
+        const result = this.stations.update(ref, p, (allocated) => rec({ ...allocated }), promiseCommit);
         const switched = liveOnly ? "now" : this.activity.trySwitch(ref);
         const takes_effect = switched === "no_change" && (!sameBlockedTerms(previous, result.blocked_terms) || p.coordination !== undefined) ? "now" : switched;
         if (takes_effect === "switched") claimRevised?.(ref);
@@ -1482,9 +1535,10 @@ export class OperationsCore {
         const sessions = this.activity.inUse(ref.station_id).map(({ session_id, agent, status }) => ({ session_id, agent, status }));
         if (sessions.length) fail("STATION_IN_USE", ref.name, { sessions });
         const result = { deleted: true, station_id: ref.station_id };
-        rec(result);
+        if (!promiseCommit) rec(result);
+        this.stations.delete(ref, promiseCommit);
+        if (promiseCommit) rec(result);
         this.checkpointFeeds.delete(`station:${ref.station_id}`);
-        this.stations.delete(ref);
         this.activity.remove(ref);
         this.stationChanged(ref.station_id);
         return result;
@@ -1514,7 +1568,7 @@ export class OperationsCore {
           return written;
         }
         if (owner !== "master" || p.session_id !== undefined) fail("BOARD_FORBIDDEN", owner, { owner });
-        const written = this.boards.write(ref, owner, p.content, writer, p.expected_version, rec);
+        const written = this.boards.write(ref, owner, p.content, writer, p.expected_version, rec, promiseCommit);
         this.stationChanged(ref.station_id);
         this.publishBoardUpdate(ref.station_id, owner, written.version, writer);
         return written;
@@ -1547,13 +1601,13 @@ export class OperationsCore {
           files["settings.json"] = json(custom.settings);
           if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
         }
-        const result = await store.createPreset(p.name, files, p.description, p.session_switch);
+        const result = await store.createPreset(p.name, files, p.description, p.session_switch, promiseCommit);
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
       case "agent_duplicate": {
         this.validateNativeBinding(p.connection ?? (p.patch?.["harness.json"] ? JSON.parse(p.patch["harness.json"]).connection
           : store.harnessOf(store.current(p.source, p.from_revision).dir).connection));
-        const result = await store.duplicatePreset(p.source, p.name, p);
+        const result = await store.duplicatePreset(p.source, p.name, p, promiseCommit);
         return { ...result, readiness: this.readiness.status(p.name).readiness };
       }
       case "agent_update": {
@@ -1561,6 +1615,7 @@ export class OperationsCore {
         const tierBefore = p.session_switch !== undefined ? store.sessionSwitchFields(p.name).session_switch : undefined;
         // Applying an existing revision's source does not publish anything (16.14.3).
         if (p.source_revision !== undefined) {
+          if (promiseCommit) fail("UNKNOWN_OPERATION", name);
           if (p.patch !== undefined || p.description !== undefined || p.instructions !== undefined || p.connection !== undefined ||
               p.from_revision !== undefined || p.session_switch !== undefined)
             fail("INVALID_ARGUMENT", "source_revision cannot be combined with patch, description, connection, from_revision or session_switch",
@@ -1597,7 +1652,7 @@ export class OperationsCore {
             if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
           }
         }
-        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch);
+        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch, promiseCommit);
         this.recordTierChange(p.name, tierBefore, store.sessionSwitchFields(p.name).session_switch, front);
         const after = sourceOfRevision(p.name, result.revision);
         const selection = applyTo ?? (sameSourceFields(before, after) ? "none" : "all");

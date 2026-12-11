@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { operationDefs, operationSchema } from "../ops/catalog.ts";
-import { operationOutputSchema } from "./mcp-output-schemas.ts";
+import { promiseRequired } from "../ops/promise.ts";
+import { operationOutputSchema, promiseOutputSchema } from "./mcp-output-schemas.ts";
 
 export const MCP_SERVER_NAME = "jaxon-agents";
 export const MCP_CAPABILITIES = { tools: { listChanged: true }, resources: { listChanged: true, subscribe: true } };
@@ -45,4 +46,21 @@ export function publicDiscovery() {
       description: "Same as jaxon://console, plus the full URL of one Station page.",
     }] as const,
   };
+}
+
+export function promisedDiscovery(description: string) {
+  const current = publicDiscovery();
+  const tools = current.tools.map(tool => {
+    const required = promiseRequired.has(tool.name);
+    const schema: z.core.JSONSchema.JSONSchema = tool.inputSchema;
+    const inputSchema = required
+      ? { ...schema, type: "object" as const, properties: { ...schema.properties, promise_key: { type: "string" } }, required: [...(schema.required ?? []), "promise_key"] }
+      : { ...schema, type: "object" as const, not: { required: ["promise_key"] } };
+    return { ...tool, inputSchema, promise_requirement: required ? "required" as const : "exempt" as const };
+  });
+  return { ...current, tools: [...tools, {
+    name: "promise", description, promise_requirement: "exempt" as const,
+    inputSchema: z.toJSONSchema(z.strictObject({ station: z.string().regex(/\S/).optional() }), { target: "draft-07", io: "input" }) as { type: "object" },
+    outputSchema: promiseOutputSchema(),
+  }] };
 }
