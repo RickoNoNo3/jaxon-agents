@@ -29,7 +29,7 @@ import { APP_VERSION, checkStateSchema, DATA_ROOT, ensureStateSchema, PACKAGE, R
 import { readCurrent } from "../launcher.ts";
 import { runtimeNode, setNodeDriftHandler } from "../environment/runtime-binaries.ts";
 import { candidateHandoff, commitHandoff } from "../release/handoff.ts";
-import { collect, markBoot, pending, scheduleStable, storeLock } from "../release/store.ts";
+import { STATION_RECOVERY_BLOCK, collect, file as releaseFile, markBoot, pending, readOptional, scheduleStable, storeLock, writeAtomic } from "../release/store.ts";
 import { UpdateService } from "../release/update.ts";
 import { candidateTimeout, checkCandidate, checkReleaseRuntime } from "./candidate.ts";
 
@@ -152,7 +152,23 @@ export async function main() {
       platform.createPrivateDirectory(STATE);
       platform.createPrivateDirectory(path.join(STATE, "logs"));
       ensureStateSchema();
-      new StationStore().normalizeLiveCoordination();
+      const recoveryBlock = releaseFile(DATA_ROOT, "recovery-blocked.json");
+      try { new StationStore().normalizeLiveCoordination(); }
+      catch (error) {
+        const running = RELEASE;
+        if (running) await storeLock(DATA_ROOT, () => {
+          if (readCurrent(DATA_ROOT)?.marker.id !== running.id) return;
+          // An already-running older relay can still execute its own coldStart
+          // after our commit. It knows the existing hard gate, not this reason.
+          writeAtomic(recoveryBlock, { release: running.id, reason: STATION_RECOVERY_BLOCK });
+        });
+        throw error;
+      }
+      if (RELEASE) await storeLock(DATA_ROOT, () => {
+        const blocked = readOptional<{ release?: string; reason?: string }>(recoveryBlock);
+        if (blocked?.reason === STATION_RECOVERY_BLOCK && blocked.release === RELEASE?.id)
+          fs.rmSync(recoveryBlock, { force: true });
+      });
       if (!RELEASE) await migrateLegacyCredentials();
       await ensureJaXonPreset();
       const core = new OperationsCore();

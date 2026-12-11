@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { checkStateSchema, DATA_ROOT, PACKAGE, RELEASE, STATE } from "../root.ts";
 import { acquireRootLock, checkPinnedNode, diskSchema, pathExists, readCurrent } from "../launcher.ts";
 import { coldStart } from "../release/cold-start.ts";
-import { crashLoop, file, isAlive, pending, readOptional } from "../release/store.ts";
+import { STATION_RECOVERY_BLOCK, crashLoop, file, isAlive, pending, readOptional } from "../release/store.ts";
 import { settleOutstandingHandoff, transitionDeadline } from "../release/handoff.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
@@ -204,7 +204,7 @@ export async function probeMcpDaemon(signal: AbortSignal,
   } catch (error) {
     if (signal.aborted || !transient.has(errorCode(error))) throw error;
     const blocked = RELEASE && disk<{ release?: string; reason?: string; handoff_id?: string }>("recovery-blocked.json");
-    if (blocked && blocked.release === release) return { phase: "blocked", reason: "NODE_RUNTIME_INCOMPATIBLE", handoff_id: blocked.handoff_id, release };
+    if (blocked && blocked.release === release && blocked.reason !== STATION_RECOVERY_BLOCK) return { phase: "blocked", reason: "NODE_RUNTIME_INCOMPATIBLE", handoff_id: blocked.handoff_id, release };
     if (startupGate?.stamp === startupStamp(release)) {
       if (startupGate.reason === "CRASH_LOOP_NEEDS_ROLLBACK" && release && (!crashLoop(DATA_ROOT, release) || Date.now() >= startupGate.retryAt)) startupGate = undefined;
       else if (startupGate.reason === "NODE_RUNTIME_INCOMPATIBLE" && selected) {

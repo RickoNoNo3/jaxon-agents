@@ -1,8 +1,9 @@
+import * as fs from "node:fs";
 import { readReleaseState } from "./state-preflight.ts";
 import { acquireRootLock, checkPinnedNode, diskSchema, installSelf, nodeStat, readCurrent, writeCurrent } from "../launcher.ts";
 import { assertRestartable, releaseTier } from "./meta.ts";
 import { startReleaseDaemon } from "./handoff.ts";
-import { bootAlive, crashLoop, failures, file, pending, readOptional, recentBoots, recordBoot, recordFailure, releaseFor, releasePath, storeLock, writeAtomic } from "./store.ts";
+import { STATION_RECOVERY_BLOCK, bootAlive, crashLoop, failures, file, pending, readOptional, recentBoots, recordBoot, recordFailure, releaseFor, releasePath, storeLock, writeAtomic } from "./store.ts";
 
 function rollbackUnavailable(detail: string): never {
   throw Object.assign(new Error(`CRASH_LOOP_NEEDS_ROLLBACK: ${detail}`), { code: "CRASH_LOOP_NEEDS_ROLLBACK" });
@@ -25,6 +26,9 @@ function previousTarget(root: string, selected: NonNullable<ReturnType<typeof re
 function switchBack(root: string, selected: NonNullable<ReturnType<typeof readCurrent>>, previous: ReturnType<typeof previousTarget>) {
   recordFailure(root, selected.marker, "crash_loop");
   writeCurrent(root, { release: previous.id, previous: null, committed_at: new Date().toISOString() });
+  const blockPath = file(root, "recovery-blocked.json");
+  const block = readOptional<{ release?: string; reason?: string }>(blockPath);
+  if (block?.reason === STATION_RECOVERY_BLOCK && block.release === selected.marker.id) fs.rmSync(blockPath, { force: true });
 }
 
 export async function coldRollback(root: string, allowMajor: boolean) {
@@ -60,7 +64,7 @@ export async function coldStart(root: string, packageName: string, rollback: "au
       if (!selected) throw new Error("RUNTIME_STORE_CORRUPT: no usable current release");
       let marker = selected.marker;
       const blocked = readOptional<{ release?: string; reason?: string }>(file(root, "recovery-blocked.json"));
-      if (blocked?.release === marker.id) throw new Error("NODE_RUNTIME_INCOMPATIBLE: last handoff could not safely restart the previous daemon");
+      if (blocked?.release === marker.id && blocked.reason !== STATION_RECOVERY_BLOCK) throw new Error("NODE_RUNTIME_INCOMPATIBLE: last handoff could not safely restart the previous daemon");
       const boots = recentBoots(root).filter(b => b.release === marker.id);
       const last = boots.at(-1);
       if (last && (bootAlive(last) || Date.now() - last.spawned_at < 750)) return null;

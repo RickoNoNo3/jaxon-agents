@@ -24,6 +24,7 @@ export interface Pending {
 
 export const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 export const file = (root: string, name: string) => path.join(root, "runtime", name);
+export const STATION_RECOVERY_BLOCK = "STATION_NORMALIZATION_FAILED";
 
 export function readOptional<T>(name: string): T | null {
   try { return readJson(name) as T; } catch (error) { if (missing(error)) return null; throw error; }
