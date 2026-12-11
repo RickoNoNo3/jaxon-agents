@@ -1341,9 +1341,10 @@ export class OperationsCore {
     };
 
     if (options.onReplace && evaluation.advice === "replace") {
-      if (commit) fail("UNKNOWN_OPERATION", "session_send");
-      observe("replace");
-      return this.replaceSession(session, p, options.onReplace, summary, rec, claimRevised, work, renderedPrompt);
+      if (!commit) observe("replace");
+      const result = await this.replaceSession(session, p, options.onReplace, summary, rec, claimRevised, work, renderedPrompt, commit);
+      if (commit) observe("replace");
+      return result;
     }
 
     const quotas = this.supervisor.proceedQuotas(meta.session_id);
@@ -1381,7 +1382,7 @@ export class OperationsCore {
 
   /** `on_replace` (§22.11.5): the master authorised creating a new session of the same role. */
   private async replaceSession(session: any, p: any, mode: "start_new" | "start_new_close_old", summary: any,
-    rec: Rec, claimRevised?: (ref: StationRef) => void, work: readonly { object: string; version?: string }[] = [], renderedPrompt?: string) {
+    rec: Rec, claimRevised?: (ref: StationRef) => void, work: readonly { object: string; version?: string }[] = [], renderedPrompt?: string, commit?: PromiseCommit) {
     const meta = session.meta;
     const ref = this.stations.resolve(meta.station.station_id);
     const closeOld = mode === "start_new_close_old" && ["idle", "closed"].includes(meta.status) && !(meta.queue ?? []).length;
@@ -1395,7 +1396,7 @@ export class OperationsCore {
         attachments: p.attachments, [attachmentPrincipal]: p[attachmentPrincipal], [checkedTextAttachments]: p[checkedTextAttachments], task_id: meta.task_id ?? undefined }, rec, {
         ref: stationRef(this.activity.frozen(ref) ?? ref), session_id,
         validate: () => this.activity.validateAdmittedStart(ref, meta.agent), started: admission.release,
-      }, { master: true, renderedPrompt });
+      }, { master: true, renderedPrompt, commit });
     } catch (error) {
       const partial = this.supervisor.sessions.get(session_id);
       if (partial && partial.meta.status !== "closed") {
