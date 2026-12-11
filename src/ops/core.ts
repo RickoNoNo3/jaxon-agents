@@ -9,7 +9,7 @@ import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { allocateSessionId, SessionSupervisor } from "../sessions/supervisor.ts";
 import { withArchiveReads } from "../sessions/archive.ts";
-import { sameSourceFields, sourceOfRevision, type SessionSource } from "../sessions/source.ts";
+import { readSourceLayer, sameSourceFields, sourceOfRevision, type SessionSource } from "../sessions/source.ts";
 import {
   allowedProceedCodes, continuityGate, continuityLedger, evaluateContinuity, loosened,
   readContinuityConfig, windowHighFor, boardObject, fileObject, sessionObject, urlObject,
@@ -1661,7 +1661,13 @@ export class OperationsCore {
             if (custom.modelsJson && !files["models.json"]) files["models.json"] = custom.modelsJson;
           }
         }
-        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch, promiseCommit);
+        const checkDraft = promiseCommit ? (draft: string, revision: string, base: store.RevisionInfo) => {
+          const selection = applyTo ?? (sameSourceFields(readSourceLayer(draft, revision), readSourceLayer(base.dir, base.rev)) ? "none" : "all");
+          if (selection === "none") return;
+          if ([...this.supervisor.sessions.values()].some(({ meta }) => meta.agent === p.name && meta.station &&
+              (selection === "all" || selection.includes(meta.session_id)))) fail("PROMISE_SCOPE_MISMATCH");
+        } : undefined;
+        const result = await store.updatePresetRevision(p.name, files, p.expected_rev, p.description, p.from_revision, p.session_switch, promiseCommit, checkDraft);
         this.recordTierChange(p.name, tierBefore, store.sessionSwitchFields(p.name).session_switch, front);
         const after = sourceOfRevision(p.name, result.revision);
         const selection = applyTo ?? (sameSourceFields(before, after) ? "none" : "all");

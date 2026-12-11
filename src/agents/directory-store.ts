@@ -303,7 +303,7 @@ function validateRevision(name: string, dir: string) {
 }
 
 /** Builds a complete revision off to the side, validates it, then atomically switches CURRENT. */
-function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit) {
+function publish(name: string, fromDir: string | null, patch: Patch, revNo: number, populate?: (staging: string) => void, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit, checkDraft?: (draft: string, revision: string) => void) {
   const dir = presetDir(name);
   const rev = `rev_${String(revNo).padStart(4, "0")}`;
   const tmp = path.join(dir, `.tmp_${rev}_${process.pid}`);
@@ -327,6 +327,7 @@ function publish(name: string, fromDir: string | null, patch: Patch, revNo: numb
     if (initialization) writeJson(path.join(tmp, INITIALIZATION), initialization, platform.privateFileMode);
     applySessionSwitch(name, tmp, sessionSwitch);
     validateRevision(name, tmp);
+    checkDraft?.(tmp, rev);
   } catch (e) {
     fs.rmSync(tmp, { recursive: true, force: true });
     throw e;
@@ -411,14 +412,16 @@ export async function duplicatePreset(source: string, name: string, o: Duplicate
   return { ...result, not_copied: { mcp_auth: mcpAuth } };
 }
 
-export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit) {
+export function updatePresetRevision(name: string, patch: Patch, expectedRev?: string, desc?: string, fromRevision?: string, sessionSwitch?: SessionSwitch | null, commit?: PromiseCommit, checkDraft?: (draft: string, revision: string, base: RevisionInfo) => void) {
   return withPresetLock(name, () => {
     const cur = current(name);
     if (expectedRev && expectedRev !== cur.rev) fail("REVISION_CONFLICT", `current is ${cur.rev}`);
     const base = fromRevision ? current(name, fromRevision) : cur;
     const publishesRevision = Object.keys(patch).length || fromRevision !== undefined || sessionSwitch !== undefined;
+    if (!publishesRevision) checkDraft?.(cur.dir, cur.rev, cur);
     const rev = publishesRevision
-      ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1, undefined, sessionSwitch, commit) : cur.rev;
+      ? publish(name, base.dir, patch, Number(cur.rev.slice(4)) + 1, undefined, sessionSwitch, commit,
+          checkDraft && ((draft, revision) => checkDraft(draft, revision, cur))) : cur.rev;
     if (desc !== undefined) writeAtomic(descriptionFile(name), desc.trim() + "\n", undefined, publishesRevision ? undefined : commit);
     return { name, preset_id: cur.presetId, revision: rev, description: description(name), ...sessionSwitchFields(name) };
   });
