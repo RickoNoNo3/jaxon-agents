@@ -1,3 +1,4 @@
+import { CONVERSATION_HISTORY_JS } from "./conversation-history.ts";
 import { THINKING_JS } from "./thinking-client.ts";
 import { ACTIVITY_JS } from "./activity-client.ts";
 
@@ -388,12 +389,14 @@ section > .empty, main > .empty { padding: 1rem 1.25rem; background: var(--panel
 label.settings-check { display:flex; align-items:center; gap:.55rem; }
 .settings-check input { width:auto; margin:0; }
 .session-queue-row { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; }
-.session-queue-row > code { margin-inline-end:auto; font-size:.85em; }
+.session-queue-row > code.muted { margin-inline-end:auto; font-size:.85em; }
 .session-queue-rows { padding:0; list-style:none; display:grid; gap:.65rem; margin:.25rem 0; }
 .session-queue-rows > li { min-width:0; }
 .session-queue-preview,.session-queue-full { white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-queue-rows > li:has(> details[open]) > .session-queue-preview { display:none; }
-.jaxon-chat-queue { max-height:min(35dvh,12rem); overflow:auto; }
+.session-queue-drawer > summary { cursor:pointer; }
+.session-queue-body { max-height:min(35dvh,12rem); overflow:auto; overscroll-behavior:contain; }
+.session-queue-sender { flex:none; }
 .jaxon-chat-queue .session-queue-row button { min-height:1.8rem; padding:.2rem .55rem; }
 #jaxon-launch { display:flex; align-items:center; gap:.5rem; border-radius:2rem; padding:.75rem 1.15rem; box-shadow:0 4px 18px #0005; }
 .jaxon-dock [hidden] { display:none !important; }
@@ -1730,6 +1733,7 @@ function renderUsage(usage) {
   target.append(grid);
 }
 ${THINKING_JS}
+${CONVERSATION_HISTORY_JS}
 if (document.body.dataset.page === "session") {
   const root = document.getElementById("session-root");
   const id = root.dataset.sessionId;
@@ -1757,7 +1761,8 @@ if (document.body.dataset.page === "session") {
   function updateThinkingToggle() {
     const blocks = [...thinking.all()];
     thinkingToggle.hidden = !blocks.length;
-    emptyHistory.hidden = Boolean(history.firstElementChild || document.getElementById("session-live-thinking").firstElementChild);
+    const liveThinking = document.getElementById("session-live-thinking");
+    emptyHistory.hidden = Boolean(history.firstElementChild || (!liveThinking.hidden && liveThinking.firstElementChild));
     thinkingToggle.textContent = blocks.length && blocks.every(block => block.open)
       ? thinkingToggle.dataset.collapse : thinkingToggle.dataset.expand;
   }
@@ -1774,9 +1779,7 @@ if (document.body.dataset.page === "session") {
   window.addEventListener("pagehide", () => thinking.setActive(false));
   window.addEventListener("pageshow", syncThinking);
   syncThinking();
-  let cursor = conversation.dataset.cursor;
-  let before = conversation.dataset.before;
-  let generation = 0;
+  const historyView = conversationHistory(history, conversation.dataset.cursor, conversation.dataset.before);
   let loadingOlder = false;
   let running = false;
   let refreshQueued = false;
@@ -1793,6 +1796,7 @@ if (document.body.dataset.page === "session") {
     recordScrollPosition();
   };
   const updateOlderButton = () => {
+    const {before, cursor} = historyView.ticket();
     if (!before && document.activeElement === older) scroll.focus({preventScroll:true});
     older.hidden = !before;
     older.setAttribute("aria-disabled", String(loadingOlder || !cursor));
@@ -1813,19 +1817,19 @@ if (document.body.dataset.page === "session") {
   }, {passive:true});
 
   async function loadOlder() {
+    const request = historyView.ticket();
+    const {before, cursor} = request;
     if (!before || !cursor || loadingOlder) return;
-    const version = generation;
     loadingOlder = true;
     updateOlderButton();
     try {
       const response = await fetch(url + "/history?" + new URLSearchParams({before, ...(cueTurn ? {turn:cueTurn} : {})}));
       if (!response.ok) throw new Error("Could not load earlier messages (" + response.status + ")");
       const page = await response.json();
-      if (version !== generation) return;
+      if (!historyView.pageCurrent(request)) return;
       if (page.reset) {
         // This anchor is no longer on the current branch. Invalidate any in-flight delta.
-        generation++;
-        cursor = "";
+        historyView.beginReset();
         if (running) refreshQueued = true;
         else void poll();
         return;
@@ -1833,15 +1837,13 @@ if (document.body.dataset.page === "session") {
       // Measure after the fetch, so scrolling or live appends during the request are respected.
       const anchor = history.firstElementChild;
       const top = anchor ? relativeTop(anchor) : 0;
-      history.prepend(thinking.decorate(fragment(page.conversation)));
-      before = page.before;
-      older.hidden = !before;
+      historyView.prepend(page, thinking.decorate(fragment(page.conversation)));
       if (anchor) scroll.scrollTop += relativeTop(anchor) - top;
       thinking.paint();
       if (document.activeElement === older) scroll.focus({preventScroll:true});
       recordScrollPosition();
     } catch (e) {
-      if (version === generation) toast(e.message, true);
+      if (historyView.pageCurrent(request)) toast(e.message, true);
     } finally {
       loadingOlder = false;
       updateOlderButton();
@@ -1864,9 +1866,7 @@ if (document.body.dataset.page === "session") {
         break;
       }
     }
-    generation++;
-    before = read.history_before;
-    history.replaceChildren(next);
+    historyView.replace(read, next);
     thinking.paint();
     updateOlderButton();
     if (anchor) {
@@ -1881,23 +1881,24 @@ if (document.body.dataset.page === "session") {
   async function poll() {
     if (running || cueTurn) return;
     running = true;
-    const requestedCursor = cursor;
-    const version = generation;
+    const request = historyView.ticket();
+    const requestedCursor = request.cursor;
     try {
       const query = requestedCursor ? "?" + new URLSearchParams({after:requestedCursor}) : "";
       const response = await fetch(url + "/live" + query);
       if (!response.ok) throw new Error("Could not load session (" + response.status + ")");
       const { read, screen, conversation: messages } = await response.json();
-      if (version !== generation) return;
+      if (!historyView.current(request)) return;
       // Don't rely on a scroll event having fired before this response; inspect the viewport now.
       const followLatest = atLatest();
-      cursor = read.cursor;
       if (!requestedCursor || read.history_reset) replaceConversation(read, messages, followLatest);
-      else if (messages) {
-        history.append(thinking.decorate(fragment(messages)));
-        thinking.paint();
-        if (followLatest) jumpToLatest();
-        else updateLatestButton();
+      else {
+        historyView.append(read, messages ? thinking.decorate(fragment(messages)) : null);
+        if (messages) {
+          thinking.paint();
+          if (followLatest) jumpToLatest();
+          else updateLatestButton();
+        }
       }
       const retry = read.turn_progress && read.turn_progress.retry;
       const status = document.getElementById("session-status");
@@ -1919,6 +1920,8 @@ if (document.body.dataset.page === "session") {
         stop.dataset.queued = String(read.queued_turns ?? read.queue?.length ?? 0);
         stop.disabled = !["starting", "running", "stopping", "waiting_input"].includes(read.status);
       }
+      const send = document.querySelector('[data-session-chat] [type="submit"]');
+      if (send) send.textContent = read.status === "running" ? "Steer" : "Send";
       const unknown = document.querySelector('[name="unknown_turn_id"]'); if (unknown && read.unknown_turn?.turn_id) unknown.value = read.unknown_turn.turn_id;
       const pendingPanel = document.getElementById("pending-prompt");
       if (pendingPanel) {
@@ -1953,7 +1956,7 @@ if (document.body.dataset.page === "session") {
   }
   document.addEventListener("session-queue", event => { if (event.detail === id) refreshSession(); });
   document.addEventListener("console-operation", event => {
-    if (["session_send", "session_reply", "session_interrupt"].includes(event.detail.operation) && event.detail.sessionId === id) refreshSession();
+    if (updatesConversation(event.detail.operation) && event.detail.sessionId === id) refreshSession();
   });
 }
 function markdownHref(value) {

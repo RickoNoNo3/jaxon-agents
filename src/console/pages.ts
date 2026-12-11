@@ -16,7 +16,7 @@ import { continuityGate } from "../sessions/continuity.ts";
 import { CLERK_COPY } from "./clerk-copy.ts";
 
 const TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-const CONSOLE_UI_VERSION = "station-ui-11";
+const CONSOLE_UI_VERSION = "station-ui-13";
 const LOGO_SRC = `${JAXON_LOGO_URL}?v=${CONSOLE_UI_VERSION}`;
 
 export function viewNav(label: string, items: [string, string][], active: string) {
@@ -714,7 +714,7 @@ ${cueTurn ? `<p class="banner">Cue turn <code>${esc(cueTurn)}</code> · <a href=
 })}" role="status" aria-live="polite" hidden></div>
 <div id="session-failure" class="jaxon-chat-error jaxon-turn-failure" data-failure-state="${attrJson({
   status: read.status, turn_id: read.turn_id, last_turn_outcome: read.last_turn_outcome,
-  error_code: read.error_code, turn_failure: read.turn_failure,
+  error_code: read.error_code, last_error: Boolean(read.last_error), turn_failure: read.turn_failure,
 })}" hidden></div>
 <div id="session-request-error" class="jaxon-chat-error" hidden></div>
 <section id="session-aborts" class="card" data-aborts="${attrJson(read.aborts ?? [])}"${read.aborts?.length ? "" : " hidden"}><div class="section-heading"><h2>Unresolved failures</h2></div>${pages.list("session_aborts_page", "Unresolved failures", abortWork([{ session_id: sessionId, aborts: read.aborts ?? [] }]), abortWorkTable, "session-aborts")}</section>
@@ -734,7 +734,7 @@ ${isJaXon || cueTurn ? "" : `<section id="compose" class="card editor"><h2>Send 
 <div data-session-queue data-items="${attrJson(read.queue ?? [])}" hidden></div>
 <form method="post" action="/api/op" data-op="session_send" data-session-chat data-success="none" data-reset="prompt attachments">${hidden("session_id", sessionId)}${hidden("delivery", "steer")}
 <div class="jaxon-chat-composer"><textarea name="prompt" aria-label="Prompt" placeholder="Send a message (will steer if running)..." required rows="1"></textarea>
-<button type="button" class="secondary jaxon-chat-stop" data-session-stop data-queued="${read.queued_turns ?? read.queue?.length ?? 0}"${["starting", "running", "stopping", "waiting_input"].includes(read.status) ? "" : " disabled"}>Interrupt</button>${submit("Send")}</div>
+<button type="button" class="secondary jaxon-chat-stop" data-session-stop data-queued="${read.queued_turns ?? read.queue?.length ?? 0}"${["starting", "running", "stopping", "waiting_input"].includes(read.status) ? "" : " disabled"}>Interrupt</button>${submit(read.status === "running" ? "Steer" : "Send")}</div>
 <small class="key-hint">Enter to send · Shift/Ctrl + Enter for a new line</small><details class="form-advanced"><summary>Attachments and recovery</summary><label>Attachments (optional JSON array)<textarea name="attachments" data-json></textarea></label><label><input type="checkbox" name="resolve_unknown" data-checkbox> Resolve the unknown turn by retrying it</label>${hidden("unknown_turn_id", read.unknown_turn?.turn_id ?? "")}</details>
 </form></section>`}
 <details class="drawer"><summary>Session diagnostics</summary><section class="card"><dl class="details">${read.source ? `<dt>Source</dt><dd id="session-source"><code>${esc(`${read.source.provider}/${read.source.model}`)}</code><small>${esc(read.source.connection ?? "No bound connection")} · ${esc(read.source.preset_revision)} · CURRENT ${esc(read.source.current_revision ?? "—")}</small>${read.source.source_differs ? ` ${badge("Source differs")}` : ""}${read.source.confirmed === false ? ` ${badge("Unconfirmed")}` : ""}${read.source.switch ? `<small>Switch: ${esc(read.source.switch.state)}${read.source.switch.reason ? ` · ${esc(read.source.switch.reason)}` : ""}</small>` : ""}</dd>` : ""}<dt>Turn</dt><dd id="session-turn"><code>${esc(read.turn_id ?? "—")}</code></dd><dt>Outcome</dt><dd id="session-outcome">${esc(read.last_turn_outcome ?? "—")}</dd><dt>Leaf</dt><dd id="session-leaf"><code>${esc(read.leaf_id ?? "—")}</code></dd><dt>Error</dt><dd id="session-error">${esc(read.error_code ?? read.turn_failure?.reason ?? "—")}</dd></dl></section>

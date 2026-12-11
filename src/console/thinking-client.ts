@@ -142,6 +142,7 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
   const manual = new Map();
   try { for (const pair of JSON.parse(sessionStorage.getItem(key) || "[]")) manual.set(...pair); } catch {}
   let latest = [], detach;
+  const hosts = new Map();
   target.hidden = true;
   function save() { try { sessionStorage.setItem(key, JSON.stringify([...manual].slice(-256))); } catch {} }
   function remember(block, open) { manual.set(block.dataset.thinkingKey, open); }
@@ -165,15 +166,29 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
   }
   function paint() {
     const bottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 48;
-    const final = new Set([...history.querySelectorAll("[data-thinking-key]")].map(node => node.dataset.thinkingKey));
-    const old = new Map([...target.children].map(node => [node.dataset.thinkingKey,node]));
+    const final = new Set([...history.querySelectorAll("[data-thinking-key]")]
+      .filter(node => !node.closest("[data-live-thinking-message]")).map(node => node.dataset.thinkingKey));
+    const old = new Map([...history.querySelectorAll("[data-live-thinking-message] [data-thinking-key]")]
+      .map(node => [node.dataset.thinkingKey, node]));
     const bounds = scroll.getBoundingClientRect();
-    const anchor = [...history.children, ...target.children].find(node => node.getBoundingClientRect().bottom > bounds.top);
+    const anchor = [...history.children].find(node => node.getBoundingClientRect().bottom > bounds.top);
     const top = anchor?.getBoundingClientRect().top;
+    const used = new Set();
     for (const block of latest) {
       const k = thinkingKey(block.watermark);
-      if (block.finalized || final.has(k)) continue;
-      let node = old.get(k);
+      if (final.has(k)) continue;
+      const { turn_id, thinking_block_id } = block.watermark;
+      const parent = thinking_block_id.slice(0, thinking_block_id.lastIndexOf(":"));
+      const owner = JSON.stringify([turn_id, parent]);
+      let host = hosts.get(owner);
+      if (!host) {
+        host = el("article", { className: "message" }, [el("header", {}, [el("strong", {text:"Agent"})])]);
+        host.dataset.role = "assistant";
+        host.dataset.liveThinkingMessage = "true";
+        hosts.set(owner, host);
+      }
+      if (!used.has(owner)) { history.append(host); used.add(owner); }
+      let node = old.get(k) ?? [...host.querySelectorAll("[data-thinking-key]")].find(candidate => candidate.dataset.thinkingKey === k);
       old.delete(k);
       const placeholder = block.omitted || block.redacted;
       if (!node || (node.tagName === "DETAILS") === placeholder) {
@@ -182,7 +197,7 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
         const summary = el(placeholder ? "span" : "summary", {}, [el("span", {className:"tool-heading"}, [el("strong", {text:"Thinking"})]), el("span", {className:"tool-summary"})]);
         replacement.append(summary);
         if (!placeholder) replacement.append(el("div", {className:"tool-detail"}, [el("div", {className:"jaxon-markdown thinking-markdown"})]));
-        if (node) node.replaceWith(replacement); else target.append(replacement);
+        if (node) node.replaceWith(replacement); else host.append(replacement);
         node = replacement;
       }
       node.dataset.watermark = JSON.stringify(block.watermark);
@@ -194,7 +209,9 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
       if (body && body._source !== block.text) { body._source = block.text; body.replaceChildren(renderMarkdown(block.text)); }
     }
     for (const node of old.values()) node.remove();
-    target.hidden = !target.firstElementChild;
+    for (const [owner, host] of hosts) {
+      if (!used.has(owner)) { host.remove(); hosts.delete(owner); }
+    }
     if (bottom) scroll.scrollTop = scroll.scrollHeight;
     else if (anchor?.isConnected) scroll.scrollTop += anchor.getBoundingClientRect().top - top;
     onPaint?.();
@@ -206,8 +223,8 @@ function makeThinkingView(id, history, target, scroll, onPaint) {
       else if (!active && detach) {
         detach(); detach = undefined;
         latest = [];
-        target.replaceChildren();
-        target.hidden = true;
+        for (const host of hosts.values()) host.remove();
+        hosts.clear();
       }
     },
     toggleAll(open) { for (const block of all()) { remember(block, open); block.open = open; } save(); },

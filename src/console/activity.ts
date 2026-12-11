@@ -279,7 +279,7 @@ export class StationActivityGraph {
       const input = topicInput(meta, entries, language, tense, board);
       rows.push({ meta, active, dispatchPending, closedAt, startedAt, lastAt, language, tense, ...input });
     }
-    rows.sort((a, b) => Number(isRunning(b.meta)) - Number(isRunning(a.meta)) ||
+    rows.sort((a, b) => Number(b.active) - Number(a.active) ||
       b.lastAt - a.lastAt || a.meta.session_id.localeCompare(b.meta.session_id));
     const candidates: TopicCandidate[] = rows.map((row) => ({ session_id: row.meta.session_id, input: row.input, fp: row.fp,
       fallback: row.fallback, active: row.active, status: row.meta.status, language: row.language, tense: row.tense, last_activity_at: row.lastAt, empty: row.empty }));
@@ -321,8 +321,11 @@ export class StationActivityGraph {
         to_session: row.to.session_id, delivery: row.delivery, steered_turn_id: row.steered_turn_id ?? null,
         woken_turn_id: row.woken_turn_id ?? null, message: row.message ?? null, board: row.board }, row.cue_id ? `${row.cue_id}:${row.from.agent}:${to}:cue` : undefined, row.delivery === 'woken');
     }
+    const visibleSessionIds = new Set(rows.map(row => row.meta.session_id));
     const observationGroups = new Map<string, Observation[]>();
     for (const row of this.observations.since(ref.station_id, now - windowMs, now)) {
+      // Reading never admits an otherwise out-of-window session or role to the display.
+      if (!visibleSessionIds.has(row.session_id)) continue;
       const key = `${row.request_id}\0${row.agent}`;
       const group = observationGroups.get(key) ?? [];
       group.push(row);
@@ -349,7 +352,7 @@ export class StationActivityGraph {
           const meta = row.meta;
           return { session_id: meta.session_id, status: row.dispatchPending ? 'starting' : meta.status, waiting_input: !row.dispatchPending && meta.waiting_input,
             turn_id: !row.dispatchPending && isRunning(meta) && !meta.last_turn_outcome && meta.delivery?.stage === 'persisted' ? meta.active_turn_id : null,
-            failed: meta.status === 'closed' && ['failed', 'not_delivered'].includes(meta.last_turn_outcome) && !!(meta.error_code || meta.last_error), queued_turns: meta.queue?.length ?? 0,
+            failed: meta.status !== 'running' && ['failed', 'not_delivered'].includes(meta.last_turn_outcome) && !!(meta.error_code || meta.last_error), queued_turns: meta.queue?.length ?? 0,
             turn_started_at: iso(row.startedAt), last_activity_at: iso(row.lastAt), closed_at: iso(row.closedAt),
             ...(exhausted.has(meta.session_id) && !row.closedAt ? { cue_context_exhausted: true } : {}),
             ...(row.active && !row.dispatchPending && isRunning(meta) && !meta.last_turn_outcome && meta.turn_origin === 'cue' ? { origin: 'cue' } : {}),

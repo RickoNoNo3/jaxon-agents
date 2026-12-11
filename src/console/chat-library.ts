@@ -1,3 +1,4 @@
+import { CONVERSATION_HISTORY_JS } from "./conversation-history.ts";
 import { consoleIcon } from "./icons.ts";
 
 // JaxonChat: the console conversation pop-out for member sessions (PLAN §20.1).
@@ -8,6 +9,7 @@ export const CHAT_JS = String.raw`
 (function () {
   "use strict";
   if (window.JaxonChat) return;
+${CONVERSATION_HISTORY_JS}
   var MOBILE = "(max-width: 767px), (pointer: coarse)";
   var MAX_WINDOWS = 4;
   var POLL_MS = 5000;
@@ -164,9 +166,9 @@ export const CHAT_JS = String.raw`
 
   function renderTurnFailure(target, read) {
     if (!target) return;
-    var failed = BUSY.indexOf(read.status) < 0 &&
-      (["failed", "not_delivered"].indexOf(read.last_turn_outcome) >= 0 || read.status === "failed");
-    var key = failed ? JSON.stringify([read.turn_id, read.last_turn_outcome, read.error_code, read.turn_failure]) : null;
+    var failed = read.status !== "running" && ["failed", "not_delivered"].indexOf(read.last_turn_outcome) >= 0 &&
+      Boolean(read.error_code || read.last_error);
+    var key = failed ? JSON.stringify([read.turn_id, read.last_turn_outcome, read.error_code, read.last_error, read.turn_failure]) : null;
     if (key === target._turnFailure) return;
     target._turnFailure = key;
     if (!key) { target.hidden = true; return; }
@@ -217,6 +219,7 @@ export const CHAT_JS = String.raw`
     rec.badge.dataset.status = status;
     rec.stop.disabled = rec.closed || !rec.busy || !rec.turnId || rec.interrupting;
     rec.send.disabled = rec.sending || (rec.transport.canSend && !rec.transport.canSend(rec));
+    rec.send.textContent = status === "running" ? "Steer" : "Send";
     rec.input.readOnly = rec.sending;
     if (rec.newChat) rec.newChat.disabled = rec.sending || rec.interrupting;
     rec.el.classList.toggle("closed", rec.closed);
@@ -235,12 +238,11 @@ export const CHAT_JS = String.raw`
     }
     decorateMarkdown(content);
     rec.thinking?.decorate(content);
-    rec.history.replaceChildren(content);
+    rec.historyView.replace(read, content, anchor);
     rec.thinking?.paint();
     rec.empty.textContent = "No messages yet.";
-    rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
-    rec.before = anchor || read.history_before || null;
-    rec.older.hidden = !rec.before;
+    rec.empty.hidden = !!(rec.history.firstElementChild || (!rec.liveThinking.hidden && rec.liveThinking.firstElementChild));
+    syncOlder(rec);
     rec.scroll.scrollTop = rec.scroll.scrollHeight;
   }
 
@@ -253,17 +255,20 @@ export const CHAT_JS = String.raw`
     rec.queued = read.queued_turns ?? rec.queue.length;
     rec.retryProgress = rec.busy && read.turn_progress ? read.turn_progress.retry : null;
     if (initial || read.history_reset) applyInitial(rec, read, html);
-    else if (html) {
+    else {
       var atBottom = rec.scroll.scrollHeight - rec.scroll.scrollTop - rec.scroll.clientHeight <= 48;
-      var appended = frag(html);
-      decorateMarkdown(appended);
-      rec.thinking?.decorate(appended);
-      rec.history.appendChild(appended);
-      rec.thinking?.paint();
-      rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
-      if (atBottom) rec.scroll.scrollTop = rec.scroll.scrollHeight;
+      var appended = html ? frag(html) : null;
+      if (appended) {
+        decorateMarkdown(appended);
+        rec.thinking?.decorate(appended);
+      }
+      rec.historyView.append(read, appended);
+      if (appended) {
+        rec.thinking?.paint();
+        rec.empty.hidden = !!(rec.history.firstElementChild || (!rec.liveThinking.hidden && rec.liveThinking.firstElementChild));
+        if (atBottom) rec.scroll.scrollTop = rec.scroll.scrollHeight;
+      }
     }
-    rec.cursor = initial ? (read.cursor || null) : (read.cursor || rec.cursor);
     var pending = read.pending_request;
     var renderer = window.JaxonConversation && window.JaxonConversation.renderPending;
     rec.question.hidden = !pending || !renderer;
@@ -295,12 +300,13 @@ export const CHAT_JS = String.raw`
     }
   }
 
-  function refresh(rec, initial) {
+  function refresh(rec) {
     if (!rec.id || !rec.open || rec.minimized || rec.el.hidden) return;
     if (rec.loading) { rec.refreshAfterLoad = true; return; }
     rec.loading = true;
-    initial = initial || !rec.cursor;
-    var query = initial ? "" : "?after=" + encodeURIComponent(rec.cursor);
+    var readRequest = rec.historyView.ticket();
+    var initial = !readRequest.cursor;
+    var query = initial ? "" : "?after=" + encodeURIComponent(readRequest.cursor);
     fetch("/sessions/" + encodeURIComponent(rec.id) + "/live" + query, { credentials: "same-origin" })
       .then(function (response) {
         if (response.ok) return response.json();
@@ -309,14 +315,14 @@ export const CHAT_JS = String.raw`
         });
       })
       .then(function (data) {
-        if (!rec.open) return;
+        if (!rec.open || !rec.historyView.current(readRequest)) return;
         if (rec.readFailed) rec.error.hidden = true;
         rec.readFailed = false;
         applyTopic(rec.topic, data.topic);
         applyRead(rec, data.read || {}, data.conversation || "", initial);
       })
       .catch(function (error) {
-        if (!rec.open) return;
+        if (!rec.open || !rec.historyView.current(readRequest)) return;
         rec.readFailed = true;
         showError(rec, error.code || "CONSOLE_NOT_AVAILABLE");
         if (initial) { rec.empty.textContent = "Could not load the conversation."; rec.empty.hidden = false; }
@@ -324,7 +330,7 @@ export const CHAT_JS = String.raw`
       .then(function () {
         rec.loading = false;
         rec.lastPoll = Date.now();
-        if (rec.refreshAfterLoad) { rec.refreshAfterLoad = false; refresh(rec, false); }
+        if (rec.refreshAfterLoad) { rec.refreshAfterLoad = false; refresh(rec); }
       });
   }
 
@@ -333,7 +339,7 @@ export const CHAT_JS = String.raw`
     if (!rec.id || !rec.open || rec.minimized || rec.el.hidden || document.hidden || rec.loading) return;
     if (Date.now() - rec.lastPoll < POLL_MS) return;
     rec.lastPoll = Date.now();
-    refresh(rec, false);
+    refresh(rec);
   }
 
   function historyAnchor(rec, viewport) {
@@ -346,31 +352,40 @@ export const CHAT_JS = String.raw`
     return partial || rec.history.firstElementChild;
   }
 
+  function syncOlder(rec) {
+    var state = rec.historyView.ticket();
+    rec.older.hidden = !state.before;
+    rec.older.disabled = rec.loadingOlder || !state.cursor;
+  }
+
   function loadOlder(rec) {
-    if (!rec.before || rec.loadingOlder) return;
+    var pageRequest = rec.historyView.ticket();
+    if (!pageRequest.before || !pageRequest.cursor || rec.loadingOlder) return;
     rec.loadingOlder = true;
-    rec.older.disabled = true;
-    var query = "?before=" + encodeURIComponent(rec.before);
+    syncOlder(rec);
+    var query = "?before=" + encodeURIComponent(pageRequest.before);
     fetch("/sessions/" + encodeURIComponent(rec.id) + "/history" + query, { credentials: "same-origin" })
       .then(function (response) { if (!response.ok) throw new Error("status"); return response.json(); })
       .then(function (page) {
-        if (!rec.open) return;
-        if (page.reset) { rec.before = null; refresh(rec, true); return; }
+        if (!rec.open || !rec.historyView.pageCurrent(pageRequest)) return;
+        if (page.reset) {
+          rec.historyView.beginReset();
+          refresh(rec);
+          return;
+        }
         var viewport = rec.scroll.getBoundingClientRect();
         var anchor = historyAnchor(rec, viewport);
         var top = anchor ? anchor.getBoundingClientRect().top - viewport.top : 0;
         var olderPage = frag(page.conversation);
         decorateMarkdown(olderPage);
         rec.thinking?.decorate(olderPage);
-        rec.history.prepend(olderPage);
-        rec.before = page.before || null;
-        rec.older.hidden = !rec.before;
+        rec.historyView.prepend(page, olderPage);
         rec.thinking?.paint();
-        rec.empty.hidden = !!(rec.history.firstElementChild || rec.liveThinking.firstElementChild);
+        rec.empty.hidden = !!(rec.history.firstElementChild || (!rec.liveThinking.hidden && rec.liveThinking.firstElementChild));
         if (anchor) rec.scroll.scrollTop += anchor.getBoundingClientRect().top - rec.scroll.getBoundingClientRect().top - top;
       })
-      .catch(function () { if (rec.open) showError(rec, "CONSOLE_NOT_AVAILABLE"); })
-      .then(function () { rec.loadingOlder = false; rec.older.disabled = false; });
+      .catch(function () { if (rec.open && rec.historyView.pageCurrent(pageRequest)) showError(rec, "CONSOLE_NOT_AVAILABLE"); })
+      .then(function () { rec.loadingOlder = false; syncOlder(rec); });
   }
 
   function send(rec) {
@@ -400,7 +415,6 @@ export const CHAT_JS = String.raw`
         rec.retry = undefined;
         rec.save({ draft: "", retry: undefined });
         notify(rec.transport === jaxonTransport ? "ask_jaxon" : "session_send", rec.id, result);
-        if (rec.transport === jaxonTransport) refresh(rec, false);
       })
       .catch(function () { showError(rec, "CONSOLE_NOT_AVAILABLE"); })
       .then(function () { rec.sending = false; updateControls(rec); });
@@ -505,7 +519,7 @@ export const CHAT_JS = String.raw`
       save: options.save, onSession: options.onSession, retry: options.retry,
       history: history, liveThinking: liveThinking, empty: empty, older: older, scroll: scroll, question: question, pending: pending,
       queueEl: queueEl, error: error, projection: projection, failure: failure, input: input, send: sendBtn, stop: stop, badge: badge, note: note,
-      cursor: null, before: null, status: options.id ? "unknown" : "idle",
+      historyView: conversationHistory(history), status: options.id ? "unknown" : "idle",
       turnId: null, busy: false, closed: false, queued: 0, queue: [], minimized: false, open: true, loading: false,
       loadingOlder: false, sending: false, lastPoll: 0 };
 
@@ -539,7 +553,7 @@ export const CHAT_JS = String.raw`
     if (!rec.id) return;
     var makeView = window.JaxonConversation?.makeThinkingView;
     if (!rec.thinking && makeView) rec.thinking = makeView(rec.id, rec.history, rec.liveThinking, rec.scroll, function () {
-      if (rec.history.firstElementChild || rec.liveThinking.firstElementChild) rec.empty.hidden = true;
+      if (rec.history.firstElementChild || (!rec.liveThinking.hidden && rec.liveThinking.firstElementChild)) rec.empty.hidden = true;
     });
     rec.thinking?.setActive(rec.open && !rec.minimized && !rec.el.hidden && !document.hidden);
   }
@@ -625,7 +639,7 @@ export const CHAT_JS = String.raw`
         saveFrame(rec, true);
       }
       sizeDraft(rec.input);
-      touch(rec.id); rec.lastPoll = Date.now(); refresh(rec, false);
+      touch(rec.id); rec.lastPoll = Date.now(); refresh(rec);
     }
   }
 
@@ -637,6 +651,15 @@ export const CHAT_JS = String.raw`
       var candidate = wins[mru[i]];
       if (candidate && candidate.id !== id && !candidate.minimized) { setMinimized(candidate, true); return true; }
     }
+    return false;
+  }
+  function closeOldestExcept(id) {
+    for (var i = 0; i < mru.length; i++) {
+      var candidate = wins[mru[i]];
+      if (candidate && candidate.id !== id) { closeWindow(candidate.id); return true; }
+    }
+    var fallback = openIds().find(function (other) { return other !== id; });
+    if (fallback) { closeWindow(fallback); return true; }
     return false;
   }
 
@@ -673,16 +696,14 @@ export const CHAT_JS = String.raw`
       touch(id);
     } else {
       if (isMobile()) { openIds().forEach(function (other) { closeWindow(other); }); }
-      else if (!(opts.restore && readState(id).minimized)) {
-        while (openCount() >= MAX_WINDOWS && minimizeOldestExcept(id)) {}
-      }
+      else while (openIds().length >= MAX_WINDOWS && closeOldestExcept(id)) {}
       rec = create(id, opts);
       rec.trigger = opts.trigger;
       wins[id] = rec;
       touch(id, opts.restore);
       saveState(id, { open: true, agent: rec.agent, minimized: rec.minimized });
       syncThinking(rec);
-      refresh(rec, true);
+      refresh(rec);
     }
     if (existing || !opts.restore) focusWindow(rec);
     document.dispatchEvent(new CustomEvent("jaxon-chat-open", { detail: { sessionId: id, trigger: opts.trigger } }));
@@ -725,7 +746,7 @@ export const CHAT_JS = String.raw`
       sizeDraft(dockConversation.input);
       (dockConversation.closed ? dockConversation.newChat : dockConversation.input).focus({ preventScroll: true });
       syncThinking(dockConversation);
-      refresh(dockConversation, false);
+      refresh(dockConversation);
     }
     function hideDock() {
       save({ open: false });
@@ -761,13 +782,13 @@ export const CHAT_JS = String.raw`
 
   function refreshSession(id) {
     if (!id) return;
-    if (wins[id]) refresh(wins[id], false);
-    if (dockConversation && dockConversation.id === id) refresh(dockConversation, false);
+    if (wins[id]) refresh(wins[id]);
+    if (dockConversation && dockConversation.id === id) refresh(dockConversation);
   }
   if (channel) channel.onmessage = function (event) { refreshSession(event.data && event.data.session_id); };
   document.addEventListener("session-queue", function (event) { refreshSession(event.detail); });
   document.addEventListener("console-operation", function (event) {
-    if (["session_reply", "session_send", "session_interrupt"].includes(event.detail.operation)) refreshSession(event.detail.sessionId);
+    if (updatesConversation(event.detail.operation)) refreshSession(event.detail.sessionId);
   });
 
   function pollAll() {
@@ -793,6 +814,7 @@ export const CHAT_JS = String.raw`
     target._queueKey = key;
     target.hidden = !items.length;
     if (!items.length) { target._queuePage = 0; target.replaceChildren(); return; }
+    var drawerOpen = target.querySelector(":scope > .session-queue-drawer")?.open === true;
     var expanded = new Set(Array.from(target.querySelectorAll("details[open][data-queue-turn]"), function (node) { return node.dataset.queueTurn; }));
     var pageSize = 3, page = Math.min(target._queuePage || 0, Math.ceil(items.length / pageSize) - 1);
     function act(operation, fields) {
@@ -818,30 +840,37 @@ export const CHAT_JS = String.raw`
         cancel.disabled = !!target._queueBusy;
         cancel.onclick = function () { act("session_interrupt", { turn_ids: [item.turn_id] }); };
         var preview = h("div", { class: "session-queue-preview", text: (item.preview || "") + (item.truncated ? "…" : "") });
-        var full = item.truncated ? h("details", { dataset: { queueTurn: item.turn_id } }, [
-          h("summary", { text: "Full message" }), h("div", { class: "session-queue-full", text: item.full_text })
-        ]) : null;
-        if (full) {
-          full.open = expanded.has(item.turn_id);
-          full.ontoggle = function () { if (full.open) expanded.add(item.turn_id); else expanded.delete(item.turn_id); };
-        }
+        var full = h("details", { dataset: { queueTurn: item.turn_id } }, [
+          h("summary", { text: "Full message" }),
+          h("code", { class: "muted", text: item.turn_id }),
+          h("div", { class: "session-queue-full", text: item.truncated ? item.full_text : item.preview })
+        ]);
+        full.open = expanded.has(item.turn_id);
+        full.ontoggle = function () { if (full.open) expanded.add(item.turn_id); else expanded.delete(item.turn_id); };
         rows.append(h("li", {}, [h("div", { class: "session-queue-row" }, [
-          h("strong", { text: item.position }), h("code", { class: "muted", text: item.turn_id }), cancel
+          h("strong", { text: item.position }),
+          item.sender ? h("code", { class: "session-queue-sender", text: item.sender }) : null,
+          cancel
         ]), preview, full]));
       });
       var steer = h("button", { class: "secondary", text: "Steer", attrs: { type: "button", "data-queue-action": "steer" } });
       steer.disabled = !!target._queueBusy;
       steer.onclick = function () { act("session_send", { delivery: "steer", promote_turn_id: items[0].turn_id }); };
-      var heading = h("div", { class: "actions" }, [h("strong", { text: "Queued · " + items.length }), steer]);
-      target.replaceChildren(heading, rows);
+      var body = h("div", { class: "session-queue-body" });
+      body.append(h("div", { class: "actions" }, [h("strong", { text: "Queued · " + items.length }), steer]), rows);
       if (items.length > pageSize) {
         var prev = h("button", { class: "secondary", text: "Previous", attrs: { type: "button" } });
         var next = h("button", { class: "secondary", text: "Next", attrs: { type: "button" } });
         prev.disabled = page <= 0; next.disabled = (page + 1) * pageSize >= items.length;
         prev.onclick = function () { page--; paint(); };
         next.onclick = function () { page++; paint(); };
-        target.append(h("div", { class: "actions" }, [prev, next]));
+        body.append(h("div", { class: "actions" }, [prev, next]));
       }
+      var summary = h("summary", { text: items.length + " queued message" + (items.length === 1 ? "" : "s") });
+      var drawer = h("details", { class: "session-queue-drawer" }, [summary, body]);
+      drawer.open = drawerOpen;
+      drawer.ontoggle = function () { drawerOpen = drawer.open; };
+      target.replaceChildren(drawer);
     }
     paint();
   }
@@ -871,7 +900,8 @@ export const CHAT_JS = String.raw`
       }
       openIds().forEach(function (id) { removeWindow(wins[id]); });
       openStates.sort(function (a, b) { return (a.state.usedAt || 0) - (b.state.usedAt || 0); });
-      openStates.forEach(function (entry) {
+      openStates.slice(0, -MAX_WINDOWS).forEach(function (entry) { saveState(entry.id, { open: false }); });
+      openStates.slice(-MAX_WINDOWS).forEach(function (entry) {
         lastUsed = Math.max(lastUsed, entry.state.usedAt || 0);
         open(entry.id, { agent: entry.state.agent, restore: true });
       });
