@@ -49,7 +49,7 @@ interface PromisePolicy {
   snapshot: (identity: PromiseIdentity, scope: string) => PromiseSnapshot | undefined;
   canReadStation: (identity: PromiseIdentity, stationId: string) => boolean;
 }
-const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete", "session_start", "session_duplicate", "session_interrupt"]);
+const promisedCommitOps = new Set(["station_create", "station_update", "station_delete", "station_duplicate", "board_write", "agent_create", "agent_duplicate", "agent_update", "session_close", "session_send", "agent_test", "session_abort_resolve", "agent_delete", "session_start", "session_duplicate", "session_interrupt", "board_clear"]);
 type OperationOptions = WaitOptions & { dispatchClient?: DispatchClient; promiseCommit?: PromiseCommit };
 
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
@@ -1562,7 +1562,7 @@ export class OperationsCore {
           return front === "master" ? this.warnBoardRead(ref, result) : result;
         }
         if (name === "board_clear") {
-          const cleared = this.boards.clear(ref, p.owners, writer, rec);
+          const cleared = this.boards.clear(ref, p.owners, writer, rec, promiseCommit);
           this.stationChanged(ref.station_id);
           // A clear allocates a new version per board; publish each one so a waiter sees the reset.
           for (const target of cleared.cleared) this.publishBoardUpdate(ref.station_id, target, this.boards.own(ref, target).version, writer);

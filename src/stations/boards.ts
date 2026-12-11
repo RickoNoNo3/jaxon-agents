@@ -14,6 +14,11 @@ type SessionWriter = Extract<Writer, { kind: 'member' }> | { kind: 'human' | 'ma
 export type SelfWrite = { baseline_epoch: number; tool_call_id: string };
 type SessionEntry = { session_id: string; content: string; version: number; updated_at: number | null; updated_by: SessionWriter | null;
   context_baseline_ack?: ContextAck & SelfWrite };
+type ClearPublication = {
+  at: number;
+  writer: { kind: 'master' | 'human' };
+  targets: { owner: string; version: number; sessions: { sessionId: string; version: number }[] }[];
+};
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 
 /** All mutations are synchronous; no awaited work can interleave the version check and commit. */
@@ -24,6 +29,33 @@ export class BoardStore {
   private roster(ref: StationRef) { return new Set(['master', ...this.activity.roster(ref)]); }
   private directory(ref: StationRef) { return path.join(this.activity.root, ref.station_id, 'boards'); }
   private file(ref: StationRef, owner: string) { return path.join(this.directory(ref), owner); }
+
+  private readonly projectingClear = new Set<string>();
+  private clearFile(ref: StationRef) { return path.join(this.directory(ref), '.clear.json'); }
+  private committedClear(ref: StationRef): ClearPublication | undefined {
+    if (this.projectingClear.has(ref.station_id)) return;
+    try { return JSON.parse(fs.readFileSync(this.clearFile(ref), 'utf8')); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+
+  private projectClear(ref: StationRef) {
+    const clear = this.committedClear(ref);
+    if (!clear) return;
+    this.projectingClear.add(ref.station_id);
+    try {
+      for (const target of clear.targets) {
+        const current = this.stored(ref, target.owner);
+        if (current.version < target.version) this.replace(ref, target.owner, '', clear.writer, target.version - 1, undefined, undefined, clear.at);
+        for (const { sessionId, version } of target.sessions) {
+          const entry = this.sessionEntry(ref, target.owner, sessionId);
+          if (entry.version >= version) continue;
+          atomic(this.entryFile(ref, target.owner, sessionId), json({ session_id: sessionId, content: '', version,
+            updated_at: clear.at, updated_by: { ...clear.writer, session_id: sessionId } }));
+        }
+      }
+      fs.rmSync(this.clearFile(ref));
+    } finally { this.projectingClear.delete(ref.station_id); }
+  }
 
   private historical(ref: StationRef, owner: string) {
     return /^[A-Za-z0-9_-]+$/.test(owner) && fs.existsSync(`${this.file(ref, owner)}.meta.json`) && this.stored(ref, owner).content.length > 0;
@@ -56,7 +88,7 @@ export class BoardStore {
     if (!roster.has(owner) && !this.activeOwners(ref.station_id).has(owner) && !this.historical(ref, owner)) fail('BOARD_NOT_FOUND', owner, { owner });
   }
 
-  private stored(ref: StationRef, owner: string, repair = true) {
+  private stored(ref: StationRef, owner: string, repair = true, applyClear = true) {
     const file = this.file(ref, owner);
     const metaFile = `${file}.meta.json`;
     const metadata: Metadata = fs.existsSync(metaFile) ? JSON.parse(fs.readFileSync(metaFile, 'utf8'))
@@ -72,10 +104,15 @@ export class BoardStore {
       content = backup;
     }
     if (repair && fs.existsSync(prev)) fs.rmSync(prev);
+    const clear = applyClear ? this.committedClear(ref) : undefined;
+    const target = clear?.targets.find(target => target.owner === owner);
+    if (target && metadata.version < target.version) return { owner, content: '', version: target.version,
+      updated_at: clear!.at, updated_by: clear!.writer as Writer };
     return { owner, content, version: metadata.version, updated_at: metadata.updated_at, updated_by: metadata.updated_by };
   }
 
   ensure(ref: StationRef) {
+    this.projectClear(ref);
     for (const owner of this.roster(ref)) {
       const file = this.file(ref, owner);
       if (fs.existsSync(`${file}.meta.json`)) continue;
@@ -98,7 +135,14 @@ export class BoardStore {
   }
 
   sessionEntry(ref: StationRef, owner: string, session_id: string, legacy?: ReturnType<BoardStore['stored']>): SessionEntry {
-    try { return JSON.parse(fs.readFileSync(this.entryFile(ref, owner, session_id), 'utf8')); }
+    try {
+      const entry: SessionEntry = JSON.parse(fs.readFileSync(this.entryFile(ref, owner, session_id), 'utf8'));
+      const clear = this.committedClear(ref);
+      const target = clear?.targets.find(target => target.owner === owner)?.sessions.find(target => target.sessionId === session_id);
+      if (target && entry.version < target.version) return { session_id, content: '', version: target.version,
+        updated_at: clear!.at, updated_by: { ...clear!.writer, session_id } };
+      return entry;
+    }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     legacy ??= this.stored(ref, owner);
     if (legacy.updated_by?.kind === 'member' && legacy.updated_by.session_id === session_id)
@@ -134,6 +178,7 @@ export class BoardStore {
 
   writeSession(ref: StationRef, owner: string, content: string, writer: SessionWriter, expected?: number,
     record?: (result: { owner: string; version: number; session_id: string }) => void, self?: SelfWrite) {
+    this.projectClear(ref);
     const { session_id } = writer;
     const bytes = this.checkSize(content);
     const current = this.sessionEntry(ref, owner, session_id);
@@ -173,8 +218,7 @@ export class BoardStore {
 
   /** Pure source read for duplication: no repair, cleanup, metadata update, or .prev removal. */
   contentForDuplicate(ref: StationRef, owner: string) {
-    const file = `${this.file(ref, owner)}.md`;
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    return this.stored(ref, owner, false).content;
   }
 
   read(ref: StationRef, owner?: string, sessionId?: string) {
@@ -223,6 +267,11 @@ export class BoardStore {
   private archived(ref: StationRef, owner: string, version: number): ReturnType<BoardStore['stored']> | undefined {
     try { return JSON.parse(fs.readFileSync(path.join(this.versions(ref, owner), `${version}.json`), 'utf8')); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const target = this.committedClear(ref)?.targets.find(target => target.owner === owner);
+    if (target && target.version === version + 1) {
+      const prior = this.stored(ref, owner, false, false);
+      if (prior.version === version) return prior;
+    }
   }
 
   dispatchBoardTexts(ref: StationRef, target: string | undefined, since: number) {
@@ -285,7 +334,7 @@ export class BoardStore {
   }
 
   private replace(ref: StationRef, owner: string, content: string, writer: Writer, expected?: number,
-    record?: (result: { owner: string; version: number }) => void, commit?: PromiseCommit) {
+    record?: (result: { owner: string; version: number }) => void, commit?: PromiseCommit, at = Date.now()) {
     const bytes = this.checkSize(content);
     const current = this.stored(ref, owner);
     if (expected !== undefined && expected !== current.version)
@@ -303,7 +352,7 @@ export class BoardStore {
     atomic(`${file}.prev`, current.content);
     try {
       atomic(`${file}.md`, content);
-      atomic(`${file}.meta.json`, json({ version, updated_at: Date.now(), updated_by: writer, sha256: hash(content) }), commit);
+      atomic(`${file}.meta.json`, json({ version, updated_at: at, updated_by: writer, sha256: hash(content) }), commit);
     } catch (error) {
       if (commit) {
         this.stored(ref, owner);
@@ -318,12 +367,14 @@ export class BoardStore {
 
   write(ref: StationRef, owner: string, content: string, writer: Exclude<Writer, { kind: 'member' }>, expected?: number,
     record?: (result: { owner: string; version: number }) => void, commit?: PromiseCommit) {
+    this.projectClear(ref);
     this.check(ref, this.roster(ref), owner);
     return this.replace(ref, owner, content, writer, expected, record, commit);
   }
 
   clear(ref: StationRef, owners: string[] | undefined, writer: { kind: 'master' | 'human' },
-    record?: (result: { cleared: string[]; skipped: { owner: string; reason: 'owner_active' }[] }) => void) {
+    record?: (result: { cleared: string[]; skipped: { owner: string; reason: 'owner_active' }[] }) => void, commit?: PromiseCommit) {
+    this.projectClear(ref);
     const roster = this.roster(ref);
     const targets = [...new Set(owners ?? this.knownOwners(ref, roster))];
     if (owners) targets.forEach((owner) => this.check(ref, roster, owner));
@@ -334,8 +385,28 @@ export class BoardStore {
       if (active.has(owner)) skipped.push({ owner, reason: 'owner_active' });
       else cleared.push(owner);
     }
-    for (const owner of cleared) this.stored(ref, owner); // Validate all existing bodies before allocating the write.
     const result = { cleared, skipped };
+    if (commit) {
+      if (!cleared.length) return result;
+      const targets = cleared.map(owner => {
+        const version = this.stored(ref, owner, false).version + 1;
+        const dir = this.entryDirectory(ref, owner);
+        const sessions = fs.existsSync(dir) ? fs.readdirSync(dir).flatMap(file => {
+          const sessionId = /^(ses_[A-Za-z0-9_-]+)\.json$/.exec(file)?.[1];
+          if (!sessionId) return [];
+          const entry = this.sessionEntry(ref, owner, sessionId);
+          return entry.content ? [{ sessionId, version: entry.version + 1 }] : [];
+        }) : [];
+        return { owner, version, sessions };
+      });
+      const publication: ClearPublication = { at: Date.now(), writer, targets };
+      platform.createPrivateDirectory(this.directory(ref));
+      atomic(this.clearFile(ref), json(publication), commit);
+      record?.(result);
+      this.projectClear(ref);
+      return result;
+    }
+    for (const owner of cleared) this.stored(ref, owner); // Validate all existing bodies before allocating the write.
     record?.(result);
     for (const owner of cleared) {
       this.replace(ref, owner, '', writer);
