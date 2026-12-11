@@ -28,6 +28,7 @@ import { setClerkConfig } from "../clerk/runtime.ts";
 import { continuityGate, continuityLedger, setContinuityGate } from "../sessions/continuity.ts";
 import { withArchiveReads } from "../sessions/archive.ts";
 import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
+import { decideRetryCapability, listRetryCapabilities, probeRegisteredRetryCapability } from "../readiness/retry-capability.ts";
 
 const JSON_LIMIT = 2 * 1024 * 1024;
 const MCP_JSON_LIMIT = 4 * 1024 * 1024;
@@ -46,6 +47,7 @@ const ALLOWED_OPERATIONS = new Set([
   "connection_rename", "connection_detect", "connection_update", "connection_confirm_terms", "native_model_catalog_refresh", "login_cancel", "agent_resources", "agent_resource_clone", "mcp_server_update", "mcp_auth_set", "session_screen", "usage_summary",
   "login_flow_get", "login_flow_respond", "station_search", "station_get", "station_create", "station_duplicate", "station_update", "station_delete",
   "board_read", "board_write", "board_clear",
+  "retry_capability_list", "retry_capability_decide", "retry_capability_probe",
 ]);
 
 const SECURITY_HEADERS = {
@@ -177,6 +179,15 @@ export class WebConsole {
     if (name === "dispatch_settings") fail("INVALID_ARGUMENT", "global_dispatch_removed", { reason: "global_dispatch_removed" });
     if (name === "blocked_terms_settings") return { blocked_terms: setBlockedTerms(params?.blocked_terms) };
     if (name === "continuity_settings") return sanitize({ continuity_gate: setContinuityGate(params?.gate, "human_console") });
+    if (name === "retry_capability_list") return { capabilities: listRetryCapabilities() };
+    if (name === "retry_capability_decide" || name === "retry_capability_probe") {
+      if (!consoleBrowser) fail("OP_NOT_ALLOWED");
+      const decide = name === "retry_capability_decide";
+      if (typeof params?.fingerprint !== "string" || Object.keys(params).some(key => key !== "fingerprint" && !(decide && key === "decision")))
+        fail("INVALID_ARGUMENT");
+      return { capability: decide ? decideRetryCapability(params.fingerprint, params.decision)
+        : await probeRegisteredRetryCapability(params.fingerprint) };
+    }
     const result = await this.ops.execute("human", name, params, "human", { signal, consoleBrowser, jaxonCaller: name === "ask_jaxon" ? consoleJaXonCaller : undefined });
     return sanitize(result, secretValues(name, params));
   }
@@ -292,7 +303,7 @@ export class WebConsole {
       if (pathname === "/settings") {
         sendHtml(response, 200, dispatchSettingsPage(pages, {
           gate: continuityGate(),
-        }, clerkSettingsCard(this.ops.connections.listPi(), "Model")));
+        }, clerkSettingsCard(this.ops.connections.listPi(), "Model"), listRetryCapabilities()));
         return;
       }
       if (pathname === "/") {

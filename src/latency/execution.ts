@@ -13,6 +13,7 @@ type Execution = {
   deadline_at: number;
   start: number;
   deadline: number;
+  network_recovery_unverified?: true;
 };
 type Result = "completed" | "failed" | "cancelled" | "deadline_exceeded" | "not_delivered";
 

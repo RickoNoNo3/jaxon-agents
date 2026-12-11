@@ -379,11 +379,14 @@ export class ActivityTopicGenerator {
     const closed = this.ops.admission.closed;
     if (off || closed) this.discard(state);
     let bindingId: string | undefined;
+    let capabilityUnavailable = false;
     try {
       const inherited = clerkConfig().same_as_jaxon;
       if (!off && !closed && (!inherited || this.ops.readiness.status(JAXON).readiness === 'ready'))
         bindingId = resolveClerk().id;
-    } catch {}
+    } catch (error) {
+      capabilityUnavailable = (error as { details?: { reason?: unknown } }).details?.reason === "harness_retry_capability";
+    }
     if (state.bindingId !== bindingId) {
       state.bindingId = bindingId;
       state.lastBatchAt = null;
@@ -398,8 +401,8 @@ export class ActivityTopicGenerator {
     for (const candidate of candidates) {
       const c = { ...candidate, bindingId, fp: createHash('sha256').update(JSON.stringify([bindingId, candidate.fp])).digest('hex') };
       const basic = { text: c.fallback, source: 'fallback', generated_at: null, stale: false, tense: c.tense };
-      if (off) {
-        output[c.session_id] = { ...basic, state: 'fallback', reason: 'off' };
+      if (off || capabilityUnavailable) {
+        output[c.session_id] = { ...basic, state: 'fallback', reason: off ? 'off' : 'jaxon_unavailable' };
         continue;
       }
       const cache = this.cache(c.session_id);

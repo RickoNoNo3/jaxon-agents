@@ -1,3 +1,4 @@
+import { RETRY_CAPABILITY_BLOCK, requireRetryCapability, retrySourceForDirectory } from "../readiness/retry-capability.ts";
 import { runtimeAgentPath, sealSnapshotConfigs, writeSnapshotConfig } from "./snapshot-config.ts";
 import type { CoordinationReservation } from "../stations/coordination.ts";
 import { thinkingBlockId, thinkingPrefix, type ThinkingFinal, type ThinkingSnapshot } from "../pi-host/thinking-stream.ts";
@@ -172,7 +173,9 @@ function normalizedOutcome(outcome: string | null, reason?: string | null): stri
   if (outcome === "aborted") return stopping(reason) ? "stopped" : reason === "steer" ? null : "failed";
   return outcome === "model_error" || outcome === "max_tokens" ? "failed" : outcome;
 }
-const statusFields = (meta: any) => ({ status: publicStatus(meta), waiting_input: meta.status === "waiting_input" });
+const statusFields = (meta: any) => ({ status: publicStatus(meta), waiting_input: meta.status === "waiting_input",
+  ...(meta.network_recovery_unverified === true ? { network_recovery_unverified: true as const } : {}) });
+const retryCapabilityDenied = (error: unknown) => error instanceof OpError && error.details.reason === "harness_retry_capability";
 function diskMeta(meta: any) {
   return { ...meta, ...statusFields(meta), ...(meta.status !== publicStatus(meta) &&
     (paused(meta) || resumingQueue(meta) || meta.explicitly_closed || meta.member_abort_stop) ? { abort_internal_status: meta.status } : {}) };
@@ -957,12 +960,19 @@ export class SessionSupervisor {
     return { kind, source, connection: source.connection };
   }
 
-  private gateSnapshot(s: ManagedSession, operation: string, args: unknown) {
+  private gateRetrySnapshot(s: ManagedSession) {
+    s.meta.network_recovery_unverified = undefined;
+    const admission = requireRetryCapability(retrySourceForDirectory(s.file("preset-snapshot")));
+    s.meta.network_recovery_unverified = admission.network_recovery_unverified;
+  }
+
+  private gateSnapshot(s: ManagedSession, operation: string, args: unknown, qualify = true) {
     const native = this.nativeSelection(s);
-    if (native) { this.connections.native.assertEnabled(native.connection, native.kind); return; }
+    if (native) { this.connections.native.assertEnabled(native.connection, native.kind); if (qualify) this.gateRetrySnapshot(s); return; }
     this.requirePiSession(s);
     const connection = store.snapshotConnection(s.file("preset-snapshot"));
     if (connection && this.connections.getStatus(connection) !== "active") this.credentialBlock(s.meta.agent, connection, operation, args);
+    if (qualify) this.gateRetrySnapshot(s);
   }
 
   checkDispatchTarget(operation: string, p: any) {
@@ -976,7 +986,7 @@ export class SessionSupervisor {
     if (s.meta.agent === JAXON) fail('JAXON_USE_ASK_JAXON');
     if (operation === 'session_duplicate' || publicStatus(s.meta) === 'closed') this.gatePreset(s.meta.agent, operation, p);
     if (operation === 'session_duplicate' && p.preset_revision === 'latest') return;
-    this.gateSnapshot(s, operation, p);
+    this.gateSnapshot(s, operation, p, false);
     if (operation === 'session_send' && !p.on_replace && p.delivery !== 'steer' && publicStatus(s.meta) === 'running' &&
         (s.meta.queue ?? []).length >= MAX_QUEUED_TURNS)
       fail('SESSION_BUSY', '', { queue_length: s.meta.queue.length, limit: MAX_QUEUED_TURNS });
@@ -1096,6 +1106,7 @@ export class SessionSupervisor {
 
   prepareCueNew(agent: string, workspace: string) {
     this.gatePreset(agent, "session_start", { agent, workspace });
+    requireRetryCapability(retrySourceForDirectory(store.current(agent).dir));
     if (!path.isAbsolute(workspace) || !fs.statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) fail("INVALID_WORKSPACE");
     try { fs.accessSync(workspace, fs.constants.W_OK); }
     catch { fail("INVALID_WORKSPACE", "The cue workspace is not writable"); }
@@ -1121,6 +1132,7 @@ export class SessionSupervisor {
       await assertMediaSupported(readSourceLayer(preset.dir, preset.rev), preset.dir, media.map(m => m.record));
     }
     this.gatePreset(p.agent, "session_start", p);
+    if (content !== undefined) requireRetryCapability(retrySourceForDirectory(store.current(p.agent).dir));
     const staged: StagedInput | undefined = options.commit ? { content, params: { ...p, [preparedMedia]: media }, master: options.master, commit: options.commit, operation: "session_start" } : undefined;
     const s = await this.createSession(p.agent, p.workspace, p.task_id ?? null, rec, membership, false, content === undefined, media.map(m => m.record), staged);
     if (staged) membership?.started();
@@ -1142,7 +1154,7 @@ export class SessionSupervisor {
     if (!fs.statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) fail("INVALID_WORKSPACE");
     if (p.preset_revision !== undefined && !["same", "latest"].includes(p.preset_revision)) fail("INVALID_PARAMS", "Invalid preset_revision");
     this.gatePreset(source.meta.agent, "session_duplicate", p);
-    if ((p.preset_revision ?? "same") === "same") this.gateSnapshot(source, "session_duplicate", p);
+    if ((p.preset_revision ?? "same") === "same") this.gateSnapshot(source, "session_duplicate", p, false);
     let fork;
     try {
       fork = readHistoryFork(sourceFile, p.at_leaf, source.meta.active_turn_id,
@@ -1211,7 +1223,10 @@ export class SessionSupervisor {
         connection: selected.connection ?? null, preset_revision: selected.preset_revision,
         confirmed: latest ? false : source.meta.source?.confirmed ?? true,
       };
-      if (content !== undefined) await assertMediaSupported(sourceRecord, snapshotDir, media.map(m => m.record));
+      if (content !== undefined) {
+        await assertMediaSupported(sourceRecord, snapshotDir, media.map(m => m.record));
+        requireRetryCapability(retrySourceForDirectory(snapshotDir));
+      }
       const pendingMedia = content === undefined ? commitMedia(media).map(record => bindMedia(record, root, id)) : [];
       const now = Date.now();
       const meta = {
@@ -1269,6 +1284,7 @@ export class SessionSupervisor {
       const history = { entries: fork.entries, ...(fork.tokensEst !== undefined ? { tokens_est: fork.tokensEst } : {}) };
       const result = { session_id: id, duplicated_from: { session_id: sourceId, leaf: fork.leaf },
         state: publicStatus(s.meta), preset_revision: s.meta.preset_revision, task_id: s.meta.task_id, workspace,
+        ...(s.meta.network_recovery_unverified === true ? { network_recovery_unverified: true as const } : {}),
         ...(s.meta.station ? { station: stationRef(s.meta.station) } : {}), history, ...(turnId ? { turn_id: turnId } : {}), ...mediaResult(turnId ? readJson(s.file(`inbox/${turnId}.json`))?.attachments : pendingMedia) };
       rec(result);
       return result;
@@ -1315,10 +1331,12 @@ export class SessionSupervisor {
       if (s.meta.agent !== JAXON) fail("SESSION_AGENT_MISMATCH");
     } else {
       this.gatePreset(JAXON, "ask_jaxon", p);
+      requireRetryCapability(retrySourceForDirectory(store.current(JAXON).dir));
       s = await this.createSession(JAXON, store.AGENTS, null, rec);
     }
     return s.run(async () => {
       await this.refresh(s);
+      this.gateSnapshot(s, "ask_jaxon", p);
       const callers = s.jaxonCallers ??= new Map();
       const keep = new Set([s.meta.active_turn_id, s.meta.unknown_turn?.turn_id,
         ...(s.meta.queue ?? []).map((item: { turn_id: string }) => item.turn_id)]);
@@ -1458,7 +1476,7 @@ export class SessionSupervisor {
             delivery: "started", ...mediaResult(readJson(s.file(`inbox/${turnId}.json`))?.attachments), ...(recovered ? { recovered: true } : {}) };
         } catch (error) {
           if (attempt) this.recordRecoveryGate(s, attempt, error);
-          if (!recovered) throw error;
+          if (!recovered || retryCapabilityDenied(error)) throw error;
           const code = (error as { code?: string })?.code ?? "START_FAILED";
           this.noteRecoverFailure(s.meta.session_id);
           s.set({ status: "failed", error_code: code, last_turn_outcome: "not_delivered" });
@@ -2526,7 +2544,7 @@ export class SessionSupervisor {
     writeJson(s.turnState(turnId), { ...state, state: "finished", outcome,
       error_code: code, abort_reason: reason ?? null, ...(absorbed ? { absorbed_turn_ids: absorbed } : {}),
       ...(turnFailure ? { turn_failure: turnFailure } : {}), updated_at: Date.now(),
-      ...(item ? { abort_commit_id, terminal_abort: item, terminal_result: outcomes[turnId] } : {}) }, Boolean(item));
+      ...(item ? { abort_commit_id, terminal_abort: item, terminal_result: outcomes[turnId] } : {}) }, Boolean(item) || code === RETRY_CAPABILITY_BLOCK);
     if (item) this.installAbort(s, item);
     if (outcome === "stopped" && reason === MEMBER_ABORT) s.meta.member_abort_stop = null;
     s.meta.turn_outcomes = Object.fromEntries(ordered.filter(([id]) => keep.has(id)));
@@ -2873,16 +2891,38 @@ export class SessionSupervisor {
     if (resumingQueue(s.meta) && !BUSY.includes(s.meta.status)) return this.resumeQueueHead(s);
     if (s.meta.status !== "idle") return;
     const queue = [...s.meta.queue];
+    if (this.finalizeRejectedQueue(s, queue.filter(item => readJson(s.turnState(item.turn_id))?.error_code === RETRY_CAPABILITY_BLOCK))) return;
     await this.applyNativeBoundarySwitch(s);
     if (s.meta.source?.switch?.state === "pending") await this.runPendingSwitch(s);
+    if (this.rejectUnqualifiedQueue(s, queue)) return;
     if (s.meta.station && !this.nativeSelection(s)) await this.alignContext(s);
     await this.stopProcess(s);
-    if (!paused(s.meta) && !s.meta.explicitly_closed)
+    if (!paused(s.meta) && !s.meta.explicitly_closed && !this.rejectUnqualifiedQueue(s, queue))
       s.lastAutoAdvance = this.commitBatch(s, queue, { active: s.meta.segment_transition?.turn_id }).absorbed_turn_ids;
+  }
+
+  private finalizeRejectedQueue(s: ManagedSession, queue: { turn_id: string }[]) {
+    if (!queue.length) return false;
+    const ids = new Set(queue.map(item => item.turn_id));
+    const failure = failureForReason("runtime_exit", null);
+    for (const id of ids) this.recordOutcome(s, id, "failed", RETRY_CAPABILITY_BLOCK, null, failure);
+    const remaining = s.meta.queue.filter((item: { turn_id: string }) => !ids.has(item.turn_id));
+    s.set({ queue: remaining, ...(remaining.length ? {} : { abort_resume_queue: false }), recovery_attempt: null });
+    return true;
+  }
+
+  private rejectUnqualifiedQueue(s: ManagedSession, queue: { turn_id: string }[]) {
+    try { this.gateRetrySnapshot(s); }
+    catch (error) {
+      if (!retryCapabilityDenied(error)) throw error;
+      return this.finalizeRejectedQueue(s, queue);
+    }
+    return false;
   }
 
   private async resumeQueueHead(s: ManagedSession) {
     const head = s.meta.queue[0];
+    if (readJson(s.turnState(head.turn_id))?.error_code === RETRY_CAPABILITY_BLOCK) { this.finalizeRejectedQueue(s, [head]); return; }
     const session_id = s.meta.session_id;
     const params = { session_id };
     const attempt = this.beginRecovery(s, "queue");
@@ -2897,6 +2937,7 @@ export class SessionSupervisor {
     const failed = async (error: unknown) => {
       if (!hadHost && s.host) await this.stopProcess(s).catch(() => {});
       s.set({ ...previous, ...(s.host ? {} : { instance_id: null, pids: [] }) });
+      if (retryCapabilityDenied(error)) { this.finalizeRejectedQueue(s, [head]); return; }
       if (!this.recordRecoveryGate(s, attempt, error)) throw error;
     };
     try {
@@ -3393,6 +3434,7 @@ export class SessionSupervisor {
       const connection = store.snapshotConnection(s.file("preset-snapshot"));
       if (connection && this.connections.getStatus(connection) !== "active") fail("AUTH_EXPIRED");
     }
+    this.gateRetrySnapshot(s);
   }
 
   private async runBatch(s: ManagedSession, batch: BatchCommit) {
@@ -3444,10 +3486,11 @@ export class SessionSupervisor {
       const current = this.batchState(s, batch);
       if (!retry && current.batch_retry_state !== "eligible") return;
       const reason = (error as { code?: string })?.code ?? "START_FAILED";
-      const code = reason === "ATTACHMENT_UNSUPPORTED" ? "ATTACHMENT_DELIVERY_FAILED" : reason;
+      const code = retryCapabilityDenied(error) ? RETRY_CAPABILITY_BLOCK
+        : reason === "ATTACHMENT_UNSUPPORTED" ? "ATTACHMENT_DELIVERY_FAILED" : reason;
       const failure = code === "ATTACHMENT_DELIVERY_FAILED" ? failureForReason("attachment_delivery_failed", this.currentRetries(s))
         : failureForRecordedOutcome("failed", code, this.currentRetries(s))!;
-      this.settleBatch(s, "failed", code, failure);
+      this.settleBatch(s, "failed", code, failure, !retryCapabilityDenied(error));
     }
   }
 
@@ -3464,6 +3507,10 @@ export class SessionSupervisor {
     const terminal = state.terminal ?? { outcome, error_code, failure, ...(outcome === "stopped" ? { stop_reason: stop } : {}) };
     this.saveBatchState(s, batch, { ...state, batch_retry_state: "consumed", retry_dispatch_state: "settled", terminal });
     this.recordOutcome(s, batch.turn_id, terminal.outcome, terminal.error_code, terminal.outcome === "stopped" ? terminal.stop_reason ?? stop : null, terminal.failure, !batch.independent);
+    if (terminal.error_code === RETRY_CAPABILITY_BLOCK) {
+      for (const id of batch.absorbed_turn_ids)
+        if (id !== batch.turn_id) this.recordOutcome(s, id, "failed", RETRY_CAPABILITY_BLOCK, null, terminal.failure);
+    }
     const group: { id: string; pending: BatchCommit[]; hop: number } | null = s.meta.cue_group ?? null;
     if (!paused(s.meta) && batch.independent && group?.pending.length && terminal.outcome === "completed") {
       const [next, ...pending] = group.pending;
@@ -4065,6 +4112,7 @@ export class SessionSupervisor {
       if (!s.host) await this.launch(s, started);
       // A recorded switch is confirmed on the new source before the first input is delivered (§16.14.4).
       await this.confirmSourceBeforeTurn(s, operation, originalParams);
+      this.gateRetrySnapshot(s);
       await this.alignContext(s);
     } catch (error) {
       // A queued turn already has an ID and is settled by its owner. An unassigned rejection
@@ -4098,6 +4146,7 @@ export class SessionSupervisor {
   private async deliverNative(s: ManagedSession, native: NonNullable<ReturnType<SessionSupervisor["nativeSelection"]>>,
     content: Content, rec: Rec, params: unknown, started?: () => void, existing?: string,
     dispatch?: { master?: boolean; follows?: boolean }, accepted?: () => void, validate?: () => unknown, activityStart?: ActivityStartOp, batchAttempt?: string) {
+    this.gateRetrySnapshot(s);
     const seq = s.meta.turn_seq + 1;
     const turn = existing ?? `turn_${seq}`;
     const previousStatus = s.meta.status;
@@ -4138,6 +4187,8 @@ export class SessionSupervisor {
               const refuse = (reason_code: string) => ({ code: "BACKEND_UNAVAILABLE", phase: "routing", outcome: "not_executed", reason_code } as const);
               if (!current() || resolved.executable !== executable || resolved.cli_version !== view.native_cli.cli_version)
                 return refuse("connection_admission_changed");
+              try { this.gateRetrySnapshot(s); }
+              catch { return refuse("harness_retry_capability"); }
               try { if (validate?.() === false) return refuse("dispatch_membership_changed"); }
               catch { return refuse("dispatch_membership_changed"); }
               stage();
@@ -4167,6 +4218,8 @@ export class SessionSupervisor {
           if (!batchAttempt) this.markUnknown(s, turn, handle.failure.code);
           throw failure("DELIVERY_UNKNOWN", { turn_id: turn });
         }
+        if (handle.failure?.reason_code === "harness_retry_capability")
+          fail("BACKEND_UNAVAILABLE", "", { reason: "harness_retry_capability", blocker: RETRY_CAPABILITY_BLOCK });
         throw failure(handle.failure?.code ?? "BACKEND_UNAVAILABLE", { outcome: "not_executed", reason_code: handle.failure?.reason_code });
       }
       stage();
@@ -4311,7 +4364,8 @@ export class SessionSupervisor {
     this.discardStaleExecution(s);
     if (s.execution || s.meta.explicitly_closed || s.meta.active_turn_id !== turnId ||
         !BUSY.includes(s.meta.status) || s.meta.turn_outcomes?.[turnId] || s.meta.abort_reason) return;
-    const call = this.executions.start("chat", start, startedAt);
+    const call = { ...this.executions.start("chat", start, startedAt),
+      ...(s.meta.network_recovery_unverified === true ? { network_recovery_unverified: true as const } : {}) };
     const tick = () => {
       const active = s.execution;
       if (!active || active.call !== call) return;
@@ -4843,11 +4897,14 @@ export class SessionSupervisor {
         await this.launch(s);
         // A staged turn is the first input after a restart: settle its source before submitting it.
         await this.confirmSourceBeforeTurn(s, "session_send", { session_id: s.meta.session_id });
+        this.gateRetrySnapshot(s);
       } catch (error) {
-        const code = (error as { code?: string })?.code ?? "START_FAILED";
+        const denied = retryCapabilityDenied(error);
+        const outcome = denied && state.queued ? "failed" : "not_delivered";
+        const code = denied ? RETRY_CAPABILITY_BLOCK : (error as { code?: string })?.code ?? "START_FAILED";
         await this.stopProcess(s).catch(() => {});
-        this.recordOutcome(s, turnId, "not_delivered", code, null);
-        s.set({ status: "failed", error_code: code, last_turn_outcome: "not_delivered", last_error: error instanceof Error ? error.message : String(error),
+        this.recordOutcome(s, turnId, outcome, code, null);
+        s.set({ status: "failed", error_code: code, last_turn_outcome: outcome, last_error: error instanceof Error ? error.message : String(error),
           instance_id: null, pids: [], pending_request: null });
         return;
       }

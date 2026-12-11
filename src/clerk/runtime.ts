@@ -1,3 +1,4 @@
+import { requireRetryCapability, type RetrySource } from "../readiness/retry-capability.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
@@ -137,7 +138,7 @@ function independentModelData(connection: string, provider: string, model: strin
   return JSON.stringify({ providers: { [provider]: definition } });
 }
 
-export function resolveClerk() {
+export function resolveClerk(qualify = true) {
   const config = clerkConfig();
   const inherited = config.same_as_jaxon ? inheritedBinding() : undefined;
   const connection = inherited ? inherited.connection : config.connection;
@@ -153,8 +154,12 @@ export function resolveClerk() {
   if (!connection && (!inherited || !hasLocalModelEndpoint(inherited.rev.dir, provider, model))) fail("NEEDS_HUMAN_AUTH");
   const modelData = inherited ? readModels(inherited.rev.dir) :
     connection ? independentModelData(connection, provider, model) : undefined;
+  const retrySource: RetrySource = { harness: "pi", provider, model, connection: connection ?? null, modelData,
+    settings: { defaultProvider: provider, defaultModel: model, defaultThinkingLevel: "off" },
+    refresh: (): RetrySource => resolveClerk(false).retrySource };
   const id = createHash("sha256").update(JSON.stringify([connection, credential?.generation, provider, model, modelData])).digest("hex");
-  return { connection, provider, model, modelData, id };
+  if (qualify) requireRetryCapability(retrySource);
+  return { connection, provider, model, modelData, id, retrySource };
 }
 
 export type ClerkBinding = ReturnType<typeof resolveClerk>;
@@ -178,6 +183,7 @@ export class ClerkRuntime {
     options: { path: "dispatch" | "topic" | "prompt_review"; signal?: AbortSignal; check?: () => void; onStart?: () => void }) {
     const check = () => { options.signal?.throwIfAborted(); options.check?.(); };
     check();
+    const capability = requireRetryCapability(binding.retrySource);
     const root = scratchDirectory("clerk");
     const { connection, provider, model } = binding;
     try {
@@ -208,6 +214,7 @@ export class ClerkRuntime {
       const expired = () => execution !== undefined && monotonicMs() >= execution.deadline;
       try {
         check();
+        requireRetryCapability(binding.retrySource);
         options.signal?.addEventListener("abort", abort, { once: true });
         const run = await runPi(args, agentDir, path.join(root, "home"), path.join(root, "workspace"), null, {
           JAXON_READINESS_PROVIDER: provider, JAXON_READINESS_MODEL: model, JAXON_CLERK: "1",
@@ -217,7 +224,7 @@ export class ClerkRuntime {
             const event = JSON.parse(line);
             if (event.type === "agent_start") {
               if (!execution) {
-                execution = this.executions.start(options.path);
+                execution = { ...this.executions.start(options.path), ...capability };
                 const expire = () => {
                   const remaining = execution!.deadline - monotonicMs();
                   if (remaining > 0) timer = setTimeout(expire, Math.ceil(remaining));

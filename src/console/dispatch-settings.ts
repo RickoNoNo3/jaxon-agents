@@ -7,6 +7,8 @@ import { atomic, json } from "../stations/station-store.ts";
 import { blockedTermsEditor } from "./blocked-terms.ts";
 import { fail } from "../ops/errors.ts";
 import { CLERK_COPY } from "./clerk-copy.ts";
+import { retryCapabilitySettings } from "./retry-capabilities.ts";
+import type { RetryCapabilityRecord } from "../readiness/retry-capability.ts";
 
 type Choice = { value: string; label: string; description: string };
 
@@ -25,7 +27,7 @@ const binary = (on: string, off: string): Choice[] => [
 ];
 
 export function dispatchSettingsPage(pages: PageQuery,
-  continuity: { gate: ContinuityGate }, clerkCard: string) {
+  continuity: { gate: ContinuityGate }, clerkCard: string, retryCapabilities: RetryCapabilityRecord[]) {
   const config = readConfig();
   const topicsOn = config.activity?.topics !== "off";
   const backgroundOn = config.activity?.background !== "off";
@@ -43,7 +45,7 @@ export function dispatchSettingsPage(pages: PageQuery,
     <button type="submit">Save blocked terms</button></form></section>`;
   return layout("Settings", `<header class="page-heading"><div><h1>Settings</h1><p>${esc(CLERK_COPY.intro)}</p></div></header>
     <nav class="view-nav" aria-label="Settings sections"><a href="/settings" aria-current="page">Clerk</a></nav>
-    <div class="settings-page">${clerkCard}${continuityCard}${activity}${blockedTerms}</div>`, "settings");
+    <div class="settings-page">${clerkCard}${continuityCard}${activity}${retryCapabilitySettings(retryCapabilities, pages)}${blockedTerms}</div>`, "settings");
 }
 
 export function setActivitySettings(params: any) {

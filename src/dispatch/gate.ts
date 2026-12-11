@@ -74,6 +74,8 @@ function verdict(text: string, dispatchText: string): Verdict {
 
 function clerkFailureReason(error: unknown) {
   const code = (error as { code?: unknown })?.code;
+  if (code === "BACKEND_UNAVAILABLE" && (error as { details?: { reason?: unknown } }).details?.reason === "harness_retry_capability")
+    return "harness_retry_capability";
   switch (code) {
     case "NEEDS_HUMAN_AUTH": return "auth_required";
     case "CLERK_NOT_READY": case "PRESET_NOT_FOUND": return "not_ready";

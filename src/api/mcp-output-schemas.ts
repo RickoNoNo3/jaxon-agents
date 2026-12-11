@@ -125,7 +125,9 @@ const usage = object({ usage_status: z.enum(["complete", "partial_or_unreported"
   input: num.optional(), output: num.optional(), cacheRead: num.optional(), cacheWrite: num.optional(), totalTokens: num.optional(),
   cost: object({ total: num.optional() }).optional(),
 });
+const networkRecoveryStatus = { network_recovery_unverified: z.literal(true).optional() };
 const sessionListItem = stationMember.extend({
+  ...networkRecoveryStatus,
   workspace: str, task_id: nullableText, duplicated_from: sessionOrigin.optional(), preset_revision: str, leaf_id: nullableText,
   waiting_input: bool.optional(), closed_at: num.nullable().optional(), has_pending_request: bool, updated_at: num, last_activity_at: num.nullable(), source: sourceView.optional(),
   queue, queued_turns: count, last_turn_outcome: nullableText, abort_reason: nullableText, aborts,
@@ -139,6 +141,7 @@ const blockedWarnings = z.array(object({
   span: str, message: str,
 })).optional();
 const sessionRead = object({
+  ...networkRecoveryStatus,
   blocked_term_warnings: blockedWarnings,
   status: sessionStatus, waiting_input: bool.optional(), closed_at: num.nullable().optional(), turn_id: nullableText, turn_delivery: nullableText, load: continuityLoad, advice: advice.optional(), signals: signals.optional(),
   source: sourceView.optional(), last_turn_outcome: nullableText, abort_reason: nullableText, aborts, last_error: nullableText, error_code: nullableText,
@@ -160,7 +163,7 @@ const sessionRead = object({
     by_origin: object({ cue: usage.extend({ origin: z.literal("cue") }) }).optional() }),
   screen: str.optional(), cursor: str, ...stationFields,
 });
-const turnResult = turnId.extend({ status: sessionStatus, waiting_input: bool.optional(), leaf_id: nullableText });
+const turnResult = turnId.extend({ ...networkRecoveryStatus, status: sessionStatus, waiting_input: bool.optional(), leaf_id: nullableText });
 const dispatchFindings = { findings: z.array(object({ rule: str, span: str, class: str.optional(), reason: str.optional() })).optional() };
 const sessionStart = turnResult.extend({ ...dispatchFindings, turn_id: str.nullable(), session_id: str, workspace: str, preset_revision: str, task_id: nullableText,
   station: stationRef.optional(),
@@ -181,7 +184,7 @@ const sessionSend = z.union([
   object({ turn_id: z.null(), status: z.literal("closed"), leaf_id: nullableText, delivery: z.literal("not_delivered"),
     recovered: z.literal(false), error_code: str, ...sendFields }),
 ]);
-const sessionFork = sessionId.extend({ ...dispatchFindings, duplicated_from: sessionOrigin, state: sessionStatus, preset_revision: str, task_id: nullableText,
+const sessionFork = sessionId.extend({ ...networkRecoveryStatus, ...dispatchFindings, duplicated_from: sessionOrigin, state: sessionStatus, preset_revision: str, task_id: nullableText,
   workspace: str, station: stationRef.optional(), history: object({ entries: count, tokens_est: num.optional() }), turn_id: str.optional(),
   advice: advice.optional(), ...stationFields });
 
