@@ -45,7 +45,7 @@ import { newObservationRequest } from "./observation-request.ts";
 const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
 const sameBlockedTerms = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((term, i) => term === b[i]);
 const isLiveOnlyUpdate = (p: Record<string, unknown>) => (p.blocked_terms !== undefined || p.coordination !== undefined) && p.description === undefined &&
-  p.station_md === undefined && p.agents === undefined && p.from_revision === undefined;
+  p.station_md === undefined && p.agents === undefined && p.local_prompts === undefined && p.from_revision === undefined;
 function samePiSettings(next: any, previous: any) {
   if (!next || !previous || typeof next !== "object" || typeof previous !== "object" || Array.isArray(next) || Array.isArray(previous)) return false;
   if (!Object.hasOwn(next, sessionSwitchKey) && !Object.hasOwn(previous, sessionSwitchKey)) return false;
@@ -199,6 +199,10 @@ export class OperationsCore {
       return { ...previous, master: this.boards.own(ref, 'master'),
         own: this.boards.sessionEntry(ref, agent, sessionId) };
     };
+    this.supervisor.readLocalPrompt = (ref, agent) => {
+      const prompts = this.stations.version(this.stations.resolve(ref.station_id)).local_prompts;
+      return Object.hasOwn(prompts, agent) ? prompts[agent]?.content : undefined;
+    };
     this.supervisor.readContextAck = (...args) => this.boards.selfWriteAck(...args);
     this.supervisor.recoverOnStartup();
     // Every finished turn and every blocking/failed transition is reported by the supervisor itself.
@@ -271,7 +275,7 @@ export class OperationsCore {
     const def = operationDefs.find((d) => d.name === name);
     if (!def) return params;
     const parsed = operationSchema(def).safeParse(params);
-    if (!parsed.success) fail(dispatchOperation(name) || parsed.error.issues.some(issue => ["session_switch", "turn_ids", "blocked_terms"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
+    if (!parsed.success) fail(name === "agent_create" || name === "agent_duplicate" || dispatchOperation(name) || parsed.error.issues.some(issue => ["session_switch", "turn_ids", "blocked_terms"].includes(String(issue.path[0]))) ? "INVALID_ARGUMENT"
       : stationPublishing(name) ? "STATION_INVALID" : "INVALID_PARAMS",
       parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "), { issues: parsed.error.issues });
     return parsed.data;
@@ -1432,11 +1436,13 @@ export class OperationsCore {
         const mapping: Record<string, string> = p.agent_map ?? {};
         for (const role of Object.keys(mapping))
           if (!source.agents.includes(role)) fail("INVALID_ARGUMENT", `Unknown source role: ${role}`, { role });
-        const agents = source.agents.map(agent => mapping[agent] ?? agent);
+        const targetRole = (agent: string) => Object.hasOwn(mapping, agent) ? mapping[agent]! : agent;
+        const agents = source.agents.map(targetRole);
+        const local_prompts = Object.fromEntries(Object.entries(source.local_prompts).map(([agent, prompt]) => [targetRole(agent), prompt.content]));
         const include = p.include_boards ?? "none";
         const copies = include === "none" ? [] : [{ owner: "master", content: this.boards.contentForDuplicate(sourceRef, "master") }];
         const created = this.stations.create({ name: p.name, description: p.description ?? source.description,
-          station_md: p.station_md ?? source.station_md, agents,
+          station_md: p.station_md ?? source.station_md, agents, local_prompts,
           blocked_terms: p.blocked_terms ?? source.blocked_terms, mode: p.mode, coordination: p.coordination,
           duplicated_from: { station_id: source.station_id, revision: source.revision } }, undefined, source);
         try {
@@ -1456,8 +1462,8 @@ export class OperationsCore {
         return result;
       }
       case "station_update": {
-        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.from_revision === undefined && p.blocked_terms === undefined && p.coordination === undefined)
-          fail("INVALID_PARAMS", "", { fields: ["description", "station_md", "agents", "blocked_terms", "coordination", "from_revision"] });
+        if (p.description === undefined && p.station_md === undefined && p.agents === undefined && p.local_prompts === undefined && p.from_revision === undefined && p.blocked_terms === undefined && p.coordination === undefined)
+          fail("INVALID_PARAMS", "", { fields: ["description", "station_md", "agents", "local_prompts", "blocked_terms", "coordination", "from_revision"] });
         const ref = this.stations.resolve(p.station);
         // A live-only edit must not consume a queued revision notice or close a pending change.
         const liveOnly = isLiveOnlyUpdate(p);

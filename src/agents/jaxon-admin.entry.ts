@@ -116,7 +116,7 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
   tool("station_search", "Find Stations by name, ID, or keywords.", Type.Object({ query: optText }));
   tool("station_get", "Read shared Station rules, member presets, and revision history.", Type.Object({ station, revision: optText }));
   tool("station_create", "Create a Station with natural-language rules and a member roster.", Type.Object({
-    name: Type.String(), description: Type.String(), station_md: Type.String(), agents, mode, coordination,
+    name: Type.String(), description: Type.String(), station_md: Type.String(), agents, local_prompts: Type.Optional(Type.Record(Type.String(), Type.String())), mode, coordination,
   }));
   tool("station_duplicate", "Duplicate Station configuration without activating it or copying sessions. Optionally map roles and copy boards.", Type.Object({
     source: Type.String(), name: Type.String(), description: optText, from_revision: optText, station_md: optText,
@@ -124,7 +124,7 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
     include_boards: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("master"), Type.Literal("all")])), mode, coordination,
   }));
   tool("station_update", "Publish a new Station revision or restore a previous revision. Send only changed fields.", Type.Object({
-    station, station_md: optText, description: optText, agents: Type.Optional(agents), from_revision: optText, expected_rev: optText, coordination,
+    station, station_md: optText, description: optText, agents: Type.Optional(agents), local_prompts: Type.Optional(Patch), from_revision: optText, expected_rev: optText, coordination,
   }));
   tool("station_delete", "Delete a Station only if no member sessions are open.", Type.Object({ station, expected_rev: optText }));
 }

@@ -38,6 +38,8 @@ export function blockedInputFields(tool: string, p: Record<string, unknown>): Fi
     case "station_create": case "station_update": case "station_duplicate":
       add("description", p.description);
       add("station_md", p.station_md);
+      if (p.local_prompts && typeof p.local_prompts === "object")
+        for (const [agent, value] of Object.entries(p.local_prompts)) add(`local_prompts[${JSON.stringify(agent)}]`, value);
       break;
     case "station_search": add("query", p.query); break;
   }

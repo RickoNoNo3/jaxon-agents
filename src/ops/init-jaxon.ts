@@ -65,8 +65,8 @@ function selectConnection(connections: ConnectionManager, selector?: string): Pu
 
 export function initJaXon(raw: unknown, connections: ConnectionManager, readiness: ReadinessService, idempotency: IdempotencyStore) {
   const params = normalize(raw);
-  const identityParams = params ?? (raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {});
-  const request = requestIdentity(OP, identityParams);
+  if (!params) return invalid();
+  const request = requestIdentity(OP, params);
   const execute = async () => {
     const release = await store.acquireLock(OP, 75_000);
     try {
@@ -81,7 +81,6 @@ export function initJaXon(raw: unknown, connections: ConnectionManager, readines
           throw new OpError("JAXON_ALREADY_INITIALIZED", "JaXon is already initialized and ready. Use ask_jaxon for subsequent agent or station management.");
       };
       assertUninitialized(base);
-      if (!params) return invalid();
       const { base_url, model, thinking } = params;
       let connection: PublicConnection | undefined;
       let provider: string;
@@ -125,5 +124,5 @@ export function initJaXon(raw: unknown, connections: ConnectionManager, readines
       });
     } finally { release(); }
   };
-  return request ? idempotency.execute(OP, identityParams, execute) : execute();
+  return request ? idempotency.execute(OP, params, execute) : execute();
 }
