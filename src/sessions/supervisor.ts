@@ -761,7 +761,10 @@ export class SessionSupervisor {
         if (data.cue_commit && data.merged_batch) this.recordCueCommit(s, data.cue_commit, data.merged_batch.batch_id);
         else this.recordCueWake(s, data.turn_id, readJson(s.turnState(data.turn_id)));
       }
-      if (s.meta.explicitly_closed) {
+      const batches = committed.filter(entry => entry.data?.merged_batch);
+      const lastBatch = batches.at(-1)?.data.merged_batch as BatchCommit | undefined;
+      const committedReopen = lastBatch?.reopens_closed && lastBatch.allocated_seq > s.meta.turn_seq;
+      if (s.meta.explicitly_closed && !committedReopen) {
         if (s.meta.queue?.length || s.meta.pids?.length || s.meta.status !== "closed" || s.meta.active_batch) {
           killOwned(s.meta.instance_id, children, s.meta.pids);
           this.cancelQueued(s);
@@ -769,7 +772,6 @@ export class SessionSupervisor {
         }
         continue;
       }
-      const batches = committed.filter(entry => entry.data?.merged_batch);
       if (s.meta.active_batch || batches.length) {
         killOwned(s.meta.instance_id, children, s.meta.pids);
         if (this.restoreBatches(s, batches) || this.restoreCueGroup(s, batches)) continue;
@@ -1329,7 +1331,7 @@ export class SessionSupervisor {
       const blocked = paused(s.meta) || resumingQueue(s.meta);
       if (options.commit && s.archive) fail("UNKNOWN_OPERATION", "session_send");
       if (options.commit && !blocked && publicStatus(s.meta) !== "running") {
-        if (s.meta.station || s.meta.explicitly_closed || (reopening && s.host) ||
+        if (s.meta.station || (reopening && s.host) ||
             s.meta.error_code === "DELIVERY_UNKNOWN" || p.resolve_unknown_turn ||
             s.meta.source?.switch?.state === "pending" || s.nativeRun || s.steering || s.cueWaking)
           fail("UNKNOWN_OPERATION", "session_send");
@@ -2905,7 +2907,7 @@ export class SessionSupervisor {
       const input = this.batchInput(s, turnId);
       attachments = input.attachments;
       writeJson(state, { state: "staged", topic_input: this.topicUserInput(content, dispatchMeta), updated_at: Date.now() }, true);
-      this.commitBatch(s, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta }, masterDispatch: master,
+      this.commitBatch(s, [], { instructionId: turnId, input, immediate: { seq, dispatchMeta, reopensClosed: s.meta.explicitly_closed === true }, masterDispatch: master,
         authorize: effect => {
           const result = authorize(effect);
           published = true;
@@ -2929,7 +2931,7 @@ export class SessionSupervisor {
 
   private commitBatch(s: ManagedSession, queue: Array<{ turn_id: string }>, options: { active?: string; instructionId?: string;
     input?: BatchInput; cue?: (turnId: string) => CueCommit; resume?: true; masterDispatch?: boolean;
-    immediate?: { seq: number; dispatchMeta?: DispatchMeta }; authorize?: PromiseCommit } = {}) {
+    immediate?: { seq: number; dispatchMeta?: DispatchMeta; reopensClosed?: boolean }; authorize?: PromiseCommit } = {}) {
     const absorbed_turn_ids = queue.map(item => item.turn_id);
     const turn_id = options.resume ? queue[0]!.turn_id : options.immediate ? `turn_${options.immediate.seq}` : options.active ?? `turn_${++s.meta.turn_seq}`;
     const cue = options.cue?.(turn_id);
@@ -2947,6 +2949,7 @@ export class SessionSupervisor {
       ...(event ? { event, transition_id: transition?.transition_id } : {}), retry_attempt_id: randomUUID(),
       ...(options.resume ? { resumed_queue: true as const } : {}),
       ...(options.immediate ? { committed_input: true as const } : {}),
+      ...(options.immediate?.reopensClosed ? { reopens_closed: true as const } : {}),
       authorization: { turn_ids: [...absorbed_turn_ids, ...(options.instructionId && options.input ? [options.instructionId] : [])], committed_at: at } };
     const media_token = attachments.length ? randomUUID() : undefined;
     this.commitHistory(s, [{ type: "custom", customType: "mcp_turn_intent", data: {
@@ -2992,6 +2995,7 @@ export class SessionSupervisor {
     const retained = events.filter(event => byTurn.has(event.turn_id) || !(s.meta.read_steer_events ?? []).includes(event.event_id));
     if (commit.event && !retained.some(event => event.event_id === commit.event!.event_id)) retained.push(commit.event);
     Object.assign(s.meta, { segment_transition: null, turn_seq: Math.max(s.meta.turn_seq, commit.allocated_seq), queue: (s.meta.queue ?? []).filter((item: any) => !absorbed.has(item.turn_id)), turn_events: retained });
+    if (commit.reopens_closed) s.meta.explicitly_closed = false;
     if (commit.resumed_queue) Object.assign(s.meta, { recovery_attempt: null, abort_resume_queue: Boolean(s.meta.queue.length) });
     s.set({ active_batch: commit, ...(!commit.independent ? { cue_group: null } : {}), batch_ack: null, active_turn_id: commit.turn_id, turn_origin: commit.independent?.origin ?? (cue ? "cue" : null), cue_hop: cue?.cue_hop ?? s.meta.cue_group?.hop ?? null,
       turn_started_at: null, turn_event_at: null, status: "running", abort_reason: null, last_turn_outcome: null,
