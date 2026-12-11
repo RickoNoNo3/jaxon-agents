@@ -802,6 +802,17 @@ export class SessionSupervisor {
         return this.recover(s, "HOST_RESTARTED");
       }).catch((error) => console.error("Recovering session", s.meta.session_id, error)).finally(done);
     }
+    for (const s of this.sessions.values()) if (s.meta.source_apply_admission) {
+      const done = this.admission.enter(`source_apply_restore:${s.meta.session_id}`);
+      void store.withCurrentPreset(s.meta.agent, undefined, async () => {
+        const admission = s.meta.source_apply_admission;
+        if (!admission || !Array.isArray(admission.session_ids) || !admission.target) return;
+        await this.applySources(admission.session_ids, admission.target);
+        await s.run(async () => {
+          if (s.meta.source_apply_admission === admission) s.set({ source_apply_admission: undefined });
+        });
+      }).catch((error) => console.error("Recovering source application", s.meta.session_id, error)).finally(done);
+    }
   }
 
   async hibernateIdle() {
