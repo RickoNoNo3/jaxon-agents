@@ -32,6 +32,7 @@ import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { operationDefs, operationNames, nonIdempotent, operationSchema, stationPublishing, dispatchOperation, memberAbortSchema } from "./catalog.ts";
 import { DispatchGateService, type DispatchClient, type DispatchTarget } from "../dispatch/gate.ts";
+import { checkReferences } from "../dispatch/references.ts";
 import { getBlockedTerms } from "../dispatch/settings.ts";
 import { blockedInputFields, checkedTextAttachments, rejectBlockedInput } from "../dispatch/blocked-input.ts";
 import { blockedTermPolicy, normalizeBlockedTerms, uniqueBlockedWarnings, warnBlockedOutput } from "../dispatch/blocked-terms.ts";
@@ -1567,12 +1568,16 @@ export class OperationsCore {
     const { promiseCommit, promiseScope, jaxonCaller } = promptFront;
     switch (name) {
       case "session_start": {
-        if (p.station === undefined) {
+        const ref = p.station === undefined ? undefined : this.stations.resolve(p.station);
+        if (front === "human" && p.refs?.length) {
+          if (!path.isAbsolute(p.workspace)) fail("WORKSPACE_MUST_BE_ABSOLUTE");
+          await checkReferences(p, p.workspace, ref, this.boards, this.supervisor.sessions, false);
+        }
+        if (!ref) {
           const stations = this.stations.all().filter((s) => s.agents.includes(p.agent)).map(({ station_id, name }) => ({ station_id, name }));
           const result = await this.supervisor.startSession(p, rec, undefined, { master: front === "master", renderedPrompt, commit: promiseCommit });
           return stations.length ? { ...result, station_hint: { stations, advice: "Prefer running this agent in a matching Station." } } : result;
         }
-        const ref = this.stations.resolve(p.station);
         await this.waitForPendingCueNew(ref, p.agent);
         const session_id = allocateSessionId();
         // One lock covers the per-role limit and creation; a full role fails before any session exists.
