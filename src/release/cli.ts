@@ -68,7 +68,7 @@ export async function upgradeCli(args: string[]) {
     if ((selectedAction !== "rollback" && !downgrade) || (error as { code?: string }).code !== "CRASH_LOOP_NEEDS_ROLLBACK") throw error;
     const target = await coldRollback(DATA_ROOT, has("--allow-major"), downgrade);
     if (has("--wait")) {
-      const status = await callDaemon("agent", "service_status", {});
+      const status = await callDaemon("agent", "service_status", {}, { observe: true });
       if (status.runtime?.release !== target.id || readCurrent(DATA_ROOT)?.marker.id !== target.id)
         throw new Error("UPGRADE_FAILED: rollback target did not stay active");
       result = status.runtime;

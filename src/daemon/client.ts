@@ -79,7 +79,7 @@ function nativeUpgradeInProgress() {
 }
 
 export async function ensureDaemonConnection(header: DaemonHeader, timeout = platform.daemonStartupTimeoutMs ?? 15_000, initialCall = true,
-  rollback: "automatic" | "explicit" = "automatic"): Promise<net.Socket> {
+  startup: "automatic" | "explicit" | "observe" = "automatic"): Promise<net.Socket> {
   let deadline = Date.now() + timeout;
   let starting = false;
   let retrySpawnAt = 0;
@@ -87,7 +87,7 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = pla
 
   for (;;) {
     try {
-      if (RELEASE && pathExists(file(DATA_ROOT, "pending.json"))) {
+      if (startup !== "observe" && RELEASE && pathExists(file(DATA_ROOT, "pending.json"))) {
         await settleOutstandingHandoff(DATA_ROOT, initialCall);
         await sleep(250);
         deadline = Date.now() + timeout;
@@ -99,13 +99,13 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = pla
       // Recovery can hold the store lock while the retiring daemon closes IPC.
       if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "LOCK_BUSY"].includes(error?.code)) throw error;
       if (Date.now() >= deadline) break;
-      if (error?.code !== "LOCK_BUSY" && !starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
+      if (startup !== "observe" && error?.code !== "LOCK_BUSY" && !starting && Date.now() >= retrySpawnAt && (RELEASE || (!nativeUpgradeInProgress() &&
           fs.existsSync(daemonEntry()) && computeFingerprint({ checkMtime: true })))) {
         starting = true;
         retrySpawnAt = Date.now() + 1_000;
         // Startup can cross the source dist/ exchange or an npm handoff.
         try {
-          const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name, rollback); })() : spawnDaemon();
+          const child = RELEASE ? await (async () => { checkStateSchema(); return coldStart(DATA_ROOT, PACKAGE.name, startup); })() : spawnDaemon();
           if (child) child.once("close", () => { starting = false; });
           else starting = false;
         } catch (error) {
@@ -226,8 +226,9 @@ interface ControlReply {
 }
 
 export async function callDaemon(identity: string, op: string, params: unknown,
-  { explicitRollback = false }: { explicitRollback?: boolean } = {}): Promise<any> {
-  const socket = await ensureDaemonConnection({ type: "control", identity }, undefined, true, explicitRollback ? "explicit" : "automatic");
+  { explicitRollback = false, observe = false }: { explicitRollback?: boolean; observe?: boolean } = {}): Promise<any> {
+  const socket = await ensureDaemonConnection({ type: "control", identity }, undefined, true,
+    observe ? "observe" : explicitRollback ? "explicit" : "automatic");
   const id = randomUUID();
 
   return await new Promise((resolve, reject) => {
