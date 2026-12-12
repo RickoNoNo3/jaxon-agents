@@ -57,6 +57,11 @@ export async function coldRollback(root: string, allowMajor: boolean, downgrade?
       if (diskSchema(root) !== selected.marker.runtime.state_schema) throw new Error("STATE_SCHEMA_UNSUPPORTED");
       assertRollbackBoundary(root, selected);
       const target = downgrade ? await coldDowngradeTarget(root, selected, downgrade, allowMajor) : previousTarget(root, selected, allowMajor);
+      const updatePath = file(root, "update-state.json");
+      const saved = readOptional<{ owner?: string; choice?: { id?: string } }>(updatePath);
+      if (saved?.owner === target.id && saved.choice?.id === selected.marker.id) {
+        writeAtomic(updatePath, { ...saved, state: "idle", target: null, choice: null, journey: null });
+      }
       switchBack(root, selected, target, false);
       startReleaseDaemon(root, target, recordBoot(root, target.id));
       return target;

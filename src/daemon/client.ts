@@ -38,7 +38,7 @@ function spawnDaemon() {
   }
 }
 
-function connect(header: DaemonHeader, signal?: AbortSignal): Promise<net.Socket> {
+function connect(header: DaemonHeader, signal?: AbortSignal, includeOffer = true): Promise<net.Socket> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const socket = platform.connectIpc(daemonSocketPath());
@@ -56,7 +56,7 @@ function connect(header: DaemonHeader, signal?: AbortSignal): Promise<net.Socket
     socket.once("connect", async () => {
       try {
         const handshake = RELEASE ? { ...header, relay_protocol: RELEASE.runtime.protocol, release: RELEASE.id,
-          offer: { package: process.env.JAXON_OFFER_PACKAGE, node: process.env.JAXON_OFFER_NODE } }
+          ...(includeOffer ? { offer: { package: process.env.JAXON_OFFER_PACKAGE, node: process.env.JAXON_OFFER_NODE } } : {}) }
           : header.type === "mcp" ? { ...header, fingerprint: computeFingerprint() } : header;
         const payload = await ipcHeader(socket, STATE, handshake);
         signal?.throwIfAborted();
@@ -93,7 +93,7 @@ export async function ensureDaemonConnection(header: DaemonHeader, timeout = pla
         deadline = Date.now() + timeout;
         continue;
       }
-      return await connect(header);
+      return await connect(header, undefined, startup !== "observe");
     } catch (error: any) {
       lastError = error;
       // Recovery can hold the store lock while the retiring daemon closes IPC.
