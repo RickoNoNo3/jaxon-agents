@@ -21,7 +21,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 function spawnDaemon() {
   checkStateSchema();
-  platform.createPrivateDirectory(path.join(STATE, "logs"));
+  platform.createPrivateDirectory(path.dirname(daemonLog()));
   const log = fs.openSync(daemonLog(), "a");
   try {
     const child = platform.spawnDetached(process.execPath, [daemonEntry()], {

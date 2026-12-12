@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readOpening, writeOpenedSelection } from "./release/opening-state.ts";
+import { fsyncPath, readOpening, writeOpenedSelection } from "./release/opening-state.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -163,8 +163,9 @@ export function writeCurrent(root: string, current: Current) {
   const runtime = path.join(root, "runtime");
   const temp = path.join(runtime, `.current-${randomUUID()}`);
   try {
-    fs.writeFileSync(temp, JSON.stringify(current) + "\n", { mode: platform.privateFileMode, flag: "wx" });
+    fs.writeFileSync(temp, JSON.stringify(current) + "\n", { mode: platform.privateFileMode, flag: "wx", flush: true });
     fs.renameSync(temp, path.join(runtime, "current.json"));
+    if (platform.tag !== "win32") fsyncPath(runtime);
   } finally { fs.rmSync(temp, { force: true }); }
 }
 
@@ -426,8 +427,10 @@ async function bootstrap(root: string, codeRoot: string, name: string) {
       throw new Error("RUNTIME_STORE_CORRUPT: the daemon is running; current was not changed");
     }
     try {
-      const active = readOpening(root);
-      if (active?.opening.release) throw new Error("RUNTIME_STORE_CORRUPT");
+      let active;
+      try { active = readOpening(root); }
+      catch (cause) { throw new Error("CRASH_LOOP_NEEDS_ROLLBACK: SERVICE_OPENING_RESTORE_BACKUP", { cause }); }
+      if (active?.opening.release) throw new Error("CRASH_LOOP_NEEDS_ROLLBACK: SERVICE_OPENING_RESTORE_BACKUP");
       if (pathExists(path.join(root, "runtime/pending.json"))) throw new Error("RUNTIME_STORE_CORRUPT: incomplete handoff; current was not changed");
       const marker = await installSelf(root, codeRoot, name);
       writeCurrent(root, { release: marker.id, previous: null, committed_at: new Date().toISOString() });

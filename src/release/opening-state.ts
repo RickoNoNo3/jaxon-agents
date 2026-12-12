@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
-const id = /^[a-f0-9-]{36}$/;
+const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const viewName = ".opening-view";
 const guardName = "recovery-blocked.json";
 const markerName = "service_opening";
@@ -38,9 +38,56 @@ function dir(file: string) {
   if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory()) throw new Error("SERVICE_OPENING_INVALID");
 }
 
+export type OpeningBinding = {
+  pre_switch_generation: string;
+  target_generation: string;
+  batch_id: string;
+  target_version: string;
+  mode: "source" | "npm";
+  clean: boolean;
+  first_attempt_at?: number;
+  stabilized_at?: number;
+};
+
+const bindingPath = (root: string) => path.join(root, "state", ".opening-stage.json");
+export function readOpeningBinding(root: string): OpeningBinding | undefined {
+  const file = bindingPath(root);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile()) throw new Error("SERVICE_OPENING_INVALID");
+  const r = JSON.parse(fs.readFileSync(file, "utf8")) as OpeningBinding;
+  if (!r || !id.test(r.batch_id) || r.target_generation !== `.opening-selected-${r.batch_id}` ||
+      !["source", "npm"].includes(r.mode) || typeof r.target_version !== "string" || typeof r.clean !== "boolean" ||
+      typeof r.pre_switch_generation !== "string") throw new Error("SERVICE_OPENING_INVALID");
+  return r;
+}
+
+export function writeOpeningBinding(root: string, binding: OpeningBinding) {
+  const file = bindingPath(root);
+  const parent = path.dirname(file);
+  fs.mkdirSync(parent, { mode: 0o700, recursive: true });
+  const temp = path.join(parent, `.opening-stage-${randomUUID()}`);
+  try {
+    durableJson(temp, binding);
+    fs.renameSync(temp, file);
+    fsyncPath(parent);
+    fsyncPath(root);
+  } finally { fs.rmSync(temp, { force: true }); }
+}
+
+export function legacyGeneration(root: string) {
+  const current = fs.statSync(root, { bigint: true });
+  const active = readLink(view(root));
+  if (active && !active.startsWith(".opening-prepared-")) throw new Error("SERVICE_OPENING_INVALID");
+  return `legacy:${current.dev}:${current.ino}`;
+}
+
 export function readOpening(root: string): { opening: Opening; target: string; data: string } | undefined {
   const selected = readLink(view(root));
   if (!selected) {
+    const binding = readOpeningBinding(root);
+    if (binding && fs.lstatSync(path.join(runtime(root), binding.target_generation), { throwIfNoEntry: false }))
+      throw new Error("SERVICE_OPENING_INVALID");
     for (const name of [guardName, currentName]) {
       const file = path.join(runtime(root), name);
       if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() && fs.readlinkSync(file).startsWith(`${viewName}/`))
@@ -51,7 +98,12 @@ export function readOpening(root: string): { opening: Opening; target: string; d
   if (!/^\.opening-(?:prepared|selected)-[a-f0-9-]{36}$/.test(selected)) throw new Error("SERVICE_OPENING_INVALID");
   const target = path.join(runtime(root), selected);
   dir(target);
-  if (selected.startsWith(".opening-prepared-")) return undefined;
+  if (selected.startsWith(".opening-prepared-")) {
+    const binding = readOpeningBinding(root);
+    if (!binding || selected !== `.opening-prepared-${binding.batch_id}` || legacyGeneration(root) !== binding.pre_switch_generation ||
+        fs.lstatSync(path.join(target, markerName), { throwIfNoEntry: false })) throw new Error("SERVICE_OPENING_INVALID");
+    return undefined;
+  }
   const marker = path.join(target, markerName);
   if (!fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile()) throw new Error("SERVICE_OPENING_INVALID");
   const opening = JSON.parse(fs.readFileSync(marker, "utf8")) as Opening;
@@ -62,6 +114,7 @@ export function readOpening(root: string): { opening: Opening; target: string; d
   dir(data);
   dir(path.join(data, "stations"));
   dir(path.join(data, "sessions"));
+  dir(path.join(data, "objects"));
   if (opening.release !== null) {
     const current = path.join(target, currentName);
     if (!fs.lstatSync(current, { throwIfNoEntry: false })?.isFile() ||
@@ -78,18 +131,20 @@ export function confirmOpening(root: string, selected = readOpening(root)) {
   fsyncPath(path.join(selected.target, markerName));
   if (selected.opening.release !== null) fsyncPath(path.join(selected.target, currentName));
   fsyncPath(selected.target);
-  for (const kind of ["stations", "sessions"]) fsyncPath(path.join(selected.data, kind));
+  for (const kind of ["stations", "sessions", "objects"]) fsyncPath(path.join(selected.data, kind));
   const isolation = path.join(selected.data, "attachment-isolation.json");
   const stat = fs.lstatSync(isolation, { throwIfNoEntry: false });
   if (stat && !stat.isFile()) throw new Error("SERVICE_OPENING_INVALID");
   if (stat) fsyncPath(isolation);
   fsyncPath(selected.data);
+  fsyncPath(bindingPath(root));
+  fsyncPath(path.dirname(bindingPath(root)));
   fsyncPath(runtime(root));
   fsyncPath(root);
   return selected;
 }
 
-export function businessDirectory(root: string, kind: "sessions" | "stations") {
+export function businessDirectory(root: string, kind: "sessions" | "stations" | "objects") {
   const active = readOpening(root);
   return active ? path.join(active.data, kind) : kind === "sessions" ? path.join(root, "state", kind) : path.join(root, kind);
 }
@@ -111,16 +166,28 @@ function durableJson(file: string, value: unknown) {
   fs.writeFileSync(file, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600, flush: true });
 }
 
+function replaceJson(file: string, contents: unknown) {
+  const temp = path.join(path.dirname(file), `.opening-link-${randomUUID()}`);
+  try {
+    durableJson(temp, contents);
+    fs.renameSync(temp, file);
+    fsyncPath(path.dirname(file));
+  } finally { fs.rmSync(temp, { force: true }); }
+}
+
 type ReleaseSelection = { release: string; previous: string | null; opening_previous?: string };
 
 export function publishOpening(root: string, batch: string, current: ReleaseSelection | null) {
   if (readOpening(root)) throw new Error("SERVICE_OPENING_INVALID");
   const parent = runtime(root);
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-  const fallback = `.opening-prepared-${randomUUID()}`;
+  const fallback = `.opening-prepared-${batch}`;
   const prior = path.join(parent, fallback);
-  fs.mkdirSync(prior, { mode: 0o700 });
-  if (current) durableJson(path.join(prior, currentName), current.opening_previous ? { ...current, previous: null } : current);
+  if (!fs.lstatSync(prior, { throwIfNoEntry: false })) fs.mkdirSync(prior, { mode: 0o700 });
+  if (current) {
+    const rollback = current.opening_previous ?? current.previous;
+    replaceJson(path.join(prior, currentName), { ...current, previous: null, ...(rollback ? { opening_previous: rollback } : {}) });
+  }
   fsyncPath(prior);
   // The aliases still resolve to the old selection and an absent guard until the last rename.
   replaceLink(view(root), fallback);
@@ -128,12 +195,11 @@ export function publishOpening(root: string, batch: string, current: ReleaseSele
   if (current) replaceLink(path.join(parent, currentName), `${viewName}/${currentName}`);
   replaceLink(path.join(parent, guardName), `${viewName}/${markerName}`);
   fsyncPath(parent);
-  select(root, batch, current);
+  select(root, batch, current, `.opening-selected-${batch}`);
 }
 
-function select(root: string, batch: string, current: ReleaseSelection | null) {
+function select(root: string, batch: string, current: ReleaseSelection | null, generation = `.opening-selected-${randomUUID()}`) {
   const parent = runtime(root);
-  const generation = `.opening-selected-${randomUUID()}`;
   const target = path.join(parent, generation);
   fs.mkdirSync(target, { mode: 0o700 });
   if (current) {
@@ -184,4 +250,7 @@ export function discardOpeningStaging(root: string) {
     fsyncPath(parent);
   }
   cleanOpeningStaging(root);
+  if (fs.lstatSync(parent, { throwIfNoEntry: false })) fsyncPath(parent);
+  fs.rmSync(bindingPath(root), { force: true });
+  if (fs.lstatSync(path.dirname(bindingPath(root)), { throwIfNoEntry: false })) fsyncPath(path.dirname(bindingPath(root)));
 }

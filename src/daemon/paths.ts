@@ -7,4 +7,4 @@ export function daemonSocketPath() {
 }
 
 export const daemonEntry = (root = CODE_ROOT) => path.join(root, "dist", "daemon", "main.js");
-export const daemonLog = () => path.join(STATE, "logs", "daemon.log");
+export const daemonLog = () => path.join(RELEASE ? STATE : path.join(DATA_ROOT, "runtime"), "logs", "daemon.log");

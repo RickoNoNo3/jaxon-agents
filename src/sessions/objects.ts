@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { platform } from "../platform/index.ts";
 import { DATA_ROOT } from "../root.ts";
+import { businessDirectory } from "../release/opening-state.ts";
 
 export const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -20,9 +21,7 @@ export interface ObjectRef {
   bytes: number;
 }
 
-const root = path.join(DATA_ROOT, "objects", "sha256");
-
-function objectParent(dir: string) {
+function objectParent(root: string, dir: string) {
   for (const folder of [path.dirname(root), root, dir]) {
     try { fs.mkdirSync(folder, { mode: platform.privateDirectoryMode }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
@@ -31,10 +30,10 @@ function objectParent(dir: string) {
   }
 }
 
-function objectDirectory(id: string, dataRoot = DATA_ROOT) {
+function objectDirectory(id: string, objects: string) {
   if (!/^sha256:[0-9a-f]{64}$/.test(id)) throw new Error("Invalid snapshot object ID");
   const digest = id.slice(7);
-  return path.join(dataRoot, "objects", "sha256", digest.slice(0, 2), digest);
+  return path.join(objects, "sha256", digest.slice(0, 2), digest);
 }
 
 /** Only known frozen resources. Harness configuration and caches remain private files. */
@@ -44,11 +43,11 @@ export function snapshotObjectKind(name: string): ObjectRef["kind"] | undefined 
   if (/^preset-snapshot\/bin\/(?:fd|rg)(?:\.exe)?$/.test(name)) return "preset_executable";
 }
 
-export function readSnapshotObject(ref: ObjectRef, dataRoot = DATA_ROOT) {
+export function readSnapshotObject(ref: ObjectRef, dataRoot = DATA_ROOT, objects = businessDirectory(dataRoot, "objects")) {
   const kind = ref.logical_name === "attachment-media" ? "attachment_media" : snapshotObjectKind(ref.logical_name);
   if (!kind || kind !== ref.kind)
     throw new Error("Invalid snapshot object kind");
-  const dir = objectDirectory(ref.object_id, dataRoot);
+  const dir = objectDirectory(ref.object_id, objects);
   const metadata = path.join(dir, "meta.json");
   const payload = path.join(dir, "payload");
   const real = fs.realpathSync(dir);
@@ -73,13 +72,13 @@ export function embeddedPromptRef(binding: { system_prompt_ref?: unknown; system
   return ref;
 }
 
-export function storeSnapshotObject(logical_name: string, kind: ObjectRef["kind"], bytes: Buffer): ObjectRef {
+export function storeSnapshotObject(logical_name: string, kind: ObjectRef["kind"], bytes: Buffer, objects = businessDirectory(DATA_ROOT, "objects")): ObjectRef {
   const digest = sha256(bytes);
   const ref = { object_id: `sha256:${digest}`, logical_name, kind, bytes: bytes.length };
-  const dir = objectDirectory(ref.object_id);
+  const dir = objectDirectory(ref.object_id, objects);
   if (!fs.existsSync(dir)) {
     const parent = path.dirname(dir);
-    objectParent(parent);
+    objectParent(path.join(objects, "sha256"), parent);
     const temp = fs.mkdtempSync(path.join(parent, ".object-"));
     try {
       const file = path.join(temp, "payload");
@@ -95,6 +94,6 @@ export function storeSnapshotObject(logical_name: string, kind: ObjectRef["kind"
       syncDirectory(parent);
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   }
-  if (!readSnapshotObject(ref).equals(bytes)) throw new Error("Snapshot object digest collision");
+  if (!readSnapshotObject(ref, DATA_ROOT, objects).equals(bytes)) throw new Error("Snapshot object digest collision");
   return ref;
 }

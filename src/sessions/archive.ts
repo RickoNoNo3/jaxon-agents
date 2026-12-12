@@ -388,15 +388,22 @@ export class SessionArchive {
     } finally { fs.closeSync(fd); }
   }
 
+  *readFiles(select: (name: string) => boolean) {
+    const input = fs.openSync(this.filename, "r");
+    try {
+      for (const entry of this.entries.values())
+        if (entry.type === "file" && select(entry.name)) yield [entry.name, Buffer.concat([...this.fileBlocks(input, entry)])] as const;
+    } finally { fs.closeSync(input); }
+  }
+
   async rewriteFiles(output: string, transform: (name: string, bytes: Buffer) => Buffer | undefined,
     select: (name: string) => boolean) {
     const input = fs.openSync(this.filename, "r");
     const replacements = new Map<string, Buffer>();
     try {
-      for (const entry of this.entries.values()) {
-        if (entry.type !== "file" || !select(entry.name)) continue;
-        const replacement = transform(entry.name, Buffer.concat([...this.fileBlocks(input, entry)]));
-        if (replacement) replacements.set(entry.name, replacement);
+      for (const [name, bytes] of this.readFiles(select)) {
+        const replacement = transform(name, bytes);
+        if (replacement) replacements.set(name, replacement);
       }
       if (!replacements.size) return false;
       const out = fs.openSync(output, "wx", platform.privateFileMode);

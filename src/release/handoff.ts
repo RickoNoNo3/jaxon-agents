@@ -253,7 +253,7 @@ export async function watchdog(root: string, id: string) {
     guardHandoff(from, target, p.rollback);
     p.deadline = Date.now() + deadlineDuration();
     writeAtomic(file(root, "pending.json"), p);
-    const child = startReleaseDaemon(root, target, recordBoot(root, target.id), logPath(root, id), id);
+    const child = startReleaseDaemon(root, target, recordBoot(root, target.id, id), logPath(root, id), id);
     p.candidate = child.pid ? processIdentity(child.pid) ?? undefined : undefined;
     writeAtomic(file(root, "pending.json"), p);
     return p;

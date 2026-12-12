@@ -64,8 +64,9 @@ export async function upgradeCli(args: string[]) {
       allowMajor: has("--allow-major"), allowDowngrade: has("--allow-downgrade"), acceptNoRollback: has("--accept-no-rollback") },
       { explicitRollback: selectedAction === "rollback" });
   } catch (error) {
-    if (selectedAction !== "rollback" || (error as { code?: string }).code !== "CRASH_LOOP_NEEDS_ROLLBACK") throw error;
-    const target = await coldRollback(DATA_ROOT, has("--allow-major"));
+    const downgrade = selectedAction === "stage" && selector && has("--allow-downgrade") ? { packageName: PACKAGE.name, selector } : undefined;
+    if ((selectedAction !== "rollback" && !downgrade) || (error as { code?: string }).code !== "CRASH_LOOP_NEEDS_ROLLBACK") throw error;
+    const target = await coldRollback(DATA_ROOT, has("--allow-major"), downgrade);
     if (has("--wait")) {
       const status = await callDaemon("agent", "service_status", {});
       if (status.runtime?.release !== target.id || readCurrent(DATA_ROOT)?.marker.id !== target.id)

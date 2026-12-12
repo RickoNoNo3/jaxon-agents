@@ -1,6 +1,7 @@
 import { readReleaseState } from "../release/state-preflight.ts";
 import { openHotfixState } from "../release/hotfix-opening.ts";
-import { readOpening } from "../release/opening-state.ts";
+import { readOpening, writeOpeningBinding, type OpeningBinding } from "../release/opening-state.ts";
+import { openingGeneration, prepareOpening, sourceFirstAttempt } from "../release/opening-generation.ts";
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
@@ -30,7 +31,7 @@ import { APP_VERSION, checkStateSchema, CODE_ROOT, DATA_ROOT, ensureStateSchema,
 import { readCurrent } from "../launcher.ts";
 import { runtimeNode, setNodeDriftHandler } from "../environment/runtime-binaries.ts";
 import { candidateHandoff, commitHandoff } from "../release/handoff.ts";
-import { STATION_RECOVERY_BLOCK, collect, file as releaseFile, markBoot, pending, processIdentity, readOptional, scheduleStable, storeLock, writeAtomic } from "../release/store.ts";
+import { STATION_RECOVERY_BLOCK, UPGRADE_WINDOW_MS, assertUpgradeWindow, collect, file as releaseFile, markBoot, pending, processIdentity, readBoots, readOptional, releaseFirstAttempt, stableDelay, storeLock, upgradeWindowError, writeAtomic } from "../release/store.ts";
 import { UpdateService } from "../release/update.ts";
 import { candidateTimeout, checkCandidate, checkReleaseRuntime } from "./candidate.ts";
 
@@ -152,6 +153,20 @@ export async function main() {
   const nonce = RELEASE ? process.env.JAXON_HANDOFF_ID : undefined;
   const releaseHost = await acquireLock("host", nonce || process.env.JAXON_BOOT_ID || process.env.JAXON_AGENTS_REEXEC === "1" ? 15_000 : 0);
   let candidateTimer: NodeJS.Timeout | undefined;
+  let deadlineTimer: NodeJS.Timeout | undefined;
+  let stableTimer: NodeJS.Timeout | undefined;
+  let firstAttempt: number | null = null;
+  let binding!: OpeningBinding;
+  const stopForDeadline = () => {
+    console.error(upgradeWindowError("STABILITY_WINDOW_EXPIRED").message);
+    process.exit(1);
+  };
+  const checkDeadline = () => assertUpgradeWindow(firstAttempt);
+  const armDeadline = () => {
+    checkDeadline();
+    if (firstAttempt !== null) deadlineTimer = setTimeout(stopForDeadline,
+      Math.max(1, firstAttempt + UPGRADE_WINDOW_MS - Date.now())).unref();
+  };
   const connections = new Set<net.Socket>();
   let socketServer: net.Server | null = null;
   let consoleServer: WebConsole | null = null;
@@ -163,6 +178,11 @@ export async function main() {
       forgetSelfOnExit(STATE, registeredChildren(STATE).find(child => child.kind === "candidate" &&
         child.handoff_id === nonce && child.pid === process.pid && child.starttime === handoff.candidate?.starttime));
       candidateTimer = candidateTimeout(handoff);
+      const attempted = readBoots(DATA_ROOT).find(b => b.id === process.env.JAXON_BOOT_ID && b.release === RELEASE?.id);
+      if (!attempted || !Number.isSafeInteger(attempted.spawned_at) || attempted.spawned_at <= 0 || attempted.spawned_at > Date.now())
+        throw upgradeWindowError("FIRST_ATTEMPT_UNAVAILABLE");
+      firstAttempt = attempted.spawned_at;
+      armDeadline();
       readReleaseState(DATA_ROOT, false);
     } else if (RELEASE) {
       const running = RELEASE;
@@ -179,13 +199,23 @@ export async function main() {
     if (!fingerprint) throw new Error("No complete build is available; run npm run build.");
     const entry = daemonEntry();
     const initialize = async () => {
-      platform.createPrivateDirectory(STATE);
-      platform.createPrivateDirectory(path.join(STATE, "logs"));
-      ensureStateSchema();
+      const generation = openingGeneration(DATA_ROOT, APP_VERSION, RELEASE?.id);
+      if (RELEASE && !generation.binding?.clean && generation.kind !== "clean") {
+        const current = readCurrent(DATA_ROOT)?.current;
+        if (!current) throw upgradeWindowError("FIRST_ATTEMPT_UNAVAILABLE");
+        firstAttempt = releaseFirstAttempt(DATA_ROOT, current, process.env.JAXON_BOOT_ID);
+        clearTimeout(deadlineTimer);
+        armDeadline();
+      }
+      binding = generation.kind === "selected" ? generation.binding : prepareOpening(DATA_ROOT, generation, APP_VERSION, RELEASE?.id);
+      if (!RELEASE) {
+        firstAttempt = sourceFirstAttempt(binding);
+        armDeadline();
+      }
       const recoveryBlock = releaseFile(DATA_ROOT, "recovery-blocked.json");
       try {
         if (!handoff) await armOpeningRecovery();
-        await openHotfixState(DATA_ROOT, RELEASE?.id);
+        await openHotfixState(DATA_ROOT, APP_VERSION, binding, checkDeadline, RELEASE?.id);
       }
       catch (error) {
         const running = RELEASE;
@@ -202,6 +232,8 @@ export async function main() {
         if (blocked?.reason === STATION_RECOVERY_BLOCK && blocked.release === RELEASE?.id)
           fs.rmSync(recoveryBlock, { force: true });
       });
+      platform.createPrivateDirectory(path.join(STATE, "logs"));
+      ensureStateSchema();
       if (!RELEASE) await migrateLegacyCredentials();
       await ensureJaXonPreset();
       const core = new OperationsCore();
@@ -463,7 +495,7 @@ export async function main() {
       sessions: ops.supervisor.sessionCounts(),
       ...(updater ? { outdated: updater.outdated, runtime: updater.status() } : {}),
     });
-    web.ops = ops!;
+    checkDeadline();
     if (RELEASE && !handoff) await platform.listenIpc(socketServer, socketPath);
 
     writeDaemonInfo({
@@ -476,21 +508,47 @@ export async function main() {
       daemon_instance: daemonInstance,
       started_at: startedAt,
     });
+    checkDeadline();
+    web.ops = ops!;
     startupComplete = true;
     if (RELEASE) {
       const running = RELEASE;
       await storeLock(DATA_ROOT, () => {
         const selected = readCurrent(DATA_ROOT);
-        markBoot(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id, "healthy");
+        checkDeadline();
+        if (!markBoot(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id, "healthy") ||
+            (binding.clean && !markBoot(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id, "stable")))
+          throw upgradeWindowError("BOOT_RECORD_UNAVAILABLE");
         collect(DATA_ROOT, [running.id, selected?.current.previous, updater?.staged].filter((id): id is string => typeof id === "string"));
       });
-      scheduleStable(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id);
+      if (!binding.clean) stableTimer = setTimeout(() => {
+        void storeLock(DATA_ROOT, () => {
+          checkDeadline();
+          if (pending(DATA_ROOT)?.from === running.id) return;
+          if (!markBoot(DATA_ROOT, process.env.JAXON_BOOT_ID, running.id, "stable")) throw upgradeWindowError("BOOT_RECORD_UNAVAILABLE");
+          clearTimeout(deadlineTimer);
+        }, 120_000).catch(error => {
+          console.error(error);
+          process.exit(1);
+        });
+      }, stableDelay()).unref();
       ops!.admission.onChange = () => updater?.schedule();
       updater?.start();
     }
     nativeModelCatalog.start();
     ops!.activityGraph.startBackground();
     if (!RELEASE) {
+      const markSourceStable = () => {
+        checkDeadline();
+        binding = { ...binding, stabilized_at: Date.now() };
+        writeOpeningBinding(DATA_ROOT, binding);
+        clearTimeout(deadlineTimer);
+      };
+      if (binding.clean && binding.stabilized_at === undefined) markSourceStable();
+      else if (firstAttempt !== null) stableTimer = setTimeout(() => {
+        try { markSourceStable(); }
+        catch (error) { console.error(error); process.exit(1); }
+      }, stableDelay()).unref();
       ops!.admission.onChange = scheduleRestartCheck;
       restartTimer = setInterval(scheduleRestartCheck, 30_000);
       restartTimer.unref();
@@ -498,6 +556,8 @@ export async function main() {
     }
   } catch (error) {
     clearTimeout(candidateTimer);
+    clearTimeout(deadlineTimer);
+    clearTimeout(stableTimer);
     socketServer?.close();
     for (const socket of connections) socket.destroy();
     consoleServer?.close();
