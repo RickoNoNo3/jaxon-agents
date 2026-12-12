@@ -1,3 +1,4 @@
+import { ownerDataRoot } from "../release/opening-state.ts";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -25,7 +26,7 @@ export function pollHistoryHandoff(sessionDir: string, instanceId: string, handl
   // Deliberately synchronous: the Pi event loop cannot append while the daemon owns this exchange.
   // No timeout after sending the request: timing out could let Pi resume during a publication.
   const result = spawnSync(process.execPath, [fileURLToPath(new URL("./history-handoff-client.js", import.meta.url)),
-    socket, path.resolve(sessionDir, "../.."), request.nonce], { stdio: "ignore", windowsHide: true });
+    socket, path.join(ownerDataRoot(sessionDir), "state"), request.nonce], { stdio: "ignore", windowsHide: true });
   const claimed = `${file}.${request.nonce}.claimed`;
   const cleanClaim = () => { try { fs.rmSync(claimed, { force: true }); } catch { /* cleanup is not authority to resume */ } };
   if (result.status === 0) {

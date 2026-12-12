@@ -1,5 +1,6 @@
 import { readReleaseState } from "../release/state-preflight.ts";
-import { StationStore } from '../stations/station-store.ts';
+import { openHotfixState } from "../release/hotfix-opening.ts";
+import { readOpening } from "../release/opening-state.ts";
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import { platform } from "../platform/index.ts";
@@ -25,11 +26,11 @@ import { WebConsole } from "../console/server.ts";
 import { computeFingerprint } from "./fingerprint.ts";
 import { daemonEntry, daemonLog, daemonSocketPath } from "./paths.ts";
 import type { MemberCredentials } from "../stations/activity.ts";
-import { APP_VERSION, checkStateSchema, DATA_ROOT, ensureStateSchema, PACKAGE, RELEASE, STATE } from "../root.ts";
+import { APP_VERSION, checkStateSchema, CODE_ROOT, DATA_ROOT, ensureStateSchema, PACKAGE, RELEASE, STATE } from "../root.ts";
 import { readCurrent } from "../launcher.ts";
 import { runtimeNode, setNodeDriftHandler } from "../environment/runtime-binaries.ts";
 import { candidateHandoff, commitHandoff } from "../release/handoff.ts";
-import { STATION_RECOVERY_BLOCK, collect, file as releaseFile, markBoot, pending, readOptional, scheduleStable, storeLock, writeAtomic } from "../release/store.ts";
+import { STATION_RECOVERY_BLOCK, collect, file as releaseFile, markBoot, pending, processIdentity, readOptional, scheduleStable, storeLock, writeAtomic } from "../release/store.ts";
 import { UpdateService } from "../release/update.ts";
 import { candidateTimeout, checkCandidate, checkReleaseRuntime } from "./candidate.ts";
 
@@ -118,6 +119,35 @@ function writeDaemonInfo(info: unknown) {
   fs.renameSync(temporary, file);
 }
 
+async function armOpeningRecovery(handoff?: string) {
+  if (!RELEASE) return;
+  const identity = processIdentity(process.pid);
+  if (!identity) throw new Error("SERVICE_OPENING_RECOVERY_UNAVAILABLE");
+  const log = handoff
+    ? fs.openSync(releaseFile(DATA_ROOT, `logs/handoff-${handoff}.log`), fs.constants.O_WRONLY | fs.constants.O_APPEND)
+    : fs.openSync(daemonLog(), "a", platform.privateFileMode);
+  try {
+    const env = { ...process.env };
+    for (const key of ["JAXON_HANDOFF_ID", "JAXON_BOOT_ID", "NODE_OPTIONS", "NODE_PATH"]) delete env[key];
+    const child = platform.spawnDetached(process.execPath,
+      [path.join(CODE_ROOT, "dist/daemon/opening-recovery.js"), String(identity.pid), identity.starttime, handoff ?? ""],
+      { stdio: ["ignore", "pipe", log], env });
+    child.unref();
+    await new Promise<void>((resolve, reject) => {
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
+        child.stdout?.destroy();
+        if (ok) resolve();
+        else reject(new Error("SERVICE_OPENING_RECOVERY_UNAVAILABLE"));
+      };
+      const timer = setTimeout(() => finish(false), 5_000);
+      child.stdout?.once("data", bytes => finish(bytes.toString() === "1\n"));
+      child.once("error", () => finish(false));
+      child.once("exit", () => finish(false));
+    });
+  } finally { fs.closeSync(log); }
+}
+
 export async function main() {
   const nonce = RELEASE ? process.env.JAXON_HANDOFF_ID : undefined;
   const releaseHost = await acquireLock("host", nonce || process.env.JAXON_BOOT_ID || process.env.JAXON_AGENTS_REEXEC === "1" ? 15_000 : 0);
@@ -153,10 +183,13 @@ export async function main() {
       platform.createPrivateDirectory(path.join(STATE, "logs"));
       ensureStateSchema();
       const recoveryBlock = releaseFile(DATA_ROOT, "recovery-blocked.json");
-      try { new StationStore().normalizeLiveCoordination(); }
+      try {
+        if (!handoff) await armOpeningRecovery();
+        await openHotfixState(DATA_ROOT, RELEASE?.id);
+      }
       catch (error) {
         const running = RELEASE;
-        if (running) await storeLock(DATA_ROOT, () => {
+        if (running && !readOpening(DATA_ROOT)) await storeLock(DATA_ROOT, () => {
           if (readCurrent(DATA_ROOT)?.marker.id !== running.id) return;
           // An already-running older relay can still execute its own coldStart
           // after our commit. It knows the existing hard gate, not this reason.
@@ -397,6 +430,7 @@ export async function main() {
     const port = await listenConsole(web);
     if (handoff) {
       await checkCandidate(socketPath, handoff);
+      await armOpeningRecovery(handoff.handoff_id);
       await commitHandoff(DATA_ROOT, handoff);
       clearTimeout(candidateTimer);
       await initializeOperations();
@@ -436,6 +470,7 @@ export async function main() {
       daemon_instance: daemonInstance,
       started_at: startedAt,
     });
+    startupComplete = true;
     if (RELEASE) {
       const running = RELEASE;
       await storeLock(DATA_ROOT, () => {
@@ -447,7 +482,6 @@ export async function main() {
       ops!.admission.onChange = () => updater?.schedule();
       updater?.start();
     }
-    startupComplete = true;
     nativeModelCatalog.start();
     ops!.activityGraph.startBackground();
     if (!RELEASE) {

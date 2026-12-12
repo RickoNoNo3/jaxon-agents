@@ -1,3 +1,5 @@
+import { businessDirectory } from "../release/opening-state.ts";
+import { DATA_ROOT } from "../root.ts";
 import { NativeConnections, readNativeConnection, isNativeKind, type NativeCreate, type NativeDraft, type NativePatch, type PublicNativeConnection } from "./native.ts";
 import { inspectNativeConnection } from "../native-cli/registry.ts";
 import { OpenAIBrowserCallback } from "./callback-landing.ts";
@@ -268,7 +270,7 @@ export class ConnectionManager {
     if (!this.getNative(connectionId)) this.requireConnection(connectionId);
     if (listPresets().some((preset) => preset.connection === connectionId))
       fail("CONNECTION_IN_USE", "A current preset revision references this connection", { connection_id: connectionId });
-    const sessions = path.join(STATE, "sessions");
+    const sessions = businessDirectory(DATA_ROOT, "sessions");
     if (fs.existsSync(sessions)) {
       for (const session of fs.readdirSync(sessions)) {
         let meta: any = null;

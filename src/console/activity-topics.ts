@@ -1,3 +1,4 @@
+import { businessDirectory } from "../release/opening-state.ts";
 import { createHash, randomUUID } from 'node:crypto';
 import { platform } from "../platform/index.ts";
 import * as fs from 'node:fs';
@@ -99,7 +100,7 @@ function readFileTail(file: string, maxBytes: number): string | null {
 
 /** The bridge writes this while a turn streams; adopt it only for the exact live instance and turn. */
 function currentPreview(meta: any): { text: string; chars: number; at: number; messageIndex: number | null } | null {
-  const raw = readFileTail(path.join(STATE, 'sessions', meta.session_id, 'activity-preview.json'), PREVIEW_MAX_BYTES);
+  const raw = readFileTail(path.join(businessDirectory(DATA_ROOT, "sessions"), meta.session_id, 'activity-preview.json'), PREVIEW_MAX_BYTES);
   if (raw === null) return null;
   let preview: any;
   try { preview = JSON.parse(raw); } catch { return null; }

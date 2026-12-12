@@ -1,3 +1,5 @@
+import { committedMedia } from "./attachment-object.ts";
+import { businessDirectory } from "../release/opening-state.ts";
 import { RETRY_CAPABILITY_BLOCK, requireRetryCapability, retrySourceForDirectory } from "../readiness/retry-capability.ts";
 import { runtimeAgentPath, sealSnapshotConfigs, writeSnapshotConfig } from "./snapshot-config.ts";
 import type { CoordinationReservation } from "../stations/coordination.ts";
@@ -110,7 +112,7 @@ function hasPrivateDispatch(content: unknown): boolean {
     : dispatchHasPrivateSection(content);
 }
 
-const SESSIONS = path.join(STATE, "sessions");
+const sessionsDirectory = () => businessDirectory(DATA_ROOT, "sessions");
 const ARCHIVE_META = path.join(STATE, "session-archive-meta");
 const archiveMetaFile = (id: string) => path.join(ARCHIVE_META, `${id}.json`);
 const idleOverride = Number(process.env.JAXON_IDLE_TO_CLOSED_MS);
@@ -494,7 +496,7 @@ class ManagedSession {
       // The complete installed directory wins even if cleanup is interrupted.
       this.meta = meta;
       this.archive = undefined;
-      syncDirectory(SESSIONS);
+      syncDirectory(sessionsDirectory());
     } catch (error) {
       signal?.throwIfAborted();
       if (this.archive && !(publication && error instanceof OpError)) fail("SESSION_ARCHIVE_UNAVAILABLE", this.meta.session_id,
@@ -504,7 +506,7 @@ class ManagedSession {
     try {
       fs.rmSync(archive.filename, { force: true });
       fs.rmSync(archiveMetaFile(this.meta.session_id), { force: true });
-      syncDirectory(SESSIONS);
+      syncDirectory(sessionsDirectory());
     } catch (error) { console.error("Cleaning restored session archive", this.meta.session_id, error); }
   }
   entries = () => readEntries(this.file("session.jsonl"), this.meta.session_id);
@@ -624,13 +626,13 @@ export class SessionSupervisor {
       void this.settlePendingSourceSwitches()
         .catch((error) => console.error("Settling readiness switches", error));
     };
-    fs.mkdirSync(SESSIONS, { recursive: true });
+    fs.mkdirSync(sessionsDirectory(), { recursive: true });
     try { cleanInterruptedArchiveReads(); }
     catch (error) { console.error("Cleaning interrupted archive reads", error); }
-    const entries = fs.readdirSync(SESSIONS);
+    const entries = fs.readdirSync(sessionsDirectory());
     const ids = new Set(entries.map(name => name.replace(/\.zst$/, "")).filter(name => /^ses_[a-f0-9]+$/.test(name)));
     for (const id of ids) {
-      const dir = path.join(SESSIONS, id);
+      const dir = path.join(sessionsDirectory(), id);
       let archive: SessionArchive | undefined;
       let meta: any;
       try {
@@ -722,7 +724,7 @@ export class SessionSupervisor {
 
   private collectInterruptedArchives(id: string) {
     for (const name of this.interruptedArchives.get(id) ?? [])
-      fs.rmSync(path.join(SESSIONS, name), { recursive: true, force: true });
+      fs.rmSync(path.join(sessionsDirectory(), name), { recursive: true, force: true });
     this.interruptedArchives.delete(id);
   }
 
@@ -1101,7 +1103,7 @@ export class SessionSupervisor {
     const keep = compact < 0 ? 0 : history.findIndex(entry => entry.id === history[compact].firstKeptEntryId);
     const intents = new Map(history.filter(entry => entry.customType === "mcp_turn_intent").map(entry => [entry.id, entry.data?.attachments]));
     const replay = history.slice(Math.max(keep, 0)).flatMap(entry => entry.message?.role === "user" ? intents.get(entry.parentId) ?? [] : []);
-    await assertMediaSupported(source, snapshot, replay);
+    await assertMediaSupported(source, snapshot, committedMedia(s.file, replay));
   }
 
   prepareStart(p: any, renderedPrompt?: string) {
@@ -1195,8 +1197,8 @@ export class SessionSupervisor {
       inheritedMedia.push(...records.values());
     }
     const id = membership?.session_id ?? allocateSessionId();
-    const dir = path.join(SESSIONS, id);
-    const temp = path.join(SESSIONS, `.tmp-duplicate-${id}`);
+    const dir = path.join(sessionsDirectory(), id);
+    const temp = path.join(sessionsDirectory(), `.tmp-duplicate-${id}`);
     fs.rmSync(temp, { recursive: true, force: true });
     let s: ManagedSession | undefined;
     const published = { value: false };
@@ -2320,13 +2322,13 @@ export class SessionSupervisor {
       await new SessionArchive(temporary, id).verify();
       if (!this.canArchive(s) || !fs.readFileSync(meta).equals(baseline)) return;
       fs.renameSync(temporary, archive);
-      syncDirectory(SESSIONS);
+      syncDirectory(sessionsDirectory());
       const packed = new SessionArchive(archive, id);
       // Rename the whole directory before collecting it. A crash cannot leave a
       // partly removed directory at the authoritative session path.
       fs.renameSync(s.dir, retired);
       s.archive = packed;
-      syncDirectory(SESSIONS);
+      syncDirectory(sessionsDirectory());
       fs.rmSync(retired, { recursive: true, force: true });
       this.collectInterruptedArchives(id);
     } finally { fs.rmSync(temporary, { force: true }); }
@@ -2380,8 +2382,8 @@ export class SessionSupervisor {
   private async createSession(agent: string, workspace: string, taskId: string | null, rec: Rec,
     membership?: MemberStart, cueNewPending = false, idle = false, media: AttachmentRecord[] = [], staged?: StagedInput) {
     const id = membership?.session_id ?? allocateSessionId();
-    const final = path.join(SESSIONS, id);
-    const dir = staged ? path.join(SESSIONS, `.tmp-start-${id}`) : final;
+    const final = path.join(sessionsDirectory(), id);
+    const dir = staged ? path.join(sessionsDirectory(), `.tmp-start-${id}`) : final;
     for (const d of ["inbox", "home", "artifacts"]) fs.mkdirSync(path.join(dir, d), { recursive: true });
     const { presetId, rev, source } = await (async () => {
       try {
@@ -3256,7 +3258,7 @@ export class SessionSupervisor {
     const intent = entries.find(entry => entry.customType === "mcp_turn_intent" && entry.data?.merged_batch?.batch_id === batch.batch_id);
     const user = intent && entries.find(entry => entry.parentId === intent.id && entry.message?.role === "user");
     if (!user || !intent) return fail("BATCH_HISTORY_MISSING");
-    return { content: user.message.content, outbound: intent.data.batchOutboundParts, attachments: intent.data.attachments };
+    return { content: user.message.content, outbound: intent.data.batchOutboundParts, attachments: committedMedia(s.file, intent.data.attachments ?? []) };
   }
 
   private async commitAuthorizedSteer(s: ManagedSession, params: any, content: Content | undefined, rec: Rec,
@@ -3477,7 +3479,7 @@ export class SessionSupervisor {
       const intent = entries.find(entry => entry.customType === "mcp_turn_intent" && entry.data?.merged_batch?.batch_id === batch.batch_id);
       const user = entries.find(entry => entry.parentId === intent?.id && entry.message?.role === "user");
       if (!user || !intent) fail("BATCH_HISTORY_MISSING");
-      const attachments: AttachmentRecord[] = intent.data.attachments ?? [];
+      const attachments = committedMedia(s.file, intent.data.attachments ?? []);
       await this.checkSessionMedia(s, attachments);
       this.authorizeBatchExecution(s);
       const native = this.nativeSelection(s);
@@ -5385,7 +5387,7 @@ export class SessionSupervisor {
       fs.renameSync(pending, old.filename);
       s.archive = new SessionArchive(old.filename, s.meta.session_id);
       s.meta = staged.meta;
-      syncDirectory(SESSIONS);
+      syncDirectory(sessionsDirectory());
       this.onSave(s, s.meta.status);
       s.notify();
       return outcome;

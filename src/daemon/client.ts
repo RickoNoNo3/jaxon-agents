@@ -1,3 +1,4 @@
+import { readOpening } from "../release/opening-state.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import type * as net from "node:net";
@@ -204,7 +205,7 @@ export async function probeMcpDaemon(signal: AbortSignal,
   } catch (error) {
     if (signal.aborted || !transient.has(errorCode(error))) throw error;
     const blocked = RELEASE && disk<{ release?: string; reason?: string; handoff_id?: string }>("recovery-blocked.json");
-    if (blocked && blocked.release === release && blocked.reason !== STATION_RECOVERY_BLOCK) return { phase: "blocked", reason: "NODE_RUNTIME_INCOMPATIBLE", handoff_id: blocked.handoff_id, release };
+    if (blocked && blocked.release === release && blocked.reason !== STATION_RECOVERY_BLOCK && !readOpening(DATA_ROOT)) return { phase: "blocked", reason: "NODE_RUNTIME_INCOMPATIBLE", handoff_id: blocked.handoff_id, release };
     if (startupGate?.stamp === startupStamp(release)) {
       if (startupGate.reason === "CRASH_LOOP_NEEDS_ROLLBACK" && release && (!crashLoop(DATA_ROOT, release) || Date.now() >= startupGate.retryAt)) startupGate = undefined;
       else if (startupGate.reason === "NODE_RUNTIME_INCOMPATIBLE" && selected) {

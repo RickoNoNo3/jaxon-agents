@@ -1,8 +1,9 @@
+import { ownerDataRoot } from "../release/opening-state.ts";
 import { pollHistoryHandoff } from "./history-handoff.ts";
 import { randomUUID } from "node:crypto";
 import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
 import { embeddedPromptRef, readSnapshotObject } from "../sessions/objects.ts";
-import { readMedia } from "../sessions/attachment-object.ts";
+import { committedMedia, readMedia } from "../sessions/attachment-object.ts";
 import type { AttachmentRecord } from "../sessions/attachments.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -174,7 +175,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
     const binding = path.join(sessionDir, 'embedded-system.json');
     const current = fs.existsSync(binding) ? JSON.parse(fs.readFileSync(binding, 'utf8')) : null;
     if (current?.embedded_prompt_version !== LAZY_CONTEXT_PROMPT_VERSION) throw new Error('MEMBER_CONTEXT_UNAVAILABLE');
-    lazyMemberPrompt = readSnapshotObject(embeddedPromptRef(current), path.resolve(sessionDir, '../../..')).toString('utf8');
+    lazyMemberPrompt = readSnapshotObject(embeddedPromptRef(current), ownerDataRoot(sessionDir)).toString('utf8');
     pi.on('cache_warming_decision', () => ({ action: 'stop' }));
     pi.on('before_agent_start', ({ systemPromptOptions }) => {
       // The forced-prompt projection would discard the request-local managed section.
@@ -421,7 +422,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
     await reconcileSource(ctx);
   };
 
-  const attachmentDataRoot = path.resolve(sessionDir, "../../..");
+  const attachmentDataRoot = ownerDataRoot(sessionDir);
   const failMedia = (ctx: ExtensionContext) => {
     if (mediaFailed) return;
     mediaFailed = true;
@@ -449,7 +450,7 @@ export default function mcpBridge(pi: ExtensionAPI) {
         const records = intents.get(jaxonMediaToken);
         if (!records?.length) throw new Error();
         const content = typeof clean.content === "string" ? [{ type: "text" as const, text: clean.content }] : clean.content;
-        const images = records.map(record => ({ type: "image" as const, mimeType: record.media_type,
+        const images = committedMedia(name => path.join(sessionDir, name), records).map(record => ({ type: "image" as const, mimeType: record.media_type,
           data: readMedia(attachmentDataRoot, record).toString("base64") }));
         return [message, { ...clean, content: [...content.filter(part => part.type !== "text" || part.text.length), ...images] }] as const;
       }));

@@ -1,3 +1,4 @@
+import { businessDirectory } from "../release/opening-state.ts";
 import { promptReviewPolicy, type PromptReviewSettings } from "./prompt-review-policy.ts";
 import * as fs from 'node:fs';
 import { platform } from "../platform/index.ts";
@@ -100,7 +101,7 @@ const preNormalizationCoordination = coordinationSettings.partial().extend({
 
 export class StationStore {
   readonly root: string;
-  constructor(root = path.join(DATA_ROOT, 'stations')) { this.root = root; }
+  constructor(root = businessDirectory(DATA_ROOT, "stations")) { this.root = root; }
 
   private dir(name: string) { return path.join(this.root, name); }
   private names() {

@@ -1,3 +1,4 @@
+import { businessDirectory } from "./opening-state.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { missing } from "../launcher.ts";
@@ -19,7 +20,7 @@ export function readReleaseState(root: string, includeStations: boolean) {
       throw new Error(`HANDOFF_STATE_UNREADABLE: ${path.relative(root, name)}`);
     }
   }
-  for (const dir of directories(path.join(state, "sessions"))) json(path.join(dir, "meta.json"), false);
+  for (const dir of directories(businessDirectory(root, "sessions"))) json(path.join(dir, "meta.json"), false);
   for (const dir of directories(path.join(state, "connections"))) json(path.join(dir, "meta.json"), false);
   for (const dir of directories(path.join(root, "agents"))) {
     let current: string;
@@ -31,7 +32,7 @@ export function readReleaseState(root: string, includeStations: boolean) {
     json(path.join(rev, "harness.json"), false);
   }
   if (!includeStations) return;
-  for (const dir of directories(path.join(root, "stations"))) {
+  for (const dir of directories(businessDirectory(root, "stations"))) {
     let current: string;
     try { current = fs.readFileSync(path.join(dir, "CURRENT"), "utf8").trim(); }
     catch (error) { if (missing(error)) continue; throw error; }

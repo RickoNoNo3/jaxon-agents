@@ -1,3 +1,4 @@
+import { readOpening } from "./opening-state.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -173,7 +174,10 @@ export class UpdateService {
   }
 
   private verify(to: Published & { id?: string }, allowMajor: boolean, allowDowngrade: boolean) {
-    if (versionOrder(to.version, this.from.version) < 0 && !allowDowngrade) fail("DOWNGRADE_REFUSED");
+    if (versionOrder(to.version, this.from.version) < 0) {
+      if (!allowDowngrade) fail("DOWNGRADE_REFUSED");
+      if (readOpening(this.root)) fail("CRASH_LOOP_NEEDS_ROLLBACK");
+    }
     const result = releaseTier(this.from, to);
     if (result.tier === "T3" || result.tier === null || (result.tier === "T2" && !allowMajor)) {
       this.update({ state: "blocked", tier: result.tier, blocked_reason: result.reason, details: "details" in result ? result.details : undefined });
@@ -410,6 +414,7 @@ export class UpdateService {
         return this.status();
       }
       if (q.action === "rollback") {
+        if (readOpening(this.root)) fail("CRASH_LOOP_NEEDS_ROLLBACK");
         const prev = readCurrent(this.root)?.current.previous;
         if (!prev) return fail("NO_PREVIOUS_RELEASE");
         const target = releaseFor(this.root, prev);

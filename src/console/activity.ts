@@ -1,3 +1,4 @@
+import { businessDirectory } from "../release/opening-state.ts";
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -38,7 +39,7 @@ const successfulCue = (row: CueLog): row is Exclude<CueLog, { delivery: 'undeliv
   (row.delivery === 'woken' || row.delivery === 'steered') && row.to.target !== 'master' && row.from.agent !== 'master';
 
 function recentSessionEntries(sessionId: string) {
-  const file = path.join(STATE, 'sessions', sessionId, 'session.jsonl');
+  const file = path.join(businessDirectory(DATA_ROOT, "sessions"), sessionId, 'session.jsonl');
   try {
     const stat = fs.statSync(file);
     const start = Math.max(0, stat.size - 512 * 1024);

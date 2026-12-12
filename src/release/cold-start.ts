@@ -1,3 +1,4 @@
+import { discardOpeningStaging, confirmOpening } from "./opening-state.ts";
 import * as fs from "node:fs";
 import { OpError } from "../ops/errors.ts";
 import { readReleaseState } from "./state-preflight.ts";
@@ -6,11 +7,19 @@ import { assertRestartable, releaseTier } from "./meta.ts";
 import { startReleaseDaemon } from "./handoff.ts";
 import { STATION_RECOVERY_BLOCK, bootAlive, crashLoop, failures, file, pending, readOptional, recentBoots, recordBoot, recordFailure, releaseFor, releasePath, storeLock, writeAtomic } from "./store.ts";
 
+function assertRollbackBoundary(root: string) {
+  try {
+    if (!confirmOpening(root)) return;
+  } catch { rollbackUnavailable("SERVICE_OPENING_RESTORE_BACKUP"); }
+  rollbackUnavailable("SERVICE_OPENING_RESTORE_BACKUP");
+}
+
 function rollbackUnavailable(detail: string): never {
   throw Object.assign(new Error(`CRASH_LOOP_NEEDS_ROLLBACK: ${detail}`), { code: "CRASH_LOOP_NEEDS_ROLLBACK" });
 }
 
 function previousTarget(root: string, selected: NonNullable<ReturnType<typeof readCurrent>>, major: boolean) {
+  assertRollbackBoundary(root);
   if (!selected.current.previous) throw new Error("NO_PREVIOUS_RELEASE");
   const previous = releaseFor(root, selected.current.previous);
   const tier = releaseTier(selected.marker, previous);
@@ -27,6 +36,7 @@ function previousTarget(root: string, selected: NonNullable<ReturnType<typeof re
 function switchBack(root: string, selected: NonNullable<ReturnType<typeof readCurrent>>, previous: ReturnType<typeof previousTarget>) {
   recordFailure(root, selected.marker, "crash_loop");
   writeCurrent(root, { release: previous.id, previous: null, committed_at: new Date().toISOString() });
+  discardOpeningStaging(root);
   const blockPath = file(root, "recovery-blocked.json");
   const block = readOptional<{ release?: string; reason?: string }>(blockPath);
   if (block?.reason === STATION_RECOVERY_BLOCK && block.release === selected.marker.id) fs.rmSync(blockPath, { force: true });
@@ -39,6 +49,8 @@ export async function coldRollback(root: string, allowMajor: boolean) {
     try {
       const selected = readCurrent(root);
       if (!selected) throw new Error("RUNTIME_STORE_CORRUPT: no usable current release");
+      if (diskSchema(root) !== selected.marker.runtime.state_schema) throw new Error("STATE_SCHEMA_UNSUPPORTED");
+      assertRollbackBoundary(root);
       if (!crashLoop(root, selected.marker.id)) rollbackUnavailable("no active crash loop; retry through the daemon");
       let previous;
       try { previous = previousTarget(root, selected, allowMajor); }
@@ -96,8 +108,11 @@ export async function coldStart(root: string, packageName: string, rollback: "au
       const selected = readCurrent(root);
       if (!selected) throw new Error("RUNTIME_STORE_CORRUPT: no usable current release");
       let marker = selected.marker;
+      if (diskSchema(root) !== marker.runtime.state_schema) throw new Error("STATE_SCHEMA_UNSUPPORTED");
+      let active;
+      try { active = confirmOpening(root); } catch { rollbackUnavailable("SERVICE_OPENING_RESTORE_BACKUP"); }
       const blocked = readOptional<{ release?: string; reason?: string }>(file(root, "recovery-blocked.json"));
-      if (blocked?.release === marker.id && blocked.reason !== STATION_RECOVERY_BLOCK) throw new Error("NODE_RUNTIME_INCOMPATIBLE: last handoff could not safely restart the previous daemon");
+      if (!active && blocked?.release === marker.id && blocked.reason !== STATION_RECOVERY_BLOCK) throw new Error("NODE_RUNTIME_INCOMPATIBLE: last handoff could not safely restart the previous daemon");
       const boots = recentBoots(root).filter(b => b.release === marker.id);
       const last = boots.at(-1);
       if (last && (bootAlive(last) || Date.now() - last.spawned_at < 750)) return null;
@@ -124,7 +139,8 @@ export async function coldStart(root: string, packageName: string, rollback: "au
           assertRestartable(replacement.node);
           if (failures(root).some(({ value }) => value.release === replacement.id && JSON.stringify(value.node) === JSON.stringify(replacement.node)))
             throw new Error("replacement has previously failed");
-          writeCurrent(root, { release: replacement.id, previous: marker.id, committed_at: new Date().toISOString() });
+          writeCurrent(root, { release: replacement.id, previous: selected.current.opening_previous ? null : marker.id,
+            ...(selected.current.opening_previous ? { opening_previous: selected.current.opening_previous } : {}), committed_at: new Date().toISOString() });
           marker = replacement;
         } catch (error) {
           writeAtomic(file(root, "cold-repair-failed.json"), { release: marker.id, caller: callerPin });

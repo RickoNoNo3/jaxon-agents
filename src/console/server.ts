@@ -1,3 +1,5 @@
+import { businessDirectory } from "../release/opening-state.ts";
+import { DATA_ROOT } from "../root.ts";
 import { consoleJaXonCaller } from "../ops/promise.ts";
 import { getPresetRedacted, JAXON, listMcpServers, listPresets } from "../agents/directory-store.ts";
 import * as fs from "node:fs";
@@ -704,7 +706,7 @@ export class WebConsole {
       return;
     }
     try {
-      const original = path.join(STATE, "sessions", sessionId, "artifacts");
+      const original = path.join(businessDirectory(DATA_ROOT, "sessions"), sessionId, "artifacts");
       const relative = path.relative(original, path.resolve(original, requestedPath));
       if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)) {
         send(response, 403, "Artifact path is outside this session", { "Content-Type": "text/plain; charset=utf-8" });

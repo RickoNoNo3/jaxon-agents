@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readOpening, writeOpenedSelection } from "./release/opening-state.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -19,7 +20,7 @@ export interface ReleaseMarker {
   node: { exec_path: string; abi: string; stat: NodeStat };
   data_root: string; source: string; verified_at: string; native?: NativeBuild;
 }
-export interface Current { release: string; previous: string | null; committed_at: string; handoff_id?: string }
+export interface Current { release: string; previous: string | null; committed_at: string; handoff_id?: string; opening_previous?: string }
 const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const hash = (content: Buffer | string) => createHash("sha256").update(content).digest("hex");
 export const readJson = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -151,11 +152,14 @@ export function readCurrent(root: string): { current: Current; marker: ReleaseMa
     const current = readJson(path.join(root, "runtime/current.json"));
     if (!safeId(current?.release)) return null;
     const releaseRoot = path.join(root, "runtime/releases", current.release);
-    return { current, marker: readRelease(releaseRoot, root), releaseRoot };
+    const marker = readRelease(releaseRoot, root);
+    if (safeId(current.opening_previous) && !readOpening(root)) current.previous = current.opening_previous;
+    return { current, marker, releaseRoot };
   } catch { return null; }
 }
 
 export function writeCurrent(root: string, current: Current) {
+  if (writeOpenedSelection(root, current)) return;
   const runtime = path.join(root, "runtime");
   const temp = path.join(runtime, `.current-${randomUUID()}`);
   try {
@@ -422,6 +426,8 @@ async function bootstrap(root: string, codeRoot: string, name: string) {
       throw new Error("RUNTIME_STORE_CORRUPT: the daemon is running; current was not changed");
     }
     try {
+      const active = readOpening(root);
+      if (active?.opening.release) throw new Error("RUNTIME_STORE_CORRUPT");
       if (pathExists(path.join(root, "runtime/pending.json"))) throw new Error("RUNTIME_STORE_CORRUPT: incomplete handoff; current was not changed");
       const marker = await installSelf(root, codeRoot, name);
       writeCurrent(root, { release: marker.id, previous: null, committed_at: new Date().toISOString() });

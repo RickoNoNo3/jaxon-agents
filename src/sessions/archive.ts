@@ -175,20 +175,24 @@ export async function writeArchive(dir: string, filename: string, id: string, su
       }
     }
     const manifest = Buffer.from(JSON.stringify({ schema: 1, session_id: id, entries, summary } satisfies Manifest));
-    const indexHeader = Buffer.alloc(8);
-    indexHeader.writeUInt32LE(skipMagic);
-    indexHeader.writeUInt32LE(manifest.length, 4);
-    writeAll(out, indexHeader);
-    writeAll(out, manifest);
-    const header = Buffer.alloc(headerSize);
-    header.writeUInt32LE(skipMagic);
-    header.writeUInt32LE(headerSize - 8, 4);
-    header.write("JAXONAR1", 8, "ascii");
-    header.writeBigUInt64LE(BigInt(offset), 16);
-    Buffer.from(sha256(manifest), "hex").copy(header, 24);
-    writeAll(out, header, 0);
-    fs.fsyncSync(out);
+    writeArchiveIndex(out, manifest, offset);
   } finally { fs.closeSync(out); }
+}
+
+function writeArchiveIndex(out: number, manifest: Buffer, offset: number) {
+  const indexHeader = Buffer.alloc(8);
+  indexHeader.writeUInt32LE(skipMagic);
+  indexHeader.writeUInt32LE(manifest.length, 4);
+  writeAll(out, indexHeader);
+  writeAll(out, manifest);
+  const header = Buffer.alloc(headerSize);
+  header.writeUInt32LE(skipMagic);
+  header.writeUInt32LE(headerSize - 8, 4);
+  header.write("JAXONAR1", 8, "ascii");
+  header.writeBigUInt64LE(BigInt(offset), 16);
+  Buffer.from(sha256(manifest), "hex").copy(header, 24);
+  writeAll(out, header, 0);
+  fs.fsyncSync(out);
 }
 
 type FileEntry = Extract<Entry, { type: "file" }>;
@@ -382,6 +386,52 @@ export class SessionArchive {
         else if (entry.type === "credential") credentialPaths(entry, this.meta);
       }
     } finally { fs.closeSync(fd); }
+  }
+
+  async rewriteFiles(output: string, transform: (name: string, bytes: Buffer) => Buffer | undefined,
+    select: (name: string) => boolean) {
+    const input = fs.openSync(this.filename, "r");
+    const replacements = new Map<string, Buffer>();
+    try {
+      for (const entry of this.entries.values()) {
+        if (entry.type !== "file" || !select(entry.name)) continue;
+        const replacement = transform(entry.name, Buffer.concat([...this.fileBlocks(input, entry)]));
+        if (replacement) replacements.set(entry.name, replacement);
+      }
+      if (!replacements.size) return false;
+      const out = fs.openSync(output, "wx", platform.privateFileMode);
+      try {
+        writeAll(out, Buffer.alloc(headerSize));
+        let offset = headerSize;
+        const entries: Entry[] = [];
+        for (const entry of this.entries.values()) {
+          if (entry.type !== "file") { entries.push(entry); continue; }
+          const replacement = replacements.get(entry.name);
+          if (!replacement) {
+            let at = this.offsets.get(entry.name)!;
+            for (const size of entry.frames) {
+              writeAll(out, readAt(input, size, at));
+              at += size;
+              offset += size;
+            }
+            entries.push(entry);
+          } else {
+            const frames: number[] = [];
+            for (let at = 0; at < replacement.length; at += blockSize) {
+              const frame = await compress(replacement.subarray(at, at + blockSize));
+              writeAll(out, frame);
+              frames.push(frame.length);
+              offset += frame.length;
+            }
+            entries.push({ ...entry, bytes: replacement.length, digest: sha256(replacement), frames });
+          }
+        }
+        const manifest = Buffer.from(JSON.stringify({ schema: 1, session_id: this.meta.session_id,
+          entries, summary: this.summary } satisfies Manifest));
+        writeArchiveIndex(out, manifest, offset);
+      } finally { fs.closeSync(out); }
+      return true;
+    } finally { fs.closeSync(input); }
   }
 
   project(root: string, name: string) { for (const _ of this.unpack(root, name)) { /* Read-only projection. */ } }

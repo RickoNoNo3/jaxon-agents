@@ -1,3 +1,4 @@
+import { readOpening } from "./opening-state.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -187,7 +188,7 @@ async function recoverAbortedHandoff(root: string, abandoned: Pending, reason: s
       }
       const failed = releaseFor(root, p.to);
       recordFailure(root, failed, reason, logPath(root, id));
-      if (!recover) writeAtomic(file(root, "recovery-blocked.json"), { release: p.from, reason: "NODE_RUNTIME_INCOMPATIBLE", handoff_id: id });
+      if (!recover && !readOpening(root)) writeAtomic(file(root, "recovery-blocked.json"), { release: p.from, reason: "NODE_RUNTIME_INCOMPATIBLE", handoff_id: id });
       forgetPending(root);
       if (recover) startReleaseDaemon(root, recover, recordBoot(root, recover.id));
     });
@@ -293,8 +294,8 @@ export async function commitHandoff(root: string, expected: Pending) {
     guardHandoff(current.marker, releaseFor(root, p.to), p.rollback);
     if (Date.now() >= p.deadline) throw new Error("HANDOFF_NOT_AUTHORIZED");
     linkBootToHandoff(root, process.env.JAXON_BOOT_ID, p.handoff_id);
-    writeCurrent(root, { release: p.to, previous: p.from, handoff_id: p.handoff_id, committed_at: new Date().toISOString() });
+    writeCurrent(root, { release: p.to, previous: null, opening_previous: p.from, handoff_id: p.handoff_id, committed_at: new Date().toISOString() });
     forgetPending(root);
-    fs.rmSync(file(root, "recovery-blocked.json"), { force: true });
+    if (!readOpening(root)) fs.rmSync(file(root, "recovery-blocked.json"), { force: true });
   });
 }

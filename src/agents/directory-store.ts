@@ -1,3 +1,4 @@
+import { businessDirectory } from "../release/opening-state.ts";
 import { assertNoPresetConfigRefs, readSnapshotConfig } from "../sessions/snapshot-config.ts";
 import { readNativeConnection } from "../connections/native.ts";
 import { copySkill, overlaySkills, skillEntries, skillsLocation, workingSkills } from "./skills-directory.ts";
@@ -24,7 +25,7 @@ const SOURCE_APPLICATION = ".source-application.json";
 const SOURCE_APPLICATION_CURSOR = ".source-application.cursor";
 const internalRevisionFiles = new Set([SOURCE_APPLICATION, SOURCE_APPLICATION_CURSOR, `${SOURCE_APPLICATION_CURSOR}.tmp`]);
 const INITIALIZATION = ".jaxon-initialization.json";
-const SESSIONS = path.join(STATE, "sessions");
+const sessionsDirectory = () => businessDirectory(DATA_ROOT, "sessions");
 
 export type Patch = Record<string, string | null>;
 export interface RevisionInfo { presetId: string; rev: string; dir: string }
@@ -217,8 +218,8 @@ export function setMcpAuth(name: string, json: string) {
 }
 
 export function presetInUse(presetId: string) {
-  return fs.existsSync(SESSIONS) && fs.readdirSync(SESSIONS).some((id) => {
-    const m = readJson(path.join(SESSIONS, id, "meta.json"));
+  return fs.existsSync(sessionsDirectory()) && fs.readdirSync(sessionsDirectory()).some((id) => {
+    const m = readJson(path.join(sessionsDirectory(), id, "meta.json"));
     return m?.preset_id === presetId && m.status !== "closed";
   });
 }
