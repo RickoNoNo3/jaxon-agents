@@ -13,6 +13,11 @@ type Generation =
   | { kind: "selected"; active: NonNullable<ReturnType<typeof readOpening>>; binding: OpeningBinding }
   | { kind: "legacy" | "clean"; legacy: string; binding?: OpeningBinding };
 
+export function previousSourceVersion(version: string) {
+  const match = /^(\d+\.\d+\.\d+-hotfix\.)(\d+)$/.exec(version);
+  return match && Number(match[2]) > 1 ? match[1] + (Number(match[2]) - 1) : undefined;
+}
+
 export function openingGeneration(root: string, version: string, release?: string): Generation {
   try {
     const active = readOpening(root);
@@ -53,12 +58,12 @@ export function openingGeneration(root: string, version: string, release?: strin
       const old = readOptional<{ mode?: string; version?: string }>(daemon);
       if (binding) {
         if (binding.pre_switch_generation !== legacy || binding.mode !== "source" || binding.target_version !== version || binding.stabilized_at !== undefined ||
-            (old?.version && compareVersions(old.version, version) >= 0))
+            (old && (old.mode !== "source" || old.version !== previousSourceVersion(version))))
           throw restoreOpeningBackup();
         return binding.clean ? { kind: "clean", legacy, binding } : legacyState();
       }
       if (![stations, state, path.join(root, "objects")].some(present)) return { kind: "clean", legacy };
-      if (old?.mode === "source" && typeof old.version === "string" && compareVersions(old.version, version) < 0 &&
+      if (old?.mode === "source" && old.version !== undefined && old.version === previousSourceVersion(version) &&
           present(schema) && diskSchema(root) === 1) return legacyState();
     }
   } catch (error) {

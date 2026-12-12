@@ -110,7 +110,10 @@ try {
       (process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === "--json"))) runVersion(process.argv[3] === "--json");
     else if (command === "upgrade") {
       if (RELEASE) await upgradeCli(process.argv.slice(3));
-      else {
+      else if (process.argv.length === 4 && process.argv[3] === "--rollback") {
+        const { rollbackSource } = await import("./release/source-rollback.ts");
+        console.log(await rollbackSource());
+      } else {
         process.stderr.write("jaxon-agents: SOURCE_MODE\n");
         process.exitCode = 2;
       }
