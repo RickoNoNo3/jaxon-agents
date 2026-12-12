@@ -319,14 +319,20 @@ export async function main() {
           id = request.id;
           // `agent` is the CLI's service-status probe, not an MCP master.
           if (header.identity === "agent" && request.op !== "service_status" && (request.op !== "upgrade" || !updater)) fail("CONTROL_OP_FORBIDDEN", request.op);
+          let params = request.params;
+          let guide = false;
+          // The human CLI guide needs one bit, not the connection list or a new public tool.
+          if (header.identity === "agent" && request.op === "service_status" && params && typeof params === "object" &&
+              "include_connections_configured" in params && params.include_connections_configured === true) {
+            const { include_connections_configured, ...statusParams } = params;
+            guide = include_connections_configured;
+            params = statusParams;
+          }
           const result = header.identity === "agent" && request.op === "upgrade" ? await updater!.command(request.params, header.offer?.node)
             : header.identity === "member" ? await ops.executeMember(header, request.op, request.params ?? {})
             : header.identity === "jaxon" ? await jaxonControl(ops, authorizationSurface, header, request.op, request.params)
-            : await ops.execute("agent", request.op, request.params ?? {}, "master");
-          // The human CLI guide needs one bit, not the connection list or a new public tool.
-          const guide = (request.params as { include_connections_configured?: boolean } | null | undefined)?.include_connections_configured === true;
-          const payload = header.identity === "agent" && request.op === "service_status" && guide
-            ? { ...result, connections_configured: ops.connections.list().length > 0 } : result;
+            : await ops.execute("agent", request.op, params ?? {}, "master");
+          const payload = guide ? { ...result, connections_configured: ops.connections.list().length > 0 } : result;
           if (!socket.destroyed) socket.write(JSON.stringify({ id, result: payload }) + "\n");
           if (header.identity === "agent" && request.op !== "upgrade") updater?.offer(header.offer);
         } catch (error) {
