@@ -54,7 +54,7 @@ const agentUpdateShape = {
   name: z.string(), patch, description: z.string().optional(), instructions: z.string().optional(), connection: z.string().nullable().optional(), session_switch,
   from_revision: z.string().optional(), expected_rev: z.string().optional(), client_request_id: requestId,
   apply_to_sessions: z.union([z.literal("all"), z.literal("none"), z.array(z.string())]).optional()
-    .describe("Which live sessions of this preset take the new source: all, none, or explicit session_ids. Defaults to all when the revision's source fields change, otherwise none."),
+    .describe("Which live sessions of this preset take the new source: all (standalone sessions only, under global promise), none, or explicit session_ids. Defaults to all when the revision's source fields change, otherwise none (Station promise requires explicit Station session_ids or none/[])."),
   source_revision: z.string().optional()
     .describe("Apply an existing revision's source to the selected sessions without publishing a revision. Cannot be combined with patch, description, connection, from_revision or session_switch."),
 };
@@ -135,7 +135,7 @@ const defs = [
   { name: "station_create", description: "Publish a Station with shared Markdown rules and a member roster, not a workflow graph. Optional blocked_terms apply to the master's tool calls and member output inside this Station.", write: true, schema: {
     name: z.string(), description: z.string(), station_md: z.string(), agents: z.array(z.string()), local_prompts: z.record(z.string(), z.string()).optional(), blocked_terms: z.array(z.string()).optional(), mode: stationMode.optional(), coordination: coordinationPatch.optional(), client_request_id: requestId,
   } },
-  { name: "station_duplicate", description: "Duplicate Station configuration from CURRENT or a selected revision, optionally mapping roles and copying boards. The new Station is inactive and has no sessions.", write: true, schema: {
+  { name: "station_duplicate", description: "Duplicate Station configuration from CURRENT or a selected revision, optionally mapping roles and copying the master board. The new Station is inactive and has no sessions.", write: true, schema: {
     source: z.string(), name: z.string(), description: z.string().optional(), from_revision: z.string().optional(), station_md: z.string().optional(),
     blocked_terms: z.array(z.string()).optional(),
     agent_map: z.record(z.string(), z.string()).optional(), include_boards: z.enum(["none", "master", "all"]).optional(), mode: stationMode.optional(), coordination: coordinationPatch.optional(), client_request_id: requestId,

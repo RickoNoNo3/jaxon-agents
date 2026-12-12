@@ -2,7 +2,7 @@
 
 > 🤖 **本文档是主控 Agent（Master Agent，即通过 MCP 接入的 Claude Code、Codex、OpenCode 等编码客户端）的技术与协议手册**；Station 成员子 Agent 与系统预设 `JaXon` 的契约作为参考章节一并保留。👤 **首次了解本项目的读者请先阅读主 README**：[**English (`README.md`)**](./README.md) · [**简体中文 (`README.zh.md`)**](./README.zh.md) · 📦 [**实战示例库 (`examples/`)**](./examples/)。
 >
-> **单一权威源索引**：本手册以仓库实现与定稿设计基线（`plan-archive/PLAN-v0.8.0-hotfix.2.md` 即产品定稿 `PLAN.md`、`plan-archive/UPGRADE_0.8.0-hotfix.1_to_0.8.0-hotfix.2.md`）为准，遵循“同一事实只在一处权威声明、其余位置按章节引用”原则：
+> **单一权威源索引**：本手册以固定获批产品与升级设计文档（`PLAN.md` 即归档定稿 `plan-archive/PLAN-v0.8.0-hotfix.2.md`，以及 `plan-archive/UPGRADE_0.8.0-hotfix.1_to_0.8.0-hotfix.2.md`）为唯一契约权威源（文中提及的仓库源码与产物路径仅作工程定位参考；若出现任何不一致，一律以固定 `PLAN.md` 与升级文档为准），遵循“同一事实只在一处权威声明、其余位置按章节引用”原则：
 > - **全局安全与隔离不变量（`I1–I11`）**：见 `§1.4`
 > - **主控侧 MCP 工具集（30 个）、`promise` 授权机制与控制台资源**：见 `§2`（冷启动 `init_jaxon` 流程见 `§2.2.1`）
 > - **会话三态模型（`running / idle / closed`）、`aborts` 暂停门、连接目录（`Native/Harness` & `aliyunbailian`）、就绪状态机与来源切换**：见 `§3`
@@ -55,7 +55,7 @@
 |---|---|---|---|
 | **主控 Agent (`front="master"`)** | 凭据与全局策略由人类在控制台或本机配置管理（`I1`、`I10`） | 30 个对外 MCP 工具（18 受管 + 12 豁免）+ `jaxon://console` 资源（`§2`） | 仅可写目标 Station 的 `master` 看板（对外 MCP `board_write` 不设 `owner` / `session_id` 参数） |
 | **成员子 Agent (`front="member"`)** | — | 仅装配成员工具的 `Pi` 宿主可见 4 个内部成员工具：`board_read`、`board_write`、`cue`、`abort`（`§5.3`）；`Claude Code` 与 `Antigravity` 不装配 | 仅可写**当前调用会话自身**的独立会话看板（禁止写他人或 `"master"`） |
-| **内置管家 `JaXon` (`front="jaxon"`)** | 无全局策略写入口；内部调用受「调用方权限 ∩ `JaXon` 权限」约束，严禁加入任何 Station | `agent_*`、`station_*`、`connection_list`（运行时按单目标作用域代持校验凭证；明文凭据绝不进入 `JaXon` 上下文） | 可按委托写入允许范围内的 Station 配置与看板（写入 Station 提示时仍经 `prompt_review`） |
+| **内置管家 `JaXon` (`front="jaxon"`)** | 无全局策略写入口；内部调用受「调用方权限 ∩ `JaXon` 权限」约束，严禁加入任何 Station | `agent_*`、`station_*`、`connection_list`（运行时按单目标作用域代持校验凭证；明文凭据绝不进入 `JaXon` 上下文） | 无 Station 看板读写与清空权限（无 `board_*` 工具入口；运行时代持凭据不增加看板或成员会话管理权限；仅可在允许范围内写 Station 配置与提示，写入 `STATION.md` / `local_prompts` 时仍经 `prompt_review`） |
 | **轻量内务角色 `JaXon's clerk` (`clerk`)** | — | 零工具、无持久化会话（单次无会话、最低思考预算；60 s 固定预算） | 严格只读（`activity-topic`、`dispatch_check`、`prompt_review`；运行故障一律降级或仅附非阻断 `PROCESS_NOT_COMPLETED` 警告） |
 | **人类 (`front="human"`，Web Console)** | 完整权限（管理连接与凭据、调整 `config.clerk` / `continuity` / `blocked_terms` / Station `coordination` 与 `prompt_review`） | 全部公共操作与控制台管理操作；聊天框提交统一作 `steer`，页面同源直编免于 `prompt_review` | 可读写、清空未关闭看板（仍过 `blocked_terms`、长度与版本冲突门） |
 
@@ -79,7 +79,7 @@
 
 ## 2. MCP 工具完整契约（30 个对外工具）、`promise` 授权与控制台资源
 
-> **工具总数唯一权威声明**：对外 MCP 工具集（`tools/list`，对应 `src/ops/catalog.ts` 的 `operationDefs` + `src/api/mcp-discovery.ts` 的 `promise`）共 **30 个工具**，其中 **18 个受管变更工具**（`promise_requirement: "required"`，schema 必填 `promise_key`，`station_duplicate` 另必填 `source_promise_key`）与 **12 个豁免工具**（`promise_requirement: "exempt"`，禁止传 `promise_key`）。成员侧 4 个内部工具（`board_read / board_write / cue / abort`）仅向 `Pi` 成员会话内部注册，不计入这 30 个对外工具（`§5.3`）。
+> **工具总数唯一权威声明**：对外 MCP 工具集（`tools/list`，契约以定稿 `PLAN.md` 第 4.1 节为准；仓库对应定义位于 `src/ops/catalog.ts` 的 `operationDefs` 与 `src/api/mcp-discovery.ts` 的 `promise`）共 **30 个工具**，其中 **18 个受管变更工具**（`promise_requirement: "required"`，schema 必填 `promise_key`，`station_duplicate` 另必填 `source_promise_key`）与 **12 个豁免工具**（`promise_requirement: "exempt"`，禁止传 `promise_key`）。成员侧 4 个内部工具（`board_read / board_write / cue / abort`）仅向 `Pi` 成员会话内部注册，不计入这 30 个对外工具（`§5.3`）。
 > - `SERVER_INSTRUCTIONS` 总长严格 `<= 4096` UTF-8 字节；客户端通过 `tools/list` 的 `promise_requirement` 识别工具分类。
 > - **三个 `*_duplicate` 的共同规则**：仅在主控侧 MCP 与控制台提供（`agent_duplicate`、`station_duplicate` 亦对 `JaXon` 开放）；以 `*source` 指定源，结果记录 `duplicated_from`，副本与源独立演进；复制的是配置或已定稿历史上下文（`station_duplicate` 仅当 `include_boards` 为 `"master"` 或 `"all"` 时复制 `master` 看板，**绝不虚构或复制成员会话看板**），源对象字节与运行态不变（`I7`）。
 > - 所有 `write: true` 工具支持可选幂等键 `client_request_id?: string`（`promise_key` 与 `source_promise_key` 不计入幂等载荷指纹）；参数带 `*` 表示必填。
@@ -276,13 +276,13 @@
 | 成员工具名 | 参数签名 | 核心语义 |
 |---|---|---|
 | `board_read` | `owner?: string`, `session_id?: string` | 省略参数列出各角色活跃会话看板索引；传 `owner="master"` 读主控看板；传 `owner=<角色>` 读该角色活跃聚合看板；传 `session_id` 读指定活跃会话看板（`closed` 报 `BOARD_NOT_FOUND`）。 |
-| `board_write` | `*content: string`（`<= 16 KiB`）, `owner?: string`, `session_id?: string`, `expected_version?: number` | 仅可替换当前调用会话自己的看板（传其他 `session_id` / `owner` / `"master"` 报 `BOARD_FORBIDDEN`）；提交前过 Station `prompt_review`（`flagged` 阻断，Clerk 故障仅附警告正常落盘）；不阻断或触发任何会话。 |
+| `board_write` | `*content: string`（`<= 16 KiB`，软上限 `2 KiB`）, `expected_version?: number` | 仅可替换当前调用会话自己的看板（合法入参仅含 `content` 与可选 `expected_version`；若额外传入指定其他 `session_id`、其他角色 `owner` 或 `"master"` 等越权字段，一律拒绝并返回 `BOARD_FORBIDDEN`）；提交前过 Station `prompt_review`（`flagged` 阻断，Clerk 故障仅附警告正常落盘）；不阻断或触发任何会话。 |
 | `cue` | `*to: string[]`（1–8 项，去重）, `message?: string`（可选单行 `<= 100` Unicode 码点） | 仅允许显式 **`ses_...`** 或 **`[NEW:<角色>]<工作目录>`**（禁止裸角色名 `explicit_session_required` 与 `master / JaXon` `master_not_cue_target`；首次 `cue` 不设强制查板规则）。 |
 | `abort` | `*reason: string`（非空，标准如 `"主动停等"`） | 绑定当前 `turn_id` 于安全边界定稿为 `stopped / member_abort`；**不创建 `abort_id`**、不设暂停门、不阻碍普通队列。 |
 
 - **`cue` 两步裁决与防风暴边界**：
-  - **第一步（形态门与解析去重）**：显式 `ses_...` 不存在报 `not_found`、自身报 `self`，无近期时间窗限制，带未恢复失败结局的 `closed` 固定优先判 `not_runnable`，正常 `closed` 遇 `active_only` 判 `blocked`；`[NEW:<角色>]<工作目录>` 在 `active_only / wake_existing` 下按输入形态直接短路 `blocked`，仅 `wake_or_create` 下校验角色存在性（不在名单判 `not_found`）并归一化路径后优先复用同工作区已提交活跃会话（或同目录在途新建占位），异目录已有活跃或占位则判 `blocked`；去重保留先出现者，全部解析为发送者自身报 `CUE_SELF`。
-  - **第二步（固定优先序，与 `to` 顺序无关）**：`1. hop_limit`（根发取 `hop = 0`；已消费触发 `cue` 轮取本轮最大已消费 `hop + 1`）→ `2. context_exhausted`（`window_pct >= 90` 或已触发 `exhausted`，绝不回退旧会话，去重写入 `cues.jsonl` `cue_context_exhausted` 并 `< 1 s` 高优唤醒 `master` 等待，由主控五入口读即消费）→ `3. blocked`（含未冻结预留窗已满 `MAX_STAGED_CUES_PER_TURN = 20` 名独立发送者的第 21 名）→ `4. reentrant` → `5. priority`（`master_first` 空轮遇主控排队）→ `6. 获准预留/提交`（以 `session.jsonl` `origin: "cue"` 条目 `flush` 为唯一送达与建会判据，唤醒为 `woken`（新建带 `new_session: true`），运行中合并队列为 `steered`；去重后全部未送达返回 `CUE_NOT_DELIVERED`）。
+  - **第一步（形态门与解析去重）**：显式 `ses_...` 不存在报 `not_found`、自身报 `self`，无近期时间窗限制，带未恢复失败结局的 `closed` 固定优先判 `not_runnable`，正常 `closed` 遇 `active_only` 判 `blocked`；`[NEW:<角色>]<工作目录>` 在 `active_only / wake_existing` 下按输入形态直接短路 `blocked`，仅 `wake_or_create` 下校验角色存在性（不在名单判 `not_found`）并归一化路径后优先复用同工作区已提交活跃会话（或同目录在途新建占位），若该角色已有活跃会话但全在异目录或存在异目录在途新建占位，第一步仅作标记（`new_blocked_active_sessions` / `new_blocked_pending_other_workspace`），留待第二步按优先序裁决（不在第一步直接判 `blocked`）；去重保留先出现者，全部解析为发送者自身报 `CUE_SELF`。
+  - **第二步（固定优先序，与 `to` 顺序无关）**：`1. hop_limit`（根发取 `hop = 0`；已消费触发 `cue` 轮取本轮最大已消费 `hop + 1`）→ `2. context_exhausted`（`window_pct >= 90` 或已触发 `exhausted`，绝不回退旧会话，去重写入 `cues.jsonl` `cue_context_exhausted` 并 `< 1 s` 高优唤醒 `master` 等待，由主控五入口读即消费）→ `3. blocked`（含 `waiting_input`、凭据/就绪/准入/`station_pending`/满额/暂停门、第一步标记的异目录活跃或占位阻塞、目录无效，或未冻结预留窗已满 `MAX_STAGED_CUES_PER_TURN = 20` 名独立发送者的第 21 名）→ `4. reentrant` → `5. priority`（`master_first` 空轮遇主控排队）→ `6. 获准预留/提交`（以 `session.jsonl` `origin: "cue"` 条目 `flush` 为唯一送达与建会判据，唤醒为 `woken`（新建带 `new_session: true`），运行中合并队列为 `steered`；去重后全部未送达返回 `CUE_NOT_DELIVERED`）。
 
 ### 5.4 激活期排队增减员（`station_pending`）
 

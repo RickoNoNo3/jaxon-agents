@@ -18,7 +18,7 @@
 
 - **一行表单自动合成 `models.json`**：当用户在 Web 控制台 **Connections** 页选择 `Custom`，填入兼容协议（`openai` / `anthropic` / `google`）、API URL、模型 ID、提供商 ID 与 API Key，并在 **Agents** 页将该连接绑定到预设时，守护进程的 `revisionForConnection()` 会**自动生成同构的 `models.json` 并同步 `settings.json`**。
 - **配置与密钥物理隔离**：预设目录下的 `models.json` 只记录 `baseUrl`、`api` 协议类型与模型元数据（可安全纳入版本管理或作为示例分享），而真实的 API Key 始终以 `0600` 权限锁在 `state/connections/<connection_id>/auth.json` 中，永不进入模型上下文或预设文件。
-- **与内置连接同等的门禁、续做保护与原地换源**：若网关 Key 过期或未配置，派单时会统一触发标准的 `NEEDS_HUMAN_AUTH` 门禁并返回 `resume` 原参恢复载荷；同时支持通过 `agent_update(apply_to_sessions="all")` 将运行中会话原地切换到该网关连接。
+- **与内置连接同等的门禁、续做保护与原地换源**：若网关 Key 过期或未配置，派单时会统一触发标准的 `NEEDS_HUMAN_AUTH` 门禁并返回 `resume` 原参恢复载荷；同时支持通过 `agent_update` 原地切换运行中会话到该网关连接（全局 Promise 下 `apply_to_sessions="all"` 作用于站外会话，站内会话需经对应 Station Promise 显式指定 `session_id[]`）。
 
 ---
 

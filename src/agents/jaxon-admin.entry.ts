@@ -96,7 +96,7 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
     name: Type.String(), patch: Type.Optional(Patch), description: Type.Optional(Type.String()),
     connection: Type.Optional(Type.Union([Type.String(), Type.Null()])), from_revision: Type.Optional(Type.String()), expected_rev: Type.Optional(Type.String()), session_switch,
     apply_to_sessions: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("none"), Type.Array(Type.String())],
-      { description: "Which live sessions of this preset take the new source. Defaults to all when the revision's source fields change, otherwise none." })),
+      { description: "Which live sessions of this preset take the new source (global scope: all targets standalone sessions only; Station scope: explicit Station session_ids or none/[]). Defaults to all when the revision's source fields change, otherwise none." })),
     source_revision: Type.Optional(Type.String({ description: "Apply an existing revision's source to the selected sessions without publishing a revision." })),
   }));
   tool("agent_delete", "Delete a non-JaXon preset.", Type.Object({ name: Type.String(), expected_rev: Type.Optional(Type.String()) }));
@@ -119,7 +119,7 @@ export default function jaxonAdmin(pi: ExtensionAPI) {
   tool("station_create", "Create a Station with natural-language rules and a member roster.", Type.Object({
     name: Type.String(), description: Type.String(), station_md: Type.String(), agents, local_prompts: Type.Optional(Type.Record(Type.String(), Type.String())), mode, coordination,
   }));
-  tool("station_duplicate", "Duplicate Station configuration without activating it or copying sessions. Optionally map roles and copy boards.", Type.Object({
+  tool("station_duplicate", "Duplicate Station configuration without activating it or copying sessions. Optionally map roles and copy the master board.", Type.Object({
     source: Type.String(), name: Type.String(), description: optText, from_revision: optText, station_md: optText,
     agent_map: Type.Optional(Type.Record(Type.String(), Type.String())),
     include_boards: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("master"), Type.Literal("all")])), mode, coordination,
