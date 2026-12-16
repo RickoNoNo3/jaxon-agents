@@ -684,6 +684,11 @@ function mountStationActivity() {
     windowName = button.dataset.activityWindow;
     for (const choice of buttons) choice.setAttribute('aria-pressed', String(choice === button));
     generation++; controller?.abort(); cursor = undefined; lastStart = -Infinity;
+    // The previous window's graph is not valid under the new label: drop it instead of leaving
+    // stale sessions on screen until the next snapshot arrives.
+    snapshot = undefined;
+    crossFade();
+    setText(status, 'Loading ' + windowName + '…');
     queue();
   });
   document.addEventListener('visibilitychange', () => {

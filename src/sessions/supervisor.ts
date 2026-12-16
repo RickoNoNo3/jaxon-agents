@@ -515,11 +515,16 @@ class ManagedSession {
   assistantUsage = (start = 0) => this.assistantUsageLog.read(this.file("session.jsonl"), start);
   userSegments() { return this.activitySegments ??= readUserSegments(this.file("activity.jsonl")); }
   save(commit?: PromiseCommit) {
-    this.meta.updated_at = Date.now();
+    const now = Date.now();
+    const status = publicStatus(this.meta);
+    // `updated_at` tracks metadata writes; a closed session's metadata is still rewritten by
+    // unrelated work (read markers, normalization, archive sidecars). Its close time is frozen,
+    // so a closed session must not look freshly updated to observers.
+    if (status !== "closed") this.meta.updated_at = now;
     const before = this.savedStatus;
     if (this.meta.status === "idle" && !this.meta.queue?.length) this.meta.idle_since ??= this.meta.updated_at;
     else this.meta.idle_since = null;
-    if (publicStatus(this.meta) === "closed") this.meta.closed_at ??= this.meta.updated_at;
+    if (status === "closed") this.meta.closed_at ??= now;
     else this.meta.closed_at = null;
     if (this.meta.status === "failed") {
       if (this.meta.last_turn_outcome !== "not_delivered") this.meta.last_turn_outcome = "failed";

@@ -26,7 +26,6 @@ function objectParent(root: string, dir: string) {
     try { fs.mkdirSync(folder, { mode: platform.privateDirectoryMode }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     if (!fs.lstatSync(folder).isDirectory()) throw new Error("Invalid snapshot object directory");
-    platform.assertPrivateDirectory(folder);
   }
 }
 

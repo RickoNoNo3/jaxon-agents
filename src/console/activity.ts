@@ -243,7 +243,9 @@ export class StationActivityGraph {
   }
 
   private sessionActivity(meta: any) {
-    return Math.max(time(meta.updated_at), turnActivity(meta));
+    // Conversation activity only: metadata writes (save/normalization/restart) bump updated_at
+    // and must never make a long-closed session appear in a display window.
+    return Math.max(time(meta.last_activity), turnActivity(meta));
   }
 
   private build(ref: StationRef, window: string, now: number, trigger?: 'on_demand' | 'background', issuedAt = now): Built {
