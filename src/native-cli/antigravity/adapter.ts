@@ -86,7 +86,7 @@ export function createAntigravitySource(options: AntigravityOptions) {
           if (resumeId !== undefined) {
             if (!probe.supportsLoadSession) return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED, phase: "session", outcome: "not_executed" } };
             try { await acp.loadSession(client, resumeId, request.working_directory, timeout, systemPrompt,
-              probe.systemPromptChannel ?? undefined); }
+              probe.systemPromptChannel ?? undefined, request.mcpServers); }
             catch (error) {
               const unavailable = error instanceof RpcError && (error.data as { sessionNotFound?: unknown } | undefined)?.sessionNotFound === true;
               return { failure: { code: unavailable ? Codes.BACKEND_SESSION_UNAVAILABLE : Codes.BACKEND_PROCESS_FAILED,
@@ -96,7 +96,7 @@ export function createAntigravitySource(options: AntigravityOptions) {
           } else {
             try {
               const created = await acp.newSession(client, request.working_directory, timeout, systemPrompt,
-                probe.systemPromptChannel ?? undefined);
+                probe.systemPromptChannel ?? undefined, request.mcpServers);
               if (!created) return { failure: { code: Codes.BACKEND_PROCESS_FAILED, phase: "session", outcome: "not_executed" } };
               id = created;
             } catch (error) { return { failure: error instanceof RpcError

@@ -44,12 +44,22 @@ export interface AuthenticationObservation {
   observed_at: number;
 }
 
+/** A client-provided MCP server handed to an ACP session. */
+export interface NativeMcpServer {
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
 export interface SendRequest {
   jaxon_session_id: string;
   turn_id: string;
   input: string;
   freezeSystemPrompt?: () => string;
   working_directory: string;
+  /** ACP hosts can launch the same Station member tools Pi loads as an extension. */
+  mcpServers?: readonly NativeMcpServer[];
   model?: string;
   /**
    * Additive to the contract shape: preset source thinking. A native CLI that

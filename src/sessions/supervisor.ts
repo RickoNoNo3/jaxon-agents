@@ -9,7 +9,7 @@ import { nativeMediaQualification } from "../native-cli/capabilities.ts";
 import { attachmentPrincipal, attachmentProjection, bindMedia, commitMedia, forwardedHumanMedia, prepareMedia, readMedia,
   type AttachmentRecord, type PreparedMedia } from "./attachments.ts";
 import { createConnectionAdapter } from "../native-cli/registry.ts";
-import type { NativeCliKind, NativeCliSourceAdapter, SendRequest } from "../native-cli/contract.ts";
+import type { NativeCliKind, NativeCliSourceAdapter, NativeMcpServer, SendRequest } from "../native-cli/contract.ts";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
@@ -20,7 +20,7 @@ import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitM
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
 import type { JaXonCaller, PromiseCommit } from "../ops/promise.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
-import { stationMemberInstructions } from '../stations/member-instructions.ts';
+import { stationMemberInstructions, stationMemberLanguage } from '../stations/member-instructions.ts';
 import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, MEMBER_CONTEXT_SECTION, renderBlock, snapshotBlocks, xml,
   type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
 import { renderDispatch, verifiedMandateQuestions, type HumanMediaRef, type QuestionAuthor, type RecordedQuestion, type UserMandate } from '../dispatch/envelope.ts';
@@ -31,7 +31,8 @@ import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { monotonicMs, type ExecutionDiagnostics } from "../latency/execution.ts";
-import { DATA_ROOT, RELEASE } from "../root.ts";
+import { CODE_ROOT, DATA_ROOT, RELEASE } from "../root.ts";
+import { daemonSocketPath } from "../daemon/paths.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import { MAX_STAGED_CUES_PER_TURN, cueContextExhausted, cueExhaustedDetail, cueWakeContent,
@@ -2405,7 +2406,7 @@ export class SessionSupervisor {
         }
         if (membership)
           this.bindEmbeddedPrompt(dir, agent, id, this.readLocalPrompt?.(membership.ref, agent), false,
-            isPiSessionSource(source) ? "pi" : "native");
+            isPiSessionSource(source) ? "pi" : "native", !isPiSessionSource(source) && sessionSourceKind(source) === "antigravity");
         return { ...snapshot, source };
       } catch (e) {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -2652,14 +2653,15 @@ export class SessionSupervisor {
     });
   }
 
-  private bindEmbeddedPrompt(dir: string, agent: string, session: string, local?: string, upgrade = false, profile: "pi" | "native" = "pi") {
+  private bindEmbeddedPrompt(dir: string, agent: string, session: string, local?: string, upgrade = false,
+    profile: "pi" | "native" = "pi", includeMemberTools = false) {
     const snapshot = path.join(dir, 'preset-snapshot');
     const preset = ['SYSTEM.md', 'APPEND_SYSTEM.md'].flatMap(name => {
       const file = path.join(snapshot, name);
       return fs.existsSync(file) ? [fs.readFileSync(file, 'utf8')] : [];
     }).join('\n\n');
     const fixed = `<station_member agent="${xml(agent, true)}" session="${xml(session, true)}">\n${stationMemberInstructions(agent)}\n</station_member>`;
-    const prompt = [preset, local, profile === "pi" ? fixed : undefined].filter(Boolean).join('\n\n');
+    const prompt = [preset, local, profile === "pi" || includeMemberTools ? fixed : undefined].filter(Boolean).join('\n\n');
     const file = path.join(dir, 'embedded-system.json');
     const old = readJson(file);
     const hash = createHash('sha256').update(prompt).digest('hex');
@@ -4161,6 +4163,33 @@ export class SessionSupervisor {
     return turnId;
   }
 
+  /** The MCP equivalent of the Pi member extension, launched by the ACP host. */
+  private nativeMemberMcp(s: ManagedSession): NativeMcpServer[] | undefined {
+    if (!s.meta.station) return undefined;
+    const tokenFile = s.file("native-member-token");
+    const stored = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, "utf8").trim() : "";
+    const hash = s.meta.station.member_token_sha256;
+    let token = stored !== "" && typeof hash === "string" && tokenHash(stored).toString("hex") === hash ? stored : "";
+    if (token === "") {
+      token = randomBytes(32).toString("base64url");
+      fs.writeFileSync(tokenFile, token, { mode: 0o600, flush: true });
+      s.set({ station: { ...s.meta.station, member_token_sha256: tokenHash(token).toString("hex") } });
+    }
+    if (!s.meta.instance_id) s.set({ instance_id: `inst_${randomUUID().slice(0, 8)}` });
+    return [{
+      name: "jaxon-station-member",
+      command: process.execPath,
+      args: [path.join(CODE_ROOT, "dist/stations/station-member-mcp.entry.js")],
+      env: {
+        MCP_DAEMON_SOCKET: daemonSocketPath(),
+        MCP_SESSION_ID: s.meta.session_id,
+        MCP_INSTANCE_ID: s.meta.instance_id!,
+        MCP_MEMBER_TOKEN: token,
+        MCP_STATION_MEMBER_LANGUAGE: stationMemberLanguage(),
+      },
+    }];
+  }
+
   private appendNativeHistory(s: ManagedSession, entries: Record<string, unknown>[]) {
     let parentId = s.meta.leaf_id;
     const rows = entries.map(entry => {
@@ -4228,9 +4257,11 @@ export class SessionSupervisor {
         });
         const model = view.model_id === undefined ? source.model :
           view.model_id && nativeModelCatalog.selectable(kind, view.model_id) ? view.model_id : undefined;
+        const memberMcp = this.nativeMemberMcp(s);
         const request: SendRequest = {
           jaxon_session_id: s.meta.session_id, turn_id: batchAttempt ?? turn, client_request_id: `${s.meta.session_id}:${batchAttempt ?? turn}`,
           input: text, working_directory: s.meta.workspace, ...(model ? { model } : {}),
+          ...(memberMcp ? { mcpServers: memberMcp } : {}),
           ...(s.meta.station && (kind === "claude_code" || kind === "antigravity")
             ? { freezeSystemPrompt: () => this.nativeMemberSystemPrompt(s) } : {}),
           ...(source.thinking ? { thinking: source.thinking } : {}),

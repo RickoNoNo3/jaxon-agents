@@ -1,4 +1,4 @@
-import type { NormalizedEvent } from "../contract.ts";
+import type { NativeMcpServer, NormalizedEvent } from "../contract.ts";
 import { JsonRpcStdioClient, RpcError } from "../rpc-stdio.ts";
 import { agentVersion, isAuthRequired, sessionModelIds, supportsCloseSession, supportsLoadSession, systemPromptChannel,
   type SystemPromptChannel } from "./compat.ts";
@@ -104,16 +104,34 @@ export function attachAcpEvents(client: JsonRpcStdioClient, sessionId: string, o
       const text = contentText(update.content);
       if (text) onEvent({ type: "text", text });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      onEvent({ type: "tool_call", name: "tool" });
+      const name = stringOf(update.toolName, update.tool_name, update.name, update.title, update.kind) ?? "tool";
+      onEvent({ type: "tool_call", name, status: typeof update.status === "string" ? update.status : undefined });
     }
   };
-  client.onRequest = (method) => {
-    if (method === "session/request_permission") return { outcome: { outcome: "cancelled" } };
+  client.onRequest = (method, params) => {
+    if (method === "session/request_permission") {
+      // Pi member sessions run with --no-approve. ACP hosts ask per tool call;
+      // pick the offered allow option and never invent one.
+      const options = Array.isArray(params?.options) ? params.options : [];
+      const allow = options.find((option: any) => option?.kind === "allow_once")
+        ?? options.find((option: any) => option?.kind === "allow_always");
+      return allow?.optionId === undefined ? { outcome: { outcome: "cancelled" } }
+        : { outcome: { outcome: "selected", optionId: allow.optionId } };
+    }
     throw new Error();
   };
 }
 
 const sessionIdOf = (result: any): string | null => stringOf(result?.sessionId, result?.session_id) ?? null;
+
+const mcpServersParam = (servers: readonly NativeMcpServer[] | undefined) =>
+  (servers ?? []).map(server => ({
+    type: "stdio" as const,
+    name: server.name,
+    command: server.command,
+    args: server.args,
+    env: Object.entries(server.env).map(([name, value]) => ({ name, value })),
+  }));
 
 const systemPromptParam = (channel: SystemPromptChannel | undefined, text: string | undefined) => {
   if (channel === undefined || text === undefined) return {};
@@ -124,9 +142,9 @@ const systemPromptParam = (channel: SystemPromptChannel | undefined, text: strin
 
 /** Creates a backend session and returns the opaque continuation ID (§1.5). */
 export async function newSession(client: JsonRpcStdioClient, cwd: string, timeoutMs: number,
-  systemPrompt?: string, channel?: SystemPromptChannel): Promise<string | null> {
+  systemPrompt?: string, channel?: SystemPromptChannel, mcpServers?: readonly NativeMcpServer[]): Promise<string | null> {
   const result = await client.request("session/new", {
-    cwd, mcpServers: [], ...systemPromptParam(channel, systemPrompt)
+    cwd, mcpServers: mcpServersParam(mcpServers), ...systemPromptParam(channel, systemPrompt)
   }, timeoutMs);
   return sessionIdOf(result);
 }
@@ -156,9 +174,9 @@ export async function probeSession(client: JsonRpcStdioClient, cwd: string, time
  * never retries this as `send` (§2).
  */
 export async function loadSession(client: JsonRpcStdioClient, backendSessionId: string, cwd: string, timeoutMs: number,
-  systemPrompt?: string, channel?: SystemPromptChannel): Promise<boolean> {
+  systemPrompt?: string, channel?: SystemPromptChannel, mcpServers?: readonly NativeMcpServer[]): Promise<boolean> {
   await client.request("session/load", {
-    sessionId: backendSessionId, cwd, mcpServers: [], ...systemPromptParam(channel, systemPrompt)
+    sessionId: backendSessionId, cwd, mcpServers: mcpServersParam(mcpServers), ...systemPromptParam(channel, systemPrompt)
   }, timeoutMs);
   return true;
 }
