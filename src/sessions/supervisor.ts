@@ -4231,7 +4231,8 @@ export class SessionSupervisor {
         const request: SendRequest = {
           jaxon_session_id: s.meta.session_id, turn_id: batchAttempt ?? turn, client_request_id: `${s.meta.session_id}:${batchAttempt ?? turn}`,
           input: text, working_directory: s.meta.workspace, ...(model ? { model } : {}),
-          ...(s.meta.station && kind === "claude_code" ? { freezeSystemPrompt: () => this.nativeMemberSystemPrompt(s) } : {}),
+          ...(s.meta.station && (kind === "claude_code" || kind === "antigravity")
+            ? { freezeSystemPrompt: () => this.nativeMemberSystemPrompt(s) } : {}),
           ...(source.thinking ? { thinking: source.thinking } : {}),
         };
         const handle = bound?.backend_session_id ? await route.resume({ ...request, backend_session_id: bound.backend_session_id }) : await route.send(request);

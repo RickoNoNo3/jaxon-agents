@@ -53,6 +53,18 @@ export function supportsCloseSession(capabilities: any): boolean {
   return session?.close !== undefined || capabilities?.closeSession === true || capabilities?.close_session === true;
 }
 
+/**
+ * ACP v1 advertises `sessionCapabilities.systemPrompt`; Antigravity 1.6 also
+ * advertises it under its `_meta.antigravity.systemPrompt.append` extension.
+ * Both mean the same thing: `session/new` accepts `{mode:"append",content}`.
+ */
+export function supportsSystemPrompt(capabilities: any): boolean {
+  const session = capabilities?.sessionCapabilities ?? capabilities?.session_capabilities;
+  if (session?.systemPrompt !== undefined || session?.system_prompt !== undefined) return true;
+  const meta = capabilities?._meta?.antigravity?.systemPrompt ?? capabilities?._meta?.antigravity?.system_prompt;
+  return meta === true || meta?.append === true;
+}
+
 /** Reads model ids from either the `models` block or a model `configOptions` entry. */
 export function sessionModelIds(result: any): string[] {
   const available = result?.models?.availableModels ?? result?.models?.available_models;

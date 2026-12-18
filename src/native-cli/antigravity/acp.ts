@@ -1,6 +1,6 @@
 import type { NormalizedEvent } from "../contract.ts";
 import { JsonRpcStdioClient, RpcError } from "../rpc-stdio.ts";
-import { agentVersion, isAuthRequired, sessionModelIds, supportsCloseSession, supportsLoadSession } from "./compat.ts";
+import { agentVersion, isAuthRequired, sessionModelIds, supportsCloseSession, supportsLoadSession, supportsSystemPrompt } from "./compat.ts";
 
 /**
  * Agent Client Protocol (ACP) over stdio, as the official `agy acp` server
@@ -18,6 +18,7 @@ export interface AcpProbe {
   authenticated?: boolean;
   supportsLoadSession: boolean;
   supportsCloseSession: boolean;
+  supportsSystemPrompt: boolean;
   /** Model ids the ACP server advertised while answering the handshake. */
   models: readonly string[];
   /** Only used as an irreversible digest by the caller (§3.1). */
@@ -64,6 +65,7 @@ function probeOf(result: any): AcpProbe {
     ...(authenticated === undefined ? {} : { authenticated }),
     supportsLoadSession: supportsLoadSession(capabilities),
     supportsCloseSession: supportsCloseSession(capabilities),
+    supportsSystemPrompt: supportsSystemPrompt(capabilities),
     models: sessionModelIds(result),
     ...(accountSubject === undefined ? {} : { accountSubject }),
   };
@@ -113,8 +115,13 @@ export function attachAcpEvents(client: JsonRpcStdioClient, sessionId: string, o
 const sessionIdOf = (result: any): string | null => stringOf(result?.sessionId, result?.session_id) ?? null;
 
 /** Creates a backend session and returns the opaque continuation ID (§1.5). */
-export async function newSession(client: JsonRpcStdioClient, cwd: string, timeoutMs: number): Promise<string | null> {
-  const result = await client.request("session/new", { cwd, mcpServers: [] }, timeoutMs);
+export async function newSession(client: JsonRpcStdioClient, cwd: string, timeoutMs: number,
+  systemPrompt?: string): Promise<string | null> {
+  const result = await client.request("session/new", {
+    cwd, mcpServers: [], ...(systemPrompt === undefined ? {} : {
+      systemPrompt: { mode: "append", content: [{ type: "text", text: systemPrompt }] }
+    })
+  }, timeoutMs);
   return sessionIdOf(result);
 }
 
@@ -142,8 +149,13 @@ export async function probeSession(client: JsonRpcStdioClient, cwd: string, time
  * Continues an existing backend session. A rejection here is final: the adapter
  * never retries this as `send` (§2).
  */
-export async function loadSession(client: JsonRpcStdioClient, backendSessionId: string, cwd: string, timeoutMs: number): Promise<boolean> {
-  await client.request("session/load", { sessionId: backendSessionId, cwd, mcpServers: [] }, timeoutMs);
+export async function loadSession(client: JsonRpcStdioClient, backendSessionId: string, cwd: string, timeoutMs: number,
+  systemPrompt?: string): Promise<boolean> {
+  await client.request("session/load", {
+    sessionId: backendSessionId, cwd, mcpServers: [], ...(systemPrompt === undefined ? {} : {
+      systemPrompt: { mode: "append", content: [{ type: "text", text: systemPrompt }] }
+    })
+  }, timeoutMs);
   return true;
 }
 
