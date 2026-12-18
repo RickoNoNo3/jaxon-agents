@@ -50,9 +50,13 @@ export function nativeCapabilities(kind: NativeCliKind, cliVersion: string | und
     thinking: Object.freeze([] as NativeThinkingLevel[]),
     flags: Object.freeze([...flags].sort()),
   });
+  // Antigravity's ACP server accepts `session/set_model` and a `thought_level`
+  // config option. The CLI remains the authority on which model ids exist: an
+  // unknown id fails that turn, not the connection.
   return Object.freeze({
     kind, cli_version: cliVersion, media: nativeMediaQualification, models: Object.freeze([] as string[]),
-    accepts_custom_model: false, thinking: Object.freeze([] as NativeThinkingLevel[]),
+    accepts_custom_model: true,
+    thinking: Object.freeze(["low", "medium", "high", "xhigh"] as NativeThinkingLevel[]),
     flags: Object.freeze([...flags].sort()),
   });
 }

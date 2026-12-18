@@ -9,6 +9,7 @@ import { candidateExecutables, nativeCliEnvironment, resolveExplicitExecutable }
 import { Codes } from "../failure.ts";
 import { RpcError } from "../rpc-stdio.ts";
 import * as acp from "./acp.ts";
+import { isAntigravityAgent, looksLikeAntigravityExecutable, parseCliVersion } from "./compat.ts";
 
 const kind = "antigravity" as const;
 
@@ -30,9 +31,12 @@ export function createAntigravitySource(options: AntigravityOptions) {
         : candidateExecutables(kind, ambient);
       const selected = await searchCandidates(explicit, candidates, async executable => {
         const version = await execText(executable, ["--version"], { cwd: workingDirectory, env, timeoutMs: 5_000 });
-        const match = /^(?:(?:google )?antigravity(?: cli)?(?: version)?\s+v?(\d+\.\d+\.\d+)|v?(\d+\.\d+\.\d+)\s+\((?:google )?antigravity(?: cli)?\))$/i.exec(version.stdout.trim());
-        const cli_version = version.status === 0 ? match?.[1] ?? match?.[2] : undefined;
-        return { identity: cli_version !== undefined, supported: cli_version !== undefined, cli_version };
+        const cli_version = version.status === 0 ? parseCliVersion(version.stdout) : undefined;
+        // An explicitly configured `agy` path is still verified by the ACP
+        // handshake, so a changed `--version` banner must not disable it. In
+        // automatic mode the banner (or the executable name) must identify it.
+        const identity = cli_version !== undefined || (explicit !== null && explicit !== undefined && looksLikeAntigravityExecutable(executable));
+        return { identity, supported: identity, cli_version };
       });
       if (selected.state !== "selected") return { failure: candidateFailure(selected), check_state: selected.state };
       return { route: { kind, executable: selected.executable, workingDirectory, env,
@@ -51,16 +55,25 @@ export function createAntigravitySource(options: AntigravityOptions) {
         : auth("unknown", false, Codes.BACKEND_PROCESS_FAILED) };
       const { client, probe } = opened;
       const dispose = () => client.terminate(2_000);
-      if (probe.protocolVersion !== 1 || !probe.identity || !/^(?:google )?antigravity(?: cli)?$/i.test(probe.identity))
+      if (probe.protocolVersion !== 1 || !isAntigravityAgent({ name: probe.identity }))
         return { auth: auth("unknown", false, Codes.BACKEND_ROUTE_UNVERIFIED), dispose };
+      // Antigravity 1.6 answers `initialize` without an authentication field.
+      // Opening (and closing) a session is the only ACP-native proof that the
+      // CLI is signed in; it sends no prompt and spends no model call.
+      let authenticated = probe.authenticated;
+      if (authenticated === undefined) {
+        const sessionProbe = await acp.probeSession(client, route.workingDirectory,
+          options.handshakeTimeoutMs ?? 20_000, probe.supportsCloseSession);
+        if (sessionProbe.state === "signed_in") authenticated = true;
+        else if (sessionProbe.state === "signed_out") authenticated = false;
+      }
       const marker = probe.accountSubject === undefined ? undefined : createHash("sha256").update(probe.accountSubject).digest("hex");
-      const state = probe.authenticated === true ? "signed_in" : probe.authenticated === false ? "signed_out" : "unknown";
+      const state = authenticated === true ? "signed_in" : authenticated === false ? "signed_out" : "unknown";
       return {
         auth: auth(state, true, state === "signed_in" ? undefined : state === "signed_out" ? Codes.NEEDS_HUMAN_AUTH : Codes.AUTH_STATE_UNKNOWN,
           marker, probe.cliVersion),
         dispose,
         start: async (request, resumeId, execution) => {
-          if (request.model !== undefined) return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED, phase: "dispatch", outcome: "not_executed" } };
           const timeout = options.sessionTimeoutMs ?? 20_000;
           let id: string;
           if (resumeId !== undefined) {
@@ -80,6 +93,19 @@ export function createAntigravitySource(options: AntigravityOptions) {
             } catch (error) { return { failure: error instanceof RpcError
               ? { code: Codes.BACKEND_PROCESS_FAILED, phase: "session", outcome: "not_executed" }
               : { code: Codes.BACKEND_RESULT_UNKNOWN, phase: "session", outcome: "unknown" } }; }
+          }
+          // Model and thinking are preset source configuration, not connection
+          // state. Both are applied through ACP methods that older/newer servers
+          // may drop; a dropped method fails this turn, never the connection.
+          if (request.model !== undefined) {
+            try { await acp.setModel(client, id, request.model, timeout); }
+            catch { return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED, phase: "dispatch",
+              outcome: "not_executed", reason_code: "native_model_unsupported" } }; }
+          }
+          if (request.thinking !== undefined) {
+            try { await acp.setConfigOption(client, id, "thought_level", request.thinking, timeout); }
+            catch { return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED, phase: "dispatch",
+              outcome: "not_executed", reason_code: "native_thinking_unsupported" } }; }
           }
           let text = "";
           let stopping = false;

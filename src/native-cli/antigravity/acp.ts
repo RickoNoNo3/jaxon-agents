@@ -1,5 +1,6 @@
 import type { NormalizedEvent } from "../contract.ts";
 import { JsonRpcStdioClient, RpcError } from "../rpc-stdio.ts";
+import { agentVersion, isAuthRequired, sessionModelIds, supportsCloseSession, supportsLoadSession } from "./compat.ts";
 
 /**
  * Agent Client Protocol (ACP) over stdio, as the official `agy acp` server
@@ -16,8 +17,18 @@ export interface AcpProbe {
   /** Present only when the CLI states its authentication state in the answer. */
   authenticated?: boolean;
   supportsLoadSession: boolean;
+  supportsCloseSession: boolean;
+  /** Model ids the ACP server advertised while answering the handshake. */
+  models: readonly string[];
   /** Only used as an irreversible digest by the caller (§3.1). */
   accountSubject?: string;
+}
+
+export interface AcpAuthProbe {
+  state: "signed_in" | "signed_out" | "unknown";
+  /** A session was created and closed without sending a prompt. */
+  session_usable: boolean;
+  models: readonly string[];
 }
 
 export type AcpOpenResult =
@@ -45,12 +56,15 @@ function probeOf(result: any): AcpProbe {
     else if (status === "signed_out" || status === "unauthenticated") flags.push(false);
   }
   const authenticated = flags.every(flag => flag === flags[0]) ? flags[0] : undefined;
+  const capabilities = result?.agentCapabilities;
   return {
     ...(identity === undefined ? {} : { identity }),
     ...(typeof result?.protocolVersion === "number" ? { protocolVersion: result.protocolVersion } : {}),
-    ...(typeof result?.agentInfo?.version === "string" && /^\d+\.\d+\.\d+$/.test(result.agentInfo.version) ? { cliVersion: result.agentInfo.version } : {}),
+    ...(agentVersion(result?.agentInfo) === undefined ? {} : { cliVersion: agentVersion(result?.agentInfo) }),
     ...(authenticated === undefined ? {} : { authenticated }),
-    supportsLoadSession: result?.agentCapabilities?.loadSession === true,
+    supportsLoadSession: supportsLoadSession(capabilities),
+    supportsCloseSession: supportsCloseSession(capabilities),
+    models: sessionModelIds(result),
     ...(accountSubject === undefined ? {} : { accountSubject }),
   };
 }
@@ -105,12 +119,43 @@ export async function newSession(client: JsonRpcStdioClient, cwd: string, timeou
 }
 
 /**
+ * Confirms that the ACP server can open a session without sending a prompt.
+ * Some ACP servers (Antigravity 1.6 does) omit any authentication field from
+ * `initialize`, so this is the only sign-in evidence that does not spend a
+ * model call. The probe session is closed when the server advertises close.
+ */
+export async function probeSession(client: JsonRpcStdioClient, cwd: string, timeoutMs: number,
+  supportsClose: boolean): Promise<AcpAuthProbe> {
+  let result: any;
+  try { result = await client.request("session/new", { cwd, mcpServers: [] }, timeoutMs); }
+  catch (error) {
+    return { state: isAuthRequired(error) ? "signed_out" : "unknown", session_usable: false, models: [] };
+  }
+  const id = sessionIdOf(result);
+  if (id !== null && supportsClose) {
+    try { await client.request("session/close", { sessionId: id }, Math.min(timeoutMs, 10_000)); } catch { /* best effort */ }
+  }
+  return { state: "signed_in", session_usable: true, models: sessionModelIds(result) };
+}
+
+/**
  * Continues an existing backend session. A rejection here is final: the adapter
  * never retries this as `send` (§2).
  */
 export async function loadSession(client: JsonRpcStdioClient, backendSessionId: string, cwd: string, timeoutMs: number): Promise<boolean> {
   await client.request("session/load", { sessionId: backendSessionId, cwd, mcpServers: [] }, timeoutMs);
   return true;
+}
+
+/** Selects a model for this backend session when the server supports it (§6.1). */
+export async function setModel(client: JsonRpcStdioClient, sessionId: string, modelId: string, timeoutMs: number): Promise<void> {
+  await client.request("session/set_model", { sessionId, modelId }, timeoutMs);
+}
+
+/** Selects a config option such as `thought_level` for this backend session. */
+export async function setConfigOption(client: JsonRpcStdioClient, sessionId: string, configId: string,
+  value: string, timeoutMs: number): Promise<void> {
+  await client.request("session/set_config_option", { sessionId, configId, value }, timeoutMs);
 }
 
 export interface PromptTerminal {

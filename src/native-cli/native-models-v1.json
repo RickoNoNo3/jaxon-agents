@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "revision": "2026-12-07.1",
-  "generated_at": "2026-12-07T00:00:00Z",
+  "revision": "2026-12-18.1",
+  "generated_at": "2026-12-18T00:00:00Z",
   "harnesses": {
     "claude_code": [
       { "id": "sonnet", "name": "Claude Sonnet", "selectability": "catalog_only" },
@@ -9,7 +9,13 @@
       { "id": "haiku", "name": "Claude Haiku", "selectability": "catalog_only" }
     ],
     "antigravity": [
-      { "id": "gemini-4-neon", "name": "Gemini 4 Neon", "selectability": "catalog_only" }
+      { "id": "gemini-4-neon", "name": "Gemini 4 Neon", "selectability": "executable" },
+      { "id": "gemini-4-carbon", "name": "Gemini 4 Carbon", "selectability": "executable" },
+      { "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "selectability": "executable" },
+      { "id": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)", "selectability": "executable" },
+      { "id": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)", "selectability": "executable" },
+      { "id": "claude-opus-5-5", "name": "Claude Opus 5.5", "selectability": "executable" },
+      { "id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "selectability": "executable" }
     ]
   }
 }
