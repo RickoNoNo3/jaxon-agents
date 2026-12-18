@@ -75,6 +75,9 @@ export function createAntigravitySource(options: AntigravityOptions) {
         dispose,
         start: async (request, resumeId, execution) => {
           const timeout = options.sessionTimeoutMs ?? 20_000;
+          if (request.mcpServers?.length && !probe.supportsStdioMcp)
+            return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED, phase: "dispatch",
+              outcome: "not_executed", reason_code: "native_mcp_unsupported" } };
           let systemPrompt: string | undefined;
           if (request.freezeSystemPrompt !== undefined) {
             if (probe.systemPromptChannel === null) return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED,

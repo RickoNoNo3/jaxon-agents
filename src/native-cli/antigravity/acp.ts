@@ -1,7 +1,7 @@
 import type { NativeMcpServer, NormalizedEvent } from "../contract.ts";
 import { JsonRpcStdioClient, RpcError } from "../rpc-stdio.ts";
-import { agentVersion, isAuthRequired, sessionModelIds, supportsCloseSession, supportsLoadSession, systemPromptChannel,
-  type SystemPromptChannel } from "./compat.ts";
+import { agentVersion, isAuthRequired, sessionModelIds, supportsCloseSession, supportsLoadSession, supportsStdioMcp,
+  systemPromptChannel, type SystemPromptChannel } from "./compat.ts";
 
 /**
  * Agent Client Protocol (ACP) over stdio, as the official `agy acp` server
@@ -19,6 +19,7 @@ export interface AcpProbe {
   authenticated?: boolean;
   supportsLoadSession: boolean;
   supportsCloseSession: boolean;
+  supportsStdioMcp: boolean;
   systemPromptChannel: SystemPromptChannel | null;
   /** Model ids the ACP server advertised while answering the handshake. */
   models: readonly string[];
@@ -66,6 +67,7 @@ function probeOf(result: any): AcpProbe {
     ...(authenticated === undefined ? {} : { authenticated }),
     supportsLoadSession: supportsLoadSession(capabilities),
     supportsCloseSession: supportsCloseSession(capabilities),
+    supportsStdioMcp: supportsStdioMcp(capabilities, result?.protocolVersion),
     systemPromptChannel: systemPromptChannel(capabilities),
     models: sessionModelIds(result),
     ...(accountSubject === undefined ? {} : { accountSubject }),

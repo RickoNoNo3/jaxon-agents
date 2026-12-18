@@ -20,7 +20,8 @@ import { MAX_WAIT_MS, SessionCheckpoints, stationDigest, stationWake, type WaitM
 import { stationRef, type MemberCredentials } from "../stations/activity.ts";
 import type { JaXonCaller, PromiseCommit } from "../ops/promise.ts";
 import { atomic, type StationRef } from "../stations/station-store.ts";
-import { stationMemberInstructions, stationMemberLanguage } from '../stations/member-instructions.ts';
+import { stationMemberInstructions } from '../stations/member-instructions.ts';
+import { stationMemberMcpServer } from '../stations/member-mcp.ts';
 import { ackBlock, displayText, LAZY_CONTEXT_PROMPT_VERSION, MEMBER_CONTEXT_SECTION, renderBlock, snapshotBlocks, xml,
   type ContextBlock, type ContextSnapshot } from '../stations/context-blocks.ts';
 import { renderDispatch, verifiedMandateQuestions, type HumanMediaRef, type QuestionAuthor, type RecordedQuestion, type UserMandate } from '../dispatch/envelope.ts';
@@ -31,8 +32,7 @@ import { nativeModelCatalog } from "../native-cli/model-catalog.ts";
 import { ReadinessService } from "../readiness/service.ts";
 import { fail, OpError } from "../ops/errors.ts";
 import { monotonicMs, type ExecutionDiagnostics } from "../latency/execution.ts";
-import { CODE_ROOT, DATA_ROOT, RELEASE } from "../root.ts";
-import { daemonSocketPath } from "../daemon/paths.ts";
+import { DATA_ROOT, RELEASE } from "../root.ts";
 import { platform } from "../platform/index.ts";
 import { childMismatch, forgetExitedChild, registeredChildren, type ChildRegistration } from "../platform/children.ts";
 import { MAX_STAGED_CUES_PER_TURN, cueContextExhausted, cueExhaustedDetail, cueWakeContent,
@@ -4176,18 +4176,11 @@ export class SessionSupervisor {
       s.set({ station: { ...s.meta.station, member_token_sha256: tokenHash(token).toString("hex") } });
     }
     if (!s.meta.instance_id) s.set({ instance_id: `inst_${randomUUID().slice(0, 8)}` });
-    return [{
-      name: "jaxon-station-member",
-      command: process.execPath,
-      args: [path.join(CODE_ROOT, "dist/stations/station-member-mcp.entry.js")],
-      env: {
-        MCP_DAEMON_SOCKET: daemonSocketPath(),
-        MCP_SESSION_ID: s.meta.session_id,
-        MCP_INSTANCE_ID: s.meta.instance_id!,
-        MCP_MEMBER_TOKEN: token,
-        MCP_STATION_MEMBER_LANGUAGE: stationMemberLanguage(),
-      },
-    }];
+    return stationMemberMcpServer({
+      session_id: s.meta.session_id,
+      instance_id: s.meta.instance_id!,
+      member_token: token,
+    });
   }
 
   private appendNativeHistory(s: ManagedSession, entries: Record<string, unknown>[]) {

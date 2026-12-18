@@ -85,6 +85,16 @@ export function sessionModelIds(result: any): string[] {
     .filter((id: unknown): id is string => typeof id === "string" && id.length > 0);
 }
 
+/**
+ * ACP v1 requires stdio MCP; v2 advertises `session.mcp.stdio`. Treat v1 as
+ * supported and require the explicit v2 capability.
+ */
+export function supportsStdioMcp(capabilities: any, protocolVersion?: number): boolean {
+  if (protocolVersion === 1) return true;
+  const mcp = capabilities?.session?.mcp ?? capabilities?.session?.mcpServers ?? capabilities?.sessionCapabilities?.mcp;
+  return mcp?.stdio !== undefined && mcp?.stdio !== null;
+}
+
 /** ACP auth failures are exposed as `authRequired` (or its snake_case spelling). */
 export function isAuthRequired(error: unknown): boolean {
   const data = (error as { data?: any } | null)?.data;
