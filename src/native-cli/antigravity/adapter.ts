@@ -77,7 +77,7 @@ export function createAntigravitySource(options: AntigravityOptions) {
           const timeout = options.sessionTimeoutMs ?? 20_000;
           let systemPrompt: string | undefined;
           if (request.freezeSystemPrompt !== undefined) {
-            if (!probe.supportsSystemPrompt) return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED,
+            if (probe.systemPromptChannel === null) return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED,
               phase: "dispatch", outcome: "not_executed", reason_code: "native_system_context_unsupported" } };
             try { systemPrompt = request.freezeSystemPrompt(); }
             catch { return { failure: { code: "MEMBER_CONTEXT_UNAVAILABLE", phase: "dispatch", outcome: "not_executed" } }; }
@@ -85,7 +85,8 @@ export function createAntigravitySource(options: AntigravityOptions) {
           let id: string;
           if (resumeId !== undefined) {
             if (!probe.supportsLoadSession) return { failure: { code: Codes.BACKEND_PROTOCOL_UNSUPPORTED, phase: "session", outcome: "not_executed" } };
-            try { await acp.loadSession(client, resumeId, request.working_directory, timeout, systemPrompt); }
+            try { await acp.loadSession(client, resumeId, request.working_directory, timeout, systemPrompt,
+              probe.systemPromptChannel ?? undefined); }
             catch (error) {
               const unavailable = error instanceof RpcError && (error.data as { sessionNotFound?: unknown } | undefined)?.sessionNotFound === true;
               return { failure: { code: unavailable ? Codes.BACKEND_SESSION_UNAVAILABLE : Codes.BACKEND_PROCESS_FAILED,
@@ -94,7 +95,8 @@ export function createAntigravitySource(options: AntigravityOptions) {
             id = resumeId;
           } else {
             try {
-              const created = await acp.newSession(client, request.working_directory, timeout, systemPrompt);
+              const created = await acp.newSession(client, request.working_directory, timeout, systemPrompt,
+                probe.systemPromptChannel ?? undefined);
               if (!created) return { failure: { code: Codes.BACKEND_PROCESS_FAILED, phase: "session", outcome: "not_executed" } };
               id = created;
             } catch (error) { return { failure: error instanceof RpcError

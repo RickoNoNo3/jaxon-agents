@@ -1,6 +1,7 @@
 import type { NormalizedEvent } from "../contract.ts";
 import { JsonRpcStdioClient, RpcError } from "../rpc-stdio.ts";
-import { agentVersion, isAuthRequired, sessionModelIds, supportsCloseSession, supportsLoadSession, supportsSystemPrompt } from "./compat.ts";
+import { agentVersion, isAuthRequired, sessionModelIds, supportsCloseSession, supportsLoadSession, systemPromptChannel,
+  type SystemPromptChannel } from "./compat.ts";
 
 /**
  * Agent Client Protocol (ACP) over stdio, as the official `agy acp` server
@@ -18,7 +19,7 @@ export interface AcpProbe {
   authenticated?: boolean;
   supportsLoadSession: boolean;
   supportsCloseSession: boolean;
-  supportsSystemPrompt: boolean;
+  systemPromptChannel: SystemPromptChannel | null;
   /** Model ids the ACP server advertised while answering the handshake. */
   models: readonly string[];
   /** Only used as an irreversible digest by the caller (§3.1). */
@@ -65,7 +66,7 @@ function probeOf(result: any): AcpProbe {
     ...(authenticated === undefined ? {} : { authenticated }),
     supportsLoadSession: supportsLoadSession(capabilities),
     supportsCloseSession: supportsCloseSession(capabilities),
-    supportsSystemPrompt: supportsSystemPrompt(capabilities),
+    systemPromptChannel: systemPromptChannel(capabilities),
     models: sessionModelIds(result),
     ...(accountSubject === undefined ? {} : { accountSubject }),
   };
@@ -114,13 +115,18 @@ export function attachAcpEvents(client: JsonRpcStdioClient, sessionId: string, o
 
 const sessionIdOf = (result: any): string | null => stringOf(result?.sessionId, result?.session_id) ?? null;
 
+const systemPromptParam = (channel: SystemPromptChannel | undefined, text: string | undefined) => {
+  if (channel === undefined || text === undefined) return {};
+  if (channel === "antigravity_meta")
+    return { _meta: { antigravity: { systemPrompt: { append: text } } } };
+  return { systemPrompt: { mode: "append", content: [{ type: "text", text }] } };
+};
+
 /** Creates a backend session and returns the opaque continuation ID (§1.5). */
 export async function newSession(client: JsonRpcStdioClient, cwd: string, timeoutMs: number,
-  systemPrompt?: string): Promise<string | null> {
+  systemPrompt?: string, channel?: SystemPromptChannel): Promise<string | null> {
   const result = await client.request("session/new", {
-    cwd, mcpServers: [], ...(systemPrompt === undefined ? {} : {
-      systemPrompt: { mode: "append", content: [{ type: "text", text: systemPrompt }] }
-    })
+    cwd, mcpServers: [], ...systemPromptParam(channel, systemPrompt)
   }, timeoutMs);
   return sessionIdOf(result);
 }
@@ -150,11 +156,9 @@ export async function probeSession(client: JsonRpcStdioClient, cwd: string, time
  * never retries this as `send` (§2).
  */
 export async function loadSession(client: JsonRpcStdioClient, backendSessionId: string, cwd: string, timeoutMs: number,
-  systemPrompt?: string): Promise<boolean> {
+  systemPrompt?: string, channel?: SystemPromptChannel): Promise<boolean> {
   await client.request("session/load", {
-    sessionId: backendSessionId, cwd, mcpServers: [], ...(systemPrompt === undefined ? {} : {
-      systemPrompt: { mode: "append", content: [{ type: "text", text: systemPrompt }] }
-    })
+    sessionId: backendSessionId, cwd, mcpServers: [], ...systemPromptParam(channel, systemPrompt)
   }, timeoutMs);
   return true;
 }
