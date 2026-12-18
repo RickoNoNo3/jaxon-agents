@@ -5,6 +5,11 @@ import { esc, formatTime } from "./util.ts";
 
 const hidden = (name: string, value: unknown) => `<input type="hidden" name="${esc(name)}" value="${esc(value)}">`;
 const submit = (label: string, className = "") => `<button class="${esc(className)}" type="submit">${esc(label)}</button>`;
+const consumers = (values: unknown) => {
+  const list = Array.isArray(values) ? values : [];
+  if (!list.length) return "None";
+  return `<div class="tag-list">${list.map(value => `<span class="resource-tag"${String(value).startsWith("[SYS]") ? ' title="Built-in system consumer"' : ""}>${esc(value)}</span>`).join("")}</div>`;
+};
 
 export const nativeText = {
   claude_code: {
@@ -134,7 +139,8 @@ export function nativeConnectionCard(c: PublicNativeConnection, focus = false) {
     <div class="conn-item-body"><dl><dt>Connection ID</dt><dd><code>${esc(c.connection_id)}</code></dd>
     <dt>Enabled</dt><dd>${c.enabled ? "Enabled" : "Disabled"}</dd>
     ${c.executable_path ? `<dt>Executable path (optional)</dt><dd>${esc(c.executable_path)}</dd>` : ""}
-    <dt>Last check</dt><dd>${checked ? esc(formatTime(checked)) : nativeStates.never_checked}</dd></dl>
+    <dt>Last check</dt><dd>${checked ? esc(formatTime(checked)) : nativeStates.never_checked}</dd>
+    <dt>Used by</dt><dd>${consumers(c.used_by)}</dd></dl>
     ${message ? `<p>${esc(message)}</p>` : ""}${primary}${c.enabled ? toggle(false) : ""}
     ${state === "not_found" ? "" : `<details><summary>Edit path</summary>${pathEdit}</details>`}
     ${reason ? `<details><summary>Diagnostics</summary><code>${esc(reason)}</code>${message ? `<p>${esc(message)}</p>` : ""}</details>` : ""}
